@@ -314,6 +314,43 @@ In corrected mode, the same script also verifies dynamic `map -> odom`.
 | RRT (100 runs) | 0.12 | 5.7 | 46x |
 | CubicSpline (1000 runs) | 0.92 | 6.9 | 7.5x |
 
+The CubicSpline Rust time above predates removing three redundant `Spline2D`
+clones per sample in `calc_spline_course`. It is now about 0.04 ms, roughly 20x
+faster (from the C++ table below, measured on a different machine than this
+table).
+
+### Rust vs C++ Speed Comparison
+
+[`scripts/speed_comparison.cpp`](../scripts/speed_comparison.cpp) ports the four
+benchmarks above to C++17, using the same algorithms and data structures as the
+Rust crates: a binary heap and hash map for A\*, the same RRT scenario and
+collision check, Eigen fixed-size matrices for the EKF (nalgebra on the Rust side),
+and a dense inverse for the spline system. Both versions produce the same results
+(a 112-point A\* path, 432 spline samples). The script interleaves the Rust and
+C++ runs and reports the median of 15 rounds (time per call; for the EKF, total
+time for 1000 steps):
+
+| Algorithm | Rust (ms) | C++ g++ -O3 (ms) | C++ clang++ -O3 (ms) |
+|---|---:|---:|---:|
+| A* (100x100) | 2.79 | 3.46 | 3.01 |
+| RRT | 0.064 | 0.071 | 0.078 |
+| EKF (1000 steps) | 0.092 | 0.079 | 0.117 |
+| CubicSpline | 0.039 | 0.039 | 0.035 |
+
+Measured with rustc 1.97, g++ 13.3, clang 18.1 and Eigen 3.4 on a 4-vCPU Linux
+cloud VM. The differences stay within about ±25% in either direction and swing
+with machine load, so treat the two languages as **on par** for these workloads.
+The bigger gains come from the algorithm and its data structures, not the
+language. Reproduce with:
+
+```bash
+sudo apt install libeigen3-dev        # once
+./scripts/run_speed_comparison.sh     # REPEATS=15 CXX=clang++ to change settings
+```
+
+The script also adds a Python column when PythonRobotics is cloned to
+`/tmp/PythonRobotics`.
+
 ### Any-Angle Planner Comparison (160 MovingAI scenarios)
 
 | Planner | Path Quality vs Theta* | Speed vs Theta* |
