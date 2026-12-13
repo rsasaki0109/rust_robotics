@@ -1,6 +1,6 @@
 {
   "method": "Two complete fresh audits of the same retained raw packet; all output files including source, history, trace, native binary, logs and provenance compared byte for byte.",
-  "raw_provenance_sha256": "b9476bc0796a097bb9f80156d52694b0e32fbde56ee1cec06e7be29e926298fd",
+  "raw_provenance_sha256": "fbe1fe056b2d9fb18f34fd080d00a66222cc88a68d35e1eea259b3f970c0139a",
   "implementation_commit": "2d47e44267b05f03fa84d159d8e249ddb3edd6b7",
   "all_equal": true,
   "files": 14,
@@ -51,7 +51,7 @@
     },
     "sources.json": {
       "bytes": 19235,
-      "sha256": "876d66dff95ff399d791e7f7fec6418249cba15f8f75a17ec2837b8f45953979"
+      "sha256": "7631664bb56249d0c5ec62d4729140dc25fa7821c4f5ce37bfdff4bdd54715fd"
     },
     "summary.csv": {
       "bytes": 1671,

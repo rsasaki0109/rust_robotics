@@ -8,6 +8,10 @@ on:
       - experiments/pose_observation_loss/**
       - crates/rust_robotics_control/**
       - crates/rust_robotics_core/**
+      # The frozen studies pin these by digest: a lockfile or workspace bump
+      # must run this check instead of breaking it silently.
+      - Cargo.lock
+      - Cargo.toml
   pull_request:
     branches: [ main ]
     paths:
@@ -15,6 +19,10 @@ on:
       - experiments/pose_observation_loss/**
       - crates/rust_robotics_control/**
       - crates/rust_robotics_core/**
+      # The frozen studies pin these by digest: a lockfile or workspace bump
+      # must run this check instead of breaking it silently.
+      - Cargo.lock
+      - Cargo.toml
   workflow_dispatch:
 
 permissions:
