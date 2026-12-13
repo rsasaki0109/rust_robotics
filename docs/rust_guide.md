@@ -305,14 +305,41 @@ In corrected mode, the same script also verifies dynamic `map -> odom`.
 
 ## Benchmarks
 
-### Rust vs Python Speed Comparison
+### Rust vs C++ vs Python Speed Comparison
 
-| Algorithm | Rust (ms) | Python (ms) | Speedup |
-|---|---:|---:|---:|
-| A* (100x100) | 4.0 | 924.5 | 231x |
-| EKF (1000 steps) | 0.19 | 103.1 | 543x |
-| RRT (100 runs) | 0.12 | 5.7 | 46x |
-| CubicSpline (1000 runs) | 0.92 | 6.9 | 7.5x |
+[`scripts/speed_comparison.cpp`](../scripts/speed_comparison.cpp) ports the
+benchmarks to C++17, and [`scripts/speed_comparison.py`](../scripts/speed_comparison.py)
+runs the PythonRobotics originals. The C++ port uses the same algorithms and data
+structures as the Rust crates: a binary heap and hash map for A\*, the same RRT
+scenario and collision check, Eigen fixed-size matrices for the EKF (nalgebra on
+the Rust side), and a dense inverse for the spline system. Rust and C++ produce
+the same results (a 112-point A\* path, 432 spline samples). The three
+implementations run interleaved, and each cell is the median of 7 rounds on the
+same machine (time per call; for the EKF, total time for 1000 steps):
+
+| Algorithm | Rust (ms) | C++ (ms) | Python (ms) | C++ / Rust | Python / Rust |
+|---|---:|---:|---:|---:|---:|
+| A* (100x100) | 2.78 | 3.27 | 281.3 | 1.18x | 101x |
+| RRT | 0.064 | 0.066 | 2.22 | 1.04x | 35x |
+| EKF (1000 steps) | 0.091 | 0.079 | 31.3 | 0.87x | 344x |
+| CubicSpline | 0.038 | 0.037 | 2.71 | 0.96x | 71x |
+
+Measured with rustc 1.97, g++ 13.3 -O3, Eigen 3.4 and Python 3 (NumPy) on a
+4-vCPU Linux cloud VM. A separate 15-round run with clang 18.1 -O3 gave
+C++/Rust ratios between 0.90x and 1.25x. The Rust/C++ gap stays within about
+±25% in either direction and moves with machine load, so treat the two as
+**on par** for these workloads; both are 35x to 340x faster than Python. Writing
+this comparison exposed three redundant `Spline2D` clones per sample in Rust's
+`calc_spline_course`; removing them made the Rust spline about 12x faster.
+
+Reproduce with:
+
+```bash
+sudo apt install libeigen3-dev        # once
+# optional Python column: pip install numpy scipy matplotlib, then
+git clone --depth 1 https://github.com/AtsushiSakai/PythonRobotics /tmp/PythonRobotics
+./scripts/run_speed_comparison.sh     # REPEATS=15 CXX=clang++ SKIP_PYTHON=1 to change settings
+```
 
 ### Any-Angle Planner Comparison (160 MovingAI scenarios)
 

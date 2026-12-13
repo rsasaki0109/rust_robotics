@@ -200,10 +200,9 @@ pub fn calc_spline_course(
 
     let mut is = 0.0;
     while is < s_end {
-        let pair = sp.clone().calc_position(is);
-        r.push(pair);
-        ryaw.push(sp.clone().calc_yaw(is));
-        rk.push(sp.clone().calc_curvature(is));
+        r.push(sp.calc_position(is));
+        ryaw.push(sp.calc_yaw(is));
+        rk.push(sp.calc_curvature(is));
         s.push(is);
         is += ds;
     }

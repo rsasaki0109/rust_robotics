@@ -43,6 +43,10 @@ fn create_grid_obstacles() -> (Vec<f64>, Vec<f64>) {
 fn bench_a_star(runs: usize) -> f64 {
     let (ox, oy) = create_grid_obstacles();
     let planner = AStarPlanner::from_obstacles(&ox, &oy, 1.0, 0.5);
+    let points = planner
+        .planning(10.0, 10.0, 90.0, 90.0)
+        .map_or(0, |(rx, _)| rx.len());
+    eprintln!("  [check] A* path points: {}", points);
 
     let start = Instant::now();
     for _ in 0..runs {
@@ -71,13 +75,18 @@ fn bench_rrt(runs: usize) -> f64 {
         robot_radius: 0.8,
     };
 
+    let mut found = 0;
     let start = Instant::now();
     for _ in 0..runs {
         let mut planner =
             RRTPlanner::new(obstacles.clone(), rand_area.clone(), None, config.clone());
-        let _ = planner.planning([0.0, 0.0], [6.0, 10.0]);
+        if planner.planning([0.0, 0.0], [6.0, 10.0]).is_some() {
+            found += 1;
+        }
     }
-    start.elapsed().as_secs_f64() * 1000.0 / runs as f64
+    let ms = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+    eprintln!("  [check] RRT success: {}/{}", found, runs);
+    ms
 }
 
 /// Benchmark EKF localization (predict + update steps).
@@ -101,6 +110,8 @@ fn bench_cubic_spline(runs: usize) -> f64 {
     let x = vec![-2.5, 0.0, 2.5, 5.0, 7.5, 3.0, -1.0];
     let y = vec![0.7, -6.0, 5.0, 6.5, 0.0, 5.0, -2.0];
     let ds = 0.1;
+    let samples = calc_spline_course(x.clone(), y.clone(), ds).3.len();
+    eprintln!("  [check] spline samples: {}", samples);
 
     let start = Instant::now();
     for _ in 0..runs {
