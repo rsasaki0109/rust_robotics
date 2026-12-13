@@ -45,7 +45,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: the native rebuilds link the rlibs from Cargo's flat
+      # target/<profile>/deps directory, which Cargo 1.100 replaced with
+      # per-package build directories ("Cargo rlibs have different dependency
+      # directories"). 1.99.1 is the toolchain of the last green run before
+      # that change.
+      - uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Install test dependencies
         run: |
