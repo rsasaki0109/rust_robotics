@@ -5,7 +5,7 @@
 // and toolchain, not algorithm choice:
 //
 //   a_star       crates/rust_robotics_planning/src/a_star.rs (+ grid.rs)
-//                binary heap open set + hash map closed set, 8-connected,
+//                binary heap open set + bitmap closed set, 8-connected,
 //                no corner cutting, 100x100 grid with internal wall
 //   rrt          crates/rust_robotics_planning/src/rrt.rs
 //                same scenario/config, polyline-vs-circle collision check
@@ -39,7 +39,6 @@
 #include <string>
 #include <queue>
 #include <random>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -96,9 +95,6 @@ struct GridMap {
     int y_index(double y) const { return static_cast<int>(std::round((y - min_y) / resolution)); }
     double x_pos(int ix) const { return ix * resolution + min_x; }
     double y_pos(int iy) const { return iy * resolution + min_y; }
-    int index(int x, int y) const {
-        return (y - static_cast<int>(min_y)) * x_width + (x - static_cast<int>(min_x));
-    }
 
     bool is_valid(int x, int y) const {
         const double px = x_pos(x), py = y_pos(y);
@@ -150,7 +146,10 @@ public:
         }
 
         std::priority_queue<PriorityNode> open_set;
-        std::unordered_map<int, size_t> closed_set;
+        // Closed set as a flat bitmap over the grid (like the Rust CellSet).
+        std::vector<unsigned char> closed_set(
+            static_cast<size_t>(grid_.x_width) * grid_.y_width, 0);
+        auto cell = [&](int x, int y) { return static_cast<size_t>(y) * grid_.x_width + x; };
         std::vector<AStarNode> nodes;
 
         nodes.push_back({start_x, start_y, 0.0, -1});
@@ -159,8 +158,8 @@ public:
         while (!open_set.empty()) {
             const PriorityNode current = open_set.top();
             open_set.pop();
-            const int cur_index = grid_.index(current.x, current.y);
-            if (closed_set.count(cur_index)) continue;
+            const size_t cur_cell = cell(current.x, current.y);
+            if (closed_set[cur_cell]) continue;
 
             if (current.x == goal_x && current.y == goal_y) {
                 std::vector<double> rx, ry;
@@ -175,14 +174,13 @@ public:
                 return std::make_pair(std::move(rx), std::move(ry));
             }
 
-            closed_set.emplace(cur_index, current.index);
+            closed_set[cur_cell] = 1;
 
             for (const Motion& m : motion_) {
                 const int nx = current.x + m.dx, ny = current.y + m.dy;
                 const double new_cost = current.cost + m.cost;
-                const int n_index = grid_.index(nx, ny);
                 if (!grid_.is_valid_offset(current.x, current.y, m.dx, m.dy)) continue;
-                if (closed_set.count(n_index)) continue;
+                if (closed_set[cell(nx, ny)]) continue;
                 nodes.push_back({nx, ny, new_cost, static_cast<long>(current.index)});
                 open_set.push({nx, ny, new_cost, new_cost + heuristic(nx, ny, goal_x, goal_y),
                                nodes.size() - 1});
