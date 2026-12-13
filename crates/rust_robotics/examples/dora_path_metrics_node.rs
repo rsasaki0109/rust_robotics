@@ -118,7 +118,7 @@ fn main() -> Result<()> {
 
                 let json =
                     serde_json::to_string(&metrics).context("failed to serialize path metrics")?;
-                node.send_output(output_id.clone(), metadata.parameters, json.into_arrow())?;
+                node.send_output(output_id, metadata.parameters, json.into_arrow())?;
                 processed = true;
                 break;
             }
