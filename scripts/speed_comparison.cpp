@@ -18,6 +18,11 @@
 // Outputs CSV to stdout: algorithm,cpp_ms,runs  (same format as the Rust
 // example `speed_comparison` and scripts/speed_comparison.py)
 //
+// Options (shared with the Rust and Python versions):
+//   --only <algo>  run a single benchmark (a_star, rrt, ekf, cubic_spline)
+//   --results      print computed results (algorithm,metric,value) instead of
+//                  timings, for cross-language agreement checks
+//
 // Build and run (requires Eigen 3):
 //   g++ -std=c++17 -O3 -DNDEBUG -I/usr/include/eigen3 scripts/speed_comparison.cpp -o /tmp/speed_comparison_cpp
 //   /tmp/speed_comparison_cpp > /tmp/cpp_bench.csv
@@ -31,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <optional>
+#include <string>
 #include <queue>
 #include <random>
 #include <unordered_map>
@@ -435,6 +441,9 @@ public:
         return x_;
     }
 
+    const Eigen::Vector4d& state() const { return x_; }
+    const Eigen::Matrix4d& covariance() const { return p_; }
+
 private:
     Eigen::Vector4d x_;
     Eigen::Matrix4d p_, q_;
@@ -578,29 +587,110 @@ double bench_cubic_spline(int runs) {
     return elapsed_ms(start) / runs;
 }
 
+// Results used to check that implementations agree (scripts/evaluate_implementations.py).
+std::vector<std::pair<const char*, double>> results(const std::string& algo) {
+    if (algo == "a_star") {
+        std::vector<double> ox, oy;
+        create_grid_obstacles(ox, oy);
+        const auto path = AStarPlanner(ox, oy, 1.0, 0.5).planning(10.0, 10.0, 90.0, 90.0).value();
+        double len = 0.0;
+        for (size_t i = 0; i + 1 < path.first.size(); ++i) {
+            len += std::hypot(path.first[i + 1] - path.first[i], path.second[i + 1] - path.second[i]);
+        }
+        return {{"path_points", static_cast<double>(path.first.size())}, {"path_length", len}};
+    }
+    if (algo == "rrt") {
+        const std::vector<CircleObstacle> obstacles = {
+            {5.0, 5.0, 1.0}, {3.0, 6.0, 2.0}, {3.0, 8.0, 2.0}, {3.0, 10.0, 2.0},
+            {7.0, 5.0, 2.0}, {9.0, 5.0, 2.0}, {8.0, 10.0, 1.0},
+        };
+        std::mt19937_64 rng(std::random_device{}());
+        const int trials = 200;
+        int found = 0;
+        double total_len = 0.0;
+        for (int t = 0; t < trials; ++t) {
+            RRTPlanner planner(obstacles, -2.0, 15.0, -2.0, 15.0, RRTConfig{}, rng);
+            if (auto path = planner.planning(0.0, 0.0, 6.0, 10.0)) {
+                ++found;
+                for (size_t i = 0; i + 1 < path->size(); ++i) {
+                    total_len += std::hypot((*path)[i + 1].first - (*path)[i].first,
+                                            (*path)[i + 1].second - (*path)[i].second);
+                }
+            }
+        }
+        return {{"success_rate", static_cast<double>(found) / trials},
+                {"mean_path_length", total_len / std::max(found, 1)}};
+    }
+    if (algo == "ekf") {
+        EKFLocalizer ekf;
+        const Eigen::Vector2d u(1.0, 0.1);
+        for (int i = 0; i < 1000; ++i) {
+            ekf.estimate(Eigen::Vector2d(i * 0.1 + 0.01 * i, 0.005 * i), u, 0.1);
+        }
+        const Eigen::Vector4d& x = ekf.state();
+        return {{"x", x(0)}, {"y", x(1)}, {"yaw", x(2)}, {"v", x(3)},
+                {"trace_p", ekf.covariance().trace()}};
+    }
+    const std::vector<double> x = {-2.5, 0.0, 2.5, 5.0, 7.5, 3.0, -1.0};
+    const std::vector<double> y = {0.7, -6.0, 5.0, 6.5, 0.0, 5.0, -2.0};
+    const auto c = calc_spline_course(x, y, 0.1);
+    double max_k = 0.0;
+    for (double k : c.rk) max_k = std::max(max_k, std::abs(k));
+    return {{"samples", static_cast<double>(c.s.size())}, {"x_100", c.r[100].first},
+            {"y_100", c.r[100].second},  {"yaw_100", c.ryaw[100]},
+            {"curvature_100", c.rk[100]}, {"max_abs_curvature", max_k}};
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const std::vector<std::string> all = {"a_star", "rrt", "ekf", "cubic_spline"};
+    std::vector<std::string> selected = all;
+    bool want_results = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--results") {
+            want_results = true;
+        } else if (arg == "--only" && i + 1 < argc) {
+            const std::string algo = argv[++i];
+            if (std::find(all.begin(), all.end(), algo) == all.end()) {
+                std::fprintf(stderr, "unknown algorithm: %s\n", algo.c_str());
+                return 2;
+            }
+            selected = {algo};
+        }
+    }
+
+    if (want_results) {
+        std::printf("algorithm,metric,value\n");
+        for (const auto& algo : selected) {
+            for (const auto& [metric, value] : results(algo)) {
+                std::printf("%s,%s,%.12f\n", algo.c_str(), metric, value);
+            }
+        }
+        return 0;
+    }
+
     std::fprintf(stderr, "Running C++ speed benchmarks...\n");
-
-    const int a_star_runs = 100;
-    const int rrt_runs = 100;
-    const int ekf_steps = 1000;
-    const int spline_runs = 1000;
-
-    const double a_star_ms = bench_a_star(a_star_runs);
-    std::fprintf(stderr, "  A* done: %.3f ms/run\n", a_star_ms);
-    const double rrt_ms = bench_rrt(rrt_runs);
-    std::fprintf(stderr, "  RRT done: %.3f ms/run\n", rrt_ms);
-    const double ekf_ms = bench_ekf(ekf_steps);
-    std::fprintf(stderr, "  EKF done: %.3f ms total (%d steps)\n", ekf_ms, ekf_steps);
-    const double spline_ms = bench_cubic_spline(spline_runs);
-    std::fprintf(stderr, "  CubicSpline done: %.3f ms/run\n", spline_ms);
-
     std::printf("algorithm,cpp_ms,runs\n");
-    std::printf("a_star,%.6f,%d\n", a_star_ms, a_star_runs);
-    std::printf("rrt,%.6f,%d\n", rrt_ms, rrt_runs);
-    std::printf("ekf,%.6f,%d\n", ekf_ms, ekf_steps);
-    std::printf("cubic_spline,%.6f,%d\n", spline_ms, spline_runs);
+    for (const auto& algo : selected) {
+        double ms = 0.0;
+        int runs = 0;
+        if (algo == "a_star") {
+            runs = 100;
+            ms = bench_a_star(runs);
+        } else if (algo == "rrt") {
+            runs = 100;
+            ms = bench_rrt(runs);
+        } else if (algo == "ekf") {
+            runs = 1000;
+            ms = bench_ekf(runs);
+        } else {
+            runs = 1000;
+            ms = bench_cubic_spline(runs);
+        }
+        std::fprintf(stderr, "  %s done: %.3f ms\n", algo.c_str(), ms);
+        std::printf("%s,%.6f,%d\n", algo.c_str(), ms, runs);
+    }
     return 0;
 }

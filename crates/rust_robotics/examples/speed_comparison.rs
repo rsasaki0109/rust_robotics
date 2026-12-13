@@ -2,6 +2,11 @@
 //!
 //! Outputs CSV to stdout: algorithm,rust_ms,runs
 //!
+//! Options (shared with scripts/speed_comparison.cpp and .py):
+//!   --only <algo>  run a single benchmark (a_star, rrt, ekf, cubic_spline)
+//!   --results      print computed results (algorithm,metric,value) instead of
+//!                  timings, for cross-language agreement checks
+//!
 //! Run with:
 //!   cargo run -p rust_robotics --example speed_comparison --features full --release
 
@@ -120,30 +125,127 @@ fn bench_cubic_spline(runs: usize) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0 / runs as f64
 }
 
+const ALGORITHMS: [&str; 4] = ["a_star", "rrt", "ekf", "cubic_spline"];
+
+/// Results used to check that implementations agree (see scripts/evaluate_implementations.py).
+fn results(algo: &str) -> Vec<(&'static str, f64)> {
+    match algo {
+        "a_star" => {
+            let (ox, oy) = create_grid_obstacles();
+            let planner = AStarPlanner::from_obstacles(&ox, &oy, 1.0, 0.5);
+            let path = planner.plan_xy(10.0, 10.0, 90.0, 90.0).expect("A* path");
+            vec![
+                ("path_points", path.points.len() as f64),
+                ("path_length", path.total_length()),
+            ]
+        }
+        "rrt" => {
+            let obstacles = vec![
+                CircleObstacle::new(5.0, 5.0, 1.0),
+                CircleObstacle::new(3.0, 6.0, 2.0),
+                CircleObstacle::new(3.0, 8.0, 2.0),
+                CircleObstacle::new(3.0, 10.0, 2.0),
+                CircleObstacle::new(7.0, 5.0, 2.0),
+                CircleObstacle::new(9.0, 5.0, 2.0),
+                CircleObstacle::new(8.0, 10.0, 1.0),
+            ];
+            let trials = 200;
+            let (mut found, mut total_len) = (0usize, 0.0);
+            for _ in 0..trials {
+                let mut planner = RRTPlanner::new(
+                    obstacles.clone(),
+                    AreaBounds::new(-2.0, 15.0, -2.0, 15.0),
+                    None,
+                    RRTConfig::default(),
+                );
+                if let Some(path) = planner.planning([0.0, 0.0], [6.0, 10.0]) {
+                    found += 1;
+                    total_len += path
+                        .windows(2)
+                        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                        .sum::<f64>();
+                }
+            }
+            vec![
+                ("success_rate", found as f64 / trials as f64),
+                ("mean_path_length", total_len / found.max(1) as f64),
+            ]
+        }
+        "ekf" => {
+            let mut ekf = EKFLocalizer::new(EKFConfig::default());
+            let control = nalgebra::Vector2::new(1.0, 0.1);
+            for i in 0..1000 {
+                let t = i as f64 * 0.1;
+                let z = nalgebra::Vector2::new(t + 0.01 * i as f64, 0.005 * i as f64);
+                ekf.estimate(&z, &control, 0.1).expect("EKF step");
+            }
+            let s = ekf.state_2d();
+            vec![
+                ("x", s.x),
+                ("y", s.y),
+                ("yaw", s.yaw),
+                ("v", s.v),
+                ("trace_p", ekf.get_covariance_matrix().trace()),
+            ]
+        }
+        "cubic_spline" => {
+            let x = vec![-2.5, 0.0, 2.5, 5.0, 7.5, 3.0, -1.0];
+            let y = vec![0.7, -6.0, 5.0, 6.5, 0.0, 5.0, -2.0];
+            let (r, ryaw, rk, s) = calc_spline_course(x, y, 0.1);
+            vec![
+                ("samples", s.len() as f64),
+                ("x_100", r[100].0),
+                ("y_100", r[100].1),
+                ("yaw_100", ryaw[100]),
+                ("curvature_100", rk[100]),
+                (
+                    "max_abs_curvature",
+                    rk.iter().fold(0.0, |m, k| k.abs().max(m)),
+                ),
+            ]
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let only = args
+        .iter()
+        .position(|a| a == "--only")
+        .and_then(|i| args.get(i + 1).cloned());
+    if let Some(algo) = &only {
+        assert!(
+            ALGORITHMS.contains(&algo.as_str()),
+            "unknown algorithm: {algo}"
+        );
+    }
+    let selected: Vec<&str> = ALGORITHMS
+        .iter()
+        .copied()
+        .filter(|a| only.as_deref().map_or(true, |o| o == *a))
+        .collect();
+
+    if args.iter().any(|a| a == "--results") {
+        println!("algorithm,metric,value");
+        for algo in &selected {
+            for (metric, value) in results(algo) {
+                println!("{algo},{metric},{value:.12}");
+            }
+        }
+        return;
+    }
+
     eprintln!("Running Rust speed benchmarks...");
-
-    let a_star_runs = 100;
-    let rrt_runs = 100;
-    let ekf_steps = 1000;
-    let spline_runs = 1000;
-
-    let a_star_ms = bench_a_star(a_star_runs);
-    eprintln!("  A* done: {:.3} ms/run", a_star_ms);
-
-    let rrt_ms = bench_rrt(rrt_runs);
-    eprintln!("  RRT done: {:.3} ms/run", rrt_ms);
-
-    let ekf_ms = bench_ekf(ekf_steps);
-    eprintln!("  EKF done: {:.3} ms total ({} steps)", ekf_ms, ekf_steps);
-
-    let spline_ms = bench_cubic_spline(spline_runs);
-    eprintln!("  CubicSpline done: {:.3} ms/run", spline_ms);
-
-    // CSV output
     println!("algorithm,rust_ms,runs");
-    println!("a_star,{:.6},{}", a_star_ms, a_star_runs);
-    println!("rrt,{:.6},{}", rrt_ms, rrt_runs);
-    println!("ekf,{:.6},{}", ekf_ms, ekf_steps);
-    println!("cubic_spline,{:.6},{}", spline_ms, spline_runs);
+    for algo in selected {
+        let (ms, runs) = match algo {
+            "a_star" => (bench_a_star(100), 100),
+            "rrt" => (bench_rrt(100), 100),
+            "ekf" => (bench_ekf(1000), 1000),
+            _ => (bench_cubic_spline(1000), 1000),
+        };
+        eprintln!("  {algo} done: {ms:.3} ms");
+        println!("{algo},{ms:.6},{runs}");
+    }
 }
