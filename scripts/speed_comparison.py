@@ -3,10 +3,16 @@
 
 Outputs CSV to stdout: algorithm,python_ms,runs
 
+Options (shared with the Rust example and scripts/speed_comparison.cpp):
+    --only <algo>  run a single benchmark (a_star, rrt, ekf, cubic_spline)
+    --results      print computed results (algorithm,metric,value) instead of
+                   timings, for cross-language agreement checks
+
 Usage:
     python3 scripts/speed_comparison.py
 """
 
+import argparse
 import math
 import sys
 import time
@@ -195,6 +201,10 @@ def ekf_jacob_h():
     return np.array([[1, 0, 0, 0], [0, 1, 0, 0]])
 
 
+# Same process noise as the Rust EKFConfig::default() (x, y, yaw, v)
+EKF_Q = np.diag([0.1, 0.1, np.deg2rad(1.0), 0.1]) ** 2
+
+
 def ekf_estimation(xEst, PEst, z, u, Q, R, dt=0.1):
     xPred = ekf_motion_model(xEst, u, dt)
     jF = ekf_jacob_f(xEst, u, dt)
@@ -210,7 +220,7 @@ def ekf_estimation(xEst, PEst, z, u, Q, R, dt=0.1):
 
 
 def bench_ekf(steps):
-    Q = np.diag([0.1, np.deg2rad(1.0), 0.1, 0.1]) ** 2
+    Q = EKF_Q
     R = np.diag([1.0, 1.0]) ** 2
     xEst = np.zeros((4, 1))
     PEst = np.eye(4)
@@ -254,32 +264,76 @@ def bench_cubic_spline(runs):
 # ---------------------------------------------------------------------------
 
 
+ALGORITHMS = ["a_star", "rrt", "ekf", "cubic_spline"]
+
+
+def results(algo):
+    """Results used to check that implementations agree."""
+    if algo == "a_star":
+        ox, oy = create_grid_obstacles()
+        rx, ry = AStarPlannerQuiet(ox, oy, 1.0, 0.5).planning(10.0, 10.0, 90.0, 90.0)
+        length = sum(math.hypot(rx[i + 1] - rx[i], ry[i + 1] - ry[i]) for i in range(len(rx) - 1))
+        return [("path_points", len(rx)), ("path_length", length)]
+    if algo == "rrt":
+        obstacle_list = [(5, 5, 1), (3, 6, 2), (3, 8, 2), (3, 10, 2), (7, 5, 2), (9, 5, 2), (8, 10, 1)]
+        trials, found, total = 200, 0, 0.0
+        for _ in range(trials):
+            rrt = RRT(start=[0, 0], goal=[6.0, 10.0], rand_area=[-2, 15],
+                      obstacle_list=obstacle_list, expand_dis=3.0, path_resolution=0.5,
+                      goal_sample_rate=5, max_iter=500, robot_radius=0.8)
+            path = rrt.planning(animation=False)
+            if path is not None:
+                found += 1
+                total += sum(math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
+                             for i in range(len(path) - 1))
+        return [("success_rate", found / trials), ("mean_path_length", total / max(found, 1))]
+    if algo == "ekf":
+        xEst, PEst = np.zeros((4, 1)), np.eye(4)
+        u = np.array([[1.0], [0.1]])
+        R = np.diag([1.0, 1.0]) ** 2
+        for i in range(1000):
+            z = np.array([[i * 0.1 + 0.01 * i], [0.005 * i]])
+            xEst, PEst = ekf_estimation(xEst, PEst, z, u, EKF_Q, R, 0.1)
+        return [("x", xEst[0, 0]), ("y", xEst[1, 0]), ("yaw", xEst[2, 0]), ("v", xEst[3, 0]),
+                ("trace_p", float(np.trace(PEst)))]
+    x = [-2.5, 0.0, 2.5, 5.0, 7.5, 3.0, -1.0]
+    y = [0.7, -6.0, 5.0, 6.5, 0.0, 5.0, -2.0]
+    sp = CubicSpline2D(x, y)
+    s_samples = np.arange(0, sp.s[-1], 0.1)
+    k = [sp.calc_curvature(i_s) for i_s in s_samples]
+    px, py = sp.calc_position(s_samples[100])
+    return [("samples", len(s_samples)), ("x_100", px), ("y_100", py),
+            ("yaw_100", sp.calc_yaw(s_samples[100])), ("curvature_100", k[100]),
+            ("max_abs_curvature", max(abs(v) for v in k))]
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--only", choices=ALGORITHMS)
+    parser.add_argument("--results", action="store_true")
+    args = parser.parse_args()
+    selected = [args.only] if args.only else ALGORITHMS
+
+    if args.results:
+        print("algorithm,metric,value")
+        for algo in selected:
+            for metric, value in results(algo):
+                print(f"{algo},{metric},{float(value):.12f}")
+        return
+
     print("Running Python speed benchmarks...", file=sys.stderr)
-
-    a_star_runs = 100
-    rrt_runs = 100
-    ekf_steps = 1000
-    spline_runs = 1000
-
-    a_star_ms = bench_a_star(a_star_runs)
-    print(f"  A* done: {a_star_ms:.3f} ms/run", file=sys.stderr)
-
-    rrt_ms = bench_rrt(rrt_runs)
-    print(f"  RRT done: {rrt_ms:.3f} ms/run", file=sys.stderr)
-
-    ekf_ms = bench_ekf(ekf_steps)
-    print(f"  EKF done: {ekf_ms:.3f} ms total ({ekf_steps} steps)", file=sys.stderr)
-
-    spline_ms = bench_cubic_spline(spline_runs)
-    print(f"  CubicSpline done: {spline_ms:.3f} ms/run", file=sys.stderr)
-
-    # CSV output
+    benches = {
+        "a_star": (bench_a_star, 100),
+        "rrt": (bench_rrt, 100),
+        "ekf": (bench_ekf, 1000),
+        "cubic_spline": (bench_cubic_spline, 1000),
+    }
     print("algorithm,python_ms,runs")
-    print(f"a_star,{a_star_ms:.6f},{a_star_runs}")
-    print(f"rrt,{rrt_ms:.6f},{rrt_runs}")
-    print(f"ekf,{ekf_ms:.6f},{ekf_steps}")
-    print(f"cubic_spline,{spline_ms:.6f},{spline_runs}")
+    for algo in selected:
+        fn, runs = benches[algo]
+        ms = fn(runs)
+        print(f"  {algo} done: {ms:.3f} ms", file=sys.stderr)
+        print(f"{algo},{ms:.6f},{runs}")
 
 
 if __name__ == "__main__":

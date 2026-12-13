@@ -341,6 +341,44 @@ git clone --depth 1 https://github.com/AtsushiSakai/PythonRobotics /tmp/PythonRo
 ./scripts/run_speed_comparison.sh     # REPEATS=15 CXX=clang++ SKIP_PYTHON=1 to change settings
 ```
 
+### Beyond Speed: Accuracy, Memory, Size, Build Time, Safety
+
+[`scripts/evaluate_implementations.py`](../scripts/evaluate_implementations.py)
+compares the same three implementations on other criteria. Each program accepts
+`--results` to print what it computed and `--only <algo>` to run a single benchmark.
+
+**Result agreement.** The EKF (final state and covariance trace after 1000 steps)
+and the cubic spline (sample count, position, yaw and curvature) agree across all
+three languages to 12 decimal places. A\* agrees exactly between Rust and C++
+(112 points, length 131.296). PythonRobotics returns 111 points and length 130.711:
+it allows diagonal moves that cut obstacle corners, which the Rust grid forbids,
+so its path is shorter by 2 − √2 ≈ 0.586. RRT samples randomly in every language;
+over 200 trials, all three succeed 99.5–100% of the time with a mean path length
+of about 31.
+
+| | Rust | C++ (g++ -O3) | Python |
+|---|---:|---:|---:|
+| Peak memory, one benchmark per process (MiB) | 2.7–4.0 | 4.1–5.0 | 64–66 |
+| Stripped executable (KiB) | 492 | 114 (+ libstdc++.so, 2.5 MiB) | – |
+| Rebuild after editing the benchmark (s) | 0.6 | 5.4 | – |
+| Rust from scratch, all dependencies (s) | 35.9 | – | – |
+| Memory-safety check | 0 `unsafe` in the 5 algorithm modules | clean under ASan + UBSan | – |
+
+Peak memory includes the runtime itself: an empty process measures 1.2 MiB this
+way, and Python's figure is mostly the interpreter and NumPy. The Rust binary is
+larger because it links its standard library statically. The C++ rebuild compiles
+one file that includes header-only Eigen, while Rust recompiles only the example
+and reuses the already-built crates. Measured on the same 4-vCPU VM as the speed
+table. Reproduce with:
+
+```bash
+python3 scripts/evaluate_implementations.py --cold-build   # --output report.md to save it
+```
+
+Writing this comparison also turned up a bug in the Python benchmark: its EKF
+process noise put the 1° yaw term on y. It now uses the same `Q` as Rust's
+`EKFConfig::default()`, which is what makes the three EKF results identical.
+
 ### Any-Angle Planner Comparison (160 MovingAI scenarios)
 
 | Planner | Path Quality vs Theta* | Speed vs Theta* |
