@@ -366,7 +366,7 @@ impl HybridAStarPlanner {
         let mut closed_set: HashMap<i64, usize> = HashMap::new();
         let mut node_storage: Vec<HybridNode> = Vec::new();
 
-        node_storage.push(start_node.clone());
+        node_storage.push(start_node);
         let start_idx = 0;
         let start_key = self.calc_hybrid_index(&node_storage[start_idx]);
 

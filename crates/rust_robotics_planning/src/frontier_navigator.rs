@@ -854,7 +854,7 @@ mod tests {
         }
         let limit = FrontierNavConfig {
             max_iterations: 1,
-            ..config.clone()
+            ..config
         };
         let (_, trace) = simulate_frontier_navigation_with_trace(&world, &limit).unwrap();
         assert_eq!(

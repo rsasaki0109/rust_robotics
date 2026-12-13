@@ -398,56 +398,25 @@ impl RRTStar {
     }
 
     fn search_best_goal_node(&self) -> Option<usize> {
-        let dist_to_goal_list: Vec<f64> = self
-            .node_list
-            .iter()
-            .map(|n| self.calc_dist_to_goal(n.x, n.y))
-            .collect();
-
-        let goal_inds: Vec<usize> = dist_to_goal_list
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &dist)| {
-                if dist <= self.expand_dis {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let safe_goal_inds: Vec<usize> = goal_inds
-            .into_iter()
-            .filter(|&goal_ind| {
-                let t_node = self.steer_from_node(
-                    &self.node_list[goal_ind],
-                    &self.end,
-                    f64::INFINITY,
-                    Some(goal_ind),
-                );
-                self.check_collision_free(&t_node)
-            })
-            .collect();
-
-        if safe_goal_inds.is_empty() {
-            return None;
+        // Single pass over the tree: keep the first collision-free goal
+        // candidate with the lowest cost-to-goal (same choice as filtering
+        // into intermediate vectors and taking the first minimum).
+        let mut best: Option<(usize, f64)> = None;
+        for (i, node) in self.node_list.iter().enumerate() {
+            let dist = self.calc_dist_to_goal(node.x, node.y);
+            if dist > self.expand_dis {
+                continue;
+            }
+            let cost = node.cost + dist;
+            if best.is_some_and(|(_, best_cost)| cost >= best_cost) {
+                continue;
+            }
+            let t_node = self.steer_from_node(node, &self.end, f64::INFINITY, Some(i));
+            if self.check_collision_free(&t_node) {
+                best = Some((i, cost));
+            }
         }
-
-        let safe_goal_costs: Vec<f64> = safe_goal_inds
-            .iter()
-            .map(|&i| {
-                self.node_list[i].cost
-                    + self.calc_dist_to_goal(self.node_list[i].x, self.node_list[i].y)
-            })
-            .collect();
-
-        let min_cost = safe_goal_costs.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-
-        safe_goal_inds
-            .into_iter()
-            .zip(safe_goal_costs)
-            .find(|(_, cost)| *cost == min_cost)
-            .map(|(i, _)| i)
+        best.map(|(i, _)| i)
     }
 
     fn rewire(&mut self, new_node_ind: usize, near_inds: &[usize]) {

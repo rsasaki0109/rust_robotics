@@ -619,7 +619,7 @@ fn draw_car(
         .map(|c| to_screen(rect, *c))
         .collect();
     painter.add(Shape::convex_polygon(
-        corners.clone(),
+        corners,
         fill.map_or(Color32::TRANSPARENT, |c| c.gamma_multiply(0.55)),
         Stroke::new(2.0_f32, stroke),
     ));
