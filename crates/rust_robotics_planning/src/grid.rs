@@ -104,6 +104,51 @@ impl CellSet {
     }
 }
 
+/// Per-cell values stored densely over the grid, with `empty` for unset cells.
+///
+/// The value-carrying counterpart of [`CellSet`] (g-costs, node indices).
+/// Same contract: callers must pass in-bounds cells.
+#[derive(Debug, Clone)]
+pub(crate) struct CellMap<T: Copy> {
+    width: usize,
+    height: usize,
+    cells: Vec<T>,
+}
+
+impl<T: Copy> CellMap<T> {
+    pub(crate) fn new(grid_map: &GridMap, empty: T) -> Self {
+        let width = grid_map.x_width.max(0) as usize;
+        let height = grid_map.y_width.max(0) as usize;
+        Self {
+            width,
+            height,
+            cells: vec![empty; width * height],
+        }
+    }
+
+    #[inline]
+    fn offset(&self, x: i32, y: i32) -> usize {
+        debug_assert!(
+            x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height,
+            "cell ({x}, {y}) outside {}x{} grid",
+            self.width,
+            self.height
+        );
+        y as usize * self.width + x as usize
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, x: i32, y: i32) -> T {
+        self.cells[self.offset(x, y)]
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, x: i32, y: i32, value: T) {
+        let offset = self.offset(x, y);
+        self.cells[offset] = value;
+    }
+}
+
 impl GridMap {
     /// Create a new grid map from obstacle points
     pub fn new(ox: &[f64], oy: &[f64], resolution: f64, robot_radius: f64) -> Self {
@@ -368,6 +413,25 @@ mod tests {
         assert!(!cells.contains(1, 3));
         cells.insert(grid_map.x_width - 1, grid_map.y_width - 1);
         assert!(cells.contains(grid_map.x_width - 1, grid_map.y_width - 1));
+    }
+
+    #[test]
+    fn test_cell_map_stores_per_cell_values() {
+        let ox = [0.0, 6.0, 6.0, 0.0];
+        let oy = [0.0, 0.0, 4.0, 4.0];
+        let grid_map = GridMap::new(&ox, &oy, 1.0, 0.0);
+        let mut g = CellMap::new(&grid_map, f64::INFINITY);
+        assert_eq!(g.get(2, 3), f64::INFINITY);
+        g.set(2, 3, 1.5);
+        assert_eq!(g.get(2, 3), 1.5);
+        assert_eq!(g.get(3, 2), f64::INFINITY);
+
+        let mut closed: CellMap<Option<usize>> = CellMap::new(&grid_map, None);
+        let (mx, my) = (grid_map.x_width - 1, grid_map.y_width - 1);
+        closed.set(mx, my, Some(7));
+        assert_eq!(closed.get(mx, my), Some(7));
+        closed.set(mx, my, None);
+        assert_eq!(closed.get(mx, my), None);
     }
 
     #[test]

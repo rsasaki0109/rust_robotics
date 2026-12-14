@@ -5,15 +5,14 @@
 //! the two search frontiers meet.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellMap, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Node with priority for bidirectional A* open set (min-heap)
 #[derive(Debug)]
 struct PriorityNode {
-    grid_index: i32,
     x: i32,
     y: i32,
     cost: f64,
@@ -194,21 +193,22 @@ impl BidirectionalAStarPlanner {
     /// Find the best known storage index for a grid cell across both open g-values
     /// and closed set. Returns the index with the lowest g-cost.
     fn best_known_index(
-        g_values: &HashMap<i32, (f64, usize)>,
-        closed_set: &HashMap<i32, usize>,
+        g_values: &CellMap<Option<(f64, usize)>>,
+        closed_set: &CellMap<Option<usize>>,
         node_storage: &[Node],
-        grid_index: i32,
+        x: i32,
+        y: i32,
     ) -> Option<usize> {
-        match (g_values.get(&grid_index), closed_set.get(&grid_index)) {
-            (Some(&(g_cost, open_idx)), Some(&closed_idx)) => {
+        match (g_values.get(x, y), closed_set.get(x, y)) {
+            (Some((g_cost, open_idx)), Some(closed_idx)) => {
                 if g_cost <= node_storage[closed_idx].cost {
                     Some(open_idx)
                 } else {
                     Some(closed_idx)
                 }
             }
-            (Some(&(_, open_idx)), None) => Some(open_idx),
-            (None, Some(&closed_idx)) => Some(closed_idx),
+            (Some((_, open_idx)), None) => Some(open_idx),
+            (None, Some(closed_idx)) => Some(closed_idx),
             (None, None) => None,
         }
     }
@@ -287,42 +287,38 @@ impl BidirectionalAStarPlanner {
         // Forward search (from start)
         let mut node_storage_a: Vec<Node> = Vec::new();
         let mut open_set_a: BinaryHeap<PriorityNode> = BinaryHeap::new();
-        let mut g_values_a: HashMap<i32, (f64, usize)> = HashMap::new(); // grid_index -> (g_cost, storage_index)
-        let mut closed_set_a: HashMap<i32, usize> = HashMap::new();
+        let mut g_values_a: CellMap<Option<(f64, usize)>> = CellMap::new(&self.grid_map, None); // (g_cost, storage_index) per cell
+        let mut closed_set_a: CellMap<Option<usize>> = CellMap::new(&self.grid_map, None);
 
         // Backward search (from goal)
         let mut node_storage_b: Vec<Node> = Vec::new();
         let mut open_set_b: BinaryHeap<PriorityNode> = BinaryHeap::new();
-        let mut g_values_b: HashMap<i32, (f64, usize)> = HashMap::new();
-        let mut closed_set_b: HashMap<i32, usize> = HashMap::new();
+        let mut g_values_b: CellMap<Option<(f64, usize)>> = CellMap::new(&self.grid_map, None);
+        let mut closed_set_b: CellMap<Option<usize>> = CellMap::new(&self.grid_map, None);
 
         // Initialize forward start node
         node_storage_a.push(Node::new(start_x, start_y, 0.0, None));
-        let start_grid_index = self.grid_map.calc_index(start_x, start_y);
         let start_priority = self.calc_heuristic(start_x, start_y, goal_x, goal_y);
         open_set_a.push(PriorityNode {
-            grid_index: start_grid_index,
             x: start_x,
             y: start_y,
             cost: 0.0,
             priority: start_priority,
             storage_index: 0,
         });
-        g_values_a.insert(start_grid_index, (0.0, 0));
+        g_values_a.set(start_x, start_y, Some((0.0, 0)));
 
         // Initialize backward start node (goal)
         node_storage_b.push(Node::new(goal_x, goal_y, 0.0, None));
-        let goal_grid_index = self.grid_map.calc_index(goal_x, goal_y);
         let goal_priority = self.calc_heuristic(goal_x, goal_y, start_x, start_y);
         open_set_b.push(PriorityNode {
-            grid_index: goal_grid_index,
             x: goal_x,
             y: goal_y,
             cost: 0.0,
             priority: goal_priority,
             storage_index: 0,
         });
-        g_values_b.insert(goal_grid_index, (0.0, 0));
+        g_values_b.set(goal_x, goal_y, Some((0.0, 0)));
 
         let mut best_meeting: Option<(usize, usize, f64)> = None;
 
@@ -363,15 +359,14 @@ impl BidirectionalAStarPlanner {
             if min_f_a <= min_f_b {
                 // Expand forward search
                 let current = open_set_a.pop().unwrap();
-                let c_id_a = current.grid_index;
 
                 // Skip if already closed with equal or better cost
-                if closed_set_a.contains_key(&c_id_a) {
+                if closed_set_a.get(current.x, current.y).is_some() {
                     continue;
                 }
 
                 // Skip stale entries (g-value in heap is worse than current best)
-                if let Some(&(best_g, _)) = g_values_a.get(&c_id_a) {
+                if let Some((best_g, _)) = g_values_a.get(current.x, current.y) {
                     if current.cost > best_g {
                         continue;
                     }
@@ -383,9 +378,13 @@ impl BidirectionalAStarPlanner {
                 let current_a_cost = current.cost;
 
                 // Check meeting with backward search
-                if let Some(other_idx) =
-                    Self::best_known_index(&g_values_b, &closed_set_b, &node_storage_b, c_id_a)
-                {
+                if let Some(other_idx) = Self::best_known_index(
+                    &g_values_b,
+                    &closed_set_b,
+                    &node_storage_b,
+                    current.x,
+                    current.y,
+                ) {
                     Self::update_best_meeting(
                         &mut best_meeting,
                         current_a_storage_idx,
@@ -395,13 +394,12 @@ impl BidirectionalAStarPlanner {
                     );
                 }
 
-                closed_set_a.insert(c_id_a, current_a_storage_idx);
-                g_values_a.remove(&c_id_a);
+                closed_set_a.set(current_a_x, current_a_y, Some(current_a_storage_idx));
+                g_values_a.set(current_a_x, current_a_y, None);
 
                 for &(dx, dy, move_cost) in &self.motion {
                     let new_a_x = current_a_x + dx;
                     let new_a_y = current_a_y + dy;
-                    let new_a_grid_index = self.grid_map.calc_index(new_a_x, new_a_y);
                     let new_cost = current_a_cost + move_cost;
 
                     if !self
@@ -411,13 +409,13 @@ impl BidirectionalAStarPlanner {
                         continue;
                     }
 
-                    if let Some(&closed_idx) = closed_set_a.get(&new_a_grid_index) {
+                    if let Some(closed_idx) = closed_set_a.get(new_a_x, new_a_y) {
                         if node_storage_a[closed_idx].cost <= new_cost {
                             continue;
                         }
                     }
 
-                    if let Some(&(existing_g, _)) = g_values_a.get(&new_a_grid_index) {
+                    if let Some((existing_g, _)) = g_values_a.get(new_a_x, new_a_y) {
                         if existing_g <= new_cost {
                             continue;
                         }
@@ -432,20 +430,20 @@ impl BidirectionalAStarPlanner {
                     let new_idx = node_storage_a.len() - 1;
                     let priority = new_cost + self.calc_heuristic(new_a_x, new_a_y, goal_x, goal_y);
                     open_set_a.push(PriorityNode {
-                        grid_index: new_a_grid_index,
                         x: new_a_x,
                         y: new_a_y,
                         cost: new_cost,
                         priority,
                         storage_index: new_idx,
                     });
-                    g_values_a.insert(new_a_grid_index, (new_cost, new_idx));
+                    g_values_a.set(new_a_x, new_a_y, Some((new_cost, new_idx)));
 
                     if let Some(other_idx) = Self::best_known_index(
                         &g_values_b,
                         &closed_set_b,
                         &node_storage_b,
-                        new_a_grid_index,
+                        new_a_x,
+                        new_a_y,
                     ) {
                         Self::update_best_meeting(
                             &mut best_meeting,
@@ -459,15 +457,14 @@ impl BidirectionalAStarPlanner {
             } else {
                 // Expand backward search
                 let current = open_set_b.pop().unwrap();
-                let c_id_b = current.grid_index;
 
                 // Skip if already closed
-                if closed_set_b.contains_key(&c_id_b) {
+                if closed_set_b.get(current.x, current.y).is_some() {
                     continue;
                 }
 
                 // Skip stale entries
-                if let Some(&(best_g, _)) = g_values_b.get(&c_id_b) {
+                if let Some((best_g, _)) = g_values_b.get(current.x, current.y) {
                     if current.cost > best_g {
                         continue;
                     }
@@ -479,9 +476,13 @@ impl BidirectionalAStarPlanner {
                 let current_b_cost = current.cost;
 
                 // Check meeting with forward search
-                if let Some(other_idx) =
-                    Self::best_known_index(&g_values_a, &closed_set_a, &node_storage_a, c_id_b)
-                {
+                if let Some(other_idx) = Self::best_known_index(
+                    &g_values_a,
+                    &closed_set_a,
+                    &node_storage_a,
+                    current.x,
+                    current.y,
+                ) {
                     Self::update_best_meeting(
                         &mut best_meeting,
                         other_idx,
@@ -491,13 +492,12 @@ impl BidirectionalAStarPlanner {
                     );
                 }
 
-                closed_set_b.insert(c_id_b, current_b_storage_idx);
-                g_values_b.remove(&c_id_b);
+                closed_set_b.set(current_b_x, current_b_y, Some(current_b_storage_idx));
+                g_values_b.set(current_b_x, current_b_y, None);
 
                 for &(dx, dy, move_cost) in &self.motion {
                     let new_b_x = current_b_x + dx;
                     let new_b_y = current_b_y + dy;
-                    let new_b_grid_index = self.grid_map.calc_index(new_b_x, new_b_y);
                     let new_cost = current_b_cost + move_cost;
 
                     if !self
@@ -507,13 +507,13 @@ impl BidirectionalAStarPlanner {
                         continue;
                     }
 
-                    if let Some(&closed_idx) = closed_set_b.get(&new_b_grid_index) {
+                    if let Some(closed_idx) = closed_set_b.get(new_b_x, new_b_y) {
                         if node_storage_b[closed_idx].cost <= new_cost {
                             continue;
                         }
                     }
 
-                    if let Some(&(existing_g, _)) = g_values_b.get(&new_b_grid_index) {
+                    if let Some((existing_g, _)) = g_values_b.get(new_b_x, new_b_y) {
                         if existing_g <= new_cost {
                             continue;
                         }
@@ -529,20 +529,20 @@ impl BidirectionalAStarPlanner {
                     let priority =
                         new_cost + self.calc_heuristic(new_b_x, new_b_y, start_x, start_y);
                     open_set_b.push(PriorityNode {
-                        grid_index: new_b_grid_index,
                         x: new_b_x,
                         y: new_b_y,
                         cost: new_cost,
                         priority,
                         storage_index: new_idx,
                     });
-                    g_values_b.insert(new_b_grid_index, (new_cost, new_idx));
+                    g_values_b.set(new_b_x, new_b_y, Some((new_cost, new_idx)));
 
                     if let Some(other_idx) = Self::best_known_index(
                         &g_values_a,
                         &closed_set_a,
                         &node_storage_a,
-                        new_b_grid_index,
+                        new_b_x,
+                        new_b_y,
                     ) {
                         Self::update_best_meeting(
                             &mut best_meeting,

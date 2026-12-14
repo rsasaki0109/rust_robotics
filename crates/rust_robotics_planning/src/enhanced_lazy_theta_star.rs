@@ -19,9 +19,9 @@
 //! Planning and Path Length Analysis in 3D"
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellMap, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for Enhanced Lazy Theta* planner
@@ -271,7 +271,7 @@ impl EnhancedLazyThetaStarPlanner {
         &self,
         x: i32,
         y: i32,
-        closed_set: &HashMap<i32, usize>,
+        closed_set: &CellMap<Option<usize>>,
         node_storage: &[Node],
     ) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
@@ -315,8 +315,7 @@ impl EnhancedLazyThetaStarPlanner {
             if !self.grid_map.is_valid(nx, ny) {
                 continue;
             }
-            let neighbor_grid_index = self.grid_map.calc_index(nx, ny);
-            if let Some(&neighbor_storage_index) = closed_set.get(&neighbor_grid_index) {
+            if let Some(neighbor_storage_index) = closed_set.get(nx, ny) {
                 let neighbor = &node_storage[neighbor_storage_index];
 
                 // Direct LOS check to this closed neighbor
@@ -362,16 +361,13 @@ impl EnhancedLazyThetaStarPlanner {
         self.ensure_query_is_valid(goal_x, goal_y, "Goal")?;
 
         let mut open_set = BinaryHeap::new();
-        let mut closed_set: HashMap<i32, usize> = HashMap::new();
+        let mut closed_set: CellMap<Option<usize>> = CellMap::new(&self.grid_map, None);
         let mut node_storage: Vec<Node> = Vec::new();
-        let mut g_values: HashMap<i32, f64> = HashMap::new();
-        let mut best_index: HashMap<i32, usize> = HashMap::new();
+        let mut g_values = CellMap::new(&self.grid_map, f64::INFINITY);
 
         node_storage.push(Node::new(start_x, start_y, 0.0, None));
         let start_index = 0;
-        let start_grid_index = self.grid_map.calc_index(start_x, start_y);
-        g_values.insert(start_grid_index, 0.0);
-        best_index.insert(start_grid_index, start_index);
+        g_values.set(start_x, start_y, 0.0);
 
         open_set.push(PriorityNode {
             x: start_x,
@@ -382,9 +378,7 @@ impl EnhancedLazyThetaStarPlanner {
         });
 
         while let Some(current) = open_set.pop() {
-            let current_grid_index = self.grid_map.calc_index(current.x, current.y);
-
-            if closed_set.contains_key(&current_grid_index) {
+            if closed_set.get(current.x, current.y).is_some() {
                 continue;
             }
 
@@ -411,8 +405,7 @@ impl EnhancedLazyThetaStarPlanner {
                             Some(best_parent_idx),
                         ));
                         corrected_index = node_storage.len() - 1;
-                        g_values.insert(current_grid_index, best_g);
-                        best_index.insert(current_grid_index, corrected_index);
+                        g_values.set(current.x, current.y, best_g);
                     }
                 } else {
                     // LOS succeeded — still try any-angle improvement via closed neighbors
@@ -429,8 +422,7 @@ impl EnhancedLazyThetaStarPlanner {
                                 Some(better_idx),
                             ));
                             corrected_index = node_storage.len() - 1;
-                            g_values.insert(current_grid_index, better_g);
-                            best_index.insert(current_grid_index, corrected_index);
+                            g_values.set(current.x, current.y, better_g);
                         }
                     }
                 }
@@ -440,7 +432,7 @@ impl EnhancedLazyThetaStarPlanner {
                 return Ok(self.build_path(corrected_index, &node_storage));
             }
 
-            closed_set.insert(current_grid_index, corrected_index);
+            closed_set.set(current.x, current.y, Some(corrected_index));
 
             let current_cost = node_storage[corrected_index].cost;
             let current_parent = node_storage[corrected_index].parent_index;
@@ -448,11 +440,10 @@ impl EnhancedLazyThetaStarPlanner {
             for &(dx, dy, _) in &self.motion {
                 let new_x = current.x + dx;
                 let new_y = current.y + dy;
-                let new_grid_index = self.grid_map.calc_index(new_x, new_y);
                 if !self.grid_map.is_valid_offset(current.x, current.y, dx, dy) {
                     continue;
                 }
-                if closed_set.contains_key(&new_grid_index) {
+                if closed_set.get(new_x, new_y).is_some() {
                     continue;
                 }
 
@@ -476,15 +467,10 @@ impl EnhancedLazyThetaStarPlanner {
                     (current_cost + dist, Some(corrected_index))
                 };
 
-                let existing_g = g_values
-                    .get(&new_grid_index)
-                    .copied()
-                    .unwrap_or(f64::INFINITY);
-                if new_cost < existing_g {
-                    g_values.insert(new_grid_index, new_cost);
+                if new_cost < g_values.get(new_x, new_y) {
+                    g_values.set(new_x, new_y, new_cost);
                     node_storage.push(Node::new(new_x, new_y, new_cost, new_parent_index));
                     let new_index = node_storage.len() - 1;
-                    best_index.insert(new_grid_index, new_index);
                     let priority = new_cost + self.calc_heuristic(new_x, new_y, goal_x, goal_y);
                     open_set.push(PriorityNode {
                         x: new_x,
