@@ -4,9 +4,9 @@
 //! configurable heuristic weight.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellSet, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for A* planner
@@ -272,7 +272,7 @@ impl AStarPlanner {
         self.ensure_query_is_valid(goal_x, goal_y, "Goal")?;
 
         let mut open_set = BinaryHeap::new();
-        let mut closed_set = HashMap::new();
+        let mut closed_set = CellSet::new(&self.grid_map);
         let mut node_storage: Vec<Node> = Vec::new();
         let mut stats = AStarSearchStats::default();
 
@@ -290,10 +290,8 @@ impl AStarPlanner {
         stats.max_frontier_len = open_set.len();
 
         while let Some(current) = open_set.pop() {
-            let current_grid_index = self.grid_map.calc_index(current.x, current.y);
-
             // Skip if already in closed set
-            if closed_set.contains_key(&current_grid_index) {
+            if closed_set.contains(current.x, current.y) {
                 stats.skipped_closed_nodes += 1;
                 continue;
             }
@@ -310,20 +308,19 @@ impl AStarPlanner {
             }
 
             // Move to closed set
-            closed_set.insert(current_grid_index, current.index);
+            closed_set.insert(current.x, current.y);
 
             // Expand neighbors
             for &(dx, dy, move_cost) in &self.motion {
                 let new_x = current.x + dx;
                 let new_y = current.y + dy;
                 let new_cost = current.cost + move_cost;
-                let new_grid_index = self.grid_map.calc_index(new_x, new_y);
 
                 // Skip if not valid or already visited
                 if !self.grid_map.is_valid_offset(current.x, current.y, dx, dy) {
                     continue;
                 }
-                if closed_set.contains_key(&new_grid_index) {
+                if closed_set.contains(new_x, new_y) {
                     continue;
                 }
 

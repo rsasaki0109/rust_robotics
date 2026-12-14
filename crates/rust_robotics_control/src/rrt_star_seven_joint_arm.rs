@@ -367,7 +367,7 @@ mod tests {
             radius: 0.5,
         };
 
-        let planner = RRTStarArmPlanner::new(config.clone(), vec![obs.clone()]);
+        let planner = RRTStarArmPlanner::new(config, vec![obs]);
         let start = vec![0.0; 7];
         // Goal: arm rotated to a different configuration
         let goal = vec![0.5, -0.3, 0.5, -0.3, 0.5, -0.3, 0.5];

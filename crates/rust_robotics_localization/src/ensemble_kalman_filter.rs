@@ -321,7 +321,7 @@ impl EnKFLocalizer {
         let v_mat = scale * &z_dif * z_dif.transpose();
 
         // Kalman gain K = U * V^{-1}
-        let v_inv = v_mat.clone().try_inverse().ok_or_else(|| {
+        let v_inv = v_mat.try_inverse().ok_or_else(|| {
             RoboticsError::NumericalError(
                 "Failed to invert EnKF observation covariance".to_string(),
             )

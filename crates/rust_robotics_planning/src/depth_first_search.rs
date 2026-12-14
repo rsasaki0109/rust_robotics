@@ -4,9 +4,7 @@
 //! DFS does **not** guarantee the shortest path, but will find a valid
 //! path if one exists.
 
-use std::collections::HashSet;
-
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellSet, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for DFS planner
@@ -174,7 +172,7 @@ impl DFSPlanner {
 
         // LIFO stack for DFS (Vec with push/pop)
         let mut stack: Vec<usize> = Vec::new();
-        let mut closed_set: HashSet<i32> = HashSet::new();
+        let mut closed_set = CellSet::new(&self.grid_map);
         let mut node_storage: Vec<Node> = Vec::new();
 
         // Add start node
@@ -186,7 +184,6 @@ impl DFSPlanner {
             let current_x = node_storage[current_storage_index].x;
             let current_y = node_storage[current_storage_index].y;
             let current_cost = node_storage[current_storage_index].cost;
-            let current_grid_index = self.grid_map.calc_index(current_x, current_y);
 
             // Check if we reached the goal
             if current_x == goal_x && current_y == goal_y {
@@ -194,25 +191,24 @@ impl DFSPlanner {
             }
 
             // Skip if already visited
-            if closed_set.contains(&current_grid_index) {
+            if closed_set.contains(current_x, current_y) {
                 continue;
             }
 
             // Mark as visited
-            closed_set.insert(current_grid_index);
+            closed_set.insert(current_x, current_y);
 
             // Expand neighbors (push to stack for LIFO ordering)
             for &(dx, dy, move_cost) in &self.motion {
                 let new_x = current_x + dx;
                 let new_y = current_y + dy;
                 let new_cost = current_cost + move_cost;
-                let new_grid_index = self.grid_map.calc_index(new_x, new_y);
 
                 // Skip if not valid or already visited
                 if !self.grid_map.is_valid_offset(current_x, current_y, dx, dy) {
                     continue;
                 }
-                if closed_set.contains(&new_grid_index) {
+                if closed_set.contains(new_x, new_y) {
                     continue;
                 }
 

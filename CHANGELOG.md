@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- A\*, Greedy Best-First, BFS and DFS grid planners keep their closed set in a
+  grid bitmap instead of a hash map: the same paths, 1.4–2.5x faster (A\* on
+  the 100x100 speed-comparison map: 2.78 ms → 1.54 ms).
+- `calc_spline_course` no longer clones the spline three times per sample
+  (about 12x faster).
+
+### Added
+- Rust vs C++ vs Python comparison: `scripts/speed_comparison.cpp`,
+  `scripts/run_speed_comparison.sh` and `scripts/evaluate_implementations.py`
+  (result agreement, peak memory, binary size, build time, memory safety).
+
 ## [0.3.0] - 2026-11-24
 
 ### Added

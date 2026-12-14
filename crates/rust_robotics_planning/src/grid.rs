@@ -58,6 +58,52 @@ pub struct GridMap {
     pub obstacle_map: Vec<Vec<bool>>,
 }
 
+/// Set of visited grid cells stored as a flat bitmap over the map.
+///
+/// Replaces hashed closed sets in the grid searches: membership is a direct
+/// index instead of a hash lookup. Callers must pass in-bounds cells, which
+/// holds for any cell that passed [`GridMap::is_valid`].
+#[derive(Debug, Clone)]
+pub(crate) struct CellSet {
+    width: usize,
+    height: usize,
+    cells: Vec<bool>,
+}
+
+impl CellSet {
+    pub(crate) fn new(grid_map: &GridMap) -> Self {
+        let width = grid_map.x_width.max(0) as usize;
+        let height = grid_map.y_width.max(0) as usize;
+        Self {
+            width,
+            height,
+            cells: vec![false; width * height],
+        }
+    }
+
+    #[inline]
+    fn offset(&self, x: i32, y: i32) -> usize {
+        debug_assert!(
+            x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height,
+            "cell ({x}, {y}) outside {}x{} grid",
+            self.width,
+            self.height
+        );
+        y as usize * self.width + x as usize
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        self.cells[self.offset(x, y)]
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, x: i32, y: i32) {
+        let offset = self.offset(x, y);
+        self.cells[offset] = true;
+    }
+}
+
 impl GridMap {
     /// Create a new grid map from obstacle points
     pub fn new(ox: &[f64], oy: &[f64], resolution: f64, robot_radius: f64) -> Self {
@@ -306,6 +352,22 @@ mod tests {
 
         let err = GridMap::try_new(&ox, &oy, 0.0, 0.5).unwrap_err();
         assert!(matches!(err, RoboticsError::InvalidParameter(_)));
+    }
+
+    #[test]
+    fn test_cell_set_marks_individual_cells() {
+        let ox = [0.0, 6.0, 6.0, 0.0];
+        let oy = [0.0, 0.0, 4.0, 4.0];
+        let grid_map = GridMap::new(&ox, &oy, 1.0, 0.0);
+        let mut cells = CellSet::new(&grid_map);
+        assert!(!cells.contains(2, 3));
+        cells.insert(2, 3);
+        assert!(cells.contains(2, 3));
+        // Transposed and neighbouring cells stay unmarked.
+        assert!(!cells.contains(3, 2));
+        assert!(!cells.contains(1, 3));
+        cells.insert(grid_map.x_width - 1, grid_map.y_width - 1);
+        assert!(cells.contains(grid_map.x_width - 1, grid_map.y_width - 1));
     }
 
     #[test]

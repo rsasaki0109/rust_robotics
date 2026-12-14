@@ -8,6 +8,10 @@ on:
       - experiments/pose_observation_loss/**
       - crates/rust_robotics_control/**
       - crates/rust_robotics_core/**
+      # The frozen studies pin these by digest: a lockfile or workspace bump
+      # must run this check instead of breaking it silently.
+      - Cargo.lock
+      - Cargo.toml
   pull_request:
     branches: [ main ]
     paths:
@@ -15,6 +19,10 @@ on:
       - experiments/pose_observation_loss/**
       - crates/rust_robotics_control/**
       - crates/rust_robotics_core/**
+      # The frozen studies pin these by digest: a lockfile or workspace bump
+      # must run this check instead of breaking it silently.
+      - Cargo.lock
+      - Cargo.toml
   workflow_dispatch:
 
 permissions:
@@ -37,7 +45,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: the native rebuilds link the rlibs from Cargo's flat
+      # target/<profile>/deps directory, which Cargo 1.100 replaced with
+      # per-package build directories ("Cargo rlibs have different dependency
+      # directories"). 1.99.1 is the toolchain of the last green run before
+      # that change.
+      - uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Install test dependencies
         run: |

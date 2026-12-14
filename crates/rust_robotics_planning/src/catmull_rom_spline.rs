@@ -420,11 +420,7 @@ mod tests {
         ];
         let n_course_point = 100;
 
-        let spline = CatmullRomSpline::new(
-            way_points.clone(),
-            n_course_point,
-            Parameterisation::Uniform,
-        );
+        let spline = CatmullRomSpline::new(way_points, n_course_point, Parameterisation::Uniform);
         let path = spline.generate_path();
 
         // The Python code generates (num_segments * num_points) samples.

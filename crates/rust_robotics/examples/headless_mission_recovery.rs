@@ -146,7 +146,7 @@ fn main() -> RoboticsResult<()> {
     let config = create_dwa_config();
     let dt = config.dt;
 
-    let mut planner = DWAPlanner::try_new(config.clone())?;
+    let mut planner = DWAPlanner::try_new(config)?;
     planner.set_obstacles_from_obstacles(&obstacles)?;
 
     let mut ekf = EKFLocalizer::with_initial_state_2d(State2D::origin(), EKFConfig::default())?;

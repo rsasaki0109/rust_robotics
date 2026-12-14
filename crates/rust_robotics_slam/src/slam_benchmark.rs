@@ -212,7 +212,7 @@ mod tests {
                 relative: Pose2D::origin(),
             },
         ];
-        let mut estimate = truth.clone();
+        let mut estimate = truth;
         // Push the second pose 0.3 m forward in its own frame.
         estimate[1].1 = compose_pose(estimate[1].1, Pose2D::new(0.3, 0.0, 0.0));
         let errors = evaluate_relations(&estimate, &relations, 0.1);

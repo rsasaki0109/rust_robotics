@@ -1077,7 +1077,7 @@ mod tests {
             between_measurement,
             Matrix9::identity(),
         );
-        let between_values = vec![value_i.clone(), value_j.clone()];
+        let between_values = vec![value_i, value_j];
         let between_refs = between_values.iter().collect::<Vec<_>>();
         let between_evaluation = between.evaluate(&between_refs).unwrap();
         #[allow(clippy::needless_range_loop)]
@@ -1236,7 +1236,7 @@ mod tests {
         };
         let linearization_bias = ImuBias::zero();
         let initial = NavState::identity();
-        let mut states = vec![initial.clone()];
+        let mut states = vec![initial];
         let mut measurements = Vec::new();
         for _ in 0..4 {
             let mut measurement =

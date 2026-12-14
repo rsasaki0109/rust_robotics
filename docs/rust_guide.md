@@ -310,7 +310,7 @@ In corrected mode, the same script also verifies dynamic `map -> odom`.
 [`scripts/speed_comparison.cpp`](../scripts/speed_comparison.cpp) ports the
 benchmarks to C++17, and [`scripts/speed_comparison.py`](../scripts/speed_comparison.py)
 runs the PythonRobotics originals. The C++ port uses the same algorithms and data
-structures as the Rust crates: a binary heap and hash map for A\*, the same RRT
+structures as the Rust crates: a binary heap and a bitmap closed set for A\*, the same RRT
 scenario and collision check, Eigen fixed-size matrices for the EKF (nalgebra on
 the Rust side), and a dense inverse for the spline system. Rust and C++ produce
 the same results (a 112-point A\* path, 432 spline samples). The three
@@ -319,18 +319,26 @@ same machine (time per call; for the EKF, total time for 1000 steps):
 
 | Algorithm | Rust (ms) | C++ (ms) | Python (ms) | C++ / Rust | Python / Rust |
 |---|---:|---:|---:|---:|---:|
-| A* (100x100) | 2.78 | 3.27 | 281.3 | 1.18x | 101x |
-| RRT | 0.064 | 0.066 | 2.22 | 1.04x | 35x |
-| EKF (1000 steps) | 0.091 | 0.079 | 31.3 | 0.87x | 344x |
-| CubicSpline | 0.038 | 0.037 | 2.71 | 0.96x | 71x |
+| A* (100x100) | 1.54 | 2.39 | 247.4 | 1.56x | 161x |
+| RRT | 0.055 | 0.059 | 1.80 | 1.06x | 33x |
+| EKF (1000 steps) | 0.082 | 0.075 | 30.0 | 0.92x | 368x |
+| CubicSpline | 0.034 | 0.033 | 2.14 | 0.97x | 64x |
 
 Measured with rustc 1.97, g++ 13.3 -O3, Eigen 3.4 and Python 3 (NumPy) on a
 4-vCPU Linux cloud VM. A separate 15-round run with clang 18.1 -O3 gave
-C++/Rust ratios between 0.90x and 1.25x. The Rust/C++ gap stays within about
-±25% in either direction and moves with machine load, so treat the two as
-**on par** for these workloads; both are 35x to 340x faster than Python. Writing
-this comparison exposed three redundant `Spline2D` clones per sample in Rust's
-`calc_spline_course`; removing them made the Rust spline about 12x faster.
+C++/Rust ratios of 1.41x (A\*), 1.23x (RRT), 1.31x (EKF) and 0.92x (spline).
+RRT, EKF and spline stay within about ±30% in either direction and move with
+machine load, so treat the two languages as **on par** there. On A\* the Rust
+version is consistently 1.4–1.6x faster than the C++ port with the same data
+structures; the C++ port has not been hand-tuned, so read that as "Rust is not
+slower" rather than as a language verdict. Both are 30x to 370x faster than
+Python.
+
+The comparison has also driven fixes on the Rust side. It exposed three
+redundant `Spline2D` clones per sample in `calc_spline_course`; removing them
+made the Rust spline about 12x faster. A\*, Greedy Best-First, BFS and DFS now
+keep their closed set in a grid bitmap (`CellSet`) instead of a hash map, which
+returns the same paths 1.4–2.5x faster (A\* went from 2.78 ms to 1.54 ms here).
 
 Reproduce with:
 

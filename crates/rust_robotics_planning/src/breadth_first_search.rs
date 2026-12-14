@@ -4,9 +4,9 @@
 //! instead of a priority queue and does not use a heuristic for node ordering.
 //! It guarantees the shortest path in terms of number of grid steps (unweighted).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellSet, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for BFS planner
@@ -182,7 +182,7 @@ impl BFSPlanner {
         self.ensure_query_is_valid(goal_x, goal_y, "Goal")?;
 
         let mut queue = VecDeque::new();
-        let mut closed_set = HashMap::new();
+        let mut closed_set = CellSet::new(&self.grid_map);
         let mut node_storage: Vec<Node> = Vec::new();
 
         // Add start node
@@ -196,8 +196,7 @@ impl BFSPlanner {
             index: start_index,
         });
 
-        let start_grid_index = self.grid_map.calc_index(start_x, start_y);
-        closed_set.insert(start_grid_index, start_index);
+        closed_set.insert(start_x, start_y);
 
         while let Some(current) = queue.pop_front() {
             // Check if we reached the goal
@@ -210,13 +209,12 @@ impl BFSPlanner {
                 let new_x = current.x + dx;
                 let new_y = current.y + dy;
                 let new_cost = current.cost + move_cost;
-                let new_grid_index = self.grid_map.calc_index(new_x, new_y);
 
                 // Skip if not valid or already visited
                 if !self.grid_map.is_valid_offset(current.x, current.y, dx, dy) {
                     continue;
                 }
-                if closed_set.contains_key(&new_grid_index) {
+                if closed_set.contains(new_x, new_y) {
                     continue;
                 }
 
@@ -224,7 +222,7 @@ impl BFSPlanner {
                 node_storage.push(Node::new(new_x, new_y, new_cost, Some(current.index)));
                 let new_index = node_storage.len() - 1;
 
-                closed_set.insert(new_grid_index, new_index);
+                closed_set.insert(new_x, new_y);
                 queue.push_back(QueueNode {
                     x: new_x,
                     y: new_y,
