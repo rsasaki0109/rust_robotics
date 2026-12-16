@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
-use crate::grid::{GridMap, Node};
+use crate::grid::{CellMap, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for JPS planner
@@ -626,7 +626,7 @@ impl JPSPlanner {
         goal_y: i32,
     ) -> RoboticsResult<Path2D> {
         let mut open_set = BinaryHeap::new();
-        let mut closed_set: HashMap<i32, usize> = HashMap::new();
+        let mut closed_set: CellMap<Option<usize>> = CellMap::new(&self.grid_map, None);
         let mut node_storage: Vec<Node> = Vec::new();
 
         node_storage.push(Node::new(start_x, start_y, 0.0, None));
@@ -639,19 +639,17 @@ impl JPSPlanner {
         });
 
         while let Some(current) = open_set.pop() {
-            let current_grid_index = self.grid_map.calc_index(current.x, current.y);
-
             if current.x == goal_x && current.y == goal_y {
                 return Ok(self.build_search_path(current.index, &node_storage));
             }
 
-            if let Some(&existing_index) = closed_set.get(&current_grid_index) {
+            if let Some(existing_index) = closed_set.get(current.x, current.y) {
                 if node_storage[existing_index].cost <= current.cost {
                     continue;
                 }
             }
 
-            closed_set.insert(current_grid_index, current.index);
+            closed_set.set(current.x, current.y, Some(current.index));
 
             for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -671,9 +669,7 @@ impl JPSPlanner {
                         1.0
                     };
                     let new_cost = current.cost + move_cost;
-                    let new_grid_index = self.grid_map.calc_index(new_x, new_y);
-
-                    if let Some(&existing_index) = closed_set.get(&new_grid_index) {
+                    if let Some(existing_index) = closed_set.get(new_x, new_y) {
                         if node_storage[existing_index].cost <= new_cost {
                             continue;
                         }
@@ -770,11 +766,12 @@ impl JPSPlanner {
         let mut open_set = BinaryHeap::new();
         let mut closed_set: HashMap<(i32, Option<Direction>), usize> = HashMap::new();
         let mut node_storage: Vec<Node> = Vec::new();
-        let mut direction_map: HashMap<usize, Option<Direction>> = HashMap::new();
+        // Arrival direction of each node, indexed like `node_storage`.
+        let mut node_directions: Vec<Option<Direction>> = Vec::new();
 
         node_storage.push(Node::new(start_x, start_y, 0.0, None));
         let start_index = 0;
-        direction_map.insert(start_index, None);
+        node_directions.push(None);
 
         open_set.push(PriorityNode {
             x: start_x,
@@ -785,7 +782,7 @@ impl JPSPlanner {
         });
 
         while let Some(current) = open_set.pop() {
-            let current_dir = direction_map.get(&current.index).copied().flatten();
+            let current_dir = node_directions[current.index];
             let current_state_key = self.state_key(current.x, current.y, current_dir);
 
             if current.x == goal_x && current.y == goal_y {
@@ -845,7 +842,7 @@ impl JPSPlanner {
 
                 node_storage.push(Node::new(jx, jy, new_cost, Some(current.index)));
                 let new_index = node_storage.len() - 1;
-                direction_map.insert(new_index, Some(dir));
+                node_directions.push(Some(dir));
 
                 let priority = new_cost + self.calc_heuristic(jx, jy, goal_x, goal_y);
                 open_set.push(PriorityNode {

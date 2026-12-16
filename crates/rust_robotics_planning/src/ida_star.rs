@@ -4,10 +4,10 @@
 //! contour searches over increasing `f = g + h` thresholds. It uses much less
 //! memory than A* at the cost of re-expanding states across iterations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
 
-use crate::grid::{get_motion_model_8, GridMap};
+use crate::grid::{get_motion_model_8, CellMap, CellSet, GridMap};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 const COST_EPSILON: f64 = 1e-9;
@@ -87,9 +87,9 @@ struct SearchContext<'a> {
     goal: (i32, i32),
     threshold: f64,
     path: &'a mut Vec<(i32, i32)>,
-    visited: &'a mut HashSet<i32>,
-    best_g_by_grid: &'a mut HashMap<i32, f64>,
-    expanded_grid_ids: &'a mut HashSet<i32>,
+    visited: &'a mut CellSet,
+    best_g_by_grid: &'a mut CellMap<f64>,
+    expanded_grid_ids: &'a mut CellSet,
     stats: &'a mut IDAStarSearchStats,
 }
 
@@ -379,9 +379,8 @@ impl IDAStarPlanner {
             return SearchOutcome::ExpansionBudgetExceeded;
         }
 
-        let current_grid_index = self.grid_map.calc_index(current_x, current_y);
         ctx.stats.expanded_nodes += 1;
-        if ctx.expanded_grid_ids.insert(current_grid_index) {
+        if ctx.expanded_grid_ids.insert(current_x, current_y) {
             ctx.stats.unique_expanded_nodes += 1;
         } else {
             ctx.stats.reexpanded_nodes += 1;
@@ -414,24 +413,20 @@ impl IDAStarPlanner {
         });
 
         for (_next_f_cost, next_x, next_y, next_cost) in ordered_neighbors {
-            let next_grid_index = self.grid_map.calc_index(next_x, next_y);
-            if ctx.visited.contains(&next_grid_index) {
+            if ctx.visited.contains(next_x, next_y) {
                 ctx.stats.cycle_prunes += 1;
                 continue;
             }
 
-            if ctx
-                .best_g_by_grid
-                .get(&next_grid_index)
-                .is_some_and(|&best_g| next_cost >= best_g - COST_EPSILON)
-            {
+            // Unseen cells hold infinity, which never prunes.
+            if next_cost >= ctx.best_g_by_grid.get(next_x, next_y) - COST_EPSILON {
                 ctx.stats.transposition_prunes += 1;
                 continue;
             }
 
             ctx.stats.generated_nodes += 1;
-            ctx.best_g_by_grid.insert(next_grid_index, next_cost);
-            ctx.visited.insert(next_grid_index);
+            ctx.best_g_by_grid.set(next_x, next_y, next_cost);
+            ctx.visited.insert(next_x, next_y);
             ctx.path.push((next_x, next_y));
 
             match self.search_contour((next_x, next_y), next_cost, depth + 1, ctx) {
@@ -445,7 +440,7 @@ impl IDAStarPlanner {
             }
 
             ctx.path.pop();
-            ctx.visited.remove(&next_grid_index);
+            ctx.visited.remove(next_x, next_y);
         }
 
         SearchOutcome::NextThreshold(min_exceeded)
@@ -464,18 +459,17 @@ impl IDAStarPlanner {
         let mut threshold = initial_threshold;
         let mut last_searched_threshold = threshold;
         let mut next_threshold = None;
-        let start_grid_index = self.grid_map.calc_index(start_x, start_y);
         let mut stats = IDAStarSearchStats::default();
-        let mut expanded_grid_ids = HashSet::new();
+        let mut expanded_grid_ids = CellSet::new(&self.grid_map);
         let mut contour_history = Vec::new();
 
         for _ in 0..self.config.max_iterations {
             last_searched_threshold = threshold;
             let mut path = vec![(start_x, start_y)];
-            let mut visited = HashSet::new();
-            let mut best_g_by_grid = HashMap::new();
-            visited.insert(start_grid_index);
-            best_g_by_grid.insert(start_grid_index, 0.0);
+            let mut visited = CellSet::new(&self.grid_map);
+            let mut best_g_by_grid = CellMap::new(&self.grid_map, f64::INFINITY);
+            visited.insert(start_x, start_y);
+            best_g_by_grid.set(start_x, start_y, 0.0);
             stats.threshold_iterations += 1;
 
             let snap = stats;

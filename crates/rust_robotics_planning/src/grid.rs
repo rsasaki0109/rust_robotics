@@ -98,9 +98,16 @@ impl CellSet {
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, x: i32, y: i32) {
+    /// Marks the cell; returns `true` if it was not marked before.
+    pub(crate) fn insert(&mut self, x: i32, y: i32) -> bool {
         let offset = self.offset(x, y);
-        self.cells[offset] = true;
+        !std::mem::replace(&mut self.cells[offset], true)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, x: i32, y: i32) {
+        let offset = self.offset(x, y);
+        self.cells[offset] = false;
     }
 }
 
@@ -413,6 +420,11 @@ mod tests {
         assert!(!cells.contains(1, 3));
         cells.insert(grid_map.x_width - 1, grid_map.y_width - 1);
         assert!(cells.contains(grid_map.x_width - 1, grid_map.y_width - 1));
+        // `insert` reports whether the cell was newly marked; `remove` clears it.
+        assert!(!cells.insert(2, 3));
+        cells.remove(2, 3);
+        assert!(!cells.contains(2, 3));
+        assert!(cells.insert(2, 3));
     }
 
     #[test]
