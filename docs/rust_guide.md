@@ -340,7 +340,8 @@ made the Rust spline about 12x faster. A\*, Greedy Best-First, BFS and DFS now
 keep their closed set in a grid bitmap (`CellSet`) instead of a hash map, which
 returns the same paths 1.4–2.5x faster (A\* went from 2.78 ms to 1.54 ms here).
 Theta\*, Lazy Theta\*, Enhanced Lazy Theta\* and Bidirectional A\* do the same
-for their closed sets and g-values (`CellMap`), again with identical paths.
+for their closed sets and g-values (`CellMap`), again with identical paths, and
+so do JPS, Fringe Search, IDA\* and LPA\*.
 
 Reproduce with:
 

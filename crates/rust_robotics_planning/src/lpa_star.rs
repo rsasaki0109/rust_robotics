@@ -8,9 +8,9 @@
 //! Reference: Koenig & Likhachev (2002), "D\* Lite"
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
-use crate::grid::GridMap;
+use crate::grid::{CellMap, CellSet, GridMap};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 // ── Configuration ─────────────────────────────────────────────────────────────
@@ -121,7 +121,8 @@ impl PartialOrd for Key {
 #[derive(Debug, Eq, PartialEq)]
 struct QueueEntry {
     key: Key,
-    grid_idx: i32,
+    x: i32,
+    y: i32,
 }
 
 impl Ord for QueueEntry {
@@ -255,58 +256,42 @@ impl LPAStarPlanner {
         self.ensure_valid(sx, sy, "Start")?;
         self.ensure_valid(gx, gy, "Goal")?;
 
-        let start_idx = self.grid_map.calc_index(sx, sy);
-        let goal_idx = self.grid_map.calc_index(gx, gy);
-
         // LPA* vertex tables: g and rhs default to ∞
-        let mut g: HashMap<i32, f64> = HashMap::new();
-        let mut rhs: HashMap<i32, f64> = HashMap::new();
-        // Predecessor map for path reconstruction
-        let mut pred: HashMap<i32, i32> = HashMap::new();
+        let mut g = CellMap::new(&self.grid_map, f64::INFINITY);
+        let mut rhs = CellMap::new(&self.grid_map, f64::INFINITY);
+        // Predecessor cell for path reconstruction
+        let mut pred: CellMap<Option<(i32, i32)>> = CellMap::new(&self.grid_map, None);
 
         // Initialize: rhs(start) = 0
-        rhs.insert(start_idx, 0.0);
+        rhs.set(sx, sy, 0.0);
 
         // Priority queue — lazy-deletion style: an entry is stale if the
         // stored version in `in_open` differs from what we pop.
         let mut open: BinaryHeap<QueueEntry> = BinaryHeap::new();
-        // `in_open` maps grid_idx → the *current* key we expect for it.
-        // An entry is absent when the node is not in the open set.
-        let mut in_open: HashMap<i32, Key> = HashMap::new();
+        // `in_open` holds the *current* key we expect for each cell, or
+        // `None` when the cell is not in the open set.
+        let mut in_open: CellMap<Option<Key>> = CellMap::new(&self.grid_map, None);
 
-        // Helpers that borrow the maps by reference (defined as plain fns below)
         let h = |x: i32, y: i32| self.heuristic(x, y, gx, gy);
-        let get_g = |g: &HashMap<i32, f64>, idx: i32| *g.get(&idx).unwrap_or(&f64::INFINITY);
-        let get_rhs = |rhs: &HashMap<i32, f64>, idx: i32| *rhs.get(&idx).unwrap_or(&f64::INFINITY);
 
-        // Calculate key for vertex at grid_idx with grid coords (vx, vy)
-        let calc_key =
-            |g: &HashMap<i32, f64>, rhs: &HashMap<i32, f64>, idx: i32, vx: i32, vy: i32| {
-                Key::new(get_g(g, idx), get_rhs(rhs, idx), h(vx, vy))
-            };
-
-        // Recover grid (x, y) from flat grid index — inverse of calc_index.
-        // calc_index = (y - min_y_i32) * x_width + (x - min_x_i32)
-        let idx_to_xy = |idx: i32| -> (i32, i32) {
-            let min_x_i32 = self.grid_map.min_x as i32;
-            let min_y_i32 = self.grid_map.min_y as i32;
-            let local_x = idx % self.grid_map.x_width;
-            let local_y = idx / self.grid_map.x_width;
-            (local_x + min_x_i32, local_y + min_y_i32)
+        // Calculate key for the vertex at grid cell (vx, vy)
+        let calc_key = |g: &CellMap<f64>, rhs: &CellMap<f64>, vx: i32, vy: i32| {
+            Key::new(g.get(vx, vy), rhs.get(vx, vy), h(vx, vy))
         };
 
         // Insert / update a vertex in the open set
         let enqueue = |open: &mut BinaryHeap<QueueEntry>,
-                       in_open: &mut HashMap<i32, Key>,
-                       idx: i32,
+                       in_open: &mut CellMap<Option<Key>>,
+                       x: i32,
+                       y: i32,
                        key: Key| {
-            in_open.insert(idx, key);
-            open.push(QueueEntry { key, grid_idx: idx });
+            in_open.set(x, y, Some(key));
+            open.push(QueueEntry { key, x, y });
         };
 
         // Seed the start node
-        let sk = calc_key(&g, &rhs, start_idx, sx, sy);
-        enqueue(&mut open, &mut in_open, start_idx, sk);
+        let sk = calc_key(&g, &rhs, sx, sy);
+        enqueue(&mut open, &mut in_open, sx, sy, sk);
 
         // ── ComputeShortestPath ────────────────────────────────────────────
         // The loop peeks before consuming so it can check termination conditions
@@ -319,8 +304,8 @@ impl LPAStarPlanner {
                 None => break,
             };
 
-            let goal_g = get_g(&g, goal_idx);
-            let goal_rhs = get_rhs(&rhs, goal_idx);
+            let goal_g = g.get(gx, gy);
+            let goal_rhs = rhs.get(gx, gy);
 
             // goal consistent: g == rhs (handle infinity case explicitly)
             let goal_consistent =
@@ -336,21 +321,20 @@ impl LPAStarPlanner {
 
             // Pop smallest-key entry; skip stale entries
             let entry = open.pop().unwrap();
-            let u_idx = entry.grid_idx;
+            let (u_x, u_y) = (entry.x, entry.y);
 
-            match in_open.get(&u_idx) {
-                Some(&recorded) if recorded == entry.key => {}
+            match in_open.get(u_x, u_y) {
+                Some(recorded) if recorded == entry.key => {}
                 _ => continue, // stale
             }
-            in_open.remove(&u_idx);
+            in_open.set(u_x, u_y, None);
 
-            let g_u = get_g(&g, u_idx);
-            let rhs_u = get_rhs(&rhs, u_idx);
-            let (u_x, u_y) = idx_to_xy(u_idx);
+            let g_u = g.get(u_x, u_y);
+            let rhs_u = rhs.get(u_x, u_y);
 
             if g_u > rhs_u {
                 // Over-consistent: set g = rhs and propagate to successors
-                g.insert(u_idx, rhs_u);
+                g.set(u_x, u_y, rhs_u);
 
                 for &(dx, dy, move_cost) in &self.motion {
                     if !self.grid_map.is_valid_offset(u_x, u_y, dx, dy) {
@@ -358,29 +342,28 @@ impl LPAStarPlanner {
                     }
                     let nx = u_x + dx;
                     let ny = u_y + dy;
-                    let n_idx = self.grid_map.calc_index(nx, ny);
                     let candidate = rhs_u + move_cost;
 
-                    if candidate < get_rhs(&rhs, n_idx) {
-                        rhs.insert(n_idx, candidate);
-                        pred.insert(n_idx, u_idx);
+                    if candidate < rhs.get(nx, ny) {
+                        rhs.set(nx, ny, candidate);
+                        pred.set(nx, ny, Some((u_x, u_y)));
 
                         // Insert or update in open set
-                        let nk = calc_key(&g, &rhs, n_idx, nx, ny);
-                        enqueue(&mut open, &mut in_open, n_idx, nk);
+                        let nk = calc_key(&g, &rhs, nx, ny);
+                        enqueue(&mut open, &mut in_open, nx, ny, nk);
                     }
                 }
             } else {
                 // Under-consistent: raise g to ∞ and re-examine self and successors
-                g.insert(u_idx, f64::INFINITY);
+                g.set(u_x, u_y, f64::INFINITY);
 
                 // Re-examine self
                 {
                     let new_g = f64::INFINITY;
-                    let cur_rhs = get_rhs(&rhs, u_idx);
+                    let cur_rhs = rhs.get(u_x, u_y);
                     if (new_g - cur_rhs).abs() > 1e-9 {
-                        let k = calc_key(&g, &rhs, u_idx, u_x, u_y);
-                        enqueue(&mut open, &mut in_open, u_idx, k);
+                        let k = calc_key(&g, &rhs, u_x, u_y);
+                        enqueue(&mut open, &mut in_open, u_x, u_y, k);
                     }
                 }
 
@@ -391,7 +374,6 @@ impl LPAStarPlanner {
                     }
                     let nx = u_x + dx;
                     let ny = u_y + dy;
-                    let n_idx = self.grid_map.calc_index(nx, ny);
 
                     // Recompute rhs(n) as min over all predecessors of n
                     let mut best_rhs = f64::INFINITY;
@@ -402,77 +384,62 @@ impl LPAStarPlanner {
                         if !self.grid_map.is_valid_offset(px, py, pdx, pdy) {
                             continue;
                         }
-                        let p_idx = self.grid_map.calc_index(px, py);
-                        let candidate = get_g(&g, p_idx) + pc;
+                        let candidate = g.get(px, py) + pc;
                         if candidate < best_rhs {
                             best_rhs = candidate;
-                            best_pred = Some(p_idx);
+                            best_pred = Some((px, py));
                         }
                     }
 
-                    rhs.insert(n_idx, best_rhs);
-                    if let Some(p) = best_pred {
-                        pred.insert(n_idx, p);
+                    rhs.set(nx, ny, best_rhs);
+                    if best_pred.is_some() {
+                        pred.set(nx, ny, best_pred);
                     }
 
-                    let g_n = get_g(&g, n_idx);
+                    let g_n = g.get(nx, ny);
                     if (g_n - best_rhs).abs() > 1e-9
                         || (g_n.is_infinite() != best_rhs.is_infinite())
                     {
-                        let k = calc_key(&g, &rhs, n_idx, nx, ny);
-                        enqueue(&mut open, &mut in_open, n_idx, k);
+                        let k = calc_key(&g, &rhs, nx, ny);
+                        enqueue(&mut open, &mut in_open, nx, ny, k);
                     }
                 }
             }
         }
 
         // Check goal reachability
-        let goal_rhs_final = get_rhs(&rhs, goal_idx);
-        if goal_rhs_final.is_infinite() {
+        if rhs.get(gx, gy).is_infinite() {
             return Err(RoboticsError::PlanningError("No path found".to_string()));
         }
 
         // Backtrack from goal to start via pred map
-        self.build_path(start_idx, goal_idx, gx, gy, &pred)
+        self.build_path((sx, sy), (gx, gy), &pred)
     }
 
     fn build_path(
         &self,
-        start_idx: i32,
-        goal_idx: i32,
-        gx: i32,
-        gy: i32,
-        pred: &HashMap<i32, i32>,
+        start: (i32, i32),
+        goal: (i32, i32),
+        pred: &CellMap<Option<(i32, i32)>>,
     ) -> RoboticsResult<Path2D> {
-        let min_x_i32 = self.grid_map.min_x as i32;
-        let min_y_i32 = self.grid_map.min_y as i32;
-
-        let idx_to_world = |idx: i32| -> Point2D {
-            let local_x = idx % self.grid_map.x_width;
-            let local_y = idx / self.grid_map.x_width;
-            let gx = local_x + min_x_i32;
-            let gy = local_y + min_y_i32;
+        let cell_to_world = |(x, y): (i32, i32)| -> Point2D {
             Point2D::new(
-                self.grid_map.calc_x_position(gx),
-                self.grid_map.calc_y_position(gy),
+                self.grid_map.calc_x_position(x),
+                self.grid_map.calc_y_position(y),
             )
         };
 
-        let mut points = Vec::new();
-        points.push(Point2D::new(
-            self.grid_map.calc_x_position(gx),
-            self.grid_map.calc_y_position(gy),
-        ));
+        let mut points = vec![cell_to_world(goal)];
 
-        let mut current = goal_idx;
-        let mut seen: HashMap<i32, ()> = HashMap::new();
-        seen.insert(current, ());
+        let mut current = goal;
+        let mut seen = CellSet::new(&self.grid_map);
+        seen.insert(current.0, current.1);
 
-        while current != start_idx {
-            match pred.get(&current).copied() {
+        while current != start {
+            match pred.get(current.0, current.1) {
                 Some(p) => {
-                    if seen.insert(p, ()).is_none() {
-                        points.push(idx_to_world(p));
+                    if seen.insert(p.0, p.1) {
+                        points.push(cell_to_world(p));
                     } else {
                         return Err(RoboticsError::PlanningError(
                             "Cycle detected during path reconstruction".to_string(),

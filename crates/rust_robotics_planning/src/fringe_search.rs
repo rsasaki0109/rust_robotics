@@ -4,9 +4,9 @@
 //! increasing `f`-cost thresholds over two fringe lists. It keeps the same
 //! admissible Euclidean heuristic as A* while avoiding heap maintenance.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use crate::grid::{get_motion_model_8, GridMap, Node};
+use crate::grid::{get_motion_model_8, CellMap, GridMap, Node};
 use rust_robotics_core::{Obstacles, Path2D, PathPlanner, Point2D, RoboticsError, RoboticsResult};
 
 /// Configuration for Fringe Search.
@@ -189,10 +189,8 @@ impl FringeSearchPlanner {
         self.ensure_query_is_valid(goal_x, goal_y, "Goal")?;
 
         let mut node_storage = vec![Node::new(start_x, start_y, 0.0, None)];
-        let start_grid_index = self.grid_map.calc_index(start_x, start_y);
-
-        let mut best_cost_by_grid = HashMap::new();
-        best_cost_by_grid.insert(start_grid_index, 0.0);
+        let mut best_cost_by_grid = CellMap::new(&self.grid_map, f64::INFINITY);
+        best_cost_by_grid.set(start_x, start_y, 0.0);
 
         let mut current_fringe = VecDeque::new();
         current_fringe.push_back(0usize);
@@ -210,11 +208,8 @@ impl FringeSearchPlanner {
 
             while let Some(current_index) = current_fringe.pop_front() {
                 let current_node = node_storage[current_index].clone();
-                let current_grid_index = self.grid_map.calc_index(current_node.x, current_node.y);
-
-                let Some(&best_known_cost) = best_cost_by_grid.get(&current_grid_index) else {
-                    continue;
-                };
+                // Every stored node has recorded its cost, so this is finite.
+                let best_known_cost = best_cost_by_grid.get(current_node.x, current_node.y);
                 if current_node.cost > best_known_cost + 1e-9 {
                     stats.stale_nodes += 1;
                     continue;
@@ -248,19 +243,16 @@ impl FringeSearchPlanner {
 
                     let next_x = current_node.x + dx;
                     let next_y = current_node.y + dy;
-                    let next_grid_index = self.grid_map.calc_index(next_x, next_y);
                     let next_cost = current_node.cost + move_cost;
 
-                    if best_cost_by_grid
-                        .get(&next_grid_index)
-                        .is_some_and(|&known_cost| next_cost >= known_cost - 1e-9)
-                    {
+                    // Unseen cells hold infinity, which never prunes.
+                    if next_cost >= best_cost_by_grid.get(next_x, next_y) - 1e-9 {
                         continue;
                     }
 
                     node_storage.push(Node::new(next_x, next_y, next_cost, Some(current_index)));
                     let next_index = node_storage.len() - 1;
-                    best_cost_by_grid.insert(next_grid_index, next_cost);
+                    best_cost_by_grid.set(next_x, next_y, next_cost);
                     stats.generated_nodes += 1;
 
                     let next_f_cost =

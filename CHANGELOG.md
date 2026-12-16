@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same paths, 1.7–2.7x faster for Theta\*, Lazy Theta\* and Bidirectional A\*
   on 200x200 / 400x400 random maps (Enhanced Lazy Theta\*, dominated by
   line-of-sight checks, about 1.1x).
+- JPS, Fringe Search, IDA\* and LPA\* do the same: the same paths, 1.3–3.3x
+  faster (Fringe Search on a 400x400 random map: 690 ms → 210 ms). ARA\* and
+  Bidirectional BFS are unchanged: they iterate their hash maps, so their
+  tie-breaking depends on hash order and cannot be compared before and after.
 - `calc_spline_course` no longer clones the spline three times per sample
   (about 12x faster).
 
