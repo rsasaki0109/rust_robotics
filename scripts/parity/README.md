@@ -7,6 +7,7 @@ every result with the same code.
 |---|---|---|
 | 1. Export problems, ROS configs, Rust results | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity` |
 | 2a. Nav2 | ROS 2 Jazzy + Nav2 | `ros2 launch scripts/parity/nav2_bench.launch.py dir:=target/parity` then `python3 scripts/parity/nav2_bench.py target/parity` |
+| 2c. Nav2 controllers and bare planner timing | same, plus `ros-jazzy-nav2-regulated-pure-pursuit-controller ros-jazzy-nav2-mppi-controller nlohmann-json3-dev` | see below |
 | 2b. MoveIt 2 | ROS 2 Jazzy + MoveIt 2 (`moveit_py`) | `python3 scripts/parity/moveit_bench.py target/parity` (add `--planner RRTstarkConfigDefault` etc. for more rows) |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
@@ -14,6 +15,26 @@ Run step 1 on the machine that will report timings; copy the directory if
 ROS runs elsewhere (timings are then not comparable, quality metrics are).
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
 `--seed S` (a different map and query set).
+
+## Nav2 controllers
+
+`nav2_harness` loads Nav2's plugins as libraries and steps them in lockstep
+with a simulator that matches the one in
+`crates/rust_robotics/examples/parity_support/control.rs`.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cmake -S scripts/parity/nav2_harness -B target/nav2_harness   # add -DPython3_EXECUTABLE=/usr/bin/python3.12 if needed
+cmake --build target/nav2_harness
+for mode in planners RPP MPPI; do
+  target/nav2_harness/nav2_harness target/parity $mode \
+    --ros-args --params-file scripts/parity/nav2_harness/params.yaml
+done
+```
+
+MPPI takes a few minutes per problem set. `--runs N` in step 1 sets the runs
+per situation (default 12); `compare` also writes `nav2_control/scores.json`
+with one entry per run, for paired statistics.
 
 ## What is exported
 

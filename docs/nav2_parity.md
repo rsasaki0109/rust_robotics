@@ -40,7 +40,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
 | RPP collision look-ahead | `first_collision_along_arc` | done |
-| `nav2_mppi_controller` | `control::mppi` (no costmap critics yet) | integrate |
+| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, backup, wait, clear costmap) | — | todo |
 | `nav2_collision_monitor`, `nav2_velocity_smoother` | — | todo |
@@ -107,31 +107,73 @@ sets (`--seed 0 100 200 300`); the planner was tuned on seed 0 only.
 
 | Planner | Solved | Median plan time per set | Mean length | Mean min clearance | Worst clearance |
 |---|---|---|---|---|---|
-| CostmapPlanner | 200/200 | 1.7–2.8 ms | 14.32 m | 0.340 m | 0.199 m |
-| Nav2 Smac2D | 200/200 | 10.3–14.9 ms | 14.36 m | 0.328 m | 0.187 m |
-| Nav2 NavFn (A*) | 200/200 | 2.2–2.9 ms | 15.01 m | 0.335 m | 0.175 m |
+| CostmapPlanner | 200/200 | 2.2–2.7 ms | 14.32 m | 0.340 m | 0.199 m |
+| Nav2 Smac2D | 200/200 | 7.7–10.9 ms | 14.36 m | 0.328 m | 0.187 m |
+| Nav2 NavFn (A*) | 200/200 | 1.7–2.3 ms | 15.01 m | 0.335 m | 0.175 m |
 
-Paired per problem:
+All times are bare library calls; `scripts/parity/nav2_harness` loads the Nav2
+plugins without planner_server. Paths are from planner_server. (Through the
+library, NavFn failed one of the 200.) Paired per problem:
 
-- **Against Smac2D:** 5.3x faster (median) and faster on all 200. Path length
+- **Against Smac2D:** 4x faster (median) and faster on all 200. Path length
   is a tie: 0.04 m shorter on average, 95 % interval ±0.06 m, and longer on
   two of the four sets.
-- **Against NavFn:** 0.69 ± 0.12 m shorter, and shorter on 191 of 200. The
-  speed lead is small (1.2x median, faster on 149 of 200), and NavFn kept
-  more mean clearance on one set.
+- **Against NavFn:** 0.69 ± 0.12 m shorter, and shorter on 191 of 200, but
+  **NavFn is about 1.2x faster**, and faster on 132 of 199. An earlier
+  version of this page had it the other way round because it used the time
+  planner_server reports, which includes server work.
 
-Limits of the comparison: Nav2's time is the `planning_time` planner_server
-reports, which includes some server work (pose and costmap handling) besides
-the search; ours is the bare library call. That matters most for the narrow
-NavFn margin. It covers static global planning on one map style, not the
-controllers, behaviours, recovery or localization of a running Nav2.
+## Closed-loop path tracking against Nav2's controllers
+
+Every controller drives the same simulated robot (20 Hz, 2.5 m/s² and
+3.2 rad/s² limits, exact pose, no latency) along the same paths, one control
+step at a time. Nav2's RPP and MPPI run as plugins inside
+`scripts/parity/nav2_harness`; MPPI has nav2_bringup's parameters, and both
+RPPs have the same ones. Three situations: the path is free; two 0.2–0.3 m
+boxes sit on it and it is not replanned; the same boxes after replanning.
+
+`DiffDriveMppi` was tuned on seed 0 only. These are the other three sets, 36
+runs per situation; averages are over runs both controllers finished.
+
+| MPPI | Ours | Nav2 | Paired difference (95 %) |
+|---|---|---|---|
+| Reached, free path | 36/36 | 35/36 | |
+| Reached, boxes, no replanning | 35/36 | 4/36 | |
+| Reached, boxes, replanned | 36/36 | 29/36 | |
+| Collisions | 0 | 0 | |
+| Time, free path | 32.1 s | 34.1 s | −2.0 ± 1.7 s |
+| Time, replanned | 36.1 s | 42.6 s | −6.5 ± 1.4 s |
+| RMS off the path, free path | 0.026 m | 0.033 m | −0.007 ± 0.004 m |
+| Min clearance, replanned | 0.250 m | 0.241 m | +0.009 ± 0.004 m |
+| RMS yaw acceleration, free path | 0.30 rad/s² | **0.21 rad/s²** | +0.09 ± 0.02 |
+| RMS yaw acceleration, replanned | 0.34 rad/s² | **0.22 rad/s²** | +0.13 ± 0.02 |
+| Compute per step, median / p99 | 1.7 / 2.6 ms | 4.5 / 6.2 ms | |
+
+- **Nav2's MPPI turns more smoothly.** Ours shakes the yaw rate 1.4–1.6x as
+  much. Linear acceleration is the same.
+- **Most Nav2 failures are stalls, not crashes.** On seed 0 it stopped about
+  0.7 m short of the box, where the inflated cost begins, and stayed there
+  until the time limit. A running Nav2 replans every second and has recovery
+  behaviours, so the "no replanning" row overstates the practical gap.
+- **RPP drives identically**, as it should: tracking, clearance and
+  smoothness agree to three digits. Ours finished 48 and Nav2's 36 of the 72
+  free and replanned runs; the rest stop on their collision look-ahead,
+  where the two footprint checks differ slightly. Neither gets past an
+  unplanned box. A step takes 0.004 ms against 0.48 ms, which includes
+  Nav2's transforms.
+
+Limits of the comparison: Nav2's MPPI ran with its stock parameters while
+ours was tuned on maps of the same style, so part of the lead may be tuning.
+The costmap is complete and static; sensor noise, localization error, moving
+obstacles, delays and real robots are not covered. Nav2's MPPI also draws its
+noise on a second thread, which its time does not show; ours is
+single-threaded.
 
 ## Next steps
 
-1. Extend the parity benchmark to the controllers and to costmap updates,
-   and to recorded real maps.
-2. Cost penalty in costmap-backed Hybrid-A*; MPPI critics (path follow,
-   goal, obstacle) over the costmap.
+1. Smoother yaw rate for `DiffDriveMppi`; closed-loop runs with replanning,
+   sensor noise, delay and moving obstacles, on recorded real maps.
+2. Cost penalty in costmap-backed Hybrid-A*.
 3. Behaviors, collision monitor, velocity smoother, then a BT navigator that
    drives them; swap the stack into the TurtleBot3 Gazebo demo in
    [ROS2 integration](ros2_integration.md).
