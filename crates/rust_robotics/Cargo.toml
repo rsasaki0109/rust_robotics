@@ -242,7 +242,7 @@ required-features = ["manipulation"]
 [[example]]
 name = "parity_benchmark"
 path = "examples/parity_benchmark.rs"
-required-features = ["planning", "manipulation"]
+required-features = ["planning", "control", "manipulation"]
 
 [[example]]
 name = "headless_mission_recovery"

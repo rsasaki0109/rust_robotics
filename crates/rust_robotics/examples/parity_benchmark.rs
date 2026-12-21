@@ -15,7 +15,8 @@
 //!
 //! Options (after the directory): `--problems N` (Nav2 problems, default
 //! 50), `--queries N` (MoveIt queries, default 30), `--repeats N` (timing
-//! repeats, default 5), `--seed S` (another map and query set, default 0). With no subcommand it runs `export` then `compare`.
+//! repeats, default 5), `--seed S` (another map and query set, default 0),
+//! `--runs N` (closed-loop runs per kind, default 12). With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -40,6 +41,9 @@ use rust_robotics::planning::costmap::{
 };
 use serde_json::{json, Value};
 
+#[path = "parity_support/control.rs"]
+mod control;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // ---------------------------------------------------------------- options
@@ -50,6 +54,7 @@ struct Options {
     queries: usize,
     repeats: usize,
     seed: u64,
+    runs: usize,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
@@ -59,6 +64,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         queries: 30,
         repeats: 5,
         seed: 0,
+        runs: 12,
     };
     let mut i = 0;
     while i < args.len() {
@@ -79,6 +85,10 @@ fn parse_options(args: &[String]) -> Result<Options> {
             }
             "--repeats" => {
                 options.repeats = value(i)?.max(1);
+                i += 1;
+            }
+            "--runs" => {
+                options.runs = value(i)?;
                 i += 1;
             }
             "--seed" => {
@@ -111,6 +121,20 @@ fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     }
     fs::write(path, contents)?;
     Ok(())
+}
+
+/// The `results_*.json` files of a directory, sorted.
+fn results_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<_> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with("results_") && f.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -183,6 +207,18 @@ fn office_map(seed: u64) -> Vec<bool> {
 }
 
 fn nav2_costmap(occ: &[bool]) -> Result<LayeredCostmap> {
+    nav2_costmap_with(
+        occ,
+        InflationLayerConfig {
+            inflation_radius: 0.55,
+            cost_scaling_factor: 3.0,
+            inscribed_radius: ROBOT_RADIUS,
+            inflate_unknown: false,
+        },
+    )
+}
+
+fn nav2_costmap_with(occ: &[bool], inflation: InflationLayerConfig) -> Result<LayeredCostmap> {
     let occupancy: Vec<i8> = occ.iter().map(|&o| if o { 100 } else { 0 }).collect();
     let master = Costmap2D::new(SIZE, SIZE, RES, 0.0, 0.0, 0)?;
     let mut costmap = LayeredCostmap::new(master);
@@ -195,12 +231,7 @@ fn nav2_costmap(occ: &[bool]) -> Result<LayeredCostmap> {
             ..StaticLayerConfig::default()
         },
     )?)?;
-    costmap.add_layer(InflationLayer::new(InflationLayerConfig {
-        inflation_radius: 0.55,
-        cost_scaling_factor: 3.0,
-        inscribed_radius: ROBOT_RADIUS,
-        inflate_unknown: false,
-    })?)?;
+    costmap.add_layer(InflationLayer::new(inflation)?)?;
     costmap.update_map(Pose2D::origin());
     Ok(costmap)
 }
@@ -497,15 +528,7 @@ fn score_nav2(dir: &Path) -> Result<Vec<Nav2Score>> {
         (edt[cy as usize * SIZE + cx as usize].sqrt() * RES - RES / 2.0).max(0.0)
     };
     let mut scores = Vec::new();
-    let mut files: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|f| f.starts_with("results_") && f.ends_with(".json"))
-        })
-        .collect();
-    files.sort();
+    let files = results_files(&dir)?;
     for file in files {
         let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
         let mut score = Nav2Score {
@@ -793,15 +816,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
             })
             .collect()
     };
-    let mut files: Vec<_> = fs::read_dir(&dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|f| f.starts_with("results_") && f.ends_with(".json"))
-        })
-        .collect();
-    files.sort();
+    let files = results_files(&dir)?;
     let mut scores = Vec::new();
     for file in files {
         let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
@@ -890,6 +905,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
 
 fn export(options: &Options) -> Result<()> {
     export_nav2(&options.dir, options)?;
+    control::export(&options.dir, options.runs, options.seed)?;
     export_moveit(&options.dir, options)?;
     write(
         &options.dir.join("README.txt"),
@@ -944,6 +960,8 @@ fn compare(dir: &Path) -> Result<()> {
         }
         report.push('\n');
     }
+
+    report.push_str(&control::compare(dir)?);
 
     let arm = score_moveit(dir)?;
     if let Some(first) = arm.first() {

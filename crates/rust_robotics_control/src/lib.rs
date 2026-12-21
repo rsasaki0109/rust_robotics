@@ -13,6 +13,8 @@
 extern crate alloc;
 
 #[cfg(feature = "std")]
+pub mod diff_drive_mppi;
+#[cfg(feature = "std")]
 pub mod experiments;
 
 #[cfg(feature = "std")]
