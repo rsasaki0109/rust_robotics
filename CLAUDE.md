@@ -41,6 +41,7 @@ cargo run -p rust_robotics --example headless_localizers --features localization
 cargo run -p rust_robotics --example headless_navigation_loop --features "planning,localization,control"
 cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"   # Nav2 相当 (docs/nav2_parity.md)
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity       # Nav2/MoveIt 同一問題ベンチ (scripts/parity/README.md)
 
 # Visualization (gnuplot必要)
 cargo run -p rust_robotics --example a_star --features "planning,viz"

@@ -1,0 +1,983 @@
+//! Same-problem benchmark against Nav2 and MoveIt.
+//!
+//! `export` writes a problem set and the matching ROS configuration, and
+//! runs the RustRobotics planners on it. The ROS side (`scripts/parity/`)
+//! runs Nav2 and MoveIt on the same files and writes its own results.
+//! `compare` then scores every results file with the same metrics.
+//!
+//! ```bash
+//! # 1. problems, ROS configs and our results
+//! cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity
+//! # 2. on a ROS 2 Jazzy machine: see scripts/parity/README.md
+//! # 3. score everything found in the directory
+//! cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity
+//! ```
+//!
+//! Options (after the directory): `--problems N` (Nav2 problems, default
+//! 50), `--queries N` (MoveIt queries, default 30), `--repeats N` (timing
+//! repeats, default 5). With no subcommand it runs `export` then `compare`.
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use nalgebra::{Isometry3, Vector3};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rust_robotics::core::{Point2D, Pose2D};
+use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
+use rust_robotics::manipulation::ik::IkConfig;
+use rust_robotics::manipulation::planner::{path_length, RrtConnect, RrtConnectConfig};
+use rust_robotics::manipulation::robot_model::RobotModel;
+use rust_robotics::manipulation::sample_robots::ARM6_URDF;
+use rust_robotics::manipulation::time_parameterization::{
+    parameterize_collision_free, TimeParameterizationConfig,
+};
+use rust_robotics::planning::costmap::{
+    Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer, InflationLayerConfig,
+    LayeredCostmap, StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
+};
+use serde_json::{json, Value};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+// ---------------------------------------------------------------- options
+
+struct Options {
+    dir: PathBuf,
+    problems: usize,
+    queries: usize,
+    repeats: usize,
+}
+
+fn parse_options(args: &[String]) -> Result<Options> {
+    let mut options = Options {
+        dir: PathBuf::from("target/parity"),
+        problems: 50,
+        queries: 30,
+        repeats: 5,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let value = |i: usize| -> Result<usize> {
+            Ok(args
+                .get(i + 1)
+                .ok_or_else(|| format!("{} needs a value", args[i]))?
+                .parse()?)
+        };
+        match args[i].as_str() {
+            "--problems" => {
+                options.problems = value(i)?;
+                i += 1;
+            }
+            "--queries" => {
+                options.queries = value(i)?;
+                i += 1;
+            }
+            "--repeats" => {
+                options.repeats = value(i)?.max(1);
+                i += 1;
+            }
+            other => options.dir = PathBuf::from(other),
+        }
+        i += 1;
+    }
+    Ok(options)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("export") => export(&parse_options(&args[1..])?),
+        Some("compare") => compare(&parse_options(&args[1..])?.dir),
+        _ => {
+            let options = parse_options(&args)?;
+            export(&options)?;
+            compare(&options.dir)
+        }
+    }
+}
+
+fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, contents)?;
+    Ok(())
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        f64::NAN
+    } else {
+        values.iter().sum::<f64>() / values.len() as f64
+    }
+}
+
+// ------------------------------------------------------------- Nav2 side
+
+const RES: f64 = 0.05;
+const SIZE: usize = 400; // 20 m x 20 m
+const ROBOT_RADIUS: f64 = 0.22;
+
+/// Office-like map: 4 x 4 rooms joined by 1 m doors, plus furniture.
+/// Row-major, row 0 at y = 0.
+fn office_map(seed: u64) -> Vec<bool> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut occ = vec![false; SIZE * SIZE];
+    let fill = |occ: &mut Vec<bool>, x0: usize, y0: usize, x1: usize, y1: usize| {
+        for y in y0.min(SIZE)..y1.min(SIZE) {
+            for x in x0.min(SIZE)..x1.min(SIZE) {
+                occ[y * SIZE + x] = true;
+            }
+        }
+    };
+    let cells = |m: f64| (m / RES).round() as usize;
+    fill(&mut occ, 0, 0, SIZE, 2);
+    fill(&mut occ, 0, SIZE - 2, SIZE, SIZE);
+    fill(&mut occ, 0, 0, 2, SIZE);
+    fill(&mut occ, SIZE - 2, 0, SIZE, SIZE);
+    for k in 1..4 {
+        let wall = cells(5.0 * k as f64);
+        for room in 0..4 {
+            let lo = cells(5.0 * room as f64);
+            let hi = cells(5.0 * (room + 1) as f64);
+            // Door of 1 m somewhere along this wall segment.
+            let door: usize = rng.random_range(lo + 10..hi - 30);
+            fill(&mut occ, wall - 1, lo, wall + 1, door);
+            fill(&mut occ, wall - 1, door + 20, wall + 1, hi);
+            let door: usize = rng.random_range(lo + 10..hi - 30);
+            fill(&mut occ, lo, wall - 1, door, wall + 1);
+            fill(&mut occ, door + 20, wall - 1, hi, wall + 1);
+        }
+    }
+    for _ in 0..45 {
+        let w = rng.random_range(6..20);
+        let h = rng.random_range(6..20);
+        let x = rng.random_range(4..SIZE - 4 - w);
+        let y = rng.random_range(4..SIZE - 4 - h);
+        fill(&mut occ, x, y, x + w, y + h);
+    }
+    occ
+}
+
+fn nav2_costmap(occ: &[bool]) -> Result<LayeredCostmap> {
+    let occupancy: Vec<i8> = occ.iter().map(|&o| if o { 100 } else { 0 }).collect();
+    let master = Costmap2D::new(SIZE, SIZE, RES, 0.0, 0.0, 0)?;
+    let mut costmap = LayeredCostmap::new(master);
+    costmap.add_layer(StaticLayer::from_occupancy_with_config(
+        SIZE,
+        SIZE,
+        &occupancy,
+        StaticLayerConfig {
+            track_unknown_space: false,
+            ..StaticLayerConfig::default()
+        },
+    )?)?;
+    costmap.add_layer(InflationLayer::new(InflationLayerConfig {
+        inflation_radius: 0.55,
+        cost_scaling_factor: 3.0,
+        inscribed_radius: ROBOT_RADIUS,
+        inflate_unknown: false,
+    })?)?;
+    costmap.update_map(Pose2D::origin());
+    Ok(costmap)
+}
+
+/// Random start/goal pairs on traversable cells of one connected
+/// component, at least 5 m apart.
+fn nav2_problems(map: &Costmap2D, count: usize, seed: u64) -> Vec<(Point2D, Point2D)> {
+    let free = |i: usize| map.data()[i] < INSCRIBED_INFLATED_OBSTACLE;
+    // Largest 4-connected component.
+    let mut label = vec![usize::MAX; SIZE * SIZE];
+    let mut sizes = Vec::new();
+    for seed_cell in 0..SIZE * SIZE {
+        if !free(seed_cell) || label[seed_cell] != usize::MAX {
+            continue;
+        }
+        let id = sizes.len();
+        let mut stack = vec![seed_cell];
+        label[seed_cell] = id;
+        let mut size = 0;
+        while let Some(c) = stack.pop() {
+            size += 1;
+            let (x, y) = (c % SIZE, c / SIZE);
+            let mut push = |n: usize| {
+                if free(n) && label[n] == usize::MAX {
+                    label[n] = id;
+                    stack.push(n);
+                }
+            };
+            if x > 0 {
+                push(c - 1);
+            }
+            if x + 1 < SIZE {
+                push(c + 1);
+            }
+            if y > 0 {
+                push(c - SIZE);
+            }
+            if y + 1 < SIZE {
+                push(c + SIZE);
+            }
+        }
+        sizes.push(size);
+    }
+    let main = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap_or(0);
+    let candidates: Vec<usize> = (0..SIZE * SIZE).filter(|&c| label[c] == main).collect();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut problems = Vec::new();
+    while problems.len() < count {
+        let a = candidates[rng.random_range(0..candidates.len())];
+        let b = candidates[rng.random_range(0..candidates.len())];
+        let (ax, ay) = map.map_to_world(a % SIZE, a / SIZE);
+        let (bx, by) = map.map_to_world(b % SIZE, b / SIZE);
+        if (ax - bx).hypot(ay - by) >= 5.0 {
+            problems.push((Point2D::new(ax, ay), Point2D::new(bx, by)));
+        }
+    }
+    problems
+}
+
+fn write_pgm(path: &Path, occ: &[bool]) -> Result<()> {
+    let mut bytes = format!("P5\n{SIZE} {SIZE}\n255\n").into_bytes();
+    for y in (0..SIZE).rev() {
+        for x in 0..SIZE {
+            bytes.push(if occ[y * SIZE + x] { 0 } else { 254 });
+        }
+    }
+    write(path, bytes)
+}
+
+fn read_pgm(path: &Path) -> Result<Vec<bool>> {
+    let bytes = fs::read(path)?;
+    // Header: P5, width, height, maxval, each separated by whitespace.
+    let mut fields = Vec::new();
+    let mut pos = 0;
+    while fields.len() < 4 {
+        while bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let start = pos;
+        while !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        fields.push(String::from_utf8_lossy(&bytes[start..pos]).to_string());
+    }
+    pos += 1;
+    let (w, h): (usize, usize) = (fields[1].parse()?, fields[2].parse()?);
+    if w != SIZE || h != SIZE {
+        return Err(format!("map is {w}x{h}, expected {SIZE}x{SIZE}").into());
+    }
+    let pixels = &bytes[pos..pos + w * h];
+    let mut occ = vec![false; w * h];
+    for row in 0..h {
+        for x in 0..w {
+            occ[(h - 1 - row) * w + x] = pixels[row * w + x] < 128;
+        }
+    }
+    Ok(occ)
+}
+
+const NAV2_PARAMS: &str = r#"# Nav2 parameters matching the RustRobotics side of the benchmark.
+# Generated by `parity_benchmark export`; Jazzy parameter names.
+map_server:
+  ros__parameters:
+    use_sim_time: false
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 20.0
+    planner_plugins: ["Smac2D", "NavFn"]
+    Smac2D:
+      plugin: "nav2_smac_planner::SmacPlanner2D"
+      tolerance: 0.125
+      downsample_costmap: false
+      downsampling_factor: 1
+      allow_unknown: true
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 5.0
+      cost_travel_multiplier: 2.0
+      use_final_approach_orientation: false
+    NavFn:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.125
+      use_astar: true
+      allow_unknown: true
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      update_frequency: 1.0
+      publish_frequency: 1.0
+      global_frame: map
+      robot_base_frame: base_link
+      robot_radius: 0.22
+      resolution: 0.05
+      track_unknown_space: false
+      always_send_full_costmap: true
+      plugins: ["static_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: true
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.55
+        cost_scaling_factor: 3.0
+"#;
+
+fn export_nav2(dir: &Path, options: &Options) -> Result<()> {
+    let dir = dir.join("nav2");
+    let occ = office_map(42);
+    write_pgm(&dir.join("map.pgm"), &occ)?;
+    write(
+        &dir.join("map.yaml"),
+        "image: map.pgm\nmode: trinary\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n",
+    )?;
+    write(&dir.join("nav2_params.yaml"), NAV2_PARAMS)?;
+
+    let costmap = nav2_costmap(&occ)?;
+    let map = costmap.costmap();
+    let problems = nav2_problems(map, options.problems, 7);
+    let problem_json: Vec<Value> = problems
+        .iter()
+        .enumerate()
+        .map(|(id, (s, g))| json!({"id": id, "start": [s.x, s.y], "goal": [g.x, g.y]}))
+        .collect();
+    write(
+        &dir.join("problems.json"),
+        serde_json::to_string_pretty(
+            &json!({"frame": "map", "repeats": options.repeats, "problems": problem_json}),
+        )?,
+    )?;
+
+    let mut planner = CostmapPlanner::new(CostmapPlannerConfig {
+        cost_penalty: 2.0,
+        allow_unknown: true,
+        tolerance: 0.125,
+        ..CostmapPlannerConfig::default()
+    })?;
+    let mut results = Vec::new();
+    for (id, (start, goal)) in problems.iter().enumerate() {
+        let mut times = Vec::new();
+        let mut path = None;
+        for _ in 0..options.repeats {
+            let t = Instant::now();
+            let plan = planner.plan(map, *start, *goal);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            path = Some(plan);
+        }
+        let path = path.expect("at least one repeat");
+        results.push(match path {
+            Ok(path) => json!({
+                "id": id,
+                "success": true,
+                "planning_time_ms": times,
+                "path": path.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+            }),
+            Err(e) => json!({"id": id, "success": false, "planning_time_ms": times, "error": e.to_string()}),
+        });
+    }
+    write(
+        &dir.join("results_rust_costmap_astar.json"),
+        serde_json::to_string_pretty(&json!({
+            "kind": "nav2",
+            "planner": "RustRobotics CostmapPlanner (cost_penalty 2.0)",
+            "results": results,
+        }))?,
+    )?;
+    println!(
+        "nav2: {} problems on a {SIZE}x{SIZE} map -> {}",
+        problems.len(),
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Exact squared Euclidean distance transform (in cells) to occupied cells.
+fn distance_transform(occ: &[bool], w: usize, h: usize) -> Vec<f64> {
+    let inf = 1e12;
+    let mut grid: Vec<f64> = occ.iter().map(|&o| if o { 0.0 } else { inf }).collect();
+    let mut f = vec![0.0; w.max(h)];
+    let mut d = vec![0.0; w.max(h)];
+    let mut v = vec![0usize; w.max(h)];
+    let mut z = vec![0.0; w.max(h) + 1];
+    let mut pass = |f: &[f64], d: &mut [f64], n: usize| {
+        let mut k = 0;
+        v[0] = 0;
+        z[0] = f64::NEG_INFINITY;
+        z[1] = f64::INFINITY;
+        for q in 1..n {
+            loop {
+                let p = v[k];
+                let s =
+                    ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * (q - p) as f64);
+                if s <= z[k] && k > 0 {
+                    k -= 1;
+                    continue;
+                }
+                if s <= z[k] {
+                    // k == 0: replace the only parabola.
+                    v[0] = q;
+                    z[1] = f64::INFINITY;
+                    break;
+                }
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f64::INFINITY;
+                break;
+            }
+        }
+        k = 0;
+        for (q, out) in d.iter_mut().enumerate().take(n) {
+            while z[k + 1] < q as f64 {
+                k += 1;
+            }
+            let p = v[k];
+            *out = (q as f64 - p as f64).powi(2) + f[p];
+        }
+    };
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = grid[y * w + x];
+        }
+        pass(&f, &mut d, h);
+        for y in 0..h {
+            grid[y * w + x] = d[y];
+        }
+    }
+    for y in 0..h {
+        f[..w].copy_from_slice(&grid[y * w..(y + 1) * w]);
+        pass(&f, &mut d, w);
+        grid[y * w..(y + 1) * w].copy_from_slice(&d[..w]);
+    }
+    grid
+}
+
+struct Nav2Score {
+    planner: String,
+    solved: Vec<bool>,
+    times: Vec<f64>,
+    lengths: Vec<f64>,
+    clearances: Vec<f64>,
+}
+
+fn score_nav2(dir: &Path) -> Result<Vec<Nav2Score>> {
+    let dir = dir.join("nav2");
+    let occ = read_pgm(&dir.join("map.pgm"))?;
+    let edt = distance_transform(&occ, SIZE, SIZE);
+    let problems: Value = serde_json::from_str(&fs::read_to_string(dir.join("problems.json"))?)?;
+    let n = problems["problems"].as_array().map_or(0, Vec::len);
+    let clearance = |x: f64, y: f64| -> f64 {
+        let (cx, cy) = ((x / RES).floor(), (y / RES).floor());
+        if cx < 0.0 || cy < 0.0 || cx >= SIZE as f64 || cy >= SIZE as f64 {
+            return 0.0;
+        }
+        (edt[cy as usize * SIZE + cx as usize].sqrt() * RES - RES / 2.0).max(0.0)
+    };
+    let mut scores = Vec::new();
+    let mut files: Vec<_> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with("results_") && f.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    for file in files {
+        let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        let mut score = Nav2Score {
+            planner: data["planner"].as_str().unwrap_or("?").to_string(),
+            solved: vec![false; n],
+            times: vec![f64::NAN; n],
+            lengths: vec![f64::NAN; n],
+            clearances: vec![f64::NAN; n],
+        };
+        for r in data["results"].as_array().into_iter().flatten() {
+            let id = r["id"].as_u64().unwrap_or(u64::MAX) as usize;
+            if id >= n {
+                continue;
+            }
+            let times: Vec<f64> = r["planning_time_ms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_f64)
+                .collect();
+            score.times[id] = median(&times);
+            let path: Vec<(f64, f64)> = r["path"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+                .collect();
+            if !r["success"].as_bool().unwrap_or(false) || path.len() < 2 {
+                continue;
+            }
+            score.solved[id] = true;
+            let mut length = 0.0;
+            let mut worst = f64::INFINITY;
+            for w in path.windows(2) {
+                let seg = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+                length += seg;
+                let steps = (seg / 0.01).ceil().max(1.0) as usize;
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    worst = worst.min(clearance(
+                        w[0].0 + t * (w[1].0 - w[0].0),
+                        w[0].1 + t * (w[1].1 - w[0].1),
+                    ));
+                }
+            }
+            score.lengths[id] = length;
+            score.clearances[id] = worst;
+        }
+        scores.push(score);
+    }
+    Ok(scores)
+}
+
+// ----------------------------------------------------------- MoveIt side
+
+const HOME: [f64; 6] = [-1.0, 0.3, 1.2, 0.0, 1.0, 0.0];
+
+fn table_objects() -> Vec<(&'static str, [f64; 3], [f64; 3])> {
+    // (name, half extents, centre)
+    vec![
+        ("floor", [2.0, 2.0, 0.01], [0.0, 0.0, -0.01]),
+        ("table", [0.2, 0.6, 0.1], [0.55, 0.0, 0.1]),
+        ("divider", [0.2, 0.02, 0.2], [0.55, 0.0, 0.4]),
+    ]
+}
+
+/// The arm scene shared with MoveIt: no padding, base bolted to the floor,
+/// collision matrix sampled with a fixed seed (exported as the SRDF).
+fn arm_scene() -> Result<PlanningScene> {
+    let chain = RobotModel::from_urdf_str(ARM6_URDF)?.chain("base_link", "tool0")?;
+    let mut scene = PlanningScene::new(chain);
+    for (name, half, at) in table_objects() {
+        scene.add_object(WorldObject::new(
+            name,
+            Shape::Box {
+                half_extents: Vector3::new(half[0], half[1], half[2]),
+            },
+            Isometry3::translation(at[0], at[1], at[2]),
+        ));
+    }
+    scene.allow_object_collision("base_link", "floor")?;
+    scene.generate_collision_matrix(10_000, 0.95, 1);
+    Ok(scene)
+}
+
+struct Query {
+    start: Vec<f64>,
+    goal: Isometry3<f64>,
+    reference: Vec<f64>,
+}
+
+/// Pose goals reachable by construction: tool poses of random valid
+/// configurations with the tool above the table, each starting where the
+/// previous one ended.
+fn arm_queries(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Query> {
+    let chain = scene.chain();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut queries = Vec::new();
+    let mut start = HOME.to_vec();
+    while queries.len() < count {
+        let q: Vec<f64> = chain
+            .joints()
+            .iter()
+            .map(|j| rng.random_range(j.lower * 0.9..j.upper * 0.9))
+            .collect();
+        let pose = chain.forward_kinematics(&q);
+        if !scene.is_state_valid(&q) || pose.translation.z < 0.3 || scene.min_distance(&q) < 0.03 {
+            continue;
+        }
+        queries.push(Query {
+            start: start.clone(),
+            goal: pose,
+            reference: q.clone(),
+        });
+        start = q;
+    }
+    queries
+}
+
+fn srdf(scene: &PlanningScene) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\"?>\n<robot name=\"arm6\">\n  <group name=\"arm\">\n    <chain base_link=\"base_link\" tip_link=\"tool0\"/>\n  </group>\n",
+    );
+    for (a, b, reason) in scene.disabled_pairs() {
+        out.push_str(&format!(
+            "  <disable_collisions link1=\"{a}\" link2=\"{b}\" reason=\"{reason:?}\"/>\n"
+        ));
+    }
+    // Links fixed to a chain link (gripper, tool0) are merged into it here;
+    // MoveIt sees them separately, so disable them against their parents.
+    out.push_str("  <disable_collisions link1=\"link6\" link2=\"gripper\" reason=\"Adjacent\"/>\n");
+    out.push_str("  <disable_collisions link1=\"gripper\" link2=\"tool0\" reason=\"Adjacent\"/>\n");
+    out.push_str("</robot>\n");
+    out
+}
+
+fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
+    let dir = dir.join("moveit");
+    let scene = arm_scene()?;
+    let chain = scene.chain();
+    write(&dir.join("arm6.urdf"), ARM6_URDF)?;
+    write(&dir.join("arm6.srdf"), srdf(&scene))?;
+    write(
+        &dir.join("kinematics.yaml"),
+        "arm:\n  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin\n  kinematics_solver_search_resolution: 0.005\n  kinematics_solver_timeout: 0.05\n",
+    )?;
+    let mut limits = String::from("default_velocity_scaling_factor: 1.0\ndefault_acceleration_scaling_factor: 1.0\njoint_limits:\n");
+    for j in chain.joints() {
+        limits.push_str(&format!(
+            "  {}:\n    has_velocity_limits: true\n    max_velocity: {}\n    has_acceleration_limits: true\n    max_acceleration: {}\n",
+            j.name, j.max_velocity, j.max_acceleration
+        ));
+    }
+    write(&dir.join("joint_limits.yaml"), limits)?;
+
+    let objects: Vec<Value> = table_objects()
+        .iter()
+        .map(|(name, half, at)| {
+            json!({"name": name, "type": "box", "size": [2.0 * half[0], 2.0 * half[1], 2.0 * half[2]],
+                   "position": at, "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]})
+        })
+        .collect();
+    write(
+        &dir.join("scene.json"),
+        serde_json::to_string_pretty(&json!({
+            "frame": "base_link",
+            "objects": objects,
+            "allowed_collisions": [["base_link", "floor"]],
+            "padding": 0.0,
+        }))?,
+    )?;
+
+    let queries = arm_queries(&scene, options.queries, 11);
+    let query_json: Vec<Value> = queries
+        .iter()
+        .enumerate()
+        .map(|(id, q)| {
+            let t = q.goal.translation.vector;
+            let r = q.goal.rotation.coords; // (i, j, k, w)
+            json!({"id": id, "start": q.start, "goal_link": "tool0",
+                   "goal_position": [t.x, t.y, t.z], "goal_orientation_xyzw": [r.x, r.y, r.z, r.w],
+                   "reference_goal_joints": q.reference})
+        })
+        .collect();
+    let joint_names: Vec<&str> = chain.joints().iter().map(|j| j.name.as_str()).collect();
+    write(
+        &dir.join("queries.json"),
+        serde_json::to_string_pretty(&json!({
+            "group": "arm",
+            "joint_names": joint_names,
+            "repeats": options.repeats,
+            "position_tolerance": 1e-3,
+            "orientation_tolerance": 1e-2,
+            "queries": query_json,
+        }))?,
+    )?;
+
+    let mut results = Vec::new();
+    for (id, query) in queries.iter().enumerate() {
+        let mut times = Vec::new();
+        let mut outcome = None;
+        for repeat in 0..options.repeats {
+            let t = Instant::now();
+            let planned = RrtConnect::new(
+                &scene,
+                RrtConnectConfig {
+                    resolution: 0.01,
+                    seed: repeat as u64,
+                    ..RrtConnectConfig::default()
+                },
+            )
+            .and_then(|planner| {
+                let (path, _) = planner.plan_to_pose(
+                    &query.start,
+                    &query.goal,
+                    &IkConfig {
+                        seed: repeat as u64,
+                        ..IkConfig::default()
+                    },
+                    4,
+                )?;
+                let (trajectory, _) = parameterize_collision_free(
+                    &scene,
+                    &path,
+                    &TimeParameterizationConfig::default(),
+                    0.01,
+                )?;
+                Ok(trajectory)
+            });
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            if repeat == 0 {
+                outcome = Some(planned);
+            }
+        }
+        results.push(match outcome.expect("at least one repeat") {
+            Ok(trajectory) => json!({
+                "id": id, "success": true, "planning_time_ms": times,
+                "times": trajectory.times, "positions": trajectory.positions,
+                "velocities": trajectory.velocities, "accelerations": trajectory.accelerations,
+            }),
+            Err(e) => json!({"id": id, "success": false, "planning_time_ms": times, "error": e.to_string()}),
+        });
+    }
+    write(
+        &dir.join("results_rust_rrtconnect_toppra.json"),
+        serde_json::to_string_pretty(&json!({
+            "kind": "moveit",
+            "planner": "RustRobotics IK + RRT-Connect + TOPP-RA",
+            "results": results,
+        }))?,
+    )?;
+    println!("moveit: {} queries -> {}", queries.len(), dir.display());
+    Ok(())
+}
+
+struct ArmScore {
+    planner: String,
+    solved: Vec<bool>,
+    times: Vec<f64>,
+    durations: Vec<f64>,
+    lengths: Vec<f64>,
+    clearances: Vec<f64>,
+    goal_errors: Vec<f64>,
+    worst_v_ratio: f64,
+    worst_a_ratio: f64,
+}
+
+fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
+    let dir = dir.join("moveit");
+    let scene = arm_scene()?;
+    let chain = scene.chain();
+    let queries: Value = serde_json::from_str(&fs::read_to_string(dir.join("queries.json"))?)?;
+    let query_list = queries["queries"].as_array().cloned().unwrap_or_default();
+    let n = query_list.len();
+    let v_max: Vec<f64> = chain.joints().iter().map(|j| j.max_velocity).collect();
+    let a_max: Vec<f64> = chain.joints().iter().map(|j| j.max_acceleration).collect();
+    let rows = |v: &Value| -> Vec<Vec<f64>> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                row.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_f64)
+                    .collect()
+            })
+            .collect()
+    };
+    let mut files: Vec<_> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with("results_") && f.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    let mut scores = Vec::new();
+    for file in files {
+        let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        let mut score = ArmScore {
+            planner: data["planner"].as_str().unwrap_or("?").to_string(),
+            solved: vec![false; n],
+            times: vec![f64::NAN; n],
+            durations: vec![f64::NAN; n],
+            lengths: vec![f64::NAN; n],
+            clearances: vec![f64::NAN; n],
+            goal_errors: vec![f64::NAN; n],
+            worst_v_ratio: 0.0,
+            worst_a_ratio: 0.0,
+        };
+        for r in data["results"].as_array().into_iter().flatten() {
+            let id = r["id"].as_u64().unwrap_or(u64::MAX) as usize;
+            if id >= n {
+                continue;
+            }
+            let times: Vec<f64> = r["planning_time_ms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_f64)
+                .collect();
+            score.times[id] = median(&times);
+            let positions = rows(&r["positions"]);
+            if !r["success"].as_bool().unwrap_or(false)
+                || positions.is_empty()
+                || positions.iter().any(|q| q.len() != chain.dof())
+            {
+                continue;
+            }
+            score.solved[id] = true;
+            score.durations[id] = r["times"]
+                .as_array()
+                .and_then(|t| t.last())
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN);
+            score.lengths[id] = path_length(&positions);
+            // Clearance along the trajectory, with straight joint motions
+            // between samples checked every 0.01 rad.
+            let mut worst = f64::INFINITY;
+            for w in positions.windows(2) {
+                let span = w[0]
+                    .iter()
+                    .zip(&w[1])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
+                let steps = (span / 0.01).ceil().max(1.0) as usize;
+                for k in 0..=steps {
+                    let t = k as f64 / steps as f64;
+                    let q: Vec<f64> = w[0]
+                        .iter()
+                        .zip(&w[1])
+                        .map(|(a, b)| a + t * (b - a))
+                        .collect();
+                    worst = worst.min(scene.min_distance(&q));
+                }
+            }
+            score.clearances[id] = worst;
+            let q = &query_list[id];
+            let target = nalgebra::Translation3::new(
+                q["goal_position"][0].as_f64().unwrap_or(0.0),
+                q["goal_position"][1].as_f64().unwrap_or(0.0),
+                q["goal_position"][2].as_f64().unwrap_or(0.0),
+            );
+            let reached = chain.forward_kinematics(positions.last().expect("non-empty"));
+            score.goal_errors[id] = (reached.translation.vector - target.vector).norm();
+            for (v, a) in rows(&r["velocities"])
+                .iter()
+                .zip(rows(&r["accelerations"]).iter())
+            {
+                for j in 0..v.len().min(a.len()).min(chain.dof()) {
+                    score.worst_v_ratio = score.worst_v_ratio.max(v[j].abs() / v_max[j]);
+                    score.worst_a_ratio = score.worst_a_ratio.max(a[j].abs() / a_max[j]);
+                }
+            }
+        }
+        scores.push(score);
+    }
+    Ok(scores)
+}
+
+// ----------------------------------------------------------------- report
+
+fn export(options: &Options) -> Result<()> {
+    export_nav2(&options.dir, options)?;
+    export_moveit(&options.dir, options)?;
+    write(
+        &options.dir.join("README.txt"),
+        "Generated by `cargo run -p rust_robotics --example parity_benchmark -- export`.\nSee scripts/parity/README.md for running Nav2 and MoveIt on these files.\n",
+    )?;
+    Ok(())
+}
+
+fn common<'a>(solved: impl Iterator<Item = &'a Vec<bool>>, n: usize) -> Vec<bool> {
+    let mut all = vec![true; n];
+    for s in solved {
+        for (a, &b) in all.iter_mut().zip(s) {
+            *a &= b;
+        }
+    }
+    all
+}
+
+fn pick(values: &[f64], mask: &[bool]) -> Vec<f64> {
+    values
+        .iter()
+        .zip(mask)
+        .filter(|(v, &m)| m && v.is_finite())
+        .map(|(v, _)| *v)
+        .collect()
+}
+
+fn compare(dir: &Path) -> Result<()> {
+    let mut report = String::from("# Parity benchmark\n\n");
+    report.push_str("Metrics are computed by `parity_benchmark compare` for every results file alike. Lengths, durations and clearances are averaged over the problems that *every* listed planner solved.\n\n");
+
+    let nav2 = score_nav2(dir)?;
+    if let Some(first) = nav2.first() {
+        let n = first.solved.len();
+        let mask = common(nav2.iter().map(|s| &s.solved), n);
+        let shared = mask.iter().filter(|&&m| m).count();
+        report.push_str(&format!(
+            "## Nav2 global planning ({n} problems, {shared} solved by all)\n\n| Planner | Solved | Median plan time [ms] | Mean length [m] | Mean min clearance [m] | Worst min clearance [m] |\n|---|---|---|---|---|---|\n"
+        ));
+        for s in &nav2 {
+            let all = vec![true; n];
+            let clear = pick(&s.clearances, &mask);
+            report.push_str(&format!(
+                "| {} | {}/{n} | {:.2} | {:.2} | {:.3} | {:.3} |\n",
+                s.planner,
+                s.solved.iter().filter(|&&b| b).count(),
+                median(&pick(&s.times, &all)),
+                mean(&pick(&s.lengths, &mask)),
+                mean(&clear),
+                clear.iter().copied().fold(f64::INFINITY, f64::min),
+            ));
+        }
+        report.push('\n');
+    }
+
+    let arm = score_moveit(dir)?;
+    if let Some(first) = arm.first() {
+        let n = first.solved.len();
+        let mask = common(arm.iter().map(|s| &s.solved), n);
+        let shared = mask.iter().filter(|&&m| m).count();
+        report.push_str(&format!(
+            "## Arm motion planning ({n} pose queries, {shared} solved by all)\n\n| Planner | Solved | Median plan time [ms] | Mean duration [s] | Mean joint path [rad] | Worst clearance [m] | Max goal error [mm] | Peak v/v_max | Peak a/a_max |\n|---|---|---|---|---|---|---|---|---|\n"
+        ));
+        for s in &arm {
+            let all = vec![true; n];
+            report.push_str(&format!(
+                "| {} | {}/{n} | {:.1} | {:.3} | {:.2} | {:.3} | {:.2} | {:.3} | {:.3} |\n",
+                s.planner,
+                s.solved.iter().filter(|&&b| b).count(),
+                median(&pick(&s.times, &all)),
+                mean(&pick(&s.durations, &mask)),
+                mean(&pick(&s.lengths, &mask)),
+                pick(&s.clearances, &mask)
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min),
+                pick(&s.goal_errors, &all)
+                    .iter()
+                    .copied()
+                    .fold(0.0, f64::max)
+                    * 1e3,
+                s.worst_v_ratio,
+                s.worst_a_ratio,
+            ));
+        }
+        report.push_str("\nArm clearance uses the RustRobotics capsule model, which contains the URDF geometry: a trajectory MoveIt checked with exact cylinders and boxes can show 0 here while being collision-free in MoveIt's model.\n");
+    }
+
+    write(&dir.join("report.md"), &report)?;
+    println!("\n{report}");
+    if nav2.len() == 1 && arm.len() == 1 {
+        println!("(only RustRobotics results so far; see scripts/parity/README.md to add Nav2 and MoveIt)");
+    }
+    Ok(())
+}

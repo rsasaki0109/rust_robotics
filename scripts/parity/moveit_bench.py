@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Run the exported arm queries through MoveIt 2 (moveit_py, Jazzy).
+
+    python3 scripts/parity/moveit_bench.py target/parity [--planner RRTConnectkConfigDefault]
+
+No MoveIt config package is needed: the robot, SRDF, kinematics, joint
+limits and OMPL pipeline all come from the files `parity_benchmark export`
+wrote. Each query plans a tool0 pose goal from the given start state with
+OMPL + the default response adapters (time-optimal parameterization), and
+the wall-clock time of `plan()` is recorded, which is also what the Rust
+side measures (IK + RRT-Connect + smoothing + TOPP-RA).
+
+Writes moveit/results_moveit_<planner>.json.
+"""
+
+import argparse
+import json
+import os
+import time
+
+import rclpy
+import yaml
+from geometry_msgs.msg import Pose, PoseStamped
+from moveit.core.robot_state import RobotState
+from moveit.planning import MoveItPy, PlanRequestParameters
+from moveit_msgs.msg import CollisionObject
+from shape_msgs.msg import SolidPrimitive
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def config_dict(moveit_dir, planner):
+    joint_limits = yaml.safe_load(read(os.path.join(moveit_dir, "joint_limits.yaml")))
+    kinematics = yaml.safe_load(read(os.path.join(moveit_dir, "kinematics.yaml")))
+    return {
+        "robot_description": read(os.path.join(moveit_dir, "arm6.urdf")),
+        "robot_description_semantic": read(os.path.join(moveit_dir, "arm6.srdf")),
+        "robot_description_kinematics": kinematics,
+        "robot_description_planning": joint_limits,
+        "planning_scene_monitor_options": {
+            "name": "planning_scene_monitor",
+            "robot_description": "robot_description",
+            "joint_state_topic": "/joint_states",
+            "attached_collision_object_topic": "/attached_collision_object",
+            "publish_planning_scene_topic": "/publish_planning_scene",
+            "monitored_planning_scene_topic": "/monitored_planning_scene",
+            "wait_for_initial_state_timeout": 0.0,
+        },
+        "planning_pipelines": {"pipeline_names": ["ompl"]},
+        "ompl": {
+            "planning_plugins": ["ompl_interface/OMPLPlanner"],
+            "request_adapters": [
+                "default_planning_request_adapters/ResolveConstraintFrames",
+                "default_planning_request_adapters/ValidateWorkspaceBounds",
+                "default_planning_request_adapters/CheckStartStateBounds",
+                "default_planning_request_adapters/CheckStartStateCollision",
+            ],
+            "response_adapters": [
+                "default_planning_response_adapters/AddTimeOptimalParameterization",
+                "default_planning_response_adapters/ValidateSolution",
+            ],
+            "start_state_max_bounds_error": 0.1,
+            "planner_configs": {
+                "RRTConnectkConfigDefault": {"type": "geometric::RRTConnect", "range": 0.0},
+                "RRTstarkConfigDefault": {"type": "geometric::RRTstar", "range": 0.0},
+                "BiTRRTkConfigDefault": {"type": "geometric::BiTRRT", "range": 0.0},
+            },
+            "arm": {
+                "default_planner_config": planner,
+                "planner_configs": ["RRTConnectkConfigDefault", "RRTstarkConfigDefault", "BiTRRTkConfigDefault"],
+                "projection_evaluator": "joints(shoulder_pan,shoulder_lift)",
+                "longest_valid_segment_fraction": 0.005,
+            },
+        },
+        "plan_request_params": {
+            "planning_attempts": 1,
+            "planning_pipeline": "ompl",
+            "planner_id": planner,
+            "planning_time": 5.0,
+            "max_velocity_scaling_factor": 1.0,
+            "max_acceleration_scaling_factor": 1.0,
+        },
+        "moveit_manage_controllers": False,
+        "trajectory_execution": {"allowed_execution_duration_scaling": 1.2},
+        "moveit_controller_manager": "moveit_simple_controller_manager/MoveItSimpleControllerManager",
+        "moveit_simple_controller_manager": {"controller_names": []},
+    }
+
+
+def collision_objects(scene_spec):
+    for obj in scene_spec["objects"]:
+        co = CollisionObject()
+        co.header.frame_id = scene_spec["frame"]
+        co.id = obj["name"]
+        box = SolidPrimitive()
+        box.type = SolidPrimitive.BOX
+        box.dimensions = [float(v) for v in obj["size"]]
+        p = Pose()
+        p.position.x, p.position.y, p.position.z = (float(v) for v in obj["position"])
+        q = obj["orientation_xyzw"]
+        p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = (float(v) for v in q)
+        co.primitives.append(box)
+        co.primitive_poses.append(p)
+        co.operation = CollisionObject.ADD
+        yield co
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("dir", nargs="?", default="target/parity")
+    parser.add_argument("--planner", default="RRTConnectkConfigDefault")
+    args = parser.parse_args()
+
+    moveit_dir = os.path.join(os.path.abspath(args.dir), "moveit")
+    with open(os.path.join(moveit_dir, "queries.json")) as f:
+        spec = json.load(f)
+    with open(os.path.join(moveit_dir, "scene.json")) as f:
+        scene_spec = json.load(f)
+
+    rclpy.init()
+    moveit = MoveItPy(node_name="parity_moveit_bench", config_dict=config_dict(moveit_dir, args.planner))
+    robot_model = moveit.get_robot_model()
+    monitor = moveit.get_planning_scene_monitor()
+    with monitor.read_write() as scene:
+        for co in collision_objects(scene_spec):
+            scene.apply_collision_object(co)
+        for a, b in scene_spec.get("allowed_collisions", []):
+            scene.allowed_collision_matrix.set_entry(a, b, True)
+        scene.current_state.update()
+
+    arm = moveit.get_planning_component(spec["group"])
+    params = PlanRequestParameters(moveit, "plan_request_params")
+    results = []
+    for query in spec["queries"]:
+        times, best, error = [], None, ""
+        for _ in range(spec.get("repeats", 5)):
+            start = RobotState(robot_model)
+            start.set_joint_group_positions(spec["group"], query["start"])
+            start.update()
+            arm.set_start_state(robot_state=start)
+            goal = PoseStamped()
+            goal.header.frame_id = scene_spec["frame"]
+            goal.pose.position.x, goal.pose.position.y, goal.pose.position.z = query["goal_position"]
+            o = query["goal_orientation_xyzw"]
+            goal.pose.orientation.x, goal.pose.orientation.y = o[0], o[1]
+            goal.pose.orientation.z, goal.pose.orientation.w = o[2], o[3]
+            arm.set_goal_state(pose_stamped_msg=goal, pose_link=query["goal_link"])
+            t0 = time.perf_counter()
+            result = arm.plan(single_plan_parameters=params)
+            times.append((time.perf_counter() - t0) * 1e3)
+            if not result:
+                error = "planning failed"
+                continue
+            if best is None:
+                best = result.trajectory.get_robot_trajectory_msg().joint_trajectory
+        entry = {"id": query["id"], "success": best is not None, "planning_time_ms": times}
+        if best is not None:
+            order = [best.joint_names.index(name) for name in spec["joint_names"]]
+            pts = best.points
+            entry["times"] = [p.time_from_start.sec + p.time_from_start.nanosec * 1e-9 for p in pts]
+            for key in ("positions", "velocities", "accelerations"):
+                entry[key] = [[list(getattr(p, key))[i] for i in order] if getattr(p, key) else [] for p in pts]
+        else:
+            entry["error"] = error
+        results.append(entry)
+        print(f"#{query['id']}: {'ok' if best is not None else error}", flush=True)
+
+    name = args.planner.replace("kConfigDefault", "").lower()
+    out = os.path.join(moveit_dir, f"results_moveit_{name}.json")
+    with open(out, "w") as f:
+        json.dump(
+            {"kind": "moveit", "planner": f"MoveIt 2 OMPL {args.planner} + TOTG", "results": results}, f
+        )
+    print(f"wrote {out}")
+    rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

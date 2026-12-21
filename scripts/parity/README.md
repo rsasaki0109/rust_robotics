@@ -1,0 +1,54 @@
+# Nav2 / MoveIt parity benchmark
+
+Runs the same problems on RustRobotics and on Nav2 / MoveIt 2, then scores
+every result with the same code.
+
+| Step | Where | Command |
+|---|---|---|
+| 1. Export problems, ROS configs, Rust results | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity` |
+| 2a. Nav2 | ROS 2 Jazzy + Nav2 | `ros2 launch scripts/parity/nav2_bench.launch.py dir:=target/parity` then `python3 scripts/parity/nav2_bench.py target/parity` |
+| 2b. MoveIt 2 | ROS 2 Jazzy + MoveIt 2 (`moveit_py`) | `python3 scripts/parity/moveit_bench.py target/parity` (add `--planner RRTstarkConfigDefault` etc. for more rows) |
+| 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
+
+Run step 1 on the machine that will report timings; copy the directory if
+ROS runs elsewhere (timings are then not comparable, quality metrics are).
+Options for step 1: `--problems N`, `--queries N`, `--repeats N`.
+
+## What is exported
+
+`target/parity/nav2/`
+- `map.pgm`, `map.yaml`: 20 m x 20 m office map at 0.05 m (4 x 4 rooms, doors, furniture), seeded.
+- `nav2_params.yaml`: static + inflation layers (radius 0.55, scaling 3.0, robot radius 0.22), planners `Smac2D` (cost_travel_multiplier 2.0, tolerance 0.125) and `NavFn` (A*).
+- `problems.json`: start/goal pairs at least 5 m apart in one connected free component.
+- `results_rust_costmap_astar.json`: `CostmapPlanner` with the same costmap settings.
+
+`target/parity/moveit/`
+- `arm6.urdf`, `arm6.srdf` (group `arm` = base_link to tool0; disabled pairs from our sampled collision matrix), `kinematics.yaml` (KDL), `joint_limits.yaml` (velocity + acceleration limits).
+- `scene.json`: floor, table, divider boxes; base_link-floor allowed.
+- `queries.json`: tool0 pose goals (FK of random valid configurations), each starting where the previous ended.
+- `results_rust_rrtconnect_toppra.json`: IK + RRT-Connect + shortcutting + collision-checked TOPP-RA.
+
+## Results schema
+
+Any `results_*.json` in `nav2/` or `moveit/` is picked up by `compare`, so other planners can be added:
+
+```json
+{"kind": "nav2", "planner": "name", "results": [
+  {"id": 0, "success": true, "planning_time_ms": [1.2, 1.1], "path": [[x, y], ...]}]}
+{"kind": "moveit", "planner": "name", "results": [
+  {"id": 0, "success": true, "planning_time_ms": [12.0],
+   "times": [...], "positions": [[q1..q6], ...], "velocities": [...], "accelerations": [...]}]}
+```
+
+## Metrics (`report.md`)
+
+- Nav2: success count, median planning time, mean path length, mean and worst clearance from an exact distance transform of `map.pgm` (cell-centre distance minus half a cell).
+- Arm: success count, median planning time, mean trajectory duration, mean joint-space path length, worst clearance (RustRobotics capsule model, trajectory densified to 0.01 rad), final tool position error, peak velocity and acceleration ratios to the exported limits.
+- Lengths, durations and clearances are averaged only over problems every planner solved.
+
+The capsule model contains the URDF geometry, so arm clearances are
+conservative for everyone; a MoveIt trajectory can score 0 here while being
+collision-free against MoveIt's exact shapes.
+
+The ROS scripts have not been run in CI (no ROS 2 there); report issues
+with the ROS distro in use.

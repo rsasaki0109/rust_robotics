@@ -85,13 +85,32 @@ next step (below). Until then they show only that one costmap cycle at
 these sizes fits comfortably inside Nav2's default 5 Hz global / 20 Hz local
 update rates.
 
+## Same-problem comparison with Nav2
+
+`parity_benchmark` exports a 20 m x 20 m office map (`map.pgm`/`map.yaml`),
+a `nav2_params.yaml` with the same static + inflation settings, and 50
+start/goal pairs; `scripts/parity/` runs them through `planner_server`
+(Smac2D and NavFn) and `compare` scores every planner with the same exact
+distance transform. See [scripts/parity/README.md](../scripts/parity/README.md).
+
+```bash
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity
+# ROS 2 machine: scripts/parity/nav2_bench.launch.py + nav2_bench.py
+cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity
+```
+
+RustRobotics side (release build, this container):
+
+| Planner | Solved | Median plan time | Mean length | Mean / worst min clearance |
+|---|---|---|---|---|
+| CostmapPlanner (cost_penalty 2.0) | 50/50 | 3.7 ms | 14.03 m | 0.370 / 0.225 m |
+
+Nav2 rows: not run yet (no ROS 2 in CI).
+
 ## Next steps
 
-1. **Same-machine comparison with Nav2.** Export the benchmark map as a ROS
-   `map.yaml`/`.pgm`, run `nav2_costmap_2d` and `nav2_smac_planner`
-   (2D) through their benchmark harness on the same start/goal set, and
-   record update time, plan time, path length and minimum clearance next to
-   ours. Add the result to `docs/benchmarks` with the exact Nav2 version.
+1. **Run the parity benchmark on a ROS 2 machine** and record the Nav2
+   numbers (exact Nav2 version and CPU) below.
 2. Cost penalty in costmap-backed Hybrid-A*; MPPI critics (path follow,
    goal, obstacle) over the costmap.
 3. Behaviors, collision monitor, velocity smoother, then a BT navigator that

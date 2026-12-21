@@ -95,12 +95,29 @@ Micro-benchmarks (`cargo bench -p rust_robotics_manipulation`):
 These have not yet been compared with MoveIt on the same problem and
 machine.
 
+## Same-problem comparison with MoveIt
+
+`parity_benchmark` exports the arm (URDF, an SRDF whose disabled pairs come
+from our sampled collision matrix, KDL kinematics, joint limits with
+acceleration), the table scene and 30 tool0 pose queries;
+`scripts/parity/moveit_bench.py` plans them with `moveit_py` (OMPL + time
+optimal parameterization, no config package needed) and `compare` scores
+every trajectory with the same collision model, limits and goal error. See
+[scripts/parity/README.md](../scripts/parity/README.md).
+
+RustRobotics side (release build, this container; time includes IK,
+RRT-Connect, shortcutting and collision-checked TOPP-RA):
+
+| Planner | Solved | Median plan time | Mean duration | Mean joint path | Worst clearance | Peak v, a ratio |
+|---|---|---|---|---|---|---|
+| IK + RRT-Connect + TOPP-RA | 30/30 | 6.8 ms | 1.43 s | 3.28 rad | 0.019 m | 1.000, 1.000 |
+
+MoveIt rows: not run yet (no ROS 2 in CI).
+
 ## Next steps
 
-1. **Same-problem comparison with MoveIt.** Export the example's scene as a
-   MoveIt planning scene and use the same URDF; compare planning time,
-   success rate, path length and trajectory duration with OMPL RRTConnect +
-   TOTG over 100 seeds.
+1. **Run the parity benchmark against MoveIt** on a ROS 2 machine and
+   record OMPL RRTConnect / RRT* + TOTG rows below.
 2. Attached collision objects and a pick-and-place task pipeline
    (approach / grasp / lift / place stages).
 3. Mesh collision via convex decomposition, and an octomap world.
