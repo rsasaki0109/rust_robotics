@@ -261,6 +261,37 @@ impl Costmap2D {
         self.world_to_map(wx, wy).map(|(mx, my)| self.cost(mx, my))
     }
 
+    /// Move the origin towards `(new_origin_x, new_origin_y)` by a whole
+    /// number of cells, keeping the costs of cells inside both the old and
+    /// new windows and resetting the others to the default value (Nav2
+    /// `Costmap2D::updateOrigin`). Returns whether the origin moved.
+    pub fn update_origin(&mut self, new_origin_x: f64, new_origin_y: f64) -> bool {
+        let shift_x = ((new_origin_x - self.origin_x) / self.resolution).trunc() as i64;
+        let shift_y = ((new_origin_y - self.origin_y) / self.resolution).trunc() as i64;
+        if shift_x == 0 && shift_y == 0 {
+            return false;
+        }
+        let (w, h) = (self.width as i64, self.height as i64);
+        let mut data = vec![self.default_value; self.data.len()];
+        // New cell (x, y) is old cell (x + shift_x, y + shift_y).
+        let x0 = (-shift_x).max(0);
+        let x1 = (w - shift_x).min(w);
+        let y0 = (-shift_y).max(0);
+        let y1 = (h - shift_y).min(h);
+        if x0 < x1 && y0 < y1 {
+            for y in y0..y1 {
+                let src = ((y + shift_y) * w + x0 + shift_x) as usize;
+                let dst = (y * w + x0) as usize;
+                let len = (x1 - x0) as usize;
+                data[dst..dst + len].copy_from_slice(&self.data[src..src + len]);
+            }
+        }
+        self.data = data;
+        self.origin_x += shift_x as f64 * self.resolution;
+        self.origin_y += shift_y as f64 * self.resolution;
+        true
+    }
+
     /// Set every cell to `value`.
     pub fn fill(&mut self, value: u8) {
         self.data.fill(value);
@@ -422,6 +453,24 @@ mod tests {
         assert_eq!(map.max_cost_along_line(0.5, 0.5, 9.5, 9.5), Some(100));
         assert_eq!(map.max_cost_along_line(0.5, 9.5, 9.5, 9.5), Some(0));
         assert_eq!(map.max_cost_along_line(0.5, 0.5, 10.5, 9.5), None);
+    }
+
+    #[test]
+    fn update_origin_keeps_overlap() {
+        let mut map = Costmap2D::new(5, 4, 1.0, 0.0, 0.0, NO_INFORMATION).unwrap();
+        map.set_cost(3, 2, LETHAL_OBSTACLE);
+        map.set_cost(0, 0, 7);
+        assert!(map.update_origin(2.3, 1.0));
+        assert_eq!((map.origin_x(), map.origin_y()), (2.0, 1.0));
+        // World cell (3, 2) is now map cell (1, 1); (0, 0) scrolled out.
+        assert_eq!(map.cost(1, 1), LETHAL_OBSTACLE);
+        assert_eq!(
+            map.data().iter().filter(|&&c| c != NO_INFORMATION).count(),
+            1
+        );
+        assert!(!map.update_origin(2.9, 1.5));
+        assert!(map.update_origin(-10.0, -10.0));
+        assert!(map.data().iter().all(|&c| c == NO_INFORMATION));
     }
 
     #[test]

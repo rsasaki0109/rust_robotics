@@ -20,6 +20,12 @@ pub trait Layer: Any {
         Ok(())
     }
 
+    /// Called after a rolling-window costmap moved its origin, so the layer
+    /// can shift its own storage to match `master`.
+    fn on_origin_changed(&mut self, master: &Costmap2D) {
+        let _ = master;
+    }
+
     /// Grow `bounds` by the cells this layer must rewrite this cycle.
     fn update_bounds(&mut self, robot: Pose2D, master: &Costmap2D, bounds: &mut CellBounds);
 
@@ -39,6 +45,7 @@ pub struct LayeredCostmap {
     layers: Vec<Box<dyn Layer>>,
     needs_full_update: bool,
     last_bounds: CellBounds,
+    rolling_window: bool,
 }
 
 impl std::fmt::Debug for LayeredCostmap {
@@ -64,7 +71,20 @@ impl LayeredCostmap {
             layers: Vec::new(),
             needs_full_update: true,
             last_bounds: CellBounds::empty(),
+            rolling_window: false,
         }
+    }
+
+    /// Keep the map centred on the robot (Nav2 `rolling_window`), as for a
+    /// local costmap. Each update shifts the origin by whole cells so the
+    /// robot stays in the middle, keeping the overlapping cells.
+    pub fn with_rolling_window(mut self, rolling: bool) -> Self {
+        self.rolling_window = rolling;
+        self
+    }
+
+    pub fn is_rolling_window(&self) -> bool {
+        self.rolling_window
     }
 
     /// Append a layer on top of the stack.
@@ -126,6 +146,19 @@ impl LayeredCostmap {
     /// Run one update cycle and return the cells that were rewritten.
     pub fn update_map(&mut self, robot: Pose2D) -> CellBounds {
         let (width, height) = (self.master.width(), self.master.height());
+        if self.rolling_window {
+            let res = self.master.resolution();
+            let new_x = robot.x - width as f64 * res / 2.0;
+            let new_y = robot.y - height as f64 * res / 2.0;
+            if self.master.update_origin(new_x, new_y) {
+                for layer in &mut self.layers {
+                    layer.on_origin_changed(&self.master);
+                }
+                // Cells that scrolled in hold no data yet, and inflation
+                // near the edges depends on cells that scrolled out.
+                self.needs_full_update = true;
+            }
+        }
         let mut bounds = if self.needs_full_update {
             CellBounds::full(width, height)
         } else {
@@ -194,18 +227,26 @@ impl Default for StaticLayerConfig {
 /// Values are `-1` (unknown) or `0..=100` (occupancy probability in percent).
 /// With the default trinary interpretation, cells at or above
 /// `lethal_cost_threshold` are lethal and the rest are free.
+///
+/// The prior keeps its own geometry. When it matches the master costmap
+/// rows are copied; otherwise (a rolling-window local costmap over a global
+/// map, or a different resolution) each master cell samples the prior at its
+/// centre, and cells outside the prior are left untouched.
 #[derive(Debug, Clone)]
 pub struct StaticLayer {
     name: String,
     config: StaticLayerConfig,
-    width: usize,
-    height: usize,
-    costs: Vec<u8>,
+    prior: Costmap2D,
+    /// Built from bare occupancy values: take the master's origin and
+    /// resolution when added to a costmap.
+    adopt_master_geometry: bool,
     dirty: bool,
 }
 
 impl StaticLayer {
-    /// Build from row-major occupancy values with default parameters.
+    /// Build from row-major occupancy values with default parameters. The
+    /// layer takes the geometry of the costmap it is added to, which must be
+    /// `width x height`.
     pub fn from_occupancy(width: usize, height: usize, occupancy: &[i8]) -> RoboticsResult<Self> {
         Self::from_occupancy_with_config(width, height, occupancy, StaticLayerConfig::default())
     }
@@ -217,36 +258,58 @@ impl StaticLayer {
         occupancy: &[i8],
         config: StaticLayerConfig,
     ) -> RoboticsResult<Self> {
-        let mut layer = Self {
+        let mut prior = Costmap2D::new(width, height, 1.0, 0.0, 0.0, NO_INFORMATION)?;
+        fill_from_occupancy(&mut prior, occupancy, &config)?;
+        Ok(Self {
             name: "static_layer".to_string(),
             config,
-            width,
-            height,
-            costs: Vec::new(),
+            prior,
+            adopt_master_geometry: true,
             dirty: true,
-        };
-        layer.set_occupancy(width, height, occupancy)?;
-        Ok(layer)
+        })
+    }
+
+    /// Build from occupancy values on a map with its own geometry (origin and
+    /// resolution), e.g. a global map under a rolling-window local costmap.
+    pub fn from_occupancy_map(
+        geometry: &Costmap2D,
+        occupancy: &[i8],
+        config: StaticLayerConfig,
+    ) -> RoboticsResult<Self> {
+        let mut prior = geometry.same_geometry();
+        fill_from_occupancy(&mut prior, occupancy, &config)?;
+        Ok(Self {
+            name: "static_layer".to_string(),
+            config,
+            prior,
+            adopt_master_geometry: false,
+            dirty: true,
+        })
+    }
+
+    /// Use the costs of an existing costmap (e.g. the master of a global
+    /// costmap) as the prior.
+    pub fn from_costmap(prior: Costmap2D) -> Self {
+        Self {
+            name: "static_layer".to_string(),
+            config: StaticLayerConfig::default(),
+            prior,
+            adopt_master_geometry: false,
+            dirty: true,
+        }
     }
 
     /// Build from obstacle points in world coordinates, with every other
     /// cell free. `geometry` supplies the grid the points are binned into.
     pub fn from_obstacle_points(geometry: &Costmap2D, points: &[Point2D]) -> Self {
-        let (width, height) = (geometry.width(), geometry.height());
-        let mut costs = vec![FREE_SPACE; width * height];
+        let mut prior = geometry.same_geometry();
+        prior.fill(FREE_SPACE);
         for p in points {
-            if let Some((mx, my)) = geometry.world_to_map(p.x, p.y) {
-                costs[my * width + mx] = LETHAL_OBSTACLE;
+            if let Some((mx, my)) = prior.world_to_map(p.x, p.y) {
+                prior.set_cost(mx, my, LETHAL_OBSTACLE);
             }
         }
-        Self {
-            name: "static_layer".to_string(),
-            config: StaticLayerConfig::default(),
-            width,
-            height,
-            costs,
-            dirty: true,
-        }
+        Self::from_costmap(prior)
     }
 
     /// Rename the layer (to stack several static layers).
@@ -255,49 +318,54 @@ impl StaticLayer {
         self
     }
 
-    /// Replace the prior map; the whole map is rewritten on the next update.
-    pub fn set_occupancy(
-        &mut self,
-        width: usize,
-        height: usize,
-        occupancy: &[i8],
-    ) -> RoboticsResult<()> {
-        if occupancy.len() != width * height {
-            return Err(RoboticsError::InvalidParameter(format!(
-                "occupancy has {} cells, expected {}x{}",
-                occupancy.len(),
-                width,
-                height
-            )));
-        }
-        let threshold = self.config.lethal_cost_threshold;
-        let unknown = if self.config.track_unknown_space {
-            NO_INFORMATION
-        } else {
-            FREE_SPACE
-        };
-        self.width = width;
-        self.height = height;
-        self.costs = occupancy
-            .iter()
-            .map(|&value| {
-                if value < 0 {
-                    unknown
-                } else if value >= threshold {
-                    LETHAL_OBSTACLE
-                } else {
-                    FREE_SPACE
-                }
-            })
-            .collect();
+    /// Replace the prior map values (same size); the whole map is rewritten
+    /// on the next update.
+    pub fn set_occupancy(&mut self, occupancy: &[i8]) -> RoboticsResult<()> {
+        fill_from_occupancy(&mut self.prior, occupancy, &self.config)?;
         self.dirty = true;
         Ok(())
     }
 
+    /// The prior map as costs.
+    pub fn prior(&self) -> &Costmap2D {
+        &self.prior
+    }
+
     /// Layer costs, row-major.
     pub fn costs(&self) -> &[u8] {
-        &self.costs
+        self.prior.data()
     }
+}
+
+fn fill_from_occupancy(
+    prior: &mut Costmap2D,
+    occupancy: &[i8],
+    config: &StaticLayerConfig,
+) -> RoboticsResult<()> {
+    if occupancy.len() != prior.data().len() {
+        return Err(RoboticsError::InvalidParameter(format!(
+            "occupancy has {} cells, expected {}x{}",
+            occupancy.len(),
+            prior.width(),
+            prior.height()
+        )));
+    }
+    let threshold = config.lethal_cost_threshold;
+    let unknown = if config.track_unknown_space {
+        NO_INFORMATION
+    } else {
+        FREE_SPACE
+    };
+    for (cell, &value) in prior.data_mut().iter_mut().zip(occupancy) {
+        *cell = if value < 0 {
+            unknown
+        } else if value >= threshold {
+            LETHAL_OBSTACLE
+        } else {
+            FREE_SPACE
+        };
+    }
+    Ok(())
 }
 
 impl Layer for StaticLayer {
@@ -306,17 +374,27 @@ impl Layer for StaticLayer {
     }
 
     fn on_initialize(&mut self, master: &Costmap2D) -> RoboticsResult<()> {
-        if self.width != master.width() || self.height != master.height() {
-            return Err(RoboticsError::InvalidParameter(format!(
-                "static layer is {}x{} but the costmap is {}x{}",
-                self.width,
-                self.height,
-                master.width(),
-                master.height()
-            )));
+        if self.adopt_master_geometry {
+            if self.prior.width() != master.width() || self.prior.height() != master.height() {
+                return Err(RoboticsError::InvalidParameter(format!(
+                    "static layer is {}x{} but the costmap is {}x{}",
+                    self.prior.width(),
+                    self.prior.height(),
+                    master.width(),
+                    master.height()
+                )));
+            }
+            let mut prior = master.same_geometry();
+            prior.data_mut().copy_from_slice(self.prior.data());
+            self.prior = prior;
+            self.adopt_master_geometry = false;
         }
         self.dirty = true;
         Ok(())
+    }
+
+    fn on_origin_changed(&mut self, _master: &Costmap2D) {
+        self.dirty = true;
     }
 
     fn update_bounds(&mut self, _robot: Pose2D, master: &Costmap2D, bounds: &mut CellBounds) {
@@ -327,19 +405,34 @@ impl Layer for StaticLayer {
     }
 
     fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
-        if self.costs.len() != master.data().len() {
-            return;
-        }
-        if self.config.use_maximum {
-            combine_max(&self.costs, master, bounds);
-            return;
-        }
         let width = master.width();
-        let data = master.data_mut();
+        if self.prior.same_geometry_as(master) {
+            if self.config.use_maximum {
+                combine_max(self.prior.data(), master, bounds);
+                return;
+            }
+            let data = master.data_mut();
+            for my in bounds.min_y..bounds.max_y {
+                let row = my * width;
+                let range = row + bounds.min_x..row + bounds.max_x;
+                data[range.clone()].copy_from_slice(&self.prior.data()[range]);
+            }
+            return;
+        }
         for my in bounds.min_y..bounds.max_y {
-            let row = my * width;
-            let range = row + bounds.min_x..row + bounds.max_x;
-            data[range.clone()].copy_from_slice(&self.costs[range]);
+            for mx in bounds.min_x..bounds.max_x {
+                let (wx, wy) = master.map_to_world(mx, my);
+                let Some(cost) = self.prior.cost_at_world(wx, wy) else {
+                    continue;
+                };
+                let old = master.cost(mx, my);
+                if !self.config.use_maximum
+                    || old == NO_INFORMATION
+                    || (cost != NO_INFORMATION && cost > old)
+                {
+                    master.set_cost(mx, my, cost);
+                }
+            }
         }
     }
 
@@ -563,6 +656,12 @@ impl Layer for ObstacleLayer {
         Ok(())
     }
 
+    fn on_origin_changed(&mut self, master: &Costmap2D) {
+        if let Some(grid) = &mut self.grid {
+            grid.update_origin(master.origin_x(), master.origin_y());
+        }
+    }
+
     fn update_bounds(&mut self, _robot: Pose2D, _master: &Costmap2D, bounds: &mut CellBounds) {
         let pending = std::mem::take(&mut self.pending);
         for scan in &pending {
@@ -756,6 +855,58 @@ mod tests {
                 max_x: 16,
                 max_y: 11
             }
+        );
+    }
+
+    #[test]
+    fn rolling_window_follows_robot_over_global_prior() {
+        // 10 m x 10 m global map at 0.1 m with a wall at x = 5 m.
+        let global = Costmap2D::new(100, 100, 0.1, 0.0, 0.0, NO_INFORMATION).unwrap();
+        let mut occupancy = vec![0_i8; 100 * 100];
+        for y in 0..100 {
+            occupancy[y * 100 + 50] = 100;
+        }
+        let static_layer =
+            StaticLayer::from_occupancy_map(&global, &occupancy, StaticLayerConfig::default())
+                .unwrap();
+        // 3 m x 3 m local costmap.
+        let local = Costmap2D::new(30, 30, 0.1, 0.0, 0.0, NO_INFORMATION).unwrap();
+        let mut costmap = LayeredCostmap::new(local).with_rolling_window(true);
+        costmap.add_layer(static_layer).unwrap();
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+
+        let robot = Pose2D::new(2.0, 5.0, 0.0);
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_scan(Point2D::new(2.0, 5.0), &[Point2D::new(2.55, 5.05)]);
+        costmap.update_map(robot);
+        let map = costmap.costmap();
+        assert!((map.origin_x() - 0.5).abs() < 1e-9);
+        assert!((map.origin_y() - 3.5).abs() < 1e-9);
+        // Wall at x = 5 m is outside [0.5, 3.5).
+        let lethal = map.data().iter().filter(|&&c| c == LETHAL_OBSTACLE).count();
+        assert_eq!(lethal, 1, "only the scanned obstacle");
+        assert_eq!(map.cost_at_world(2.55, 5.05), Some(LETHAL_OBSTACLE));
+
+        // Drive towards the wall: it scrolls in, the marked obstacle stays put
+        // in the world frame.
+        let robot = Pose2D::new(4.0, 5.0, 0.0);
+        costmap.update_map(robot);
+        let map = costmap.costmap();
+        assert!((map.origin_x() - 2.5).abs() < 1e-9);
+        assert_eq!(map.cost_at_world(5.05, 4.0), Some(LETHAL_OBSTACLE));
+        assert_eq!(map.cost_at_world(4.5, 4.0), Some(FREE_SPACE));
+        assert_eq!(map.cost_at_world(2.55, 5.05), Some(LETHAL_OBSTACLE));
+
+        // Far away: the observation scrolled out and is forgotten.
+        costmap.update_map(Pose2D::new(8.0, 5.0, 0.0));
+        costmap.update_map(Pose2D::new(4.0, 5.0, 0.0));
+        assert_eq!(
+            costmap.costmap().cost_at_world(2.55, 5.05),
+            Some(FREE_SPACE)
         );
     }
 }

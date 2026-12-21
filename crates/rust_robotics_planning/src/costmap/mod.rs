@@ -61,6 +61,7 @@
 //! ```
 
 mod costmap_2d;
+mod footprint;
 mod inflation;
 mod layers;
 mod planner;
@@ -69,6 +70,7 @@ pub use costmap_2d::{
     CellBounds, Costmap2D, FREE_SPACE, INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE,
     MAX_NON_OBSTACLE, NO_INFORMATION,
 };
+pub use footprint::{Footprint, FootprintCollisionChecker};
 pub use inflation::{InflationLayer, InflationLayerConfig};
 pub use layers::{
     Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, StaticLayer, StaticLayerConfig,

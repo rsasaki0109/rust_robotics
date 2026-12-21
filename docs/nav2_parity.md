@@ -33,11 +33,11 @@ or if the robot body comes closer to an obstacle than its radius.
 | `ObstacleLayer` (marking, ray-trace clearing, `obstacle_max_range`, `raytrace_max_range`, `updateWithMax`) | `ObstacleLayer` (+ `add_laser_scan`) | done; 2-D only |
 | `InflationLayer` (`inflation_radius`, `cost_scaling_factor`, `inflate_unknown`) | `InflationLayer` | done, **exact Euclidean distances** |
 | `VoxelLayer` | — | todo |
-| Rolling-window local costmap | — | todo |
-| Footprint polygons, `footprint_padding` | inscribed-radius only | todo |
+| Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
+| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too** |
 | Keepout / speed filters | — | todo |
 | `nav2_smac_planner` 2D (`cost_penalty`, `allow_unknown`, `tolerance`) | `CostmapPlanner` | done |
-| Smac Hybrid-A* / State Lattice | `hybrid_a_star`, `state_lattice` (not costmap-backed yet) | integrate |
+| Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
 | RPP collision look-ahead | `first_collision_along_arc` | done |
 | `nav2_mppi_controller` | `control::mppi` (no costmap critics yet) | integrate |
@@ -58,6 +58,12 @@ or if the robot body comes closer to an obstacle than its radius.
 - **Incremental updates are tested against full rebuilds.** A test feeds
   the same scans to an incrementally updated costmap and to one rebuilt from
   scratch, and requires the two to be identical bit for bit.
+- **Footprint checks cover the interior.** Nav2's `FootprintCollisionChecker`
+  walks only the polygon outline, so an obstacle wholly inside a large
+  footprint goes unnoticed. `FootprintCollisionChecker` fills each row
+  between the outline cells (exact for convex footprints, conservative for
+  concave ones). Its "possibly inscribed" shortcut is padded by one cell
+  diagonal, and a test checks that it never changes a result.
 - **The controller has no ROS or map dependency.** RPP takes the obstacle
   distance as a number, so it builds for `thumbv7em-none-eabihf` together with
   the other Tier 1 controllers.
@@ -86,8 +92,8 @@ update rates.
    (2D) through their benchmark harness on the same start/goal set, and
    record update time, plan time, path length and minimum clearance next to
    ours. Add the result to `docs/benchmarks` with the exact Nav2 version.
-2. Rolling-window local costmap and polygon footprints.
-3. Costmap-backed Hybrid-A* and MPPI critics (path follow, goal, obstacle).
-4. Behaviors, collision monitor, velocity smoother, then a BT navigator that
+2. Cost penalty in costmap-backed Hybrid-A*; MPPI critics (path follow,
+   goal, obstacle) over the costmap.
+3. Behaviors, collision monitor, velocity smoother, then a BT navigator that
    drives them; swap the stack into the TurtleBot3 Gazebo demo in
    [ROS2 integration](ros2_integration.md).
