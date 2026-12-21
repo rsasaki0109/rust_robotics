@@ -53,6 +53,8 @@ pub mod model_predictive_trajectory_generator;
 #[cfg(feature = "std")]
 pub mod move_to_pose;
 #[cfg(feature = "std")]
+pub mod moving_obstacle_tracker;
+#[cfg(feature = "std")]
 pub mod mpc;
 #[cfg(feature = "std")]
 pub mod mpc_control;

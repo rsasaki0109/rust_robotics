@@ -2,7 +2,8 @@
 //!
 //! Every controller drives the same simulated robot along the same paths,
 //! one control step at a time. Some scenarios add boxes that the
-//! costmap knows but the path does not, or only after replanning.
+//! costmap knows but the path does not, or only after replanning; others add
+//! measurement noise and delay, or boxes that keep crossing the path.
 
 use std::fs;
 use std::path::Path;
@@ -11,6 +12,9 @@ use std::time::Instant;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
+use rust_robotics::control::moving_obstacle_tracker::{
+    MovingObstacleTracker, MovingObstacleTrackerConfig,
+};
 use rust_robotics::control::regulated_pure_pursuit::{
     first_collision_along_arc, unicycle_step, RegulatedPurePursuit, RegulatedPurePursuitConfig,
 };
@@ -32,6 +36,8 @@ const MAX_ANGULAR_ACCEL: f64 = 3.2;
 /// Consecutive seconds without a command before a run is given up
 /// (nav2_bringup's `failure_tolerance`).
 const BLOCKED_PATIENCE: f64 = 0.3;
+/// Period of costmap updates, in steps (nav2_bringup's local costmap: 5 Hz).
+const COSTMAP_PERIOD: usize = 4;
 /// Inflation of nav2_bringup's local costmap.
 const INFLATION: InflationLayerConfig = InflationLayerConfig {
     inflation_radius: 0.7,
@@ -42,6 +48,95 @@ const INFLATION: InflationLayerConfig = InflationLayerConfig {
 
 /// Occupied cells `[x0, x1) x [y0, y1)`.
 type CellBox = [usize; 4];
+
+/// A 0.3 m square that shuttles across the path, like a person who does not
+/// give way.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Mover {
+    centre: [f64; 2],
+    /// Unit direction of travel.
+    along: [f64; 2],
+    speed: f64,
+    /// Offset into the shuttle, in metres travelled.
+    phase: f64,
+}
+
+impl Mover {
+    const HALF_SIDE: f64 = 0.15;
+    const REACH: f64 = 1.2;
+
+    fn position(&self, time: f64) -> Point2D {
+        let s = (self.phase + self.speed * time).rem_euclid(4.0 * Self::REACH);
+        let offset = (s - 2.0 * Self::REACH).abs() - Self::REACH;
+        Point2D::new(
+            self.centre[0] + offset * self.along[0],
+            self.centre[1] + offset * self.along[1],
+        )
+    }
+
+    fn cells(&self, time: f64) -> CellBox {
+        let p = self.position(time);
+        let low = |v: f64| ((v - Self::HALF_SIDE) / RES).round().max(0.0) as usize;
+        let side = (2.0 * Self::HALF_SIDE / RES).round() as usize;
+        let (x, y) = (low(p.x).min(SIZE - side), low(p.y).min(SIZE - side));
+        [x, y, x + side, y + side]
+    }
+
+    /// Distance from `p` to the square at `time`.
+    fn distance(&self, time: f64, p: Point2D) -> f64 {
+        let c = self.position(time);
+        let gap = |a: f64, b: f64| ((a - b).abs() - Self::HALF_SIDE).max(0.0);
+        gap(p.x, c.x).hypot(gap(p.y, c.y))
+    }
+}
+
+fn normal(rng: &mut StdRng) -> f64 {
+    (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt()
+        * (std::f64::consts::TAU * rng.random::<f64>()).cos()
+}
+
+/// Localization error (3 cm and 0.02 rad, drifting over about a second),
+/// speed measurement noise, 0.1 s of command delay and a base that drives up
+/// to 10 % too fast or slow.
+fn disturbances(steps: usize, rng: &mut StdRng) -> Value {
+    let mut drift = [0.0; 3];
+    let sigma = [0.03, 0.03, 0.02];
+    let rows: Vec<[f64; 5]> = (0..steps)
+        .map(|_| {
+            for (d, s) in drift.iter_mut().zip(sigma) {
+                *d = 0.95 * *d + (1.0f64 - 0.95 * 0.95).sqrt() * s * normal(rng);
+            }
+            [
+                drift[0],
+                drift[1],
+                drift[2],
+                0.02 * normal(rng),
+                0.03 * normal(rng),
+            ]
+        })
+        .collect();
+    json!({
+        "measurement": rows, "delay": 2,
+        "gain": [rng.random_range(0.9..1.1), rng.random_range(0.9..1.1)],
+    })
+}
+
+fn movers(path: &[Point2D], rng: &mut StdRng) -> Vec<Mover> {
+    [0.25, 0.5, 0.75]
+        .iter()
+        .map(|share| {
+            let i = (share * path.len() as f64) as usize;
+            let (a, b) = (path[i.saturating_sub(5)], path[(i + 5).min(path.len() - 1)]);
+            let d = (b.x - a.x).hypot(b.y - a.y).max(1e-9);
+            Mover {
+                centre: [path[i].x, path[i].y],
+                along: [-(b.y - a.y) / d, (b.x - a.x) / d],
+                speed: rng.random_range(0.2..0.5),
+                phase: rng.random_range(0.0..4.0 * Mover::REACH),
+            }
+        })
+        .collect()
+}
 
 fn with_boxes(occ: &[bool], boxes: &[CellBox]) -> Vec<bool> {
     let mut occ = occ.to_vec();
@@ -99,6 +194,20 @@ fn place_boxes(
     Ok((boxes.len() == 2).then_some(boxes))
 }
 
+/// Append a scenario and return its index.
+fn add(scenarios: &mut Vec<Value>, kind: &str, path: &[Point2D], boxes: Vec<CellBox>) -> usize {
+    // Start along the path, as after a turn towards it.
+    let ahead = path[path.len().min(6) - 1];
+    let yaw = (ahead.y - path[0].y).atan2(ahead.x - path[0].x);
+    scenarios.push(json!({
+        "id": scenarios.len(), "kind": kind, "boxes": boxes,
+        "start": [path[0].x, path[0].y, yaw],
+        "path": path.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+        "time_limit": 10.0 + 3.0 * path_length(path) / 0.5,
+    }));
+    scenarios.len() - 1
+}
+
 /// Write `scenarios.json` and our own controllers' results.
 pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let occ = read_pgm(&dir.join("nav2/map.pgm"))?;
@@ -114,19 +223,27 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
         if path.len() < 2 {
             continue;
         }
-        let mut add = |kind: &str, path: &[Point2D], boxes: Vec<CellBox>| {
-            // Start along the path, as after a turn towards it.
-            let ahead = path[path.len().min(6) - 1];
-            let yaw = (ahead.y - path[0].y).atan2(ahead.x - path[0].x);
-            scenarios.push(json!({
-                "id": scenarios.len(), "kind": kind, "boxes": boxes,
-                "start": [path[0].x, path[0].y, yaw],
-                "path": path.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
-                "time_limit": 10.0 + 3.0 * path_length(path) / 0.5,
-            }));
-        };
         if clear < count {
-            add("clear", &path, Vec::new());
+            add(&mut scenarios, "clear", &path, Vec::new());
+            let (noisy, moving) = (
+                add(&mut scenarios, "noisy", &path, Vec::new()),
+                add(&mut scenarios, "moving", &path, Vec::new()),
+            );
+            let steps = |s: &Value| (s["time_limit"].as_f64().unwrap_or(0.0) / DT) as usize;
+            let mut extra = StdRng::seed_from_u64(1000 * seed + clear as u64);
+            let n = steps(&scenarios[noisy]);
+            scenarios[noisy]["disturbances"] = disturbances(n, &mut extra);
+            let crossing = movers(&path, &mut extra);
+            let frames: Vec<Vec<CellBox>> = (0..=n / COSTMAP_PERIOD)
+                .map(|k| {
+                    let time = (k * COSTMAP_PERIOD) as f64 * DT;
+                    crossing.iter().map(|m| m.cells(time)).collect()
+                })
+                .collect();
+            scenarios[moving]["frames"] = json!(frames);
+            scenarios[moving]["movers"] = json!(crossing);
+            // Waiting for someone to pass is not a failure.
+            scenarios[moving]["blocked_patience"] = json!(5.0);
             clear += 1;
         }
         if boxed < count {
@@ -134,8 +251,8 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
                 // The same boxes after replanning, as Nav2 does every second.
                 let map = local_costmap(&with_boxes(&occ, &boxes))?;
                 let detour = planner.plan(&map, path[0], path[path.len() - 1])?;
-                add("boxes", &path, boxes.clone());
-                add("replanned", &detour.points, boxes);
+                add(&mut scenarios, "boxes", &path, boxes.clone());
+                add(&mut scenarios, "replanned", &detour.points, boxes);
                 boxed += 1;
             }
         }
@@ -143,7 +260,8 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let spec = json!({
         "dt": DT, "goal_tolerance": GOAL_TOLERANCE,
         "max_linear_accel": MAX_LINEAR_ACCEL, "max_angular_accel": MAX_ANGULAR_ACCEL,
-        "blocked_patience": BLOCKED_PATIENCE, "scenarios": scenarios,
+        "blocked_patience": BLOCKED_PATIENCE, "costmap_period": COSTMAP_PERIOD,
+        "scenarios": scenarios,
     });
     let out = dir.join("nav2_control");
     write(&out.join("scenarios.json"), serde_json::to_string(&spec)?)?;
@@ -187,16 +305,16 @@ fn boxes(scenario: &Value) -> Vec<CellBox> {
     serde_json::from_value(scenario["boxes"].clone()).unwrap_or_default()
 }
 
-/// A controller step: command from pose, speeds; `None` when blocked.
-type Step<'a> = Box<dyn FnMut(Pose2D, f64, f64) -> Option<(f64, f64)> + 'a>;
+/// A controller step: command from costmap, pose and speeds; `None` when
+/// blocked.
+type Step<'a> = Box<dyn FnMut(&Costmap2D, Pose2D, f64, f64) -> Option<(f64, f64)> + 'a>;
 
 fn run(name: &str, scenario: &Value, occ: &[bool]) -> Result<Value> {
-    let map = local_costmap(&with_boxes(occ, &boxes(scenario)))?;
     let path = points(&scenario["path"]);
     let step: Step = if name == "RPP" {
         let mut rpp = RegulatedPurePursuit::new(RegulatedPurePursuitConfig::default())?;
-        let (map, path) = (&map, &path);
-        Box::new(move |pose, v, _| {
+        let path = &path;
+        Box::new(move |map, pose, v, _| {
             let distance = map
                 .cost_at_world(pose.x, pose.y)
                 .map(|c| INFLATION.distance_at_cost(c));
@@ -226,20 +344,32 @@ fn run(name: &str, scenario: &Value, occ: &[bool]) -> Result<Value> {
     } else {
         let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default())?;
         mppi.set_path(&path)?;
-        let grid = CostGrid::new(map.data(), SIZE, SIZE, RES, Point2D::new(0.0, 0.0))?;
-        Box::new(move |pose, v, w| {
+        // The tracker sees the known map and the costmaps, no more than Nav2.
+        let known = local_costmap(occ)?;
+        let known = CostGrid::new(known.data(), SIZE, SIZE, RES, Point2D::new(0.0, 0.0))?;
+        let mut tracker =
+            MovingObstacleTracker::new(MovingObstacleTrackerConfig::default(), &known)?;
+        let mut k = 0;
+        Box::new(move |map, pose, v, w| {
+            let grid = CostGrid::new(map.data(), SIZE, SIZE, RES, Point2D::new(0.0, 0.0)).ok()?;
+            let time = k as f64 * DT;
+            if k % COSTMAP_PERIOD == 0 {
+                tracker.update(&grid, time).ok()?;
+            }
+            k += 1;
+            mppi.set_moving_obstacles(&tracker.obstacles(time));
             let command = mppi.compute_velocity_commands(pose, v, w, &grid).ok()?;
             Some((command.linear, command.angular))
         })
     };
-    let mut result = simulate(scenario, &path, step);
+    let mut result = simulate(scenario, &path, occ, step)?;
     result["id"] = scenario["id"].clone();
     Ok(result)
 }
 
 /// The simulator; `run_controller` in scripts/parity/nav2_harness/main.cpp
 /// must stay identical.
-fn simulate(scenario: &Value, path: &[Point2D], mut step: Step) -> Value {
+fn simulate(scenario: &Value, path: &[Point2D], occ: &[bool], mut step: Step) -> Result<Value> {
     let number = |v: &Value| v.as_f64().unwrap_or(0.0);
     let s = &scenario["start"];
     let mut pose = Pose2D::new(number(&s[0]), number(&s[1]), number(&s[2]));
@@ -248,32 +378,54 @@ fn simulate(scenario: &Value, path: &[Point2D], mut step: Step) -> Value {
     let mut states = vec![[pose.x, pose.y, pose.yaw, v, w]];
     let mut times = Vec::new();
     let mut status = "timeout";
-    for _ in 0..(number(&scenario["time_limit"]) / DT) as usize {
+    let patience = scenario["blocked_patience"]
+        .as_f64()
+        .unwrap_or(BLOCKED_PATIENCE);
+    let frames: Vec<Vec<CellBox>> =
+        serde_json::from_value(scenario["frames"].clone()).unwrap_or_default();
+    let noise = &scenario["disturbances"];
+    let measurement: Vec<[f64; 5]> =
+        serde_json::from_value(noise["measurement"].clone()).unwrap_or_default();
+    let delay = noise["delay"].as_u64().unwrap_or(0) as usize;
+    let gain: [f64; 2] = serde_json::from_value(noise["gain"].clone()).unwrap_or([1.0, 1.0]);
+    let mut pending = std::collections::VecDeque::from(vec![(0.0, 0.0); delay]);
+    let fixed = with_boxes(occ, &boxes(scenario));
+    let mut map = local_costmap(&fixed)?;
+    for k in 0..(number(&scenario["time_limit"]) / DT) as usize {
         if (pose.x - goal.x).hypot(pose.y - goal.y) <= GOAL_TOLERANCE {
             status = "reached";
             break;
         }
+        if k % COSTMAP_PERIOD == 0 {
+            if let Some(frame) = frames.get(k / COSTMAP_PERIOD) {
+                map = local_costmap(&with_boxes(&fixed, frame))?;
+            }
+        }
+        let m = measurement.get(k).copied().unwrap_or([0.0; 5]);
+        let seen = Pose2D::new(pose.x + m[0], pose.y + m[1], pose.yaw + m[2]);
         let t = Instant::now();
-        let command = step(pose, v, w);
+        let command = step(&map, seen, v + m[3], w + m[4]);
         let elapsed = t.elapsed().as_secs_f64() * 1e3;
         if command.is_some() {
             times.push(elapsed);
             blocked = 0.0;
         } else {
             blocked += DT;
-            if blocked > BLOCKED_PATIENCE {
+            if blocked > patience {
                 status = "blocked";
                 break;
             }
         }
-        let (cv, cw) = command.unwrap_or((0.0, 0.0));
+        pending.push_back(command.unwrap_or((0.0, 0.0)));
+        let (cv, cw) = pending.pop_front().unwrap_or((0.0, 0.0));
+        let (cv, cw) = (gain[0] * cv, gain[1] * cw);
         let (dv, dw) = (MAX_LINEAR_ACCEL * DT, MAX_ANGULAR_ACCEL * DT);
         v += (cv - v).clamp(-dv, dv);
         w += (cw - w).clamp(-dw, dw);
         pose = unicycle_step(pose, v, w, DT);
         states.push([pose.x, pose.y, pose.yaw, v, w]);
     }
-    json!({"status": status, "states": states, "compute_ms": times})
+    Ok(json!({"status": status, "states": states, "compute_ms": times}))
 }
 
 /// Metrics of one run.
@@ -324,24 +476,31 @@ fn rms(values: impl Iterator<Item = f64>) -> f64 {
     (sum / f64::from(n.max(1))).sqrt()
 }
 
-fn score(result: &Value, path: &[Point2D], occ: &[bool], map: &Costmap2D) -> Run {
+fn score(result: &Value, path: &[Point2D], occ: &[bool], map: &Costmap2D, movers: &[Mover]) -> Run {
     let states: Vec<[f64; 5]> =
         serde_json::from_value(result["states"].clone()).unwrap_or_default();
     let positions = || states.iter().map(|s| Point2D::new(s[0], s[1]));
+    let crossing = states.iter().enumerate().flat_map(|(k, s)| {
+        let p = Point2D::new(s[0], s[1]);
+        movers.iter().map(move |m| m.distance(k as f64 * DT, p))
+    });
+    let crossing = crossing.fold(f64::INFINITY, f64::min);
     let errors: Vec<f64> = positions().map(|p| distance_to_path(path, p)).collect();
     Run {
         reached: result["status"] == "reached",
         // Nav2's own criterion: the centre is in an inscribed or lethal cell.
-        collided: positions().any(|p| {
-            map.cost_at_world(p.x, p.y)
-                .map_or(true, |c| c >= INSCRIBED_INFLATED_OBSTACLE)
-        }),
+        // Moving boxes are checked at their true position.
+        collided: crossing < ROBOT_RADIUS
+            || positions().any(|p| {
+                map.cost_at_world(p.x, p.y)
+                    .map_or(true, |c| c >= INSCRIBED_INFLATED_OBSTACLE)
+            }),
         time: states.len().saturating_sub(1) as f64 * DT,
         tracking: rms(errors.iter().copied()),
         worst_tracking: errors.iter().copied().fold(0.0, f64::max),
         clearance: positions()
             .map(|p| clearance(occ, p))
-            .fold(f64::INFINITY, f64::min),
+            .fold(crossing, f64::min),
         yaw_accel: rms(states.windows(2).map(|s| (s[1][4] - s[0][4]) / DT)),
         accel: rms(states.windows(2).map(|s| (s[1][3] - s[0][3]) / DT)),
     }
@@ -382,7 +541,9 @@ pub fn compare(dir: &Path) -> Result<String> {
                     .flatten()
                     .filter_map(Value::as_f64),
             );
-            runs[id] = Some(score(result, path, occ, map));
+            let movers: Vec<Mover> =
+                serde_json::from_value(scenarios[id]["movers"].clone()).unwrap_or_default();
+            runs[id] = Some(score(result, path, occ, map, &movers));
         }
         let name = data["controller"].as_str().unwrap_or("?").to_string();
         controllers.push((name, runs, times));
@@ -394,6 +555,11 @@ pub fn compare(dir: &Path) -> Result<String> {
         ("clear", "path free"),
         ("boxes", "two boxes on the path, no replanning"),
         ("replanned", "the same boxes, path replanned around them"),
+        (
+            "noisy",
+            "path free, with measurement noise, delay and drive error",
+        ),
+        ("moving", "three moving boxes crossing the path"),
     ] {
         report.push_str(&format!("### {title}\n\n| Controller | Reached | Collided | Time [s] | RMS off path [m] | Worst off path [m] | Mean min clearance [m] | Worst clearance [m] | RMS yaw accel [rad/s²] | RMS accel [m/s²] | Compute median / p99 [ms] |\n|---|---|---|---|---|---|---|---|---|---|---|\n"));
         let ids: Vec<usize> = (0..scenarios.len())

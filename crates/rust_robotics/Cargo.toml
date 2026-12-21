@@ -50,6 +50,7 @@ nalgebra = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 png = "0.17"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # === Headless examples (require domain features but not viz) ===

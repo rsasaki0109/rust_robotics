@@ -32,7 +32,7 @@ for mode in planners RPP MPPI; do
 done
 ```
 
-MPPI takes a few minutes per problem set. `--runs N` in step 1 sets the runs
+MPPI takes five to ten minutes per problem set. `--runs N` in step 1 sets the runs
 per situation (default 12); `compare` also writes `nav2_control/scores.json`
 with one entry per run, for paired statistics.
 

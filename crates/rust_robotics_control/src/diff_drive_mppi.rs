@@ -7,6 +7,8 @@
 //! Theoretic Model Predictive Control", 2018). A rollout is scored on
 //!
 //! - the cells it crosses (a blocked cell rules it out),
+//! - how close it comes to where moving obstacles will be, if any are given
+//!   (see [`moving_obstacle_tracker`](crate::moving_obstacle_tracker)),
 //! - its distance from the path, except next to blocked stretches of the
 //!   path, which it is free to leave,
 //! - its progress along the path and its final heading,
@@ -19,6 +21,8 @@
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{Point2D, Pose2D, RoboticsError, RoboticsResult};
+
+use crate::moving_obstacle_tracker::MovingObstacle;
 
 /// Lowest cost at which the robot centre is in collision (Nav2's
 /// `INSCRIBED_INFLATED_OBSTACLE`).
@@ -62,6 +66,26 @@ impl<'a> CostGrid<'a> {
             resolution,
             origin,
         })
+    }
+
+    /// Cost values, row by row.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Cells per row.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Cell size \[m\].
+    pub fn resolution(&self) -> f64 {
+        self.resolution
+    }
+
+    /// World position of the lower-left corner.
+    pub fn origin(&self) -> Point2D {
+        self.origin
     }
 
     /// Cost at grid coordinates (cells from the origin); outside the grid
@@ -109,6 +133,14 @@ pub struct DiffDriveMppiConfig {
     pub temperature: f64,
     /// Weight of the mean cell cost, scaled so the highest free cost is 1.
     pub obstacle_weight: f64,
+    /// Radius of the robot, for its distance to moving obstacles \[m\]. The
+    /// cost grid already accounts for it.
+    pub robot_radius: f64,
+    /// Weight of coming near a moving obstacle: the mean over the rollout of
+    /// how deep it is inside `moving_margin`, squared.
+    pub moving_weight: f64,
+    /// Distance kept from moving obstacles \[m\].
+    pub moving_margin: f64,
     /// Weight of the mean squared distance from the path \[1/m^2\].
     pub path_weight: f64,
     /// Weight of path length not covered, as a fraction of what top speed
@@ -143,13 +175,16 @@ impl Default for DiffDriveMppiConfig {
             vx_std: 0.1,
             wz_std: 0.3,
             noise_correlation: 0.9,
-            temperature: 3.0,
+            temperature: 5.0,
             obstacle_weight: 3.0,
-            path_weight: 400.0,
+            robot_radius: 0.22,
+            moving_weight: 500.0,
+            moving_margin: 0.3,
+            path_weight: 600.0,
             progress_weight: 50.0,
             heading_weight: 10.0,
             reverse_weight: 300.0,
-            smoothness_weight: 0.2,
+            smoothness_weight: 5.0,
             detour_margin: 0.6,
             allow_unknown: true,
             seed: 0,
@@ -181,6 +216,9 @@ impl DiffDriveMppiConfig {
         for (name, value) in [
             ("vx_min", -self.vx_min),
             ("obstacle_weight", self.obstacle_weight),
+            ("robot_radius", self.robot_radius),
+            ("moving_weight", self.moving_weight),
+            ("moving_margin", self.moving_margin),
             ("path_weight", self.path_weight),
             ("progress_weight", self.progress_weight),
             ("heading_weight", self.heading_weight),
@@ -221,8 +259,14 @@ const PATH_SPACING: f64 = 0.05;
 /// Steps between collision checks; at 0.5 m/s and 0.05 s they are 2.5 cm
 /// apart, half a usual cell.
 const OBSTACLE_STRIDE: usize = 1;
+/// Cost of an inscribed cell while the robot is getting out of one, relative
+/// to the most expensive free cell.
+const ESCAPE_FACTOR: f32 = 20.0;
 /// Steps between path distance samples.
 const PATH_STRIDE: usize = 4;
+/// Time over which angular acceleration is measured \[s\]. Between single
+/// steps the sampling noise would drown the turns it is meant to soften.
+const SMOOTHNESS_SPAN: f64 = 0.5;
 /// Past commands the smoothing filter looks at.
 const HISTORY: usize = 4;
 
@@ -244,6 +288,7 @@ pub struct DiffDriveMppi {
     /// Real spacing of `path`.
     spacing: f64,
     closest: usize,
+    moving: Vec<MovingObstacle>,
     /// Current solution, one entry per step.
     v_plan: Vec<f32>,
     w_plan: Vec<f32>,
@@ -281,6 +326,7 @@ impl DiffDriveMppi {
             path: Vec::new(),
             spacing: PATH_SPACING,
             closest: 0,
+            moving: Vec::new(),
             v_plan: vec![0.0; steps],
             w_plan: vec![0.0; steps],
             history: [[0.0; HISTORY]; 2],
@@ -352,6 +398,12 @@ impl DiffDriveMppi {
         Ok(())
     }
 
+    /// Obstacles to avoid by prediction, at their positions now. They stay
+    /// in force, and in place, until the next call.
+    pub fn set_moving_obstacles(&mut self, obstacles: &[MovingObstacle]) {
+        self.moving = obstacles.to_vec();
+    }
+
     /// Forget the current solution, as after a stop.
     pub fn reset(&mut self) {
         self.v_plan.fill(0.0);
@@ -375,7 +427,15 @@ impl DiffDriveMppi {
         }
         self.advance_closest(pose);
         self.rollout(pose, linear as f32, angular as f32, grid);
-        self.score(grid);
+        // An obstacle or a jump in localization may have put the robot inside
+        // the inscribed margin. Let it drive out rather than wait for a hit.
+        let (gx, gy) = (
+            ((pose.x - grid.origin.x) / grid.resolution) as f32,
+            ((pose.y - grid.origin.y) / grid.resolution) as f32,
+        );
+        let escaping = grid.cost(gx, gy) == BLOCKED_COST;
+        self.score(grid, escaping);
+        self.score_moving(grid);
 
         let (best_rollout, best) = self
             .cost
@@ -405,7 +465,7 @@ impl DiffDriveMppi {
         }
         smooth(&mut self.v_plan, &self.history[0]);
         smooth(&mut self.w_plan, &self.history[1]);
-        if self.plan_collides(pose, linear as f32, angular as f32, grid) {
+        if !escaping && self.plan_collides(pose, linear as f32, angular as f32, grid) {
             // The mean of rollouts passing an obstacle on either side runs
             // into it; commit to the best single one instead.
             for t in 0..self.config.time_steps {
@@ -547,8 +607,47 @@ impl DiffDriveMppi {
         })
     }
 
+    /// Add the cost of coming near moving obstacles. Contact is expensive
+    /// but not ruled out: when it cannot be avoided, less is still better.
+    fn score_moving(&mut self, grid: &CostGrid<'_>) {
+        let c = &self.config;
+        let (steps, batch) = (c.time_steps, c.batch_size);
+        let reach = 2.0 * c.vx_max * c.model_dt * steps as f64;
+        let gain = c.moving_weight as f32 / steps as f32;
+        for o in &self.moving {
+            let speed = o.velocity.0.hypot(o.velocity.1);
+            let keep = o.radius + c.robot_radius + c.moving_margin;
+            let start = (
+                (o.position.x - grid.origin.x) / grid.resolution,
+                (o.position.y - grid.origin.y) / grid.resolution,
+            );
+            let gap = (start.0 - f64::from(self.x[0])).hypot(start.1 - f64::from(self.y[0]));
+            if gap * grid.resolution > keep + reach + speed * c.model_dt * steps as f64 {
+                continue;
+            }
+            let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
+            let keep = (keep / grid.resolution) as f32;
+            for t in 0..steps {
+                let ahead = c.model_dt * (t + 1) as f64 / grid.resolution;
+                let ox = (start.0 + o.velocity.0 * ahead) as f32;
+                let oy = (start.1 + o.velocity.1 * ahead) as f32;
+                let row = t * batch..(t + 1) * batch;
+                for ((cost, &x), &y) in self
+                    .cost
+                    .iter_mut()
+                    .zip(&self.x[row.clone()])
+                    .zip(&self.y[row])
+                {
+                    let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
+                    let depth = ((keep - d) * to_margin).max(0.0);
+                    *cost += gain * depth * depth;
+                }
+            }
+        }
+    }
+
     /// Fill `cost`; colliding rollouts get infinity.
-    fn score(&mut self, grid: &CostGrid<'_>) {
+    fn score(&mut self, grid: &CostGrid<'_>, escaping: bool) {
         let c = &self.config;
         let (steps, batch) = (c.time_steps, c.batch_size);
         self.cost.fill(0.0);
@@ -559,6 +658,7 @@ impl DiffDriveMppi {
         for (value, cost) in cell_cost.iter_mut().enumerate() {
             *cost = match value as u8 {
                 UNKNOWN_COST if c.allow_unknown => gain,
+                BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
                 BLOCKED_COST..=u8::MAX => f32::INFINITY,
                 free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
             };
@@ -578,17 +678,18 @@ impl DiffDriveMppi {
         // Reverse driving and yaw-rate changes.
         let reverse = c.reverse_weight as f32 / steps as f32;
         let dt = c.model_dt as f32;
-        let jerk = c.smoothness_weight as f32 / (steps as f32 * dt * dt);
+        let lag = ((SMOOTHNESS_SPAN / c.model_dt).round() as usize).clamp(1, steps - 1);
+        let turn = c.smoothness_weight as f32 / ((steps - lag) as f32 * (lag as f32 * dt).powi(2));
         for t in 0..steps {
             let row = t * batch..(t + 1) * batch;
             for (cost, &v) in self.cost.iter_mut().zip(&self.v[row.clone()]) {
                 *cost += reverse * (-v).max(0.0);
             }
-            if t > 0 {
+            if t >= lag {
                 let (before, now) = self.w[..row.end].split_at(row.start);
-                let before = &before[(t - 1) * batch..];
+                let before = &before[(t - lag) * batch..];
                 for ((cost, &a), &b) in self.cost.iter_mut().zip(before).zip(now) {
-                    *cost += jerk * (b - a) * (b - a);
+                    *cost += turn * (b - a) * (b - a);
                 }
             }
         }
@@ -836,5 +937,69 @@ mod tests {
         for (k, u) in plan.iter().enumerate().take(16) {
             assert!((u - f(k as f32)).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn gives_way_to_a_crossing_obstacle() {
+        let data = vec![0u8; 100 * 60];
+        let grid = CostGrid::new(&data, 100, 60, 0.05, Point2D::new(0.0, 0.0)).unwrap();
+        let path: Vec<_> = (0..81)
+            .map(|i| Point2D::new(0.5 + 0.05 * f64::from(i), 1.5))
+            .collect();
+        // Meets the undisturbed robot at x = 2.
+        let closest = |avoid: bool| {
+            let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+            mppi.set_path(&path).unwrap();
+            let (mut pose, mut v, mut w) = (Pose2D::new(0.5, 1.5, 0.0), 0.0, 0.0);
+            let mut gap = f64::INFINITY;
+            for k in 0..100 {
+                let obstacle = MovingObstacle {
+                    position: Point2D::new(2.0, 0.2 + 0.4 * 0.05 * f64::from(k)),
+                    velocity: (0.0, 0.4),
+                    radius: 0.2,
+                };
+                gap = gap
+                    .min((obstacle.position.x - pose.x).hypot(obstacle.position.y - pose.y) - 0.42);
+                if avoid {
+                    mppi.set_moving_obstacles(&[obstacle]);
+                }
+                let c = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+                (v, w) = (c.linear, c.angular);
+                let yaw = pose.yaw + w * 0.05;
+                pose = Pose2D::new(
+                    pose.x + v * 0.05 * yaw.cos(),
+                    pose.y + v * 0.05 * yaw.sin(),
+                    yaw,
+                );
+            }
+            gap
+        };
+        assert!(closest(false) < 0.0);
+        assert!(closest(true) > 0.05);
+    }
+
+    #[test]
+    fn drives_out_of_the_inscribed_margin() {
+        // The robot starts one cell inside a wall's inscribed margin.
+        let mut data = vec![0u8; 100 * 60];
+        data[..100 * 10].fill(253);
+        let grid = CostGrid::new(&data, 100, 60, 0.05, Point2D::new(0.0, 0.0)).unwrap();
+        let path: Vec<_> = (0..61)
+            .map(|i| Point2D::new(0.5 + 0.05 * f64::from(i), 0.7))
+            .collect();
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+        mppi.set_path(&path).unwrap();
+        let (mut pose, mut v, mut w) = (Pose2D::new(0.5, 0.47, 0.0), 0.0, 0.0);
+        for _ in 0..80 {
+            let c = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+            (v, w) = (c.linear, c.angular);
+            let yaw = pose.yaw + w * 0.05;
+            pose = Pose2D::new(
+                pose.x + v * 0.05 * yaw.cos(),
+                pose.y + v * 0.05 * yaw.sin(),
+                yaw,
+            );
+        }
+        assert!(pose.y > 0.5 && pose.x > 1.0, "{pose:?}");
     }
 }

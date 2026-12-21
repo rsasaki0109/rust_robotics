@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -190,7 +191,7 @@ static void run_controller(
   json spec = json::parse(std::ifstream(dir + "/nav2_control/scenarios.json"));
   const double dt = spec["dt"], tolerance = spec["goal_tolerance"];
   const double max_ax = spec["max_linear_accel"], max_aw = spec["max_angular_accel"];
-  const double patience = spec["blocked_patience"];
+  const int costmap_period = spec["costmap_period"];
   auto costmap = make_costmap("local_costmap", map);
   auto tf = costmap->getTfBuffer();
   pluginlib::ClassLoader<nav2_core::Controller> loader("nav2_core", "nav2_core::Controller");
@@ -217,6 +218,12 @@ static void run_controller(
   json results = json::array();
   for (const auto & s : spec["scenarios"]) {
     fill(*costmap, map, s["boxes"]);
+    const double patience = s.value("blocked_patience", spec["blocked_patience"].get<double>());
+    const json frames = s.value("frames", json::array());
+    const json noise = s.value("disturbances", json::object());
+    const json measurement = noise.value("measurement", json::array());
+    const json gain = noise.value("gain", json{1.0, 1.0});
+    std::deque<std::pair<double, double>> pending(noise.value("delay", 0), {0.0, 0.0});
     nav_msgs::msg::Path path;
     path.header.frame_id = "map";
     const auto & pts = s["path"];
@@ -243,14 +250,23 @@ static void run_controller(
         status = "reached";
         break;
       }
-      set_tf(pose);
+      const size_t frame = k / costmap_period;
+      if (k % costmap_period == 0 && frame < frames.size()) {
+        fill(*costmap, map, frames[frame]);  // moving scenarios have no fixed boxes
+      }
+      double m[5] = {0, 0, 0, 0, 0};
+      if (static_cast<size_t>(k) < measurement.size()) {
+        for (int i = 0; i < 5; ++i) {m[i] = measurement[k][i];}
+      }
+      const Pose seen{pose.x + m[0], pose.y + m[1], pose.yaw + m[2]};
+      set_tf(seen);
       geometry_msgs::msg::Twist twist;
-      twist.linear.x = v;
-      twist.angular.z = w;
+      twist.linear.x = v + m[3];
+      twist.angular.z = w + m[4];
       double cv = 0, cw = 0;
       auto t = Clock::now();
       try {
-        auto cmd = controller->computeVelocityCommands(stamped(pose, node->now()), twist, &checker);
+        auto cmd = controller->computeVelocityCommands(stamped(seen, node->now()), twist, &checker);
         times.push_back(millis(t));
         cv = cmd.twist.linear.x;
         cw = cmd.twist.angular.z;
@@ -265,6 +281,10 @@ static void run_controller(
           break;
         }
       }
+      pending.emplace_back(cv, cw);
+      cv = pending.front().first * gain[0].get<double>();
+      cw = pending.front().second * gain[1].get<double>();
+      pending.pop_front();
       v += std::clamp(cv - v, -max_ax * dt, max_ax * dt);
       w += std::clamp(cw - w, -max_aw * dt, max_aw * dt);
       if (std::abs(w) < 1e-9) {

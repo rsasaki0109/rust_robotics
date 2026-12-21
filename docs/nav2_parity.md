@@ -40,7 +40,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
 | RPP collision look-ahead | `first_collision_along_arc` | done |
-| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms |
+| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, backup, wait, clear costmap) | — | todo |
 | `nav2_collision_monitor`, `nav2_velocity_smoother` | — | todo |
@@ -126,53 +126,81 @@ library, NavFn failed one of the 200.) Paired per problem:
 ## Closed-loop path tracking against Nav2's controllers
 
 Every controller drives the same simulated robot (20 Hz, 2.5 m/s² and
-3.2 rad/s² limits, exact pose, no latency) along the same paths, one control
-step at a time. Nav2's RPP and MPPI run as plugins inside
-`scripts/parity/nav2_harness`; MPPI has nav2_bringup's parameters, and both
-RPPs have the same ones. Three situations: the path is free; two 0.2–0.3 m
-boxes sit on it and it is not replanned; the same boxes after replanning.
+3.2 rad/s² limits) along the same paths, one control step at a time. Nav2's
+RPP and MPPI run as plugins inside `scripts/parity/nav2_harness`; MPPI has
+nav2_bringup's parameters, and both RPPs have the same ones. The situations:
 
-`DiffDriveMppi` was tuned on seed 0 only. These are the other three sets, 36
-runs per situation; averages are over runs both controllers finished.
+- **free**: nothing on the path;
+- **boxes**: two 0.2–0.3 m boxes on it, path not replanned;
+- **replanned**: the same boxes, path planned around them;
+- **noisy**: free path, but the pose drifts by 3 cm and 0.02 rad, speeds are
+  measured with noise, commands arrive 0.1 s late and the base drives up to
+  10 % too fast or slow;
+- **moving**: three 0.3 m boxes cross the path at 0.2–0.5 m/s and never give
+  way. The costmap updates at 5 Hz.
 
-| MPPI | Ours | Nav2 | Paired difference (95 %) |
+`DiffDriveMppi` was tuned on seed 0. The numbers are from seeds 400, 500 and
+600, first run after the settings were fixed: 36 runs per situation.
+
+| MPPI: reached without contact | Ours | Nav2 |
+|---|---|---|
+| free | 36/36 | 36/36 |
+| boxes | 35/36 | 8/36 |
+| replanned | 36/36 | 32/36 |
+| noisy | 34/36 (**2 contacts**) | **35/36** (0 contacts) |
+| moving | 31/36 (5 contacts) | 8/36 (28 contacts) |
+
+Averages over the runs both finished, with the paired 95 % interval:
+
+| MPPI | Ours | Nav2 | Difference |
 |---|---|---|---|
-| Reached, free path | 36/36 | 35/36 | |
-| Reached, boxes, no replanning | 35/36 | 4/36 | |
-| Reached, boxes, replanned | 36/36 | 29/36 | |
-| Collisions | 0 | 0 | |
-| Time, free path | 32.1 s | 34.1 s | −2.0 ± 1.7 s |
-| Time, replanned | 36.1 s | 42.6 s | −6.5 ± 1.4 s |
-| RMS off the path, free path | 0.026 m | 0.033 m | −0.007 ± 0.004 m |
-| Min clearance, replanned | 0.250 m | 0.241 m | +0.009 ± 0.004 m |
-| RMS yaw acceleration, free path | 0.30 rad/s² | **0.21 rad/s²** | +0.09 ± 0.02 |
-| RMS yaw acceleration, replanned | 0.34 rad/s² | **0.22 rad/s²** | +0.13 ± 0.02 |
-| Compute per step, median / p99 | 1.7 / 2.6 ms | 4.5 / 6.2 ms | |
+| Time, free | 34.6 s | 34.0 s | +0.6 ± 0.7 s |
+| Time, replanned | 35.9 s | 39.3 s | −3.4 ± 1.1 s |
+| RMS off the path, free | 0.026 m | 0.028 m | −0.002 ± 0.001 m |
+| RMS off the path, noisy | 0.034 m | 0.039 m | −0.005 ± 0.004 m |
+| RMS yaw acceleration, free | 0.185 rad/s² | 0.191 rad/s² | −0.006 ± 0.012 |
+| RMS yaw acceleration, noisy | 0.330 rad/s² | 0.346 rad/s² | −0.016 ± 0.014 |
+| RMS yaw acceleration, replanned | 0.242 rad/s² | **0.214 rad/s²** | +0.028 ± 0.017 |
+| RMS acceleration, free | 0.113 m/s² | 0.128 m/s² | −0.015 ± 0.005 |
+| Compute per step, median / p99 | 1.8 / 3.0 ms | 4.1 / 5.1 ms | |
 
-- **Nav2's MPPI turns more smoothly.** Ours shakes the yaw rate 1.4–1.6x as
-  much. Linear acceleration is the same.
-- **Most Nav2 failures are stalls, not crashes.** On seed 0 it stopped about
-  0.7 m short of the box, where the inflated cost begins, and stayed there
-  until the time limit. A running Nav2 replans every second and has recovery
-  behaviours, so the "no replanning" row overstates the practical gap.
-- **RPP drives identically**, as it should: tracking, clearance and
-  smoothness agree to three digits. Ours finished 48 and Nav2's 36 of the 72
-  free and replanned runs; the rest stop on their collision look-ahead,
-  where the two footprint checks differ slightly. Neither gets past an
-  unplanned box. A step takes 0.004 ms against 0.48 ms, which includes
+- **On a free path the two are level**, including yaw smoothness, where ours
+  used to be 1.4–1.6x worse. The smoothness term compared neighbouring steps
+  and mostly saw sampling noise; it now spans 0.25 s. The price is speed: an
+  earlier, jerkier tuning was about 2 s faster than Nav2 there.
+- **Ours still turns harder around boxes**, replanned or not.
+- **Ours grazed a corner in 2 of 36 noisy runs**, by 5–8 mm. Over seven sets
+  it is 3 of 84, always where the path passes 22–24 cm from an obstacle (the
+  robot's radius is 20 cm) and the pose is off by a few centimetres. A
+  steeper cost beside walls and tighter tracking did not reliably help. Plan
+  with more clearance than your localization error.
+- **Moving boxes are where prediction pays.** `MovingObstacleTracker` finds
+  them in the same costmaps Nav2 gets, plus the static map, and estimates
+  their velocity. Without it our controller was hit in 8 of 12 runs on seed
+  0, with it in none. Nav2's MPPI treats each costmap as frozen. Most of the
+  remaining contacts are boxes running into the robot from behind while it
+  drives at full speed.
+- **Most Nav2 failures with fixed boxes are stalls, not crashes**: it stops
+  where the inflated cost begins. A running Nav2 replans every second and has
+  recovery behaviours and a collision monitor, so the "boxes" and "moving"
+  rows overstate the practical gap.
+- **RPP drives identically**, as it should. Reached, ours / Nav2: free 34/30,
+  boxes 0/0, replanned 20/14, noisy 32/23, moving 19/17. The difference is in
+  how often each stops on its collision look-ahead. Contacts with moving
+  boxes: 15 / 14. A step takes 0.004 ms against 0.4–0.5 ms, which includes
   Nav2's transforms.
 
 Limits of the comparison: Nav2's MPPI ran with its stock parameters while
 ours was tuned on maps of the same style, so part of the lead may be tuning.
-The costmap is complete and static; sensor noise, localization error, moving
-obstacles, delays and real robots are not covered. Nav2's MPPI also draws its
+Walls and boxes are seen perfectly, noise levels are our choice, and nothing
+here ran on recorded sensor data or a real robot. Nav2's MPPI also draws its
 noise on a second thread, which its time does not show; ours is
 single-threaded.
 
 ## Next steps
 
-1. Smoother yaw rate for `DiffDriveMppi`; closed-loop runs with replanning,
-   sensor noise, delay and moving obstacles, on recorded real maps.
+1. Closed-loop runs with simulated laser scans and replanning while driving,
+   on recorded real maps; keep clear of corners under localization error.
 2. Cost penalty in costmap-backed Hybrid-A*.
 3. Behaviors, collision monitor, velocity smoother, then a BT navigator that
    drives them; swap the stack into the TurtleBot3 Gazebo demo in
