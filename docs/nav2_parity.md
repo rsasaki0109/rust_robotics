@@ -68,6 +68,10 @@ or if the robot body comes closer to an obstacle than its radius.
   distance as a number, so it builds for `thumbv7em-none-eabihf` together with
   the other Tier 1 controllers.
 
+- **Any-angle paths that keep their clearance.** `CostmapPlanner` shortcuts
+  the 8-connected path only where the straight segment costs no more and
+  passes no higher cell cost than the stretch it replaces.
+
 ## Numbers so far
 
 `cargo bench -p rust_robotics_planning --bench costmap`, release build, one
@@ -76,14 +80,12 @@ lattice of 0.3 m pillars and Nav2 default inflation parameters:
 
 | Benchmark | Time |
 |---|---|
-| Full update (static + obstacle + inflation, 160 000 cells) | 2.9 ms |
-| Incremental update after a 360-beam scan | 0.29 ms |
-| Cost-aware A*, corner to corner (≈ 27 m) | 7.4 ms |
+| Full update (static + obstacle + inflation, 160 000 cells) | 2.8 ms |
+| Incremental update after a 360-beam scan | 0.26 ms |
+| Cost-aware A*, corner to corner (≈ 27 m) | 4.2 ms |
 
-These have not been compared with Nav2 on the same machine yet; that is the
-next step (below). Until then they show only that one costmap cycle at
-these sizes fits comfortably inside Nav2's default 5 Hz global / 20 Hz local
-update rates.
+The planner is compared with Nav2 on the same problems below; the costmap
+update times are not.
 
 ## Same-problem comparison with Nav2
 
@@ -99,18 +101,35 @@ cargo run --release -p rust_robotics --example parity_benchmark -- export target
 cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity
 ```
 
-RustRobotics side (release build, this container):
+Measured in December 2026 on one 4-core Ubuntu 24.04 cloud container, ROS 2 Jazzy
+debs (Nav2 1.3.14), planners run one after the other. Four problem
+sets (`--seed 0 100 200 300`); the planner was tuned on seed 0 only.
 
-| Planner | Solved | Median plan time | Mean length | Mean / worst min clearance |
-|---|---|---|---|---|
-| CostmapPlanner (cost_penalty 2.0) | 50/50 | 3.7 ms | 14.03 m | 0.370 / 0.225 m |
+| Planner | Solved | Median plan time per set | Mean length | Mean min clearance | Worst clearance |
+|---|---|---|---|---|---|
+| CostmapPlanner | 200/200 | 1.7–2.8 ms | 14.32 m | 0.340 m | 0.199 m |
+| Nav2 Smac2D | 200/200 | 10.3–14.9 ms | 14.36 m | 0.328 m | 0.187 m |
+| Nav2 NavFn (A*) | 200/200 | 2.2–2.9 ms | 15.01 m | 0.335 m | 0.175 m |
 
-Nav2 rows: not run yet (no ROS 2 in CI).
+Paired per problem:
+
+- **Against Smac2D:** 5.3x faster (median) and faster on all 200. Path length
+  is a tie: 0.04 m shorter on average, 95 % interval ±0.06 m, and longer on
+  two of the four sets.
+- **Against NavFn:** 0.69 ± 0.12 m shorter, and shorter on 191 of 200. The
+  speed lead is small (1.2x median, faster on 149 of 200), and NavFn kept
+  more mean clearance on one set.
+
+Limits of the comparison: Nav2's time is the `planning_time` planner_server
+reports, which includes some server work (pose and costmap handling) besides
+the search; ours is the bare library call. That matters most for the narrow
+NavFn margin. It covers static global planning on one map style, not the
+controllers, behaviours, recovery or localization of a running Nav2.
 
 ## Next steps
 
-1. **Run the parity benchmark on a ROS 2 machine** and record the Nav2
-   numbers (exact Nav2 version and CPU) below.
+1. Extend the parity benchmark to the controllers and to costmap updates,
+   and to recorded real maps.
 2. Cost penalty in costmap-backed Hybrid-A*; MPPI critics (path follow,
    goal, obstacle) over the costmap.
 3. Behaviors, collision monitor, velocity smoother, then a BT navigator that

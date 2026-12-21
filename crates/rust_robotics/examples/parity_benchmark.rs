@@ -15,7 +15,7 @@
 //!
 //! Options (after the directory): `--problems N` (Nav2 problems, default
 //! 50), `--queries N` (MoveIt queries, default 30), `--repeats N` (timing
-//! repeats, default 5). With no subcommand it runs `export` then `compare`.
+//! repeats, default 5), `--seed S` (another map and query set, default 0). With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -49,6 +49,7 @@ struct Options {
     problems: usize,
     queries: usize,
     repeats: usize,
+    seed: u64,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
@@ -57,6 +58,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         problems: 50,
         queries: 30,
         repeats: 5,
+        seed: 0,
     };
     let mut i = 0;
     while i < args.len() {
@@ -77,6 +79,10 @@ fn parse_options(args: &[String]) -> Result<Options> {
             }
             "--repeats" => {
                 options.repeats = value(i)?.max(1);
+                i += 1;
+            }
+            "--seed" => {
+                options.seed = value(i)? as u64;
                 i += 1;
             }
             other => options.dir = PathBuf::from(other),
@@ -342,7 +348,7 @@ global_costmap:
 
 fn export_nav2(dir: &Path, options: &Options) -> Result<()> {
     let dir = dir.join("nav2");
-    let occ = office_map(42);
+    let occ = office_map(42 + options.seed);
     write_pgm(&dir.join("map.pgm"), &occ)?;
     write(
         &dir.join("map.yaml"),
@@ -352,7 +358,7 @@ fn export_nav2(dir: &Path, options: &Options) -> Result<()> {
 
     let costmap = nav2_costmap(&occ)?;
     let map = costmap.costmap();
-    let problems = nav2_problems(map, options.problems, 7);
+    let problems = nav2_problems(map, options.problems, 7 + options.seed);
     let problem_json: Vec<Value> = problems
         .iter()
         .enumerate()
@@ -649,7 +655,7 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
     let mut limits = String::from("default_velocity_scaling_factor: 1.0\ndefault_acceleration_scaling_factor: 1.0\njoint_limits:\n");
     for j in chain.joints() {
         limits.push_str(&format!(
-            "  {}:\n    has_velocity_limits: true\n    max_velocity: {}\n    has_acceleration_limits: true\n    max_acceleration: {}\n",
+            "  {}:\n    has_velocity_limits: true\n    max_velocity: {:?}\n    has_acceleration_limits: true\n    max_acceleration: {:?}\n",
             j.name, j.max_velocity, j.max_acceleration
         ));
     }
@@ -672,7 +678,7 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
         }))?,
     )?;
 
-    let queries = arm_queries(&scene, options.queries, 11);
+    let queries = arm_queries(&scene, options.queries, 11 + options.seed);
     let query_json: Vec<Value> = queries
         .iter()
         .enumerate()
@@ -706,7 +712,6 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
             let planned = RrtConnect::new(
                 &scene,
                 RrtConnectConfig {
-                    resolution: 0.01,
                     seed: repeat as u64,
                     ..RrtConnectConfig::default()
                 },
@@ -725,7 +730,6 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
                     &scene,
                     &path,
                     &TimeParameterizationConfig::default(),
-                    0.01,
                 )?;
                 Ok(trajectory)
             });
@@ -947,12 +951,12 @@ fn compare(dir: &Path) -> Result<()> {
         let mask = common(arm.iter().map(|s| &s.solved), n);
         let shared = mask.iter().filter(|&&m| m).count();
         report.push_str(&format!(
-            "## Arm motion planning ({n} pose queries, {shared} solved by all)\n\n| Planner | Solved | Median plan time [ms] | Mean duration [s] | Mean joint path [rad] | Worst clearance [m] | Max goal error [mm] | Peak v/v_max | Peak a/a_max |\n|---|---|---|---|---|---|---|---|---|\n"
+            "## Arm motion planning ({n} pose queries, {shared} solved by all)\n\n| Planner | Solved | Median plan time [ms] | Mean duration [s] | Mean joint path [rad] | Worst clearance [m] | Touching (capsule model) | Max goal error [mm] | Peak v/v_max | Peak a/a_max |\n|---|---|---|---|---|---|---|---|---|---|\n"
         ));
         for s in &arm {
             let all = vec![true; n];
             report.push_str(&format!(
-                "| {} | {}/{n} | {:.1} | {:.3} | {:.2} | {:.3} | {:.2} | {:.3} | {:.3} |\n",
+                "| {} | {}/{n} | {:.1} | {:.3} | {:.2} | {:.4} | {} | {:.2} | {:.3} | {:.3} |\n",
                 s.planner,
                 s.solved.iter().filter(|&&b| b).count(),
                 median(&pick(&s.times, &all)),
@@ -962,6 +966,7 @@ fn compare(dir: &Path) -> Result<()> {
                     .iter()
                     .copied()
                     .fold(f64::INFINITY, f64::min),
+                s.clearances.iter().filter(|c| **c <= 0.0).count(),
                 pick(&s.goal_errors, &all)
                     .iter()
                     .copied()

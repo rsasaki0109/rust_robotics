@@ -570,6 +570,29 @@ impl KinematicChain {
         }
     }
 
+    /// For each joint, an upper bound on how far any point within `extent`
+    /// of the origin of chain link `link` moves per unit of joint motion,
+    /// over all configurations within the limits. Zero for joints after
+    /// the link.
+    pub(crate) fn motion_levers(&self, link: usize, extent: f64) -> Vec<f64> {
+        let mut levers = vec![0.0; self.joints.len()];
+        // Farthest the point can be from the current joint's frame.
+        let mut reach = extent;
+        for segment in self.segments[..link].iter().rev() {
+            if let Some(i) = segment.joint {
+                let joint = &self.joints[i];
+                if joint.prismatic {
+                    levers[i] = 1.0;
+                    reach += joint.lower.abs().max(joint.upper.abs());
+                } else {
+                    levers[i] = reach;
+                }
+            }
+            reach += segment.origin.translation.vector.norm();
+        }
+        levers
+    }
+
     /// Pose of every chain link in the base frame, base first.
     pub fn link_poses(&self, q: &[f64]) -> Vec<Isometry3<f64>> {
         self.check_dof(q);

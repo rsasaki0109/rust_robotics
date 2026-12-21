@@ -66,6 +66,26 @@ struct Body {
     local: Capsule,
 }
 
+/// Clearance beyond the padding below which a motion counts as touching.
+/// It bounds the number of steps of the continuous motion check \[m\].
+const MOTION_MARGIN: f64 = 1e-4;
+
+impl Capsule {
+    fn centre(&self) -> Point3<f64> {
+        nalgebra::center(&self.a, &self.b)
+    }
+
+    /// Radius of the sphere around the centre that contains the capsule.
+    fn outer_radius(&self) -> f64 {
+        nalgebra::distance(&self.a, &self.b) / 2.0 + self.radius
+    }
+
+    /// Lower bound on the distance to anything inside a sphere.
+    fn sphere_gap(&self, centre: &Point3<f64>, radius: f64) -> f64 {
+        nalgebra::distance(&self.centre(), centre) - self.outer_radius() - radius
+    }
+}
+
 fn bounding_capsule(geometry: &Geometry, origin: &Isometry3<f64>) -> Option<Capsule> {
     let along = |half: f64, axis: Vector3<f64>, radius: f64| Capsule {
         a: origin * Point3::from(axis * -half),
@@ -245,6 +265,12 @@ pub struct PlanningScene {
     allowed_reasons: Vec<((usize, usize), DisableReason)>,
     allowed_objects: HashSet<(usize, String)>,
     padding: f64,
+    /// Body index pairs to check, derived from the fields above.
+    link_pairs: Vec<(usize, usize)>,
+    /// (body, object) index pairs to check, derived likewise.
+    object_pairs: Vec<(usize, usize)>,
+    /// Per body, the bound on its motion per unit of each joint.
+    levers: Vec<Vec<f64>>,
 }
 
 impl PlanningScene {
@@ -259,6 +285,13 @@ impl PlanningScene {
                 }
             }
         }
+        let levers = bodies
+            .iter()
+            .map(|body| {
+                let end = body.local.a.coords.norm().max(body.local.b.coords.norm());
+                chain.motion_levers(body.link, end + body.local.radius)
+            })
+            .collect();
         let mut scene = Self {
             chain,
             bodies,
@@ -267,10 +300,14 @@ impl PlanningScene {
             allowed_reasons: Vec::new(),
             allowed_objects: HashSet::new(),
             padding: 0.0,
+            link_pairs: Vec::new(),
+            object_pairs: Vec::new(),
+            levers,
         };
         for link in 1..scene.chain.link_names().len() {
             scene.allow_pair(link - 1, link, DisableReason::Adjacent);
         }
+        scene.update_pairs();
         scene
     }
 
@@ -302,11 +339,14 @@ impl PlanningScene {
     pub fn add_object(&mut self, object: WorldObject) {
         self.remove_object(&object.name);
         self.objects.push(object);
+        self.update_pairs();
     }
 
     pub fn remove_object(&mut self, name: &str) -> Option<WorldObject> {
         let index = self.objects.iter().position(|o| o.name == name)?;
-        Some(self.objects.remove(index))
+        let removed = self.objects.remove(index);
+        self.update_pairs();
+        Some(removed)
     }
 
     fn link_index(&self, name: &str) -> RoboticsResult<usize> {
@@ -321,6 +361,7 @@ impl PlanningScene {
     pub fn allow_link_collision(&mut self, a: &str, b: &str) -> RoboticsResult<()> {
         let (a, b) = (self.link_index(a)?, self.link_index(b)?);
         self.allow_pair(a, b, DisableReason::User);
+        self.update_pairs();
         Ok(())
     }
 
@@ -329,6 +370,7 @@ impl PlanningScene {
     pub fn allow_object_collision(&mut self, link: &str, object: &str) -> RoboticsResult<()> {
         let link = self.link_index(link)?;
         self.allowed_objects.insert((link, object.to_string()));
+        self.update_pairs();
         Ok(())
     }
 
@@ -339,6 +381,27 @@ impl PlanningScene {
             .iter()
             .map(|&((a, b), reason)| (names[a].clone(), names[b].clone(), reason))
             .collect()
+    }
+
+    /// Recompute which pairs are checked; call after any change to the
+    /// objects or the allowed collisions.
+    fn update_pairs(&mut self) {
+        self.link_pairs.clear();
+        self.object_pairs.clear();
+        for (i, first) in self.bodies.iter().enumerate() {
+            for (j, second) in self.bodies.iter().enumerate().skip(i + 1) {
+                let key = (first.link.min(second.link), first.link.max(second.link));
+                if first.link != second.link && !self.allowed_links.contains(&key) {
+                    self.link_pairs.push((i, j));
+                }
+            }
+            for (k, object) in self.objects.iter().enumerate() {
+                let key = (first.link, object.name.clone());
+                if !self.allowed_objects.contains(&key) {
+                    self.object_pairs.push((i, k));
+                }
+            }
+        }
     }
 
     fn world_bodies(&self, q: &[f64]) -> Vec<(usize, Capsule)> {
@@ -361,40 +424,24 @@ impl PlanningScene {
 
     /// Visit every checked pair with its distance; stop when `visit` returns
     /// `false`.
-    fn for_each_pair(&self, q: &[f64], mut visit: impl FnMut(String, String, f64) -> bool) {
+    fn for_each_pair(&self, q: &[f64], mut visit: impl FnMut(&str, &str, f64) -> bool) {
         let bodies = self.world_bodies(q);
         let names = self.chain.link_names();
-        for (i, (link_i, ci)) in bodies.iter().enumerate() {
-            for (link_j, cj) in &bodies[i + 1..] {
-                if link_i == link_j
-                    || self
-                        .allowed_links
-                        .contains(&(*link_i.min(link_j), *link_i.max(link_j)))
-                {
-                    continue;
-                }
-                if !visit(
-                    names[*link_i].clone(),
-                    names[*link_j].clone(),
-                    capsule_capsule_distance(ci, cj),
-                ) {
-                    return;
-                }
+        for &(i, j) in &self.link_pairs {
+            let ((li, ci), (lj, cj)) = (&bodies[i], &bodies[j]);
+            if !visit(&names[*li], &names[*lj], capsule_capsule_distance(ci, cj)) {
+                return;
             }
-            for object in &self.objects {
-                if self
-                    .allowed_objects
-                    .contains(&(*link_i, object.name.clone()))
-                {
-                    continue;
-                }
-                if !visit(
-                    names[*link_i].clone(),
-                    object.name.clone(),
-                    capsule_object_distance(ci, object),
-                ) {
-                    return;
-                }
+        }
+        for &(i, k) in &self.object_pairs {
+            let (li, ci) = &bodies[i];
+            let object = &self.objects[k];
+            if !visit(
+                &names[*li],
+                &object.name,
+                capsule_object_distance(ci, object),
+            ) {
+                return;
             }
         }
     }
@@ -422,8 +469,8 @@ impl PlanningScene {
         self.for_each_pair(q, |first, second, distance| {
             if distance <= padding {
                 contacts.push(Contact {
-                    first,
-                    second,
+                    first: first.to_string(),
+                    second: second.to_string(),
                     distance,
                 });
             }
@@ -442,25 +489,91 @@ impl PlanningScene {
         best
     }
 
-    /// Whether the straight joint-space motion from `a` to `b` is valid,
-    /// checking states at most `resolution` apart (max-norm, radians).
-    pub fn is_motion_valid(&self, a: &[f64], b: &[f64], resolution: f64) -> bool {
-        let span = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0, f64::max);
-        let steps = (span / resolution.max(1e-6)).ceil().max(1.0) as usize;
-        let mut q = vec![0.0; a.len()];
-        // Check the midpoint-first order is not needed for correctness; a
-        // linear sweep keeps it simple and deterministic.
-        for k in 1..=steps {
-            let t = k as f64 / steps as f64;
-            for (i, v) in q.iter_mut().enumerate() {
-                *v = a[i] + t * (b[i] - a[i]);
+    /// Fraction of a motion that can be travelled from `q` with no pair
+    /// coming within the padding, given how far each body can move over the
+    /// whole motion; `None` if a pair is already within the padding plus
+    /// [`MOTION_MARGIN`].
+    fn safe_advance(&self, q: &[f64], travel: &[f64]) -> Option<f64> {
+        let bodies = self.world_bodies(q);
+        let mut advance = f64::INFINITY;
+        // A pair whose cheap lower bound cannot shorten the step is skipped.
+        let mut consider = |lower_bound: f64, travel: f64, exact: &dyn Fn() -> f64| {
+            let slack = lower_bound - self.padding;
+            if slack > MOTION_MARGIN && slack >= advance * travel {
+                return true;
             }
-            if !self.is_state_valid(&q) {
+            let slack = exact() - self.padding;
+            if slack <= MOTION_MARGIN {
                 return false;
+            }
+            if travel > 0.0 {
+                advance = advance.min(slack / travel);
+            }
+            true
+        };
+        for &(i, j) in &self.link_pairs {
+            let (ci, cj) = (&bodies[i].1, &bodies[j].1);
+            let bound = ci.sphere_gap(&cj.centre(), cj.outer_radius());
+            // Seen from the inner link, the outer one is moved only by the
+            // joints between them, a subset of those in its own bound.
+            let outer = if bodies[i].0 > bodies[j].0 { i } else { j };
+            if !consider(bound, travel[outer], &|| capsule_capsule_distance(ci, cj)) {
+                return None;
+            }
+        }
+        for &(i, k) in &self.object_pairs {
+            let c = &bodies[i].1;
+            let object = &self.objects[k];
+            let bound = match &object.shape {
+                Shape::Box { half_extents } => {
+                    let p = object.pose.inverse_transform_point(&c.centre());
+                    let outside = (p.coords.abs() - half_extents).sup(&Vector3::zeros());
+                    outside.norm() - c.outer_radius()
+                }
+                // Already closed form.
+                Shape::Sphere { .. } | Shape::Capsule { .. } => f64::NEG_INFINITY,
+            };
+            if !consider(bound, travel[i], &|| capsule_object_distance(c, object)) {
+                return None;
+            }
+        }
+        Some(advance)
+    }
+
+    /// Whether the whole straight joint-space motion from `a` to `b` is
+    /// valid. The check is continuous, not sampled: from each checked state
+    /// it advances only as far as no body can cover its measured clearance,
+    /// so thin obstacles cannot be stepped over. Motions that come within
+    /// 0.1 mm of the padding are rejected.
+    pub fn is_motion_valid(&self, a: &[f64], b: &[f64]) -> bool {
+        // The limits are a box, so checking both ends covers the motion.
+        if !self.chain.within_limits(a) || !self.chain.within_limits(b) {
+            return false;
+        }
+        let travel: Vec<f64> = self
+            .levers
+            .iter()
+            .map(|levers| {
+                levers
+                    .iter()
+                    .zip(a.iter().zip(b))
+                    .map(|(lever, (x, y))| lever * (x - y).abs())
+                    .sum()
+            })
+            .collect();
+        // The far end first: it is the likeliest to be invalid.
+        if self.safe_advance(b, &travel).is_none() {
+            return false;
+        }
+        let mut t = 0.0;
+        let mut q = a.to_vec();
+        while t < 1.0 {
+            let Some(advance) = self.safe_advance(&q, &travel) else {
+                return false;
+            };
+            t += advance;
+            for (v, (x, y)) in q.iter_mut().zip(a.iter().zip(b)) {
+                *v = x + t.min(1.0) * (y - x);
             }
         }
         true
@@ -551,6 +664,7 @@ impl PlanningScene {
                 }
             }
         }
+        self.update_pairs();
         self.allowed_links.len() - before
     }
 }
@@ -717,6 +831,56 @@ mod tests {
         let a = [-1.2, 1.0, 0.5, 0.0, 0.0, 0.0];
         let b = [1.2, 1.0, 0.5, 0.0, 0.0, 0.0];
         assert!(scene.is_state_valid(&a) && scene.is_state_valid(&b));
-        assert!(!scene.is_motion_valid(&a, &b, 0.02));
+        assert!(!scene.is_motion_valid(&a, &b));
+    }
+
+    #[test]
+    fn motion_check_does_not_step_over_a_needle() {
+        // A 1 mm thick needle that only the edge of the arm brushes.
+        let mut scene = scene();
+        let a = [-0.6, 1.0, 0.5, 0.0, 0.0, 0.0];
+        let b = [0.6, 1.0, 0.5, 0.0, 0.0, 0.0];
+        let mut touched = 0;
+        for k in 0..12 {
+            let x = 0.6 + 0.04 * f64::from(k);
+            scene.add_object(WorldObject::new(
+                "needle",
+                Shape::Box {
+                    half_extents: Vector3::new(0.0005, 0.0005, 0.5),
+                },
+                Isometry3::translation(x, 0.0, 0.5),
+            ));
+            let mut closest = f64::INFINITY;
+            for i in 0..=600 {
+                let t = f64::from(i) / 600.0;
+                let q: Vec<f64> = a.iter().zip(&b).map(|(p, r)| p + t * (r - p)).collect();
+                closest = closest.min(scene.min_distance(&q));
+            }
+            if closest <= 0.0 {
+                touched += 1;
+                assert!(!scene.is_motion_valid(&a, &b), "stepped over needle at {x}");
+            } else if closest > 1e-3 {
+                assert!(scene.is_motion_valid(&a, &b), "false alarm at {x}");
+            }
+        }
+        assert!(touched > 0 && touched < 12);
+    }
+
+    #[test]
+    fn motion_levers_bound_the_true_displacement() {
+        let scene = scene();
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..500 {
+            let a: Vec<f64> = (0..6).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let b: Vec<f64> = a.iter().map(|v| v + rng.random_range(-0.3..0.3)).collect();
+            let (first, second) = (scene.world_bodies(&a), scene.world_bodies(&b));
+            for (k, levers) in scene.levers.iter().enumerate() {
+                let bound: f64 = (0..6).map(|i| levers[i] * (a[i] - b[i]).abs()).sum();
+                let moved = (first[k].1.a - second[k].1.a)
+                    .norm()
+                    .max((first[k].1.b - second[k].1.b).norm());
+                assert!(moved <= bound + 1e-12);
+            }
+        }
     }
 }

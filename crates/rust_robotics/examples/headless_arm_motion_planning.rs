@@ -86,7 +86,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         RrtConnectConfig {
             // Edges are checked at discrete states; keep them ~5 mm apart at
             // the tool so the 4 cm divider cannot slip between two checks.
-            resolution: 0.01,
             seed: 3,
             ..RrtConnectConfig::default()
         },
@@ -108,7 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Time parameterization.
     let t = Instant::now();
     let config = TimeParameterizationConfig::default();
-    let (trajectory, deviation) = parameterize_collision_free(&scene, &path, &config, 0.01)?;
+    let (trajectory, deviation) = parameterize_collision_free(&scene, &path, &config)?;
     let topp_ms = ms(t);
     let v_max: Vec<f64> = chain.joints().iter().map(|j| j.max_velocity).collect();
     let a_max: Vec<f64> = chain.joints().iter().map(|j| j.max_acceleration).collect();

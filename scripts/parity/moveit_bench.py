@@ -16,6 +16,7 @@ Writes moveit/results_moveit_<planner>.json.
 import argparse
 import json
 import os
+import sys
 import time
 
 import rclpy
@@ -35,6 +36,11 @@ def read(path):
 def config_dict(moveit_dir, planner):
     joint_limits = yaml.safe_load(read(os.path.join(moveit_dir, "joint_limits.yaml")))
     kinematics = yaml.safe_load(read(os.path.join(moveit_dir, "kinematics.yaml")))
+    # ROS parameters are strictly typed: "2" in YAML is an integer.
+    for limits in joint_limits.get("joint_limits", {}).values():
+        for key in ("max_velocity", "max_acceleration"):
+            if key in limits:
+                limits[key] = float(limits[key])
     return {
         "robot_description": read(os.path.join(moveit_dir, "arm6.urdf")),
         "robot_description_semantic": read(os.path.join(moveit_dir, "arm6.srdf")),
@@ -75,18 +81,18 @@ def config_dict(moveit_dir, planner):
                 "longest_valid_segment_fraction": 0.005,
             },
         },
-        "plan_request_params": {
+        "parity": {"plan_request_params": {
             "planning_attempts": 1,
             "planning_pipeline": "ompl",
             "planner_id": planner,
             "planning_time": 5.0,
             "max_velocity_scaling_factor": 1.0,
             "max_acceleration_scaling_factor": 1.0,
-        },
+        }},
         "moveit_manage_controllers": False,
         "trajectory_execution": {"allowed_execution_duration_scaling": 1.2},
         "moveit_controller_manager": "moveit_simple_controller_manager/MoveItSimpleControllerManager",
-        "moveit_simple_controller_manager": {"controller_names": []},
+        "moveit_simple_controller_manager": {"controller_names": ["unused_controller"], "unused_controller": {"type": "FollowJointTrajectory", "action_ns": "follow_joint_trajectory", "default": True, "joints": ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"]}},
     }
 
 
@@ -132,7 +138,13 @@ def main():
         scene.current_state.update()
 
     arm = moveit.get_planning_component(spec["group"])
-    params = PlanRequestParameters(moveit, "plan_request_params")
+    params = PlanRequestParameters(moveit, "parity")
+    params.planning_pipeline = "ompl"
+    params.planner_id = args.planner
+    params.planning_attempts = 1
+    params.planning_time = 5.0
+    params.max_velocity_scaling_factor = 1.0
+    params.max_acceleration_scaling_factor = 1.0
     results = []
     for query in spec["queries"]:
         times, best, error = [], None, ""
@@ -175,7 +187,9 @@ def main():
             {"kind": "moveit", "planner": f"MoveIt 2 OMPL {args.planner} + TOTG", "results": results}, f
         )
     print(f"wrote {out}")
-    rclpy.shutdown()
+    # moveit_py 2.12 segfaults while tearing down; everything is on disk.
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

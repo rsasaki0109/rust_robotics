@@ -15,8 +15,6 @@ use crate::ik::{solve_ik_filtered, IkConfig};
 pub struct RrtConnectConfig {
     /// Longest tree edge, max-norm over joints \[rad\].
     pub range: f64,
-    /// Edges are collision checked at states at most this far apart \[rad\].
-    pub resolution: f64,
     /// Samples before giving up.
     pub max_iterations: usize,
     /// Random shortcut attempts on the solution.
@@ -28,7 +26,6 @@ impl Default for RrtConnectConfig {
     fn default() -> Self {
         Self {
             range: 0.5,
-            resolution: 0.02,
             max_iterations: 20_000,
             shortcut_iterations: 300,
             seed: 0,
@@ -122,9 +119,9 @@ pub struct RrtConnect<'a> {
 
 impl<'a> RrtConnect<'a> {
     pub fn new(scene: &'a PlanningScene, config: RrtConnectConfig) -> RoboticsResult<Self> {
-        if !(config.range > 0.0 && config.resolution > 0.0 && config.max_iterations > 0) {
+        if !(config.range > 0.0 && config.max_iterations > 0) {
             return Err(RoboticsError::InvalidParameter(
-                "range, resolution and max_iterations must be positive".to_string(),
+                "range and max_iterations must be positive".to_string(),
             ));
         }
         Ok(Self { scene, config })
@@ -146,7 +143,7 @@ impl<'a> RrtConnect<'a> {
                 false,
             )
         };
-        if !self.scene.is_motion_valid(from, &q, self.config.resolution) {
+        if !self.scene.is_motion_valid(from, &q) {
             return Extend::Trapped;
         }
         let i = tree.push(q, near);
@@ -186,10 +183,7 @@ impl<'a> RrtConnect<'a> {
             ));
         }
         let mut stats = PlanStats::default();
-        let raw = if self
-            .scene
-            .is_motion_valid(start, goal, self.config.resolution)
-        {
+        let raw = if self.scene.is_motion_valid(start, goal) {
             vec![start.to_vec(), goal.to_vec()]
         } else {
             self.grow(start, goal, &mut stats)?
@@ -287,7 +281,7 @@ impl<'a> RrtConnect<'a> {
             if new + 1e-9 >= old {
                 continue;
             }
-            if self.scene.is_motion_valid(&a, &b, self.config.resolution) {
+            if self.scene.is_motion_valid(&a, &b) {
                 let mut next = path[..=i].to_vec();
                 next.push(a);
                 next.push(b);
@@ -298,10 +292,7 @@ impl<'a> RrtConnect<'a> {
         // Drop redundant waypoints.
         let mut k = 0;
         while k + 2 < path.len() {
-            if self
-                .scene
-                .is_motion_valid(&path[k], &path[k + 2], self.config.resolution)
-            {
+            if self.scene.is_motion_valid(&path[k], &path[k + 2]) {
                 path.remove(k + 1);
             } else {
                 k += 1;
@@ -391,13 +382,13 @@ mod tests {
         let goal = [0.8, 0.8, 1.2, 0.0, 1.0, 0.0];
         assert!(scene.is_state_valid(&start), "{:?}", scene.contacts(&start));
         assert!(scene.is_state_valid(&goal));
-        assert!(!scene.is_motion_valid(&start, &goal, 0.02));
+        assert!(!scene.is_motion_valid(&start, &goal));
         let planner = RrtConnect::new(&scene, RrtConnectConfig::default()).unwrap();
         let (path, stats) = planner.plan(&start, &goal).unwrap();
         assert_eq!(path.first().unwrap().as_slice(), &start);
         assert_eq!(path.last().unwrap().as_slice(), &goal);
         for w in path.windows(2) {
-            assert!(scene.is_motion_valid(&w[0], &w[1], 0.01));
+            assert!(scene.is_motion_valid(&w[0], &w[1]));
         }
         assert!(stats.smoothed_length <= stats.raw_length + 1e-9);
     }

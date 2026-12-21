@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use ordered_float::OrderedFloat;
 use rust_robotics_core::{Path2D, Point2D, RoboticsError, RoboticsResult};
 
 use super::costmap_2d::{Costmap2D, INSCRIBED_INFLATED_OBSTACLE, MAX_NON_OBSTACLE, NO_INFORMATION};
@@ -21,6 +20,11 @@ pub struct CostmapPlannerConfig {
     /// When the goal cell is blocked, accept the closest traversable cell
     /// within this distance of it \[m\]. Zero disables the fallback.
     pub tolerance: f64,
+    /// Replace the 8-connected staircase with any-angle shortcuts that
+    /// never raise the path's cost or its highest cell cost (so never bring
+    /// it closer to an obstacle), then resample it every cell. Off returns
+    /// the raw cell-centre path.
+    pub smooth_path: bool,
 }
 
 impl Default for CostmapPlannerConfig {
@@ -31,11 +35,13 @@ impl Default for CostmapPlannerConfig {
             unknown_cost: MAX_NON_OBSTACLE,
             max_iterations: 1_000_000,
             tolerance: 0.125,
+            smooth_path: true,
         }
     }
 }
 
 impl CostmapPlannerConfig {
+    /// Check that every parameter is in range.
     pub fn validate(&self) -> RoboticsResult<()> {
         if !(self.cost_penalty.is_finite() && self.cost_penalty >= 0.0) {
             return Err(RoboticsError::InvalidParameter(
@@ -59,7 +65,10 @@ impl CostmapPlannerConfig {
 /// Counters from one [`CostmapPlanner::plan_with_stats`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CostmapPlannerStats {
+    /// Cells taken off the open list.
     pub expanded: usize,
+    /// Cost of the grid path found by the search, in metres times the cost
+    /// factor (before smoothing).
     pub path_cost: f64,
 }
 
@@ -69,28 +78,53 @@ pub struct CostmapPlannerStats {
 /// cells are traversable but penalised by their cost, so paths keep away
 /// from obstacles where the map allows it. Diagonal moves may not cut the
 /// corner of a blocked cell. The octile-distance heuristic is admissible,
-/// so the returned path is optimal for the step cost above.
+/// so the grid path is optimal for the step cost above; with
+/// [`CostmapPlannerConfig::smooth_path`] it is then shortened without
+/// raising that cost.
+///
+/// The search keeps its buffers between calls and invalidates them with a
+/// generation counter, so repeated planning on the same map size allocates
+/// and clears nothing.
 #[derive(Debug, Clone)]
 pub struct CostmapPlanner {
     config: CostmapPlannerConfig,
-    g: Vec<f64>,
+    g: Vec<f32>,
     parent: Vec<u32>,
-    closed: Vec<bool>,
+    /// `generation` when the cell was first reached this call; `g` and
+    /// `parent` are stale otherwise.
+    seen: Vec<u32>,
+    /// `generation` once the cell is expanded this call.
+    closed: Vec<u32>,
+    generation: u32,
+    heap: BinaryHeap<Reverse<u64>>,
 }
 
 const NO_PARENT: u32 = u32::MAX;
+/// Cost factor of a blocked cell.
+const BLOCKED: f32 = f32::INFINITY;
+
+#[inline]
+fn heap_key(f: f32, index: u32) -> u64 {
+    // Non-negative floats order like their bit patterns.
+    (u64::from(f.to_bits()) << 32) | u64::from(index)
+}
 
 impl CostmapPlanner {
+    /// Create a planner; fails if the configuration is invalid.
     pub fn new(config: CostmapPlannerConfig) -> RoboticsResult<Self> {
         config.validate()?;
         Ok(Self {
             config,
             g: Vec::new(),
             parent: Vec::new(),
+            seen: Vec::new(),
             closed: Vec::new(),
+            generation: 0,
+            heap: BinaryHeap::new(),
         })
     }
 
+    /// The configuration in use.
     pub fn config(&self) -> &CostmapPlannerConfig {
         &self.config
     }
@@ -106,33 +140,36 @@ impl CostmapPlanner {
             .map(|(path, _)| path)
     }
 
-    /// Multiplier on step length for a cell, or `None` if blocked.
-    #[inline]
-    fn cell_factor(&self, cost: u8) -> Option<f64> {
-        let cost = if cost == NO_INFORMATION {
-            if !self.config.allow_unknown {
-                return None;
+    /// Step-cost factor of every cost value, [`BLOCKED`] if not traversable.
+    fn factor_table(&self) -> [f32; 256] {
+        let mut table = [BLOCKED; 256];
+        for (cost, factor) in table.iter_mut().enumerate() {
+            let mut cost = cost as u8;
+            if cost == NO_INFORMATION {
+                if !self.config.allow_unknown {
+                    continue;
+                }
+                cost = self.config.unknown_cost;
             }
-            self.config.unknown_cost
-        } else {
-            cost
-        };
-        if cost >= INSCRIBED_INFLATED_OBSTACLE {
-            None
-        } else {
-            Some(1.0 + self.config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
+            if cost < INSCRIBED_INFLATED_OBSTACLE {
+                *factor = (1.0
+                    + self.config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
+                    as f32;
+            }
         }
+        table
     }
 
     fn nearest_traversable(
-        &self,
         costmap: &Costmap2D,
+        factors: &[f32; 256],
         cell: (usize, usize),
+        tolerance: f64,
     ) -> Option<(usize, usize)> {
-        if self.cell_factor(costmap.cost(cell.0, cell.1)).is_some() {
+        if factors[usize::from(costmap.cost(cell.0, cell.1))].is_finite() {
             return Some(cell);
         }
-        let radius = (self.config.tolerance / costmap.resolution()).floor() as i64;
+        let radius = (tolerance / costmap.resolution()).floor() as i64;
         let mut best: Option<((usize, usize), i64)> = None;
         for dy in -radius..=radius {
             for dx in -radius..=radius {
@@ -146,9 +183,7 @@ impl CostmapPlanner {
                     continue;
                 }
                 let candidate = (x as usize, y as usize);
-                if self
-                    .cell_factor(costmap.cost(candidate.0, candidate.1))
-                    .is_some()
+                if factors[usize::from(costmap.cost(candidate.0, candidate.1))].is_finite()
                     && best.map_or(true, |(_, bd)| d2 < bd)
                 {
                     best = Some((candidate, d2));
@@ -158,83 +193,97 @@ impl CostmapPlanner {
         best.map(|(c, _)| c)
     }
 
-    /// Plan and also report search counters.
+    fn reset_buffers(&mut self, cells: usize) {
+        if self.g.len() != cells {
+            self.g = vec![f32::INFINITY; cells];
+            self.parent = vec![NO_PARENT; cells];
+            self.seen = vec![0; cells];
+            self.closed = vec![0; cells];
+            self.generation = 0;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.seen.fill(0);
+            self.closed.fill(0);
+            self.generation = 1;
+        }
+        self.heap.clear();
+    }
+
+    /// Plan and also return search counters.
     pub fn plan_with_stats(
         &mut self,
         costmap: &Costmap2D,
         start: Point2D,
         goal: Point2D,
     ) -> RoboticsResult<(Path2D, CostmapPlannerStats)> {
+        let factors = self.factor_table();
         let start_cell = costmap.world_to_map(start.x, start.y).ok_or_else(|| {
             RoboticsError::PlanningError("start is outside the costmap".to_string())
         })?;
         let goal_cell = costmap.world_to_map(goal.x, goal.y).ok_or_else(|| {
             RoboticsError::PlanningError("goal is outside the costmap".to_string())
         })?;
-        if self
-            .cell_factor(costmap.cost(start_cell.0, start_cell.1))
-            .is_none()
-        {
+        if !factors[usize::from(costmap.cost(start_cell.0, start_cell.1))].is_finite() {
             return Err(RoboticsError::PlanningError(
                 "start is in collision".to_string(),
             ));
         }
-        let goal_cell = self
-            .nearest_traversable(costmap, goal_cell)
-            .ok_or_else(|| RoboticsError::PlanningError("goal is in collision".to_string()))?;
+        let goal_cell =
+            Self::nearest_traversable(costmap, &factors, goal_cell, self.config.tolerance)
+                .ok_or_else(|| RoboticsError::PlanningError("goal is in collision".to_string()))?;
 
         let width = costmap.width();
         let height = costmap.height();
         let cells = width * height;
-        if cells > NO_PARENT as usize {
+        if cells >= NO_PARENT as usize {
             return Err(RoboticsError::PlanningError(
                 "costmap too large for the planner".to_string(),
             ));
         }
-        self.g.clear();
-        self.g.resize(cells, f64::INFINITY);
-        self.parent.clear();
-        self.parent.resize(cells, NO_PARENT);
-        self.closed.clear();
-        self.closed.resize(cells, false);
+        self.reset_buffers(cells);
+        let generation = self.generation;
 
         let data = costmap.data();
-        let (gx, gy) = (goal_cell.0 as i64, goal_cell.1 as i64);
-        let heuristic = |x: i64, y: i64| {
-            let dx = (x - gx).abs() as f64;
-            let dy = (y - gy).abs() as f64;
-            let (lo, hi) = if dx < dy { (dx, dy) } else { (dy, dx) };
-            hi + (std::f64::consts::SQRT_2 - 1.0) * lo
+        let (gx, gy) = (goal_cell.0 as i32, goal_cell.1 as i32);
+        const DIAGONAL_EXTRA: f32 = std::f32::consts::SQRT_2 - 1.0;
+        let heuristic = |x: i32, y: i32| {
+            let dx = (x - gx).unsigned_abs() as f32;
+            let dy = (y - gy).unsigned_abs() as f32;
+            dx.max(dy) + DIAGONAL_EXTRA * dx.min(dy)
         };
 
         let start_index = start_cell.1 * width + start_cell.0;
         let goal_index = goal_cell.1 * width + goal_cell.0;
         self.g[start_index] = 0.0;
-        let mut open = BinaryHeap::new();
-        open.push(Reverse((
-            OrderedFloat(heuristic(start_cell.0 as i64, start_cell.1 as i64)),
+        self.parent[start_index] = NO_PARENT;
+        self.seen[start_index] = generation;
+        self.heap.push(Reverse(heap_key(
+            heuristic(start_cell.0 as i32, start_cell.1 as i32),
             start_index as u32,
         )));
 
-        const MOVES: [(i64, i64, f64); 8] = [
-            (1, 0, 1.0),
-            (-1, 0, 1.0),
-            (0, 1, 1.0),
-            (0, -1, 1.0),
-            (1, 1, std::f64::consts::SQRT_2),
-            (1, -1, std::f64::consts::SQRT_2),
-            (-1, 1, std::f64::consts::SQRT_2),
-            (-1, -1, std::f64::consts::SQRT_2),
+        let w = width as isize;
+        // (dx, dy, index offset, length); diagonals last.
+        let moves: [(i32, i32, isize, f32); 8] = [
+            (1, 0, 1, 1.0),
+            (-1, 0, -1, 1.0),
+            (0, 1, w, 1.0),
+            (0, -1, -w, 1.0),
+            (1, 1, w + 1, std::f32::consts::SQRT_2),
+            (1, -1, 1 - w, std::f32::consts::SQRT_2),
+            (-1, 1, w - 1, std::f32::consts::SQRT_2),
+            (-1, -1, -w - 1, std::f32::consts::SQRT_2),
         ];
 
         let mut expanded = 0;
         let mut found = false;
-        while let Some(Reverse((_, index))) = open.pop() {
-            let index = index as usize;
-            if self.closed[index] {
+        while let Some(Reverse(key)) = self.heap.pop() {
+            let index = (key & 0xffff_ffff) as usize;
+            if self.closed[index] == generation {
                 continue;
             }
-            self.closed[index] = true;
+            self.closed[index] = generation;
             expanded += 1;
             if index == goal_index {
                 found = true;
@@ -243,37 +292,43 @@ impl CostmapPlanner {
             if expanded > self.config.max_iterations {
                 break;
             }
-            let x = (index % width) as i64;
-            let y = (index / width) as i64;
+            let x = (index % width) as i32;
+            let y = (index / width) as i32;
             let g_here = self.g[index];
-            for &(dx, dy, length) in &MOVES {
+            // Straight neighbours first: their passability gates diagonals.
+            let mut open_side = [false; 4];
+            for (k, &(dx, dy, offset, length)) in moves.iter().enumerate() {
                 let nx = x + dx;
                 let ny = y + dy;
-                if nx < 0 || ny < 0 || nx >= width as i64 || ny >= height as i64 {
+                if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
                     continue;
                 }
-                let next = ny as usize * width + nx as usize;
-                if self.closed[next] {
-                    continue;
-                }
-                let Some(factor) = self.cell_factor(data[next]) else {
-                    continue;
-                };
-                if dx != 0 && dy != 0 {
-                    let side_a = y as usize * width + nx as usize;
-                    let side_b = ny as usize * width + x as usize;
-                    if self.cell_factor(data[side_a]).is_none()
-                        || self.cell_factor(data[side_b]).is_none()
-                    {
+                if k >= 4 {
+                    // No corner cutting: both orthogonal neighbours must be free.
+                    let side_x = if dx > 0 { 0 } else { 1 };
+                    let side_y = if dy > 0 { 2 } else { 3 };
+                    if !(open_side[side_x] && open_side[side_y]) {
                         continue;
                     }
                 }
+                let next = (index as isize + offset) as usize;
+                let factor = factors[usize::from(data[next])];
+                if factor == BLOCKED {
+                    continue;
+                }
+                if k < 4 {
+                    open_side[k] = true;
+                }
+                if self.closed[next] == generation {
+                    continue;
+                }
                 let tentative = g_here + length * factor;
-                if tentative < self.g[next] {
+                if self.seen[next] != generation || tentative < self.g[next] {
+                    self.seen[next] = generation;
                     self.g[next] = tentative;
                     self.parent[next] = index as u32;
-                    open.push(Reverse((
-                        OrderedFloat(tentative + heuristic(nx, ny)),
+                    self.heap.push(Reverse(heap_key(
+                        tentative + heuristic(nx, ny),
                         next as u32,
                     )));
                 }
@@ -286,7 +341,6 @@ impl CostmapPlanner {
             )));
         }
 
-        let resolution = costmap.resolution();
         let mut cells_on_path = vec![goal_index];
         let mut cursor = goal_index;
         while self.parent[cursor] != NO_PARENT {
@@ -294,19 +348,134 @@ impl CostmapPlanner {
             cells_on_path.push(cursor);
         }
         cells_on_path.reverse();
-        let points = cells_on_path
-            .into_iter()
-            .map(|i| {
-                let (wx, wy) = costmap.map_to_world(i % width, i / width);
-                Point2D::new(wx, wy)
-            })
-            .collect();
         let stats = CostmapPlannerStats {
             expanded,
-            path_cost: self.g[goal_index] * resolution,
+            path_cost: f64::from(self.g[goal_index]) * costmap.resolution(),
         };
+        // Cell-centre coordinates in cells.
+        let grid: Vec<(f64, f64)> = cells_on_path
+            .iter()
+            .map(|&i| ((i % width) as f64 + 0.5, (i / width) as f64 + 0.5))
+            .collect();
+        let grid = if self.config.smooth_path {
+            resample(&shortcut(costmap, &factors, &grid))
+        } else {
+            grid
+        };
+        let resolution = costmap.resolution();
+        let points = grid
+            .into_iter()
+            .map(|(cx, cy)| {
+                Point2D::new(
+                    costmap.origin_x() + cx * resolution,
+                    costmap.origin_y() + cy * resolution,
+                )
+            })
+            .collect();
         Ok((Path2D::from_points(points), stats))
     }
+}
+
+/// Samples per cell when integrating cost along a segment.
+const SAMPLES_PER_CELL: f64 = 4.0;
+
+/// Cost integral and highest cost value along the segment `a`-`b` (cell
+/// coordinates), or `None` if it touches a blocked cell. The first point
+/// is excluded so consecutive segments do not count it twice.
+fn segment_cost(
+    costmap: &Costmap2D,
+    factors: &[f32; 256],
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Option<(f64, u8)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = dx.hypot(dy);
+    let steps = (length * SAMPLES_PER_CELL).ceil().max(1.0) as usize;
+    let h = length / steps as f64;
+    let (w, ht) = (costmap.width() as f64, costmap.height() as f64);
+    let mut total = 0.0;
+    let mut highest = 0u8;
+    for k in 1..=steps {
+        let t = k as f64 / steps as f64;
+        let (x, y) = (a.0 + t * dx, a.1 + t * dy);
+        if x < 0.0 || y < 0.0 || x >= w || y >= ht {
+            return None;
+        }
+        let cost = costmap.cost(x as usize, y as usize);
+        let factor = factors[usize::from(cost)];
+        if factor == BLOCKED {
+            return None;
+        }
+        total += h * f64::from(factor);
+        highest = highest.max(cost);
+    }
+    Some((total, highest))
+}
+
+/// Greedy any-angle shortcutting of a grid path (cell coordinates). From
+/// each anchor it reaches as far ahead as a straight segment can go
+/// without costing more than the path it replaces or passing a higher
+/// cost value than that stretch of path does.
+fn shortcut(costmap: &Costmap2D, factors: &[f32; 256], path: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if path.len() < 3 {
+        return path.to_vec();
+    }
+    // Prefix cost and running maximum cost along the grid path.
+    let mut cumulative = vec![0.0; path.len()];
+    let mut peak = vec![0u8; path.len()];
+    for k in 1..path.len() {
+        let (cost, highest) = segment_cost(costmap, factors, path[k - 1], path[k])
+            .expect("grid path cells are traversable");
+        cumulative[k] = cumulative[k - 1] + cost;
+        peak[k] = highest;
+    }
+    // Consecutive failures tolerated before giving up on a longer reach:
+    // the acceptance test is not monotonic in the reach.
+    const PATIENCE: usize = 12;
+    let mut out = vec![path[0]];
+    let mut anchor = 0;
+    while anchor < path.len() - 1 {
+        let mut best = anchor + 1;
+        let mut stretch_peak = peak[anchor + 1];
+        let mut misses = 0;
+        let mut j = anchor + 2;
+        while j < path.len() && misses < PATIENCE {
+            stretch_peak = stretch_peak.max(peak[j]);
+            match segment_cost(costmap, factors, path[anchor], path[j]) {
+                Some((cost, highest))
+                    if highest <= stretch_peak
+                        && cost <= cumulative[j] - cumulative[anchor] + 1e-9 =>
+                {
+                    best = j;
+                    misses = 0;
+                }
+                Some(_) => misses += 1,
+                None => misses += 1,
+            }
+            j += 1;
+        }
+        out.push(path[best]);
+        anchor = best;
+    }
+    out
+}
+
+/// Resample a polyline (cell coordinates) so consecutive points are at
+/// most one cell apart, keeping every vertex.
+fn resample(path: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(path.len() * 4);
+    if let Some(&first) = path.first() {
+        out.push(first);
+    }
+    for pair in path.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let n = (b.0 - a.0).hypot(b.1 - a.1).ceil().max(1.0) as usize;
+        for k in 1..=n {
+            let t = k as f64 / n as f64;
+            out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -357,7 +526,7 @@ mod tests {
         assert!(path
             .points
             .iter()
-            .any(|p| (p.x - 2.05).abs() < 1e-9 && p.y > 3.0 && p.y < 3.4));
+            .any(|p| (p.x - 2.05).abs() < 0.06 && p.y > 3.0 && p.y < 3.4));
     }
 
     #[test]
@@ -473,5 +642,74 @@ mod tests {
         assert!(planner
             .plan(&map, Point2D::new(0.5, 0.5), Point2D::new(2.5, 2.5))
             .is_err());
+    }
+
+    #[test]
+    fn smoothing_shortens_without_raising_cost_or_touching_obstacles() {
+        let mut map = Costmap2D::new(80, 80, 0.05, 0.0, 0.0, FREE_SPACE).unwrap();
+        // An L-shaped obstacle with an inflated rim.
+        for y in 20..60 {
+            for x in 38..42 {
+                map.set_cost(x, y, LETHAL_OBSTACLE);
+            }
+        }
+        for x in 20..42 {
+            for y in 56..60 {
+                map.set_cost(x, y, LETHAL_OBSTACLE);
+            }
+        }
+        for y in 15..65 {
+            for x in 15..47 {
+                if map.cost(x, y) == FREE_SPACE {
+                    map.set_cost(x, y, 120);
+                }
+            }
+        }
+        let start = Point2D::new(0.5, 3.5);
+        let goal = Point2D::new(3.6, 0.4);
+        let mut raw = CostmapPlanner::new(CostmapPlannerConfig {
+            smooth_path: false,
+            ..CostmapPlannerConfig::default()
+        })
+        .unwrap();
+        let mut smooth = CostmapPlanner::new(CostmapPlannerConfig::default()).unwrap();
+        let raw_path = raw.plan(&map, start, goal).unwrap();
+        let smooth_path = smooth.plan(&map, start, goal).unwrap();
+        assert!(smooth_path.total_length() < raw_path.total_length() - 0.1);
+        let peak = |path: &Path2D| {
+            let mut peak = 0;
+            for pair in path.points.windows(2) {
+                for k in 0..=20 {
+                    let t = k as f64 / 20.0;
+                    let x = pair[0].x + t * (pair[1].x - pair[0].x);
+                    let y = pair[0].y + t * (pair[1].y - pair[0].y);
+                    peak = peak.max(map.cost_at_world(x, y).unwrap());
+                }
+            }
+            peak
+        };
+        assert!(peak(&smooth_path) < INSCRIBED_INFLATED_OBSTACLE);
+        assert!(peak(&smooth_path) <= peak(&raw_path));
+        let first = smooth_path.points.first().unwrap();
+        let last = smooth_path.points.last().unwrap();
+        assert!((first.x - 0.525).abs() < 1e-9 && (first.y - 3.525).abs() < 1e-9);
+        assert!((last.x - 3.625).abs() < 1e-9 && (last.y - 0.425).abs() < 1e-9);
+        for pair in smooth_path.points.windows(2) {
+            assert!(pair[0].distance(&pair[1]) <= 0.05 + 1e-9);
+        }
+    }
+
+    #[test]
+    fn repeated_plans_reuse_buffers_and_agree() {
+        let map = wall_map(30..34);
+        let mut planner = CostmapPlanner::new(CostmapPlannerConfig::default()).unwrap();
+        let a = planner
+            .plan(&map, Point2D::new(0.55, 0.55), Point2D::new(3.55, 0.55))
+            .unwrap();
+        let _ = planner.plan(&map, Point2D::new(3.55, 3.55), Point2D::new(0.55, 3.85));
+        let b = planner
+            .plan(&map, Point2D::new(0.55, 0.55), Point2D::new(3.55, 0.55))
+            .unwrap();
+        assert_eq!(a.points, b.points);
     }
 }

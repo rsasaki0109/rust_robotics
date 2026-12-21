@@ -505,8 +505,8 @@ pub fn parameterize_for_chain(
 }
 
 /// [`parameterize_for_chain`], then check the trajectory against `scene`
-/// with half its padding (consecutive samples joined by straight motions
-/// checked every `resolution` rad). Corner blends leave the planner's collision-checked
+/// with half its padding (straight motions between consecutive samples,
+/// checked continuously). Corner blends leave the planner's collision-checked
 /// segments, so when a check fails the blend deviation is halved and the
 /// path re-timed; with no deviation the trajectory stops at each corner
 /// and follows the waypoint segments exactly, so it is returned unchecked:
@@ -516,7 +516,6 @@ pub fn parameterize_collision_free(
     scene: &crate::collision::PlanningScene,
     waypoints: &[Vec<f64>],
     config: &TimeParameterizationConfig,
-    resolution: f64,
 ) -> RoboticsResult<(JointTrajectory, f64)> {
     // Blends may use up to half of the scene padding: the planner keeps
     // paths at least `padding` away, typically grazing that boundary, so
@@ -539,7 +538,7 @@ pub fn parameterize_collision_free(
         let valid = trajectory
             .positions
             .windows(2)
-            .all(|w| check.is_motion_valid(&w[0], &w[1], resolution));
+            .all(|w| check.is_motion_valid(&w[0], &w[1]));
         if valid {
             return Ok((trajectory, deviation));
         }

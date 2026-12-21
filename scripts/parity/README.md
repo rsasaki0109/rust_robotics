@@ -12,7 +12,8 @@ every result with the same code.
 
 Run step 1 on the machine that will report timings; copy the directory if
 ROS runs elsewhere (timings are then not comparable, quality metrics are).
-Options for step 1: `--problems N`, `--queries N`, `--repeats N`.
+Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
+`--seed S` (a different map and query set).
 
 ## What is exported
 
@@ -43,12 +44,19 @@ Any `results_*.json` in `nav2/` or `moveit/` is picked up by `compare`, so other
 ## Metrics (`report.md`)
 
 - Nav2: success count, median planning time, mean path length, mean and worst clearance from an exact distance transform of `map.pgm` (cell-centre distance minus half a cell).
-- Arm: success count, median planning time, mean trajectory duration, mean joint-space path length, worst clearance (RustRobotics capsule model, trajectory densified to 0.01 rad), final tool position error, peak velocity and acceleration ratios to the exported limits.
+- Arm: success count, median planning time, mean trajectory duration, mean joint-space path length, worst clearance and number of touching trajectories (RustRobotics capsule model, trajectory densified to 0.01 rad), final tool position error, peak velocity and acceleration ratios to the exported limits.
 - Lengths, durations and clearances are averaged only over problems every planner solved.
 
 The capsule model contains the URDF geometry, so arm clearances are
 conservative for everyone; a MoveIt trajectory can score 0 here while being
 collision-free against MoveIt's exact shapes.
 
-The ROS scripts have not been run in CI (no ROS 2 there); report issues
-with the ROS distro in use.
+The ROS scripts were run on Ubuntu 24.04 with the Jazzy debs of Nav2 1.3.14
+and MoveIt 2.12.4; CI does not run them. Packages: `ros-jazzy-nav2-planner
+ros-jazzy-nav2-smac-planner ros-jazzy-nav2-navfn-planner
+ros-jazzy-nav2-map-server ros-jazzy-nav2-lifecycle-manager
+ros-jazzy-moveit-py ros-jazzy-moveit-planners-ompl
+ros-jazzy-moveit-kinematics ros-jazzy-moveit-simple-controller-manager`.
+Jazzy needs Python 3.12: if `python3` is another version, call `python3.12`.
+Stop the Nav2 launch before starting another one, or two planner servers
+answer the same action.
