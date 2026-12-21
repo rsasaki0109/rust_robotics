@@ -19,6 +19,7 @@ pub mod branchout_multimodal;
 pub mod breadth_first_search;
 pub mod bug_planning;
 pub mod conformal_sipp;
+pub mod costmap;
 pub mod d_star;
 pub mod d_star_lite;
 pub mod depth_first_search;

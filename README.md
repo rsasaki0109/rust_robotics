@@ -72,6 +72,19 @@ cargo run -p rust_robotics --example headless_navigation_loop \
 
 [Controller inspector guide](docs/controller_inspector.md)
 
+### Nav2-style costmap navigation
+
+Layered costmap (static, obstacle and inflation layers with Nav2 cost
+semantics), cost-aware A* and Regulated Pure Pursuit, replanning around an
+obstacle that is missing from the prior map:
+
+```bash
+cargo run --release -p rust_robotics --example headless_costmap_navigation \
+  --features "planning,control"
+```
+
+[Nav2 parity status](docs/nav2_parity.md)
+
 ## Use As A Library
 
 ```bash
@@ -461,7 +474,7 @@ ros2_nodes/                     — ROS2 navigation nodes (safe_drive-based)
 - [Algorithm gallery](docs/algorithm_gallery.md) — animations, source, and commands.
 - [Rust guide](docs/rust_guide.md) — library APIs, examples, and benchmarks.
 - [Playground guide](crates/rust_robotics_playground/README.md) — controls and browser builds.
-- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md).
+- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md) · [Nav2 parity](docs/nav2_parity.md).
 - [Datasets and VIO](docs/datasets.md) · [Interfaces](docs/interfaces.md).
 - [Pose-observation loss experiment](experiments/pose_observation_loss/README.md).
 

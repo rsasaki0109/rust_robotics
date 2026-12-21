@@ -3,8 +3,8 @@
 //! Control and path tracking algorithms for the RustRobotics workspace.
 //!
 //! With default features disabled this crate is `no_std` (plus `alloc`) and
-//! the Tier 1 controllers — PID, Pure Pursuit, Stanley, and LQR Steer — build
-//! for bare-metal targets such as `thumbv7em-none-eabihf`. The sampling and
+//! the Tier 1 controllers — PID, Pure Pursuit, Regulated Pure Pursuit,
+//! Stanley, and LQR Steer — build for bare-metal targets such as `thumbv7em-none-eabihf`. The sampling and
 //! optimization-based controllers (MPPI, MPC, cgmres, pusher-slider, racing,
 //! consensus ADMM, ...) need `std` for random number generation or the clarabel
 //! solver and are compiled only when the `std` feature is enabled.
@@ -76,6 +76,7 @@ pub mod racing_mppi_powertrain;
 pub mod racing_mppi_quadrotor;
 #[cfg(feature = "std")]
 pub mod rear_wheel_feedback;
+pub mod regulated_pure_pursuit;
 #[cfg(feature = "std")]
 pub mod rocket_landing;
 #[cfg(feature = "std")]
@@ -162,6 +163,9 @@ pub use racing_mppi_quadrotor::{
 };
 #[cfg(feature = "std")]
 pub use rear_wheel_feedback::{RearWheelFeedbackConfig, RearWheelFeedbackController};
+pub use regulated_pure_pursuit::{
+    RegulatedPurePursuit, RegulatedPurePursuitConfig, RppCommand, RppMode,
+};
 pub use stanley_controller::{StanleyConfig, StanleyController};
 #[cfg(feature = "std")]
 pub use state_machine::StateMachine;

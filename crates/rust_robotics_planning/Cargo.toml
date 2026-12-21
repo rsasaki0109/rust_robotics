@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "jps_crossover_benchmark"
 harness = false
+
+[[bench]]
+name = "costmap"
+harness = false

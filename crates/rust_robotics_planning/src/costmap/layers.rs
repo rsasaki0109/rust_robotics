@@ -1,0 +1,761 @@
+use std::any::Any;
+
+use rust_robotics_core::{Point2D, Pose2D, RoboticsError, RoboticsResult};
+
+use super::costmap_2d::{
+    for_each_line_cell, CellBounds, Costmap2D, FREE_SPACE, LETHAL_OBSTACLE, NO_INFORMATION,
+};
+
+/// One source of costs stacked into a [`LayeredCostmap`].
+///
+/// Mirrors the Nav2 `costmap_2d::Layer` plugin interface.
+pub trait Layer: Any {
+    /// Short identifier, unique within one costmap.
+    fn name(&self) -> &str;
+
+    /// Called once when the layer joins a costmap, so it can size its own
+    /// storage to the master grid. Returns an error when it cannot.
+    fn on_initialize(&mut self, master: &Costmap2D) -> RoboticsResult<()> {
+        let _ = master;
+        Ok(())
+    }
+
+    /// Grow `bounds` by the cells this layer must rewrite this cycle.
+    fn update_bounds(&mut self, robot: Pose2D, master: &Costmap2D, bounds: &mut CellBounds);
+
+    /// Write this layer's costs into `master`, inside `bounds` only.
+    fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds);
+
+    /// Upcast used by [`LayeredCostmap::layer_mut`].
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// Upcast used by [`LayeredCostmap::layer`].
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Master costmap plus an ordered stack of layers.
+pub struct LayeredCostmap {
+    master: Costmap2D,
+    layers: Vec<Box<dyn Layer>>,
+    needs_full_update: bool,
+    last_bounds: CellBounds,
+}
+
+impl std::fmt::Debug for LayeredCostmap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayeredCostmap")
+            .field("width", &self.master.width())
+            .field("height", &self.master.height())
+            .field("resolution", &self.master.resolution())
+            .field(
+                "layers",
+                &self.layers.iter().map(|l| l.name()).collect::<Vec<_>>(),
+            )
+            .field("last_bounds", &self.last_bounds)
+            .finish()
+    }
+}
+
+impl LayeredCostmap {
+    /// Wrap `master`, whose geometry and default value every layer follows.
+    pub fn new(master: Costmap2D) -> Self {
+        Self {
+            master,
+            layers: Vec::new(),
+            needs_full_update: true,
+            last_bounds: CellBounds::empty(),
+        }
+    }
+
+    /// Append a layer on top of the stack.
+    pub fn add_layer<L: Layer>(&mut self, mut layer: L) -> RoboticsResult<()> {
+        if self.layers.iter().any(|l| l.name() == layer.name()) {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "costmap already has a layer named '{}'",
+                layer.name()
+            )));
+        }
+        layer.on_initialize(&self.master)?;
+        self.layers.push(Box::new(layer));
+        self.needs_full_update = true;
+        Ok(())
+    }
+
+    /// First layer of type `L`.
+    pub fn layer<L: Layer>(&self) -> Option<&L> {
+        self.layers
+            .iter()
+            .find_map(|l| l.as_ref().as_any().downcast_ref::<L>())
+    }
+
+    /// First layer of type `L`, mutably (to feed it sensor data).
+    pub fn layer_mut<L: Layer>(&mut self) -> Option<&mut L> {
+        self.layers
+            .iter_mut()
+            .find_map(|l| l.as_mut().as_any_mut().downcast_mut::<L>())
+    }
+
+    /// Layer named `name`, mutably.
+    pub fn layer_by_name_mut(&mut self, name: &str) -> Option<&mut dyn Layer> {
+        self.layers
+            .iter_mut()
+            .find(|l| l.name() == name)
+            .map(|l| l.as_mut())
+    }
+
+    /// Names of the layers, bottom first.
+    pub fn layer_names(&self) -> Vec<&str> {
+        self.layers.iter().map(|l| l.name()).collect()
+    }
+
+    /// The combined costmap.
+    pub fn costmap(&self) -> &Costmap2D {
+        &self.master
+    }
+
+    /// Cells rewritten by the most recent [`update_map`](Self::update_map).
+    pub fn last_update_bounds(&self) -> CellBounds {
+        self.last_bounds
+    }
+
+    /// Rewrite the whole map on the next update.
+    pub fn request_full_update(&mut self) {
+        self.needs_full_update = true;
+    }
+
+    /// Run one update cycle and return the cells that were rewritten.
+    pub fn update_map(&mut self, robot: Pose2D) -> CellBounds {
+        let (width, height) = (self.master.width(), self.master.height());
+        let mut bounds = if self.needs_full_update {
+            CellBounds::full(width, height)
+        } else {
+            CellBounds::empty()
+        };
+        for layer in &mut self.layers {
+            layer.update_bounds(robot, &self.master, &mut bounds);
+        }
+        let bounds = bounds.clamped(width, height);
+        if !bounds.is_empty() {
+            self.master.reset_bounds(bounds);
+            for layer in &mut self.layers {
+                layer.update_costs(&mut self.master, bounds);
+            }
+        }
+        self.needs_full_update = false;
+        self.last_bounds = bounds;
+        bounds
+    }
+}
+
+/// Write `layer` into `master` with Nav2's `updateWithMax` rule: unknown
+/// layer cells are skipped, unknown master cells are overwritten, otherwise
+/// the larger cost wins.
+fn combine_max(layer: &[u8], master: &mut Costmap2D, bounds: CellBounds) {
+    let width = master.width();
+    let data = master.data_mut();
+    for my in bounds.min_y..bounds.max_y {
+        let row = my * width;
+        for index in row + bounds.min_x..row + bounds.max_x {
+            let cost = layer[index];
+            if cost == NO_INFORMATION {
+                continue;
+            }
+            let old = data[index];
+            if old == NO_INFORMATION || cost > old {
+                data[index] = cost;
+            }
+        }
+    }
+}
+
+/// Parameters of [`StaticLayer`], named after Nav2's `static_layer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticLayerConfig {
+    /// Occupancy values at or above this are lethal.
+    pub lethal_cost_threshold: i8,
+    /// Keep `-1` cells as [`NO_INFORMATION`]; otherwise they become free.
+    pub track_unknown_space: bool,
+    /// Combine with max instead of overwriting the cells below.
+    pub use_maximum: bool,
+}
+
+impl Default for StaticLayerConfig {
+    fn default() -> Self {
+        Self {
+            lethal_cost_threshold: 100,
+            track_unknown_space: true,
+            use_maximum: false,
+        }
+    }
+}
+
+/// Prior map layer, loaded from ROS-style occupancy values.
+///
+/// Values are `-1` (unknown) or `0..=100` (occupancy probability in percent).
+/// With the default trinary interpretation, cells at or above
+/// `lethal_cost_threshold` are lethal and the rest are free.
+#[derive(Debug, Clone)]
+pub struct StaticLayer {
+    name: String,
+    config: StaticLayerConfig,
+    width: usize,
+    height: usize,
+    costs: Vec<u8>,
+    dirty: bool,
+}
+
+impl StaticLayer {
+    /// Build from row-major occupancy values with default parameters.
+    pub fn from_occupancy(width: usize, height: usize, occupancy: &[i8]) -> RoboticsResult<Self> {
+        Self::from_occupancy_with_config(width, height, occupancy, StaticLayerConfig::default())
+    }
+
+    /// Build from row-major occupancy values.
+    pub fn from_occupancy_with_config(
+        width: usize,
+        height: usize,
+        occupancy: &[i8],
+        config: StaticLayerConfig,
+    ) -> RoboticsResult<Self> {
+        let mut layer = Self {
+            name: "static_layer".to_string(),
+            config,
+            width,
+            height,
+            costs: Vec::new(),
+            dirty: true,
+        };
+        layer.set_occupancy(width, height, occupancy)?;
+        Ok(layer)
+    }
+
+    /// Build from obstacle points in world coordinates, with every other
+    /// cell free. `geometry` supplies the grid the points are binned into.
+    pub fn from_obstacle_points(geometry: &Costmap2D, points: &[Point2D]) -> Self {
+        let (width, height) = (geometry.width(), geometry.height());
+        let mut costs = vec![FREE_SPACE; width * height];
+        for p in points {
+            if let Some((mx, my)) = geometry.world_to_map(p.x, p.y) {
+                costs[my * width + mx] = LETHAL_OBSTACLE;
+            }
+        }
+        Self {
+            name: "static_layer".to_string(),
+            config: StaticLayerConfig::default(),
+            width,
+            height,
+            costs,
+            dirty: true,
+        }
+    }
+
+    /// Rename the layer (to stack several static layers).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Replace the prior map; the whole map is rewritten on the next update.
+    pub fn set_occupancy(
+        &mut self,
+        width: usize,
+        height: usize,
+        occupancy: &[i8],
+    ) -> RoboticsResult<()> {
+        if occupancy.len() != width * height {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "occupancy has {} cells, expected {}x{}",
+                occupancy.len(),
+                width,
+                height
+            )));
+        }
+        let threshold = self.config.lethal_cost_threshold;
+        let unknown = if self.config.track_unknown_space {
+            NO_INFORMATION
+        } else {
+            FREE_SPACE
+        };
+        self.width = width;
+        self.height = height;
+        self.costs = occupancy
+            .iter()
+            .map(|&value| {
+                if value < 0 {
+                    unknown
+                } else if value >= threshold {
+                    LETHAL_OBSTACLE
+                } else {
+                    FREE_SPACE
+                }
+            })
+            .collect();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Layer costs, row-major.
+    pub fn costs(&self) -> &[u8] {
+        &self.costs
+    }
+}
+
+impl Layer for StaticLayer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_initialize(&mut self, master: &Costmap2D) -> RoboticsResult<()> {
+        if self.width != master.width() || self.height != master.height() {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "static layer is {}x{} but the costmap is {}x{}",
+                self.width,
+                self.height,
+                master.width(),
+                master.height()
+            )));
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn update_bounds(&mut self, _robot: Pose2D, master: &Costmap2D, bounds: &mut CellBounds) {
+        if self.dirty {
+            bounds.union(&CellBounds::full(master.width(), master.height()));
+            self.dirty = false;
+        }
+    }
+
+    fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
+        if self.costs.len() != master.data().len() {
+            return;
+        }
+        if self.config.use_maximum {
+            combine_max(&self.costs, master, bounds);
+            return;
+        }
+        let width = master.width();
+        let data = master.data_mut();
+        for my in bounds.min_y..bounds.max_y {
+            let row = my * width;
+            let range = row + bounds.min_x..row + bounds.max_x;
+            data[range.clone()].copy_from_slice(&self.costs[range]);
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Parameters of [`ObstacleLayer`], named after Nav2's `obstacle_layer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObstacleLayerConfig {
+    /// Points farther than this from the sensor are not marked \[m\].
+    pub obstacle_max_range: f64,
+    /// Points closer than this to the sensor are not marked \[m\].
+    pub obstacle_min_range: f64,
+    /// Free space is cleared along each ray up to this distance \[m\].
+    pub raytrace_max_range: f64,
+    /// Clearing starts this far from the sensor \[m\].
+    pub raytrace_min_range: f64,
+    /// Clear free space along rays.
+    pub clearing: bool,
+    /// Mark ray endpoints as obstacles.
+    pub marking: bool,
+}
+
+impl Default for ObstacleLayerConfig {
+    fn default() -> Self {
+        Self {
+            obstacle_max_range: 2.5,
+            obstacle_min_range: 0.0,
+            raytrace_max_range: 3.0,
+            raytrace_min_range: 0.0,
+            clearing: true,
+            marking: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingScan {
+    origin: Point2D,
+    points: Vec<Point2D>,
+    /// Endpoints of rays that hit nothing within range (clear only).
+    misses: Vec<Point2D>,
+}
+
+/// Sensor layer: marks scan endpoints and clears free space along rays.
+///
+/// Cells start as [`NO_INFORMATION`], so this layer only changes the master
+/// where it has observed something.
+#[derive(Debug, Clone)]
+pub struct ObstacleLayer {
+    name: String,
+    config: ObstacleLayerConfig,
+    grid: Option<Costmap2D>,
+    pending: Vec<PendingScan>,
+    touched: CellBounds,
+}
+
+impl ObstacleLayer {
+    pub fn new(config: ObstacleLayerConfig) -> Self {
+        Self {
+            name: "obstacle_layer".to_string(),
+            config,
+            grid: None,
+            pending: Vec::new(),
+            touched: CellBounds::empty(),
+        }
+    }
+
+    /// Rename the layer (to stack several obstacle layers).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    pub fn config(&self) -> &ObstacleLayerConfig {
+        &self.config
+    }
+
+    /// Queue a scan: `points` are hit points in world coordinates seen from
+    /// `origin`. Applied on the next costmap update.
+    pub fn add_scan(&mut self, origin: Point2D, points: &[Point2D]) {
+        self.pending.push(PendingScan {
+            origin,
+            points: points.to_vec(),
+            misses: Vec::new(),
+        });
+    }
+
+    /// Queue a scan that also contains rays with no return. `misses` are the
+    /// far ends of those rays; they clear space but mark nothing.
+    pub fn add_scan_with_misses(&mut self, origin: Point2D, hits: &[Point2D], misses: &[Point2D]) {
+        self.pending.push(PendingScan {
+            origin,
+            points: hits.to_vec(),
+            misses: misses.to_vec(),
+        });
+    }
+
+    /// Queue a planar range scan in the style of `sensor_msgs/LaserScan`:
+    /// beam `i` points along `sensor.yaw + angle_min + i * angle_increment`.
+    /// Ranges that are not finite or not below `range_max` are no-returns.
+    pub fn add_laser_scan(
+        &mut self,
+        sensor: Pose2D,
+        angle_min: f64,
+        angle_increment: f64,
+        ranges: &[f64],
+        range_max: f64,
+    ) {
+        let origin = Point2D::new(sensor.x, sensor.y);
+        let mut hits = Vec::with_capacity(ranges.len());
+        let mut misses = Vec::new();
+        for (i, &range) in ranges.iter().enumerate() {
+            let angle = sensor.yaw + angle_min + i as f64 * angle_increment;
+            let (s, c) = angle.sin_cos();
+            if range.is_finite() && range < range_max {
+                hits.push(Point2D::new(origin.x + range * c, origin.y + range * s));
+            } else {
+                misses.push(Point2D::new(
+                    origin.x + range_max * c,
+                    origin.y + range_max * s,
+                ));
+            }
+        }
+        self.pending.push(PendingScan {
+            origin,
+            points: hits,
+            misses,
+        });
+    }
+
+    /// Forget all observations.
+    pub fn reset(&mut self) {
+        if let Some(grid) = &mut self.grid {
+            grid.fill(NO_INFORMATION);
+            self.touched = CellBounds::full(grid.width(), grid.height());
+        }
+        self.pending.clear();
+    }
+
+    /// Layer costs, row-major, once initialized.
+    pub fn costs(&self) -> Option<&[u8]> {
+        self.grid.as_ref().map(|g| g.data())
+    }
+
+    fn apply_scan(&mut self, scan: &PendingScan) {
+        let Some(grid) = self.grid.as_mut() else {
+            return;
+        };
+        let config = &self.config;
+        let origin_cell = grid.world_to_map_unbounded(scan.origin.x, scan.origin.y);
+        let (width, height) = (grid.width() as i64, grid.height() as i64);
+        let touched = &mut self.touched;
+
+        let mut clear_ray = |grid: &mut Costmap2D, target: Point2D| {
+            let dx = target.x - scan.origin.x;
+            let dy = target.y - scan.origin.y;
+            let length = dx.hypot(dy);
+            if length <= config.raytrace_min_range || length == 0.0 {
+                return;
+            }
+            let end = length.min(config.raytrace_max_range);
+            let begin = config.raytrace_min_range;
+            let (ux, uy) = (dx / length, dy / length);
+            let start_cell = if begin > 0.0 {
+                grid.world_to_map_unbounded(scan.origin.x + ux * begin, scan.origin.y + uy * begin)
+            } else {
+                origin_cell
+            };
+            let end_cell =
+                grid.world_to_map_unbounded(scan.origin.x + ux * end, scan.origin.y + uy * end);
+            let hit_cell = grid.world_to_map_unbounded(target.x, target.y);
+            for_each_line_cell(start_cell, end_cell, |x, y| {
+                if (x, y) == hit_cell {
+                    return false;
+                }
+                if x >= 0 && y >= 0 && x < width && y < height {
+                    grid.set_cost(x as usize, y as usize, FREE_SPACE);
+                    touched.include_cell(x as usize, y as usize);
+                }
+                true
+            });
+        };
+
+        if config.clearing {
+            for &p in scan.points.iter().chain(scan.misses.iter()) {
+                clear_ray(grid, p);
+            }
+        }
+        if config.marking {
+            for p in &scan.points {
+                let range = (p.x - scan.origin.x).hypot(p.y - scan.origin.y);
+                if range > config.obstacle_max_range || range < config.obstacle_min_range {
+                    continue;
+                }
+                if let Some((mx, my)) = grid.world_to_map(p.x, p.y) {
+                    grid.set_cost(mx, my, LETHAL_OBSTACLE);
+                    touched.include_cell(mx, my);
+                }
+            }
+        }
+    }
+}
+
+impl Layer for ObstacleLayer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_initialize(&mut self, master: &Costmap2D) -> RoboticsResult<()> {
+        let mut grid = master.same_geometry();
+        grid.fill(NO_INFORMATION);
+        self.grid = Some(grid);
+        self.touched = CellBounds::empty();
+        Ok(())
+    }
+
+    fn update_bounds(&mut self, _robot: Pose2D, _master: &Costmap2D, bounds: &mut CellBounds) {
+        let pending = std::mem::take(&mut self.pending);
+        for scan in &pending {
+            self.apply_scan(scan);
+        }
+        bounds.union(&self.touched);
+        self.touched = CellBounds::empty();
+    }
+
+    fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
+        if let Some(grid) = &self.grid {
+            combine_max(grid.data(), master, bounds);
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn master(width: usize, height: usize) -> Costmap2D {
+        Costmap2D::new(width, height, 0.1, 0.0, 0.0, NO_INFORMATION).unwrap()
+    }
+
+    #[test]
+    fn static_layer_trinary_interpretation() {
+        let occupancy = [-1, 0, 50, 100];
+        let mut costmap = LayeredCostmap::new(master(2, 2));
+        costmap
+            .add_layer(StaticLayer::from_occupancy(2, 2, &occupancy).unwrap())
+            .unwrap();
+        costmap.update_map(Pose2D::origin());
+        assert_eq!(
+            costmap.costmap().data(),
+            &[NO_INFORMATION, FREE_SPACE, FREE_SPACE, LETHAL_OBSTACLE]
+        );
+    }
+
+    #[test]
+    fn static_layer_rejects_mismatched_size() {
+        let mut costmap = LayeredCostmap::new(master(3, 3));
+        let layer = StaticLayer::from_occupancy(2, 2, &[0; 4]).unwrap();
+        assert!(costmap.add_layer(layer).is_err());
+        assert!(StaticLayer::from_occupancy(2, 2, &[0; 3]).is_err());
+    }
+
+    #[test]
+    fn duplicate_layer_names_are_rejected() {
+        let mut costmap = LayeredCostmap::new(master(4, 4));
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+        assert!(costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .is_err());
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()).with_name("bumper"))
+            .unwrap();
+        assert_eq!(costmap.layer_names(), vec!["obstacle_layer", "bumper"]);
+    }
+
+    #[test]
+    fn obstacle_layer_marks_and_clears() {
+        let mut costmap = LayeredCostmap::new(master(50, 50));
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+        let origin = Point2D::new(0.55, 2.55);
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_scan(origin, &[Point2D::new(2.05, 2.55)]);
+        costmap.update_map(Pose2D::new(origin.x, origin.y, 0.0));
+        let map = costmap.costmap();
+        assert_eq!(map.cost(20, 25), LETHAL_OBSTACLE);
+        for mx in 5..20 {
+            assert_eq!(map.cost(mx, 25), FREE_SPACE, "cell {mx} should be cleared");
+        }
+        assert_eq!(map.cost(21, 25), NO_INFORMATION);
+        assert_eq!(map.cost(10, 30), NO_INFORMATION);
+
+        // The obstacle moved: a later ray passing through the old hit clears it.
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_scan(origin, &[Point2D::new(2.55, 2.55)]);
+        costmap.update_map(Pose2D::new(origin.x, origin.y, 0.0));
+        let map = costmap.costmap();
+        assert_eq!(map.cost(20, 25), FREE_SPACE);
+        assert_eq!(map.cost(25, 25), LETHAL_OBSTACLE);
+    }
+
+    #[test]
+    fn obstacle_layer_respects_ranges() {
+        let config = ObstacleLayerConfig {
+            obstacle_max_range: 1.0,
+            raytrace_max_range: 0.5,
+            ..ObstacleLayerConfig::default()
+        };
+        let mut costmap = LayeredCostmap::new(master(50, 50));
+        costmap.add_layer(ObstacleLayer::new(config)).unwrap();
+        costmap.layer_mut::<ObstacleLayer>().unwrap().add_scan(
+            Point2D::new(0.05, 0.05),
+            &[Point2D::new(1.55, 0.05), Point2D::new(0.85, 0.05)],
+        );
+        costmap.update_map(Pose2D::origin());
+        let map = costmap.costmap();
+        assert_eq!(map.cost(15, 0), NO_INFORMATION, "beyond obstacle_max_range");
+        assert_eq!(map.cost(8, 0), LETHAL_OBSTACLE);
+        assert_eq!(map.cost(3, 0), FREE_SPACE);
+        assert_eq!(map.cost(7, 0), NO_INFORMATION, "beyond raytrace_max_range");
+    }
+
+    #[test]
+    fn obstacle_layer_clears_static_unknown_but_not_static_lethal() {
+        let mut occupancy = vec![-1_i8; 20 * 20];
+        occupancy[10 * 20 + 5] = 100;
+        let mut costmap = LayeredCostmap::new(master(20, 20));
+        costmap
+            .add_layer(StaticLayer::from_occupancy(20, 20, &occupancy).unwrap())
+            .unwrap();
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_scan(Point2D::new(0.05, 1.05), &[Point2D::new(1.55, 1.05)]);
+        costmap.update_map(Pose2D::origin());
+        let map = costmap.costmap();
+        assert_eq!(map.cost(2, 10), FREE_SPACE);
+        assert_eq!(map.cost(5, 10), LETHAL_OBSTACLE);
+        assert_eq!(map.cost(15, 10), LETHAL_OBSTACLE);
+    }
+
+    #[test]
+    fn laser_scan_no_returns_only_clear() {
+        let mut costmap = LayeredCostmap::new(master(40, 40));
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_laser_scan(
+                Pose2D::new(0.05, 0.05, 0.0),
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+                &[f64::INFINITY, 1.0],
+                2.0,
+            );
+        costmap.update_map(Pose2D::origin());
+        let map = costmap.costmap();
+        assert_eq!(map.cost(10, 0), FREE_SPACE);
+        assert_eq!(map.cost(19, 0), FREE_SPACE);
+        assert!(map.data().iter().filter(|&&c| c == LETHAL_OBSTACLE).count() == 1);
+        assert_eq!(map.cost(0, 10), LETHAL_OBSTACLE);
+    }
+
+    #[test]
+    fn incremental_update_only_touches_scanned_window() {
+        let mut costmap = LayeredCostmap::new(master(100, 100));
+        costmap
+            .add_layer(StaticLayer::from_occupancy(100, 100, &vec![0; 100 * 100]).unwrap())
+            .unwrap();
+        costmap
+            .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+            .unwrap();
+        let first = costmap.update_map(Pose2D::origin());
+        assert_eq!(first, CellBounds::full(100, 100));
+        assert!(costmap.update_map(Pose2D::origin()).is_empty());
+
+        costmap
+            .layer_mut::<ObstacleLayer>()
+            .unwrap()
+            .add_scan(Point2D::new(1.05, 1.05), &[Point2D::new(1.55, 1.05)]);
+        let bounds = costmap.update_map(Pose2D::origin());
+        assert_eq!(
+            bounds,
+            CellBounds {
+                min_x: 10,
+                min_y: 10,
+                max_x: 16,
+                max_y: 11
+            }
+        );
+    }
+}
