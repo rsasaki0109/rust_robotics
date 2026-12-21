@@ -7,6 +7,7 @@ members = [
     "crates/rust_robotics_control",
     "crates/rust_robotics_mapping",
     "crates/rust_robotics_slam",
+    "crates/rust_robotics_manipulation",
     "crates/rust_robotics_viz",
     "crates/rust_robotics",
     "crates/rust_robotics_playground",
@@ -51,6 +52,7 @@ rust_robotics_localization = { path = "crates/rust_robotics_localization", versi
 rust_robotics_control = { path = "crates/rust_robotics_control", version = "0.3.0" }
 rust_robotics_mapping = { path = "crates/rust_robotics_mapping", version = "0.3.0" }
 rust_robotics_slam = { path = "crates/rust_robotics_slam", version = "0.3.0" }
+rust_robotics_manipulation = { path = "crates/rust_robotics_manipulation", version = "0.3.0" }
 rust_robotics_viz = { path = "crates/rust_robotics_viz", version = "0.3.0" }
 
 [patch.crates-io]

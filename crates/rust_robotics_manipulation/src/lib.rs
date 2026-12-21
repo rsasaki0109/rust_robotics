@@ -1,0 +1,28 @@
+#![forbid(unsafe_code)]
+//! Manipulator motion planning for the RustRobotics workspace.
+//!
+//! The pieces follow the MoveIt pipeline for one planning group:
+//!
+//! | MoveIt | here |
+//! |---|---|
+//! | `RobotModel` from URDF | [`robot_model::RobotModel`] |
+//! | `JointModelGroup` (chain) | [`robot_model::KinematicChain`] |
+//! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
+//! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
+//! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
+//! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
+//! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
+
+pub mod cartesian;
+pub mod collision;
+pub mod ik;
+pub mod planner;
+pub mod robot_model;
+pub mod sample_robots;
+pub mod time_parameterization;
+
+pub use collision::{PlanningScene, Shape, WorldObject};
+pub use ik::{solve_ik, IkConfig, IkSolution};
+pub use planner::{RrtConnect, RrtConnectConfig};
+pub use robot_model::{KinematicChain, RobotModel};
+pub use time_parameterization::{parameterize, JointTrajectory, TimeParameterizationConfig};

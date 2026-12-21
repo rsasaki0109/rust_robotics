@@ -1,0 +1,30 @@
+[package]
+name = "rust_robotics_manipulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+authors.workspace = true
+keywords = ["robotics", "motion-planning", "kinematics", "urdf", "manipulator"]
+categories.workspace = true
+documentation = "https://rsasaki0109.github.io/rust_robotics/api/rust_robotics_manipulation/"
+description = "Manipulator motion planning (URDF, kinematics, IK, collision, RRT-Connect, TOPP-RA) for the RustRobotics workspace"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+rust_robotics_core = { workspace = true, features = ["std"] }
+nalgebra = { workspace = true, features = ["std"] }
+rand = { workspace = true }
+roxmltree = "0.21"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "manipulation"
+harness = false

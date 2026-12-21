@@ -151,6 +151,9 @@ pub use rust_robotics_mapping as mapping;
 #[cfg(feature = "slam")]
 pub use rust_robotics_slam as slam;
 
+#[cfg(feature = "manipulation")]
+pub use rust_robotics_manipulation as manipulation;
+
 #[cfg(feature = "viz")]
 pub use rust_robotics_viz as viz;
 

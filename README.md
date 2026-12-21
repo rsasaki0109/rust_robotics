@@ -85,6 +85,19 @@ cargo run --release -p rust_robotics --example headless_costmap_navigation \
 
 [Nav2 parity status](docs/nav2_parity.md)
 
+### MoveIt-style arm motion planning
+
+URDF, planning scene with a sampled collision matrix, IK pose goals,
+RRT-Connect, TOPP-RA time parameterization and Cartesian moves for a 6-DOF
+arm:
+
+```bash
+cargo run --release -p rust_robotics --example headless_arm_motion_planning \
+  --features manipulation
+```
+
+[MoveIt parity status](docs/moveit_parity.md)
+
 ## Use As A Library
 
 ```bash
@@ -474,7 +487,7 @@ ros2_nodes/                     — ROS2 navigation nodes (safe_drive-based)
 - [Algorithm gallery](docs/algorithm_gallery.md) — animations, source, and commands.
 - [Rust guide](docs/rust_guide.md) — library APIs, examples, and benchmarks.
 - [Playground guide](crates/rust_robotics_playground/README.md) — controls and browser builds.
-- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md) · [Nav2 parity](docs/nav2_parity.md).
+- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md) · [Nav2 parity](docs/nav2_parity.md) · [MoveIt parity](docs/moveit_parity.md).
 - [Datasets and VIO](docs/datasets.md) · [Interfaces](docs/interfaces.md).
 - [Pose-observation loss experiment](experiments/pose_observation_loss/README.md).
 

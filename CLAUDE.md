@@ -16,6 +16,7 @@ crates/
 ├── rust_robotics_mapping     # 地図生成 (Gaussian Grid Map, Ray Casting)
 ├── rust_robotics_slam        # SLAM (ICP, EKF-SLAM, FastSLAM)
 ├── rust_robotics_optimization # 非線形最小二乗・ファクターグラフ最適化
+├── rust_robotics_manipulation # マニピュレータ (URDF, IK, 衝突判定, RRT-Connect, TOPP-RA, Cartesian)
 ├── rust_robotics_viz         # 可視化 (gnuplot wrapper)
 ├── rust_robotics_playground  # egui/WASM インタラクティブデモ (GitHub Pages, 非公開)
 └── rust_robotics             # Umbrella crate (feature-gated re-exports)
@@ -38,6 +39,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # doc警告チェッ
 cargo run -p rust_robotics --example headless_grid_planners --features planning
 cargo run -p rust_robotics --example headless_localizers --features localization
 cargo run -p rust_robotics --example headless_navigation_loop --features "planning,localization,control"
+cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"   # Nav2 相当 (docs/nav2_parity.md)
+cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
 
 # Visualization (gnuplot必要)
 cargo run -p rust_robotics --example a_star --features "planning,viz"
@@ -46,11 +49,11 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 
 ## Feature flags (umbrella crate)
 
-- `planning`, `localization`, `control`, `mapping`, `slam` — 各ドメインcrate
+- `planning`, `localization`, `control`, `mapping`, `slam`, `manipulation` — 各ドメインcrate
 - `viz` — 可視化 (gnuplot依存)
 - `gif` — アニメGIF出力 (純Rust、gnuplot不要。`render_gif_*` exampleで使用)
 - `full` — 全feature有効
-- デフォルト: `planning`, `localization`, `control`, `mapping`, `slam`
+- デフォルト: `planning`, `localization`, `control`, `mapping`, `slam`, `manipulation`
 
 ## ギャラリーGIF再生成
 
