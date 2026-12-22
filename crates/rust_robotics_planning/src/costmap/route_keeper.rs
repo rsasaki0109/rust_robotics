@@ -1,6 +1,6 @@
 use rust_robotics_core::{Path2D, Point2D, RoboticsError, RoboticsResult};
 
-use super::costmap_2d::Costmap2D;
+use super::costmap_2d::{Costmap2D, INSCRIBED_INFLATED_OBSTACLE};
 use super::planner::CostmapPlanner;
 
 /// Parameters of [`RouteKeeper`].
@@ -39,6 +39,7 @@ pub struct RouteKeeper {
     current: Option<(Point2D, Path2D)>,
     /// When the planner first disagreed with the current route.
     doubt: Option<f64>,
+    given_up: Option<Point2D>,
 }
 
 impl RouteKeeper {
@@ -58,6 +59,7 @@ impl RouteKeeper {
             planner,
             current: None,
             doubt: None,
+            given_up: None,
         })
     }
 
@@ -65,6 +67,12 @@ impl RouteKeeper {
     pub fn reset(&mut self) {
         self.current = None;
         self.doubt = None;
+    }
+
+    /// Where the route that the last call of [`plan`](Self::plan) gave up for
+    /// a longer one was blocked. `None` if it gave up none.
+    pub fn given_up(&self) -> Option<Point2D> {
+        self.given_up
     }
 
     /// Plan from `start` to `goal` at `time` \[s\] and return the path to
@@ -79,6 +87,7 @@ impl RouteKeeper {
         if self.current.as_ref().is_some_and(|(g, _)| *g != goal) {
             self.reset();
         }
+        self.given_up = None;
         let plan = self.planner.plan(costmap, start, goal);
         if let Some((_, current)) = &self.current {
             let left = remaining(current, start);
@@ -92,6 +101,14 @@ impl RouteKeeper {
                 let since = *self.doubt.get_or_insert(time);
                 if time - since < self.config.patience {
                     return Ok(left);
+                }
+                let longer = |p: &Path2D| length(&p.points) > length(&left.points);
+                if plan.as_ref().is_ok_and(longer) {
+                    let blocked = |p: &&Point2D| {
+                        let cost = costmap.cost_at_world(p.x, p.y);
+                        cost.is_some_and(|c| c >= INSCRIBED_INFLATED_OBSTACLE)
+                    };
+                    self.given_up = left.points.iter().find(blocked).copied();
                 }
             }
         }
@@ -170,6 +187,13 @@ mod tests {
         }
         let path = keeper.plan(&map(false, true), START, GOAL, 4.0).unwrap();
         assert!(length(&path.points) > 9.0);
+        let blocked = keeper.given_up().unwrap();
+        assert!((blocked.x - 3.0).abs() < 0.2, "{blocked:?}");
+        // Taking the short way again gives nothing up.
+        for time in [5.0, 6.0, 7.0, 8.0] {
+            keeper.plan(&map(true, true), START, GOAL, time).unwrap();
+            assert_eq!(keeper.given_up(), None);
+        }
     }
 
     #[test]

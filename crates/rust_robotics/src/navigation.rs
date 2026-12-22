@@ -86,6 +86,9 @@ const TURN_END: (f64, f64) = (0.25, 0.05);
 /// number.
 const TRAIL_SPACING: f64 = 0.1;
 const TRAIL_LENGTH: usize = 50;
+/// Routes given up within this distance of each other were blocked at the
+/// same place \[m\]. The second time, the place is avoided from then on.
+const SAME_PLACE: f64 = 0.7;
 /// Scan points this close to a moving obstacle belong to it \[m\].
 const MOVING_MARGIN: f64 = 0.1;
 
@@ -353,6 +356,8 @@ pub struct Navigator {
     last: (f64, f64),
     /// Recovery movement under way.
     motion: Option<(Movement, RecoveryMotion)>,
+    /// Where routes to the present goal were given up.
+    given_up: Vec<Point2D>,
     /// Places the robot came through lately, oldest first, without loops.
     trail: VecDeque<Point2D>,
     replan: bool,
@@ -461,6 +466,7 @@ impl Navigator {
             pending: VecDeque::from(vec![(0.0, 0.0); delay]),
             last: (0.0, 0.0),
             motion: None,
+            given_up: Vec::new(),
             trail: VecDeque::new(),
             replan: false,
             last_plan: None,
@@ -650,6 +656,7 @@ impl Navigator {
     fn begin_goal(&mut self) {
         self.recovery.reset();
         self.forget_stuck_places();
+        self.given_up.clear();
         self.motion = None;
         self.turning_since = None;
         self.closest = None;
@@ -839,7 +846,18 @@ impl Navigator {
     /// Find a path; false if there is none.
     fn plan(&mut self, goal: Point2D, pose: Pose2D, time: f64) -> bool {
         let here = Point2D::new(pose.x, pose.y);
-        match self.planner.plan(self.global.costmap(), here, goal, time) {
+        let plan = self.planner.plan(self.global.costmap(), here, goal, time);
+        if let Some(p) = self.planner.given_up() {
+            // A narrow gap may look closed from near and open from afar. Do
+            // not go to and fro for it.
+            let same = |q: &Point2D| (q.x - p.x).hypot(q.y - p.y) < SAME_PLACE;
+            if self.given_up.iter().any(same) {
+                self.avoid_place(Pose2D::new(p.x, p.y, 0.0));
+            } else {
+                self.given_up.push(p);
+            }
+        }
+        match plan {
             Ok(path)
                 if path.points.len() >= 2 && self.controller.set_path(&path.points).is_ok() =>
             {

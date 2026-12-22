@@ -135,6 +135,8 @@ pub struct DiffDriveMppiConfig {
     pub noise_correlation: f64,
     /// Softmax temperature: lower follows the best rollouts more closely.
     pub temperature: f64,
+    /// The same while a moving obstacle is within reach.
+    pub moving_temperature: f64,
     /// Weight of the mean cell cost, scaled so the highest free cost is 1.
     pub obstacle_weight: f64,
     /// Radius of the robot, for its distance to moving obstacles \[m\]. The
@@ -184,6 +186,7 @@ impl Default for DiffDriveMppiConfig {
             wz_std: 0.3,
             noise_correlation: 0.9,
             temperature: 5.0,
+            moving_temperature: 5.0,
             obstacle_weight: 3.0,
             robot_radius: 0.22,
             moving_weight: 500.0,
@@ -218,6 +221,7 @@ impl DiffDriveMppiConfig {
             ("vx_std", self.vx_std),
             ("wz_std", self.wz_std),
             ("temperature", self.temperature),
+            ("moving_temperature", self.moving_temperature),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return invalid(&format!("{name} must be positive and finite"));
@@ -471,10 +475,10 @@ impl DiffDriveMppi {
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
         let c = &self.config;
-        let smoothness = if near.is_empty() {
-            c.smoothness_weight
+        let (smoothness, temperature) = if near.is_empty() {
+            (c.smoothness_weight, c.temperature)
         } else {
-            c.moving_smoothness_weight
+            (c.moving_smoothness_weight, c.moving_temperature)
         };
         self.score(grid, escaping, smoothness);
         self.score_moving(grid, &near);
@@ -492,7 +496,7 @@ impl DiffDriveMppi {
             return Err(RoboticsError::ControlError("every rollout collides".into()));
         }
         let free = self.cost.iter().filter(|c| c.is_finite()).count();
-        let scale = -1.0 / self.config.temperature as f32;
+        let scale = -1.0 / temperature as f32;
         let mut sum = 0.0;
         for c in &mut self.cost {
             // Colliding rollouts have infinite cost, hence zero weight.

@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep further from obstacles and, with `DiffDriveMppiConfig::calm_az_max`,
   turn less abruptly unless a moving obstacle is near. Drives take longer
   than with the earlier defaults.
+- `RouteKeeper::given_up`: where the route just left was blocked.
+  `Navigator` avoids a place that has turned it back twice, instead of going
+  to and fro before a narrow gap. `DiffDriveMppiConfig::moving_temperature`:
+  the temperature while a moving obstacle is within reach.
 - `RecoverySequence::next_retrace`: `Navigator` goes back at once when it
   stands with no room to move, instead of trying to turn and waiting first.
   It also no longer creeps over the last half metre to a goal.
