@@ -22,6 +22,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{Point2D, Pose2D, RoboticsError, RoboticsResult};
 
+use crate::evasive_monitor::drive;
 use crate::moving_obstacle_tracker::MovingObstacle;
 
 /// Lowest cost at which the robot centre is in collision (Nav2's
@@ -289,6 +290,7 @@ pub struct DiffDriveMppi {
     spacing: f64,
     closest: usize,
     moving: Vec<MovingObstacle>,
+    pending: Vec<(f64, f64)>,
     /// Current solution, one entry per step.
     v_plan: Vec<f32>,
     w_plan: Vec<f32>,
@@ -327,6 +329,7 @@ impl DiffDriveMppi {
             spacing: PATH_SPACING,
             closest: 0,
             moving: Vec::new(),
+            pending: Vec::new(),
             v_plan: vec![0.0; steps],
             w_plan: vec![0.0; steps],
             history: [[0.0; HISTORY]; 2],
@@ -404,6 +407,14 @@ impl DiffDriveMppi {
         self.moving = obstacles.to_vec();
     }
 
+    /// Commands sent to the base but not yet carried out, oldest first, one
+    /// per `model_dt`. With a base that reacts late, the controller then
+    /// plans from where the robot will be when its command takes effect.
+    /// They stay in force until the next call; none by default.
+    pub fn set_pending_commands(&mut self, commands: impl IntoIterator<Item = (f64, f64)>) {
+        self.pending = commands.into_iter().collect();
+    }
+
     /// Forget the current solution, as after a stop.
     pub fn reset(&mut self) {
         self.v_plan.fill(0.0);
@@ -425,6 +436,12 @@ impl DiffDriveMppi {
         if self.path.is_empty() {
             return Err(RoboticsError::ControlError("no path set".into()));
         }
+        let c = &self.config;
+        let (mut pose, mut speeds) = (pose, (linear, angular));
+        for &command in &self.pending {
+            (pose, speeds) = drive(pose, speeds, command, (c.ax_max, c.az_max), c.model_dt);
+        }
+        let (linear, angular) = speeds;
         self.advance_closest(pose);
         self.rollout(pose, linear as f32, angular as f32, grid);
         // An obstacle or a jump in localization may have put the robot inside
@@ -628,7 +645,7 @@ impl DiffDriveMppi {
             let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
             let keep = (keep / grid.resolution) as f32;
             for t in 0..steps {
-                let ahead = c.model_dt * (t + 1) as f64 / grid.resolution;
+                let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64 / grid.resolution;
                 let ox = (start.0 + o.velocity.0 * ahead) as f32;
                 let oy = (start.1 + o.velocity.1 * ahead) as f32;
                 let row = t * batch..(t + 1) * batch;

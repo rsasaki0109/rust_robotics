@@ -4,7 +4,9 @@
 //!
 //! Only the map is known. Both stacks get the same scans, pose error, delay
 //! and base; both run under the same supervisor, which follows Nav2's
-//! default behavior tree. The Nav2 side (`run_navigation` in
+//! default behavior tree. Ours checks its commands with `EvasiveMonitor`, the
+//! Nav2 side with a counterpart of Nav2's collision monitor. That side
+//! (`run_navigation` in
 //! scripts/parity/nav2_harness/main.cpp) uses Nav2's costmap layers, NavFn
 //! and MPPI with nav2_bringup's parameters.
 
@@ -15,8 +17,11 @@ use std::time::Instant;
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rust_robotics::control::collision_monitor::{CollisionMonitor, CollisionMonitorConfig};
+use rust_robotics::control::collision_monitor::CollisionMonitorConfig;
 use rust_robotics::control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
+use rust_robotics::control::evasive_monitor::{
+    fixed_points, EvasiveMonitor, EvasiveMonitorConfig, MotionState,
+};
 use rust_robotics::control::moving_obstacle_tracker::{
     MovingObstacleTracker, MovingObstacleTrackerConfig,
 };
@@ -115,17 +120,6 @@ fn to_world(pose: Pose2D, points: &[Point2D]) -> Vec<Point2D> {
     points
         .iter()
         .map(|p| Point2D::new(pose.x + c * p.x - s * p.y, pose.y + s * p.x + c * p.y))
-        .collect()
-}
-
-fn to_robot(pose: Pose2D, points: &[Point2D]) -> Vec<Point2D> {
-    let (s, c) = pose.yaw.sin_cos();
-    points
-        .iter()
-        .map(|p| {
-            let (dx, dy) = (p.x - pose.x, p.y - pose.y);
-            Point2D::new(c * dx + s * dy, c * dy - s * dx)
-        })
         .collect()
 }
 
@@ -284,10 +278,14 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
     let mut pending = VecDeque::from(vec![(0.0, 0.0); delay]);
 
     let mut stack = Stack::new(occ)?;
-    let monitor = CollisionMonitor::new(CollisionMonitorConfig {
-        robot_radius: ROBOT_RADIUS,
+    let monitor = EvasiveMonitor::new(EvasiveMonitorConfig {
+        fixed: CollisionMonitorConfig {
+            robot_radius: ROBOT_RADIUS,
+            ..Default::default()
+        },
         ..Default::default()
     })?;
+    let mut fixed = Vec::new();
     let (mut hits, mut misses) = (Vec::new(), Vec::new());
     let (mut v, mut w) = (0.0, 0.0);
     let mut states = vec![[pose.x, pose.y, pose.yaw, v, w]];
@@ -312,6 +310,7 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
             (hits, misses) = (to_world(seen, &h), to_world(seen, &m));
             observe(&mut stack.local, seen, &hits, &misses);
             stack.tracker.update_scan(&hits, time);
+            fixed = fixed_points(&hits, &stack.tracker.obstacles(time), 0.1);
         }
         let mut failed = false;
         if k % PLAN_PERIOD == 0 {
@@ -341,6 +340,9 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
                     stack
                         .controller
                         .set_moving_obstacles(&stack.tracker.obstacles(time));
+                    stack
+                        .controller
+                        .set_pending_commands(pending.iter().copied());
                     stack
                         .controller
                         .compute_velocity_commands(seen, v + m[3], w + m[4], &local)
@@ -429,7 +431,14 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
             (anchor, anchor_time, replan) = (here, time, true);
         }
 
-        pending.push_back(monitor.limit(command.0, command.1, &to_robot(seen, &hits)));
+        let state = MotionState {
+            pose: seen,
+            linear: v + m[3],
+            angular: w + m[4],
+            pending: pending.make_contiguous(),
+        };
+        let command = monitor.limit(&state, command, &fixed, &stack.tracker.obstacles(time));
+        pending.push_back(command);
         let (cv, cw) = pending.pop_front().unwrap_or((0.0, 0.0));
         let (dv, dw) = (MAX_LINEAR_ACCEL * DT, MAX_ANGULAR_ACCEL * DT);
         v += (gain[0] * cv - v).clamp(-dv, dv);

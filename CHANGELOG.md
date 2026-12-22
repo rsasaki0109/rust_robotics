@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (about 12x faster).
 
 ### Added
+- `EvasiveMonitor`: a collision monitor that plays moving obstacles forward
+  and slows down, stops or drives out of the way, whichever puts contact off
+  longest. `DiffDriveMppi::set_pending_commands` plans around commands the
+  base has not carried out yet.
 - Rust vs C++ vs Python comparison: `scripts/speed_comparison.cpp`,
   `scripts/run_speed_comparison.sh` and `scripts/evaluate_implementations.py`
   (result agreement, peak memory, binary size, build time, memory safety).

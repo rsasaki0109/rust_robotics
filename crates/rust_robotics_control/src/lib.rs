@@ -37,6 +37,8 @@ pub mod ddp;
 #[cfg(feature = "std")]
 pub mod drone_3d_trajectory;
 #[cfg(feature = "std")]
+pub mod evasive_monitor;
+#[cfg(feature = "std")]
 pub mod feedback_linearization;
 #[cfg(feature = "std")]
 pub mod ilqr;
