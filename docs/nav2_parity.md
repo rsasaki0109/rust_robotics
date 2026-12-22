@@ -554,7 +554,7 @@ rectangular body. Seeds 20–24, six goals each:
 - **Not the same settings.** Ours was also told the base's real limits (0.46
   m/s, 1 m/s², 2 rad/s²), which Nav2's shipped parameters do not match. Part
   of the time saved is that ours stops at the edge of the 0.25 m tolerance.
-- **Limits:** one small world, one simulated robot, no moving obstacles. The
+- **Limits:** one small world, one simulated robot, nothing moving (see below). The
   outer wall is not part of the gap measurement.
 
 ### Getting out of a tight place
@@ -582,11 +582,44 @@ its body on either side. One goal each on seeds 30–37, not used before:
 - **Normal driving is unchanged:** on six maps of the office benchmark, 87 of
   90 runs are identical to before; the other three give up in both versions.
 
+### Among moving posts
+
+`drive.py --movers 2` adds two posts of 0.25 m that are not on the map and go
+up and down lines across the ways between the goals, at 0.2–0.4 m/s. They
+never give way: a post that comes within 3 cm of the body stops there, which
+counts as a hit, and turns back after three seconds. Seeds 50–59, six goals
+each, not used before:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Reached | 60/60 | 60/60 |
+| Reached without a hit | **56/60** | 44/60 |
+| Hits | **4** | 25 (21 more, 95 % interval over sessions 6 to 37) |
+| – while the robot was moving | **4** | 18 |
+| Mean time | **16.1 s** | 19.9 s (difference −3.7 s, −6.2 to −1.7) |
+| Mean smallest gap to a pillar | 0.170 m | **0.221 m** |
+| RMS yaw acceleration | 0.58 rad/s² | **0.33 rad/s²** |
+| Distance from the goal | 0.21 m | **0.11 m** |
+
+- **Why:** ours estimates where obstacles are going; Nav2's shipped setup sees
+  them only as cells in the costmap.
+- **Our hits:** all four came while the robot was moving, up to 0.46 m/s, with
+  the post coming from the side or from behind. In development drives they
+  followed a post turning round at the end of its line, which the velocity,
+  fitted over 0.8 s, shows late. Dropping the old motion once an obstacle
+  leaves its course was tried and not kept: over 20 benchmark runs with moving
+  obstacles own contacts stayed at 2–3 against 3, and one or two runs no
+  longer reached the goal.
+- **Limits:** the posts turn round at once and yield to nobody, so this is not
+  how people move. Meetings differ between the two, since each arrives at its
+  own time. Settings differ as above.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: moving obstacles, a larger world, and choosing the better way
-   out of a tight place; then a real robot.
+3. In Gazebo: a larger world, stopping nearer to the goal, more room and
+   smoother turns, and choosing the better way out of a tight place; then a
+   real robot.

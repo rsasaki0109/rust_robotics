@@ -76,7 +76,8 @@ python3 scripts/parity/gazebo/drive.py rust rust.json --goals 6 --boxes 3 --seed
 python3 scripts/parity/gazebo/drive.py nav2 nav2.json --goals 6 --boxes 3 --seed 10
 ```
 
-`--wedged` starts the robot squeezed in between a pillar and a box instead.
+`--movers 2` adds posts that move across the robot's ways, and scores how often
+one comes within 3 cm of it. `--wedged` starts the robot squeezed in between a pillar and a box instead.
 
 Run one at a time: on four cores, two at once slow Nav2's control loop down.
 Give the shell its own `ROS_DOMAIN_ID` if other ROS programs are running.
