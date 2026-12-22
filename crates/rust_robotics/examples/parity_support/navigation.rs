@@ -311,6 +311,7 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
             let (h, m) = scan(&world, &crossing, pose, k, time);
             (hits, misses) = (to_world(seen, &h), to_world(seen, &m));
             observe(&mut stack.local, seen, &hits, &misses);
+            stack.tracker.update_scan(&hits, time);
         }
         let mut failed = false;
         if k % PLAN_PERIOD == 0 {
@@ -333,9 +334,6 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
 
         let t = Instant::now();
         let local = grid(stack.local.costmap())?;
-        if k % COSTMAP_PERIOD == 0 {
-            stack.tracker.update(&local, time)?;
-        }
         let mut command = (0.0, 0.0);
         match &mut mode {
             Mode::Follow => {

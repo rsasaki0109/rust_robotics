@@ -1,9 +1,9 @@
 //! Finds moving obstacles in a sequence of cost grids.
 //!
 //! A costmap shows where obstacles are, not where they are going. This
-//! tracker compares each new grid with the known static map, groups the
-//! remaining obstacle cells, follows the groups from grid to grid and fits
-//! their velocity, so that [`DiffDriveMppi`](crate::diff_drive_mppi::DiffDriveMppi)
+//! tracker compares each new laser scan or cost grid with the known static
+//! map, groups the remaining obstacle cells, follows the groups over time and
+//! fits their velocity, so that [`DiffDriveMppi`](crate::diff_drive_mppi::DiffDriveMppi)
 //! can avoid where an obstacle will be.
 
 use std::collections::VecDeque;
@@ -39,6 +39,9 @@ pub struct MovingObstacleTrackerConfig {
     /// Obstacle cells this close to a mapped one belong to the map \[m\];
     /// covers localization error.
     pub map_margin: f64,
+    /// A moving obstacle that disappears, behind another one for example, is
+    /// assumed to keep its course for this long \[s\].
+    pub coast: f64,
 }
 
 impl Default for MovingObstacleTrackerConfig {
@@ -49,15 +52,15 @@ impl Default for MovingObstacleTrackerConfig {
             min_speed: 0.1,
             max_size: 1.2,
             map_margin: 0.05,
+            coast: 1.0,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct Track {
-    /// Time and centre, oldest first.
-    history: VecDeque<(f64, Point2D)>,
-    radius: f64,
+    /// Time, centre and radius, oldest first.
+    history: VecDeque<(f64, Point2D, f64)>,
 }
 
 impl Track {
@@ -67,7 +70,8 @@ impl Track {
             return None;
         }
         let n = self.history.len() as f64;
-        let mean = |f: &dyn Fn(&(f64, Point2D)) -> f64| self.history.iter().map(f).sum::<f64>() / n;
+        let mean =
+            |f: &dyn Fn(&(f64, Point2D, f64)) -> f64| self.history.iter().map(f).sum::<f64>() / n;
         let (t, x, y) = (mean(&|h| h.0), mean(&|h| h.1.x), mean(&|h| h.1.y));
         let spread = mean(&|h| (h.0 - t).powi(2));
         if spread <= 0.0 {
@@ -105,6 +109,7 @@ impl MovingObstacleTracker {
             ("window", config.window),
             ("max_size", config.max_size),
             ("map_margin", config.map_margin),
+            ("coast", config.coast),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(RoboticsError::InvalidParameter(format!(
@@ -138,59 +143,118 @@ impl MovingObstacleTracker {
                 "grid resolution differs from the static map".into(),
             ));
         }
-        let mut old = std::mem::take(&mut self.tracks);
-        for (centre, size) in self.groups(grid) {
-            if size > self.config.max_size {
-                continue;
+        let (data, width) = (grid.data(), grid.width());
+        let cells: Vec<bool> = data.iter().map(|&c| c == LETHAL_COST).collect();
+        let groups = self.groups(cells, width, grid.origin(), 1, true);
+        self.follow(groups, time);
+        Ok(())
+    }
+
+    /// Take in the hit points of one laser scan, in map coordinates, instead
+    /// of a grid. This reaches as far as the sensor, not only to the edge of
+    /// the local costmap, and shows nothing that is already gone.
+    pub fn update_scan(&mut self, hits: &[Point2D], time: f64) {
+        let cell = |v: f64, origin: f64| ((v - origin) / self.resolution).floor() as i64;
+        let cells: Vec<(i64, i64)> = hits
+            .iter()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .map(|p| (cell(p.x, self.origin.x), cell(p.y, self.origin.y)))
+            .collect();
+        let low = |f: fn(&(i64, i64)) -> i64| cells.iter().map(f).min().unwrap_or(0);
+        let high = |f: fn(&(i64, i64)) -> i64| cells.iter().map(f).max().unwrap_or(0);
+        let (x0, y0) = (low(|c| c.0), low(|c| c.1));
+        let width = (high(|c| c.0) - x0 + 1) as usize;
+        let height = (high(|c| c.1) - y0 + 1) as usize;
+        let mut open = vec![false; width * height];
+        for (x, y) in cells {
+            open[(y - y0) as usize * width + (x - x0) as usize] = true;
+        }
+        let origin = Point2D::new(
+            self.origin.x + x0 as f64 * self.resolution,
+            self.origin.y + y0 as f64 * self.resolution,
+        );
+        // Neighbouring beams may leave a cell between them.
+        let groups = self.groups(open, width, origin, 2, false);
+        self.follow(groups, time);
+    }
+
+    /// Continue the tracks with the groups seen at `time`, nearest first.
+    fn follow(&mut self, mut groups: Vec<(Point2D, f64)>, time: f64) {
+        groups.retain(|g| g.1 <= self.config.max_size);
+        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut pairs = Vec::new();
+        for (i, track) in old.iter().flatten().enumerate() {
+            let last = track.history[track.history.len() - 1].1;
+            let expected = track.state(time).map_or(last, |s| s.0);
+            for (j, (centre, _)) in groups.iter().enumerate() {
+                let distance = (expected.x - centre.x).hypot(expected.y - centre.y);
+                if distance <= self.config.gate {
+                    pairs.push((distance, i, j));
+                }
             }
-            let distance = |t: &Track| {
-                let last = t.history[t.history.len() - 1].1;
-                (last.x - centre.x).hypot(last.y - centre.y)
-            };
-            let nearest = (0..old.len())
-                .filter(|&i| distance(&old[i]) <= self.config.gate)
-                .min_by(|&a, &b| distance(&old[a]).total_cmp(&distance(&old[b])));
-            let mut track = match nearest {
-                Some(i) => old.swap_remove(i),
-                None => Track {
-                    history: VecDeque::new(),
-                    radius: 0.0,
-                },
-            };
-            track.history.push_back((time, centre));
-            while time - track.history[0].0 > self.config.window + 1e-9 {
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut matched: Vec<Option<Track>> = vec![None; groups.len()];
+        for (_, i, j) in pairs {
+            if matched[j].is_none() {
+                matched[j] = old[i].take();
+            }
+        }
+        for ((centre, size), track) in groups.into_iter().zip(matched) {
+            let mut track = track.unwrap_or(Track {
+                history: VecDeque::new(),
+            });
+            track.history.push_back((time, centre, size / 2.0));
+            // Keep enough to know the velocity when it was hidden for a while.
+            while track.history.len() > 3 && time - track.history[0].0 > self.config.window + 1e-9 {
                 track.history.pop_front();
             }
-            track.radius = size / 2.0;
             self.tracks.push(track);
         }
-        Ok(())
+        for track in old.into_iter().flatten() {
+            let age = time - track.history[track.history.len() - 1].0;
+            if age <= self.config.coast + 1e-9 && self.moving(&track, time).is_some() {
+                self.tracks.push(track);
+            }
+        }
+    }
+
+    fn moving(&self, track: &Track, time: f64) -> Option<MovingObstacle> {
+        let (position, velocity) = track.state(time)?;
+        (velocity.0.hypot(velocity.1) >= self.config.min_speed).then(|| MovingObstacle {
+            position,
+            velocity,
+            // The side in view may be the narrow one.
+            radius: track.history.iter().map(|h| h.2).fold(0.0, f64::max),
+        })
     }
 
     /// Moving obstacles, extrapolated to `time`.
     pub fn obstacles(&self, time: f64) -> Vec<MovingObstacle> {
         self.tracks
             .iter()
-            .filter_map(|track| {
-                let (position, velocity) = track.state(time)?;
-                (velocity.0.hypot(velocity.1) >= self.config.min_speed).then_some(MovingObstacle {
-                    position,
-                    velocity,
-                    radius: track.radius,
-                })
-            })
+            .filter_map(|track| self.moving(track, time))
             .collect()
     }
 
     /// Centre and bounding-box diagonal of each group of unknown obstacle
-    /// cells.
-    fn groups(&self, grid: &CostGrid<'_>) -> Vec<(Point2D, f64)> {
-        let (data, width) = (grid.data(), grid.width());
-        let height = data.len() / width;
+    /// cells. Cells up to `reach` apart belong together.
+    fn groups(
+        &self,
+        mut open: Vec<bool>,
+        width: usize,
+        origin: Point2D,
+        reach: usize,
+        window: bool,
+    ) -> Vec<(Point2D, f64)> {
+        let height = open.len() / width;
         let offset = |a: f64, b: f64| ((a - b) / self.resolution).round() as i64;
         let (ox, oy) = (
-            offset(grid.origin().x, self.origin.x),
-            offset(grid.origin().y, self.origin.y),
+            offset(origin.x, self.origin.x),
+            offset(origin.y, self.origin.y),
         );
         let mapped = |i: usize| {
             let (x, y) = ((i % width) as i64 + ox, (i / width) as i64 + oy);
@@ -198,11 +262,9 @@ impl MovingObstacleTracker {
                 && y >= 0
                 && self.known.get(y as usize * self.width + x as usize) == Some(&true)
         };
-        let mut open: Vec<bool> = data
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| c == LETHAL_COST && !mapped(i))
-            .collect();
+        for (i, cell) in open.iter_mut().enumerate() {
+            *cell = *cell && !mapped(i);
+        }
         let mut groups = Vec::new();
         let mut stack = Vec::new();
         for start in 0..open.len() {
@@ -215,7 +277,7 @@ impl MovingObstacleTracker {
                 let (x, y) = (i % width, i / width);
                 low = (low.0.min(x), low.1.min(y));
                 high = (high.0.max(x + 1), high.1.max(y + 1));
-                for j in neighbours(i, 1, width, open.len()) {
+                for j in neighbours(i, reach, width, open.len()) {
                     if std::mem::take(&mut open[j]) {
                         stack.push(j);
                     }
@@ -223,13 +285,13 @@ impl MovingObstacleTracker {
             }
             // Cut off by the edge of the grid: its centre would seem to move
             // with the window.
-            if low.0 == 0 || low.1 == 0 || high.0 == width || high.1 == height {
+            if window && (low.0 == 0 || low.1 == 0 || high.0 == width || high.1 == height) {
                 continue;
             }
-            let r = grid.resolution();
+            let r = self.resolution;
             let centre = Point2D::new(
-                grid.origin().x + (low.0 + high.0) as f64 / 2.0 * r,
-                grid.origin().y + (low.1 + high.1) as f64 / 2.0 * r,
+                origin.x + (low.0 + high.0) as f64 / 2.0 * r,
+                origin.y + (low.1 + high.1) as f64 / 2.0 * r,
             );
             let size = ((high.0 - low.0) as f64).hypot((high.1 - low.1) as f64) * r;
             groups.push((centre, size));
@@ -332,5 +394,42 @@ mod tests {
         let found = tracker.obstacles(1.4);
         assert_eq!(found.len(), 1);
         assert!((found[0].velocity.0 - 0.25).abs() < 0.03);
+    }
+
+    /// Hit points on the near sides of a mapped wall and of a box.
+    fn scan(x: Option<f64>) -> Vec<Point2D> {
+        let wall = (0..40).map(|i| Point2D::new(0.05 * f64::from(i) + 0.02, 0.02));
+        let side = (0..7).map(|i| 0.05 * f64::from(i));
+        let side = side.flat_map(|d| x.map(|x| Point2D::new(x + d, 4.0)));
+        wall.chain(side).collect()
+    }
+
+    #[test]
+    fn follows_scan_points_beyond_the_map_and_coasts_while_hidden() {
+        let mut wall = vec![0u8; N * N];
+        wall[..N].fill(254);
+        let mut tracker =
+            MovingObstacleTracker::new(MovingObstacleTrackerConfig::default(), &grid(&wall))
+                .unwrap();
+        let x = |time: f64| 1.0 + 0.4 * time;
+        for k in 0..6 {
+            let time = 0.2 * f64::from(k);
+            tracker.update_scan(&scan(Some(x(time))), time);
+        }
+        // Hidden for 0.6 s: still where its course leads.
+        for time in [1.2, 1.4, 1.6] {
+            tracker.update_scan(&scan(None), time);
+        }
+        let found = tracker.obstacles(1.6);
+        assert_eq!(found.len(), 1);
+        assert!((found[0].velocity.0 - 0.4).abs() < 0.06);
+        assert!((found[0].position.x - (x(1.6) + 0.15)).abs() < 0.08);
+        // Back in view it is the same obstacle; hidden for good it is dropped.
+        tracker.update_scan(&scan(Some(x(1.8))), 1.8);
+        assert_eq!(tracker.obstacles(1.8).len(), 1);
+        for k in 0..6 {
+            tracker.update_scan(&[], 2.0 + 0.2 * f64::from(k));
+        }
+        assert!(tracker.obstacles(3.0).is_empty());
     }
 }

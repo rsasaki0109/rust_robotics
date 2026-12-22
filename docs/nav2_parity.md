@@ -213,7 +213,8 @@ driving and recover when stuck. `parity_benchmark` runs ours and
 - **Nav2:** its own static, obstacle and inflation layers, NavFn at 1 Hz and
   MPPI in a 3 m rolling window, with nav2_bringup 1.3.14's parameters.
 - **Ours:** the same layers and sizes, `CostmapPlanner` in a `RouteKeeper`,
-  `DiffDriveMppi` with `MovingObstacleTracker`.
+  `DiffDriveMppi` with `MovingObstacleTracker`, which here still followed
+  the costmap (see "Tracking from the scan").
 - **Around both:** one supervisor modelled on Nav2's default behavior tree
   (clear costmaps, spin, wait, back up, at most six recoveries) and a
   collision monitor like Nav2's "approach" action. These are
@@ -310,6 +311,49 @@ Both buildings together, runs both finished, paired 95 % interval:
   the laser saw as a wall and the map did not; pieces now have a wall there,
   and both stacks were run again.
 
+## Tracking from the scan, and new maps
+
+In the runs above, our robot had often lost the moving obstacle shortly
+before a contact: the tracker forgot an obstacle that was hidden for one
+costmap and saw only the 3 m window. `MovingObstacleTracker` now can follow
+the points of each laser scan (`update_scan`) and lets a hidden obstacle keep
+its course for a second (`coast`). In plain view it now misses about 2 % of
+the nearby obstacles; most of the rest are behind walls or have just
+appeared.
+
+The change was chosen on the generated seeds 0–300 and the Freiburg and MIT
+pieces, which are therefore development data from here on. The final runs
+use maps nothing was tried on: generated seeds 1000, 1100 and 1200, and
+three pieces of a third building, the Intel Research Lab. Boxes and moving
+obstacles, three controller seeds, 36 runs each:
+
+| Reached without contact | Generated | Intel | Together |
+|---|---|---|---|
+| Ours, new tracking | 18, 20, 17 | 19, 14, 18 | **106/216** |
+| Ours, before | 14, 18, 16 | 14, 14, 15 | 91/216 |
+| Nav2 (one run) | 6 | 7 | 13/72 |
+
+All situations, both groups of maps together, first controller seed:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map | 71/72 | 64/72 |
+| Two unknown boxes | **65/72** | 47/72 |
+| Boxes and moving obstacles | **37/72** | 13/72 |
+| – runs with a contact while driving at the obstacle | 19 | 24 |
+
+- **The better tracking helps a little.** On the development maps it was 128
+  against 111 of 240.
+- **It did not clearly reduce contacts that are our own fault**, which was
+  the aim: 63 against 69 over the three seeds. Heavier or wider avoidance
+  costs did not either, nor did leaving tracked obstacles out of the
+  costmaps; leaving them out of the global one made things worse.
+- **With unknown boxes ours leads on these maps**, 18 runs that only ours
+  finished and none that only Nav2 did. On the earlier maps the two were
+  close, so the size of this lead depends on the map.
+- Ours still turns harder around boxes: 0.62 against 0.41 rad/s² on both
+  groups of maps.
+
 ## Costmaps from recorded scans
 
 `parity_benchmark replay` and `nav2_harness DIR replay` feed every recorded
@@ -327,14 +371,14 @@ This found a bug: at first only 43 % of the obstacle cells agreed. When the
 window moved by, say, 5.999999 cells, the obstacle layer moved by 5 and sat
 5 cm off the map. The earlier tests used rounder numbers and passed.
 
-`MovingObstacleTracker` reports something moving in 21 % (Freiburg) and 13 %
-(MIT) of the updates. The logs have no labels, so how many of these are
+`MovingObstacleTracker` following the costmap reports something moving in 23 %
+(Freiburg) and 16 % (MIT) of the updates. The logs have no labels, so how many of these are
 people and how many are false alarms is unknown.
 
 ## Next steps
 
-1. Moving obstacles on real maps, where ours still drives at them about as
-   often as Nav2; gaps close to the robot's width under localization error;
+1. Contacts with moving obstacles that are the robot's own fault: slow down
+   where one may come out of a doorway, allow for the command delay; gaps close to the robot's width under localization error;
    our SLAM on the ACES log, whose map comes out wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
