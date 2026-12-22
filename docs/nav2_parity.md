@@ -219,7 +219,7 @@ driving and recover when stuck. `parity_benchmark` runs ours and
   `DiffDriveMppi` with `MovingObstacleTracker`, which here still followed
   the costmap (see "Tracking from the scan").
 - **Around both:** one supervisor modelled on Nav2's default behavior tree
-  (clear costmaps, spin, wait, back up, at most six recoveries) and a
+  (clear costmaps, spin, wait, go back, at most six recoveries) and a
   collision monitor like Nav2's "approach" action. These are
   reimplementations; the BT navigator and its servers are not running.
 
@@ -488,7 +488,9 @@ people and how many are false alarms is unknown.
 notice a lack of progress, choose the next action, and carry out a spin, wait
 or straight drive that stops in front of obstacles. The benchmark now uses
 it. On 144 runs over four development maps, 141 came out the same as before;
-the other three gave up in both versions, at slightly different times. The
+the other three gave up in both versions, at slightly different times.
+(Backing up has since become going back the way the robot came, see
+[below](#getting-out-of-a-tight-place).) The
 behaviors have unit tests but were not compared with Nav2's behavior server.
 
 `control::velocity_smoother` is tested against the real node: for 400
@@ -547,13 +549,38 @@ rectangular body. Seeds 20–24, six goals each:
   been given Nav2's radius of 0.22 m, but the body reaches 0.25 m at its rear
   corners. The table is with 0.25 m, on seeds not used before; Nav2 kept its
   0.22 m.
-- **Getting out of such a gap is still unsolved.** The recovery actions were
-  used up within ten seconds, since each is refused where obstacles are close.
+- **The table predates the way out of tight places** described next. With it,
+  seeds 20 and 21 with boxes were driven again: 12 of 12, without contact.
 - **Not the same settings.** Ours was also told the base's real limits (0.46
   m/s, 1 m/s², 2 rad/s²), which Nav2's shipped parameters do not match. Part
   of the time saved is that ours stops at the edge of the 0.25 m tolerance.
 - **Limits:** one small world, one simulated robot, no moving obstacles. The
   outer wall is not part of the gap measurement.
+
+### Getting out of a tight place
+
+In that lost attempt every recovery action was refused, since obstacles were
+close. Now the last one, which was backing up 0.3 m, goes back 0.6 m along
+the way the robot came. While it does, and only then, the robot may move
+slowly although something is within its radius, as long as it comes no
+closer. Planning then avoids the place, unless there is no other way.
+
+`drive.py --wedged` starts the robot between a pillar and a box, 1 cm from
+its body on either side. One goal each on seeds 30–37, not used before:
+
+| | Reached | Left the gap |
+|---|---|---|
+| Ours | **7/8** (18–24 s) | 8/8 |
+| Ours before | 0/8 | 0/8 |
+| Nav2 | 0/8 (six gave up, two still trying after 120 s) | 0/8 |
+
+- **The failure:** it backed out into a corner of the outer wall and found no
+  way on from there. It does not look which way out is better.
+- **What this does not show:** a robot placed there does not know how it came,
+  so it backs straight up. Following the way back is covered by unit tests
+  only. Nav2 has its shipped parameters; others may do better.
+- **Normal driving is unchanged:** on six maps of the office benchmark, 87 of
+  90 runs are identical to before; the other three give up in both versions.
 
 ## Next steps
 
@@ -561,5 +588,5 @@ rectangular body. Seeds 20–24, six goals each:
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: moving obstacles, a larger world, and a way out of tight gaps;
-   then a real robot.
+3. In Gazebo: moving obstacles, a larger world, and choosing the better way
+   out of a tight place; then a real robot.

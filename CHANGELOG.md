@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `Movement::Retrace`: go back the way the robot came. The default
+  `RecoverySequence` uses it instead of backing up 0.3 m, and `Navigator`
+  then plans round the place where it got stuck. `limit_escape` of the
+  collision monitors lets a robot that touches something move away from it.
 - `ros2_nodes/navigator_node`: `Navigator` as a ROS 2 node, and
   `scripts/parity/gazebo/drive.py`, which drives a simulated TurtleBot3 with
   it or with Nav2.
