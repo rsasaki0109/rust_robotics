@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `MovingObstacleTracker` reports an obstacle only once it has come
+  `min_travel` (0.2 m); the changing view of a standing box used to pass for
+  motion. `DiffDriveMppi` turns more smoothly unless a moving obstacle is
+  within reach (`smoothness_weight` 20, `moving_smoothness_weight` 5).
 - `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
   instead of a dense solve: the same results, and graph SLAM on the Intel log
   takes 17 s instead of about half an hour.

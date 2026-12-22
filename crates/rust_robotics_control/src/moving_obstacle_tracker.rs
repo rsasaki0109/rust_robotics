@@ -34,6 +34,10 @@ pub struct MovingObstacleTrackerConfig {
     pub window: f64,
     /// Slower obstacles are left to the costmap \[m/s\].
     pub min_speed: f64,
+    /// An obstacle counts as moving once it has come this far \[m\].
+    /// The visible part of a standing one changes as the robot drives by,
+    /// which looks like motion over up to half its width.
+    pub min_travel: f64,
     /// Groups wider than this are taken for unmapped structure \[m\].
     pub max_size: f64,
     /// Obstacle cells this close to a mapped one belong to the map \[m\];
@@ -50,6 +54,7 @@ impl Default for MovingObstacleTrackerConfig {
             gate: 0.5,
             window: 0.8,
             min_speed: 0.1,
+            min_travel: 0.2,
             max_size: 1.2,
             map_margin: 0.05,
             coast: 1.0,
@@ -61,6 +66,12 @@ impl Default for MovingObstacleTrackerConfig {
 struct Track {
     /// Time, centre and radius, oldest first.
     history: VecDeque<(f64, Point2D, f64)>,
+    /// Where it was last known to stand, and since when it has not.
+    start: Point2D,
+    /// It has come `min_travel` from `start`.
+    travelled: bool,
+    /// Last time it was faster than `min_speed` or not yet on the move.
+    fast: f64,
 }
 
 impl Track {
@@ -109,6 +120,7 @@ impl MovingObstacleTracker {
             ("window", config.window),
             ("max_size", config.max_size),
             ("map_margin", config.map_margin),
+            ("min_travel", config.min_travel),
             ("coast", config.coast),
         ] {
             if !(value.is_finite() && value > 0.0) {
@@ -206,12 +218,16 @@ impl MovingObstacleTracker {
         for ((centre, size), track) in groups.into_iter().zip(matched) {
             let mut track = track.unwrap_or(Track {
                 history: VecDeque::new(),
+                start: centre,
+                travelled: false,
+                fast: time,
             });
             track.history.push_back((time, centre, size / 2.0));
             // Keep enough to know the velocity when it was hidden for a while.
             while track.history.len() > 3 && time - track.history[0].0 > self.config.window + 1e-9 {
                 track.history.pop_front();
             }
+            self.note_travel(&mut track, time);
             self.tracks.push(track);
         }
         for track in old.into_iter().flatten() {
@@ -222,9 +238,25 @@ impl MovingObstacleTracker {
         }
     }
 
+    /// Decides whether the obstacle has really gone somewhere. One that
+    /// stops for longer than `coast` has to prove it again.
+    fn note_travel(&self, track: &mut Track, time: f64) {
+        let Some((at, velocity)) = track.state(time) else {
+            return;
+        };
+        if velocity.0.hypot(velocity.1) >= self.config.min_speed {
+            track.fast = time;
+        } else if track.travelled && time - track.fast > self.config.coast {
+            (track.start, track.travelled) = (at, false);
+        }
+        track.travelled |=
+            (at.x - track.start.x).hypot(at.y - track.start.y) >= self.config.min_travel;
+    }
+
     fn moving(&self, track: &Track, time: f64) -> Option<MovingObstacle> {
         let (position, velocity) = track.state(time)?;
-        (velocity.0.hypot(velocity.1) >= self.config.min_speed).then(|| MovingObstacle {
+        let fast = velocity.0.hypot(velocity.1) >= self.config.min_speed;
+        (fast && track.travelled).then(|| MovingObstacle {
             position,
             velocity,
             // The side in view may be the narrow one.
@@ -431,5 +463,42 @@ mod tests {
             tracker.update_scan(&[], 2.0 + 0.2 * f64::from(k));
         }
         assert!(tracker.obstacles(3.0).is_empty());
+    }
+
+    #[test]
+    fn a_changing_view_of_a_standing_box_is_not_motion() {
+        let empty = vec![0u8; N * N];
+        let mut tracker =
+            MovingObstacleTracker::new(MovingObstacleTrackerConfig::default(), &grid(&empty))
+                .unwrap();
+        // One side of a 0.3 m box comes into view bit by bit.
+        for k in 0..8 {
+            let seen: Vec<Point2D> = (0..=k.min(6))
+                .map(|i| Point2D::new(1.02 + 0.05 * f64::from(i), 1.02))
+                .collect();
+            let time = 0.2 * f64::from(k);
+            tracker.update_scan(&seen, time);
+            assert!(tracker.obstacles(time).is_empty(), "at {time}");
+        }
+    }
+
+    #[test]
+    fn an_obstacle_that_stopped_has_to_set_off_again() {
+        let empty = vec![0u8; N * N];
+        let mut tracker =
+            MovingObstacleTracker::new(MovingObstacleTrackerConfig::default(), &grid(&empty))
+                .unwrap();
+        let mut moving = Vec::new();
+        for k in 0..40 {
+            let time = 0.2 * f64::from(k);
+            // 0.4 m/s, a stand of 4 s, 0.4 m/s again.
+            let x = 0.5 + 0.4 * (time.min(1.4) + (time - 5.4).max(0.0));
+            let side = (0..7).map(|i| Point2D::new(x + 0.05 * f64::from(i), 1.02));
+            tracker.update_scan(&side.collect::<Vec<_>>(), time);
+            moving.push(!tracker.obstacles(time).is_empty());
+        }
+        assert!(moving[4..7].iter().all(|m| *m), "{moving:?}");
+        assert!(moving[14..27].iter().all(|m| !m), "{moving:?}");
+        assert!(moving[33..].iter().all(|m| *m), "{moving:?}");
     }
 }

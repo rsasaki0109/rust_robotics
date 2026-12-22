@@ -153,6 +153,9 @@ pub struct DiffDriveMppiConfig {
     pub reverse_weight: f64,
     /// Weight of the mean squared angular acceleration \[s^4/rad^2\].
     pub smoothness_weight: f64,
+    /// The same while a moving obstacle is within reach and reacting fast
+    /// matters more than driving smoothly.
+    pub moving_smoothness_weight: f64,
     /// Path points within this distance of a blocked one do not attract
     /// rollouts \[m\].
     pub detour_margin: f64,
@@ -185,7 +188,8 @@ impl Default for DiffDriveMppiConfig {
             progress_weight: 50.0,
             heading_weight: 10.0,
             reverse_weight: 300.0,
-            smoothness_weight: 5.0,
+            smoothness_weight: 20.0,
+            moving_smoothness_weight: 5.0,
             detour_margin: 0.6,
             allow_unknown: true,
             seed: 0,
@@ -225,6 +229,7 @@ impl DiffDriveMppiConfig {
             ("heading_weight", self.heading_weight),
             ("reverse_weight", self.reverse_weight),
             ("smoothness_weight", self.smoothness_weight),
+            ("moving_smoothness_weight", self.moving_smoothness_weight),
             ("detour_margin", self.detour_margin),
         ] {
             if !(value.is_finite() && value >= 0.0) {
@@ -451,8 +456,15 @@ impl DiffDriveMppi {
             ((pose.y - grid.origin.y) / grid.resolution) as f32,
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
-        self.score(grid, escaping);
-        self.score_moving(grid);
+        let near = self.moving_in_reach(pose);
+        let c = &self.config;
+        let smoothness = if near.is_empty() {
+            c.smoothness_weight
+        } else {
+            c.moving_smoothness_weight
+        };
+        self.score(grid, escaping, smoothness);
+        self.score_moving(grid, &near);
 
         let (best_rollout, best) = self
             .cost
@@ -624,24 +636,31 @@ impl DiffDriveMppi {
         })
     }
 
+    /// Moving obstacles the robot could come near within the horizon.
+    fn moving_in_reach(&self, pose: Pose2D) -> Vec<MovingObstacle> {
+        let c = &self.config;
+        let horizon = c.model_dt * c.time_steps as f64;
+        let in_reach = |o: &&MovingObstacle| {
+            let speed = o.velocity.0.hypot(o.velocity.1);
+            let keep = o.radius + c.robot_radius + c.moving_margin;
+            let gap = (o.position.x - pose.x).hypot(o.position.y - pose.y);
+            gap <= keep + (2.0 * c.vx_max + speed) * horizon
+        };
+        self.moving.iter().filter(in_reach).copied().collect()
+    }
+
     /// Add the cost of coming near moving obstacles. Contact is expensive
     /// but not ruled out: when it cannot be avoided, less is still better.
-    fn score_moving(&mut self, grid: &CostGrid<'_>) {
+    fn score_moving(&mut self, grid: &CostGrid<'_>, moving: &[MovingObstacle]) {
         let c = &self.config;
         let (steps, batch) = (c.time_steps, c.batch_size);
-        let reach = 2.0 * c.vx_max * c.model_dt * steps as f64;
         let gain = c.moving_weight as f32 / steps as f32;
-        for o in &self.moving {
-            let speed = o.velocity.0.hypot(o.velocity.1);
+        for o in moving {
             let keep = o.radius + c.robot_radius + c.moving_margin;
             let start = (
                 (o.position.x - grid.origin.x) / grid.resolution,
                 (o.position.y - grid.origin.y) / grid.resolution,
             );
-            let gap = (start.0 - f64::from(self.x[0])).hypot(start.1 - f64::from(self.y[0]));
-            if gap * grid.resolution > keep + reach + speed * c.model_dt * steps as f64 {
-                continue;
-            }
             let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
             let keep = (keep / grid.resolution) as f32;
             for t in 0..steps {
@@ -664,7 +683,7 @@ impl DiffDriveMppi {
     }
 
     /// Fill `cost`; colliding rollouts get infinity.
-    fn score(&mut self, grid: &CostGrid<'_>, escaping: bool) {
+    fn score(&mut self, grid: &CostGrid<'_>, escaping: bool, smoothness: f64) {
         let c = &self.config;
         let (steps, batch) = (c.time_steps, c.batch_size);
         self.cost.fill(0.0);
@@ -696,7 +715,7 @@ impl DiffDriveMppi {
         let reverse = c.reverse_weight as f32 / steps as f32;
         let dt = c.model_dt as f32;
         let lag = ((SMOOTHNESS_SPAN / c.model_dt).round() as usize).clamp(1, steps - 1);
-        let turn = c.smoothness_weight as f32 / ((steps - lag) as f32 * (lag as f32 * dt).powi(2));
+        let turn = smoothness as f32 / ((steps - lag) as f32 * (lag as f32 * dt).powi(2));
         for t in 0..steps {
             let row = t * batch..(t + 1) * batch;
             for (cost, &v) in self.cost.iter_mut().zip(&self.v[row.clone()]) {
