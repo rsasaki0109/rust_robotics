@@ -712,7 +712,9 @@ is near. Again on seeds not used before (90–94 with boxes, 90–92 map only,
   has turned it back twice is now avoided until the goal is reached.
 - **Office benchmark**, 13 seeds, 156 runs each, also used for tuning:
   reached 146 → 148, without contact 138 → 142, contacts 11 → 7, of which own
-  4 → 0. Room is about 1 cm less; times are 1–4 % shorter.
+  4 → 0. Room is about 1 cm less; times are 1–4 % shorter. The contacts were
+  flattered by choosing on these seeds: on 30 new ones, 116 runs with moving
+  obstacles, the same settings had 49 contacts, 21 of them own.
 - **Limits:** seeds 91 and 98 had no room for the posts, for either. With so
   few hits, the difference among posts is not certain. Nav2 has its shipped
   parameters; tuning was done for ours only.

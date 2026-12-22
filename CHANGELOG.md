@@ -46,7 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RouteKeeper::given_up`: where the route just left was blocked.
   `Navigator` avoids a place that has turned it back twice, instead of going
   to and fro before a narrow gap. `DiffDriveMppiConfig::moving_temperature`:
-  the temperature while a moving obstacle is within reach.
+  the temperature while a moving obstacle comes near.
+- `DiffDriveMppiConfig::moving_alert`: how near the present plan must come to
+  a moving obstacle before the limits and weights for quick reactions apply.
+  They used to apply to any moving obstacle up to several metres away.
 - `RecoverySequence::next_retrace`: `Navigator` goes back at once when it
   stands with no room to move, instead of trying to turn and waiting first.
   It also no longer creeps over the last half metre to a goal.
