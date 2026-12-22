@@ -6,12 +6,20 @@
 //! this time is kept. It uses no map, so it still acts when the costmap or
 //! the controller is late.
 
+use alloc::vec::Vec;
+
 #[cfg(not(feature = "std"))]
 use num_traits::Float;
 
 use rust_robotics_core::{Point2D, Pose2D, RoboticsError, RoboticsResult};
 
 use crate::regulated_pure_pursuit::unicycle_step;
+
+/// Fastest and slowest forward speed away from something touched \[m/s\].
+const ESCAPE_SPEED: f64 = 0.15;
+const MIN_ESCAPE_SPEED: f64 = 0.02;
+/// Allowance for noise in the distance to something touched \[m\].
+const ESCAPE_MARGIN: f64 = 0.005;
 
 /// Parameters of [`CollisionMonitor`]. Defaults follow nav2_bringup, with a
 /// circular robot.
@@ -63,8 +71,36 @@ impl CollisionMonitor {
     /// Seconds until `points` (robot frame) are inside the robot at these
     /// speeds, if that is within `time_before_collision`.
     pub fn time_to_collision(&self, linear: f64, angular: f64, points: &[Point2D]) -> Option<f64> {
+        self.time_until_within(self.config.robot_radius, linear, angular, points)
+    }
+
+    /// The same, except that if some points already are inside, it is the
+    /// time until they come closer still, so that the robot can drive away
+    /// from them. Turning on the spot then counts as a collision, since a
+    /// robot is rarely quite round.
+    pub fn time_to_deeper_collision(
+        &self,
+        linear: f64,
+        angular: f64,
+        points: &[Point2D],
+    ) -> Option<f64> {
+        let radius = match self.depth(points) {
+            Some(_) if linear.abs() < MIN_ESCAPE_SPEED => return Some(0.0),
+            Some(distance) => (distance - ESCAPE_MARGIN).max(0.0),
+            None => self.config.robot_radius,
+        };
+        self.time_until_within(radius, linear, angular, points)
+    }
+
+    fn time_until_within(
+        &self,
+        radius: f64,
+        linear: f64,
+        angular: f64,
+        points: &[Point2D],
+    ) -> Option<f64> {
         let c = &self.config;
-        let r2 = c.robot_radius * c.robot_radius;
+        let r2 = radius * radius;
         let hit = |pose: Pose2D| {
             let inside = |p: &&Point2D| (p.x - pose.x).powi(2) + (p.y - pose.y).powi(2) <= r2;
             points.iter().filter(inside).take(c.min_points).count() == c.min_points
@@ -83,15 +119,44 @@ impl CollisionMonitor {
         None
     }
 
+    /// Distance of the points that are inside the robot, `None` if there are
+    /// not enough of them.
+    pub(crate) fn depth(&self, points: &[Point2D]) -> Option<f64> {
+        let c = &self.config;
+        let mut inside: Vec<f64> = points
+            .iter()
+            .map(|p| p.x.hypot(p.y))
+            .filter(|&d| d <= c.robot_radius)
+            .collect();
+        (inside.len() >= c.min_points).then(|| {
+            *inside
+                .select_nth_unstable_by(c.min_points - 1, f64::total_cmp)
+                .1
+        })
+    }
+
     /// The command, scaled down if needed.
     pub fn limit(&self, linear: f64, angular: f64, points: &[Point2D]) -> (f64, f64) {
-        match self.time_to_collision(linear, angular, points) {
-            Some(time) => {
-                let scale = time / self.config.time_before_collision;
-                (scale * linear, scale * angular)
-            }
-            None => (linear, angular),
-        }
+        let time = self.time_to_collision(linear, angular, points);
+        self.scale(time, linear, angular)
+    }
+
+    /// Like [`limit`](Self::limit), but a robot that is touching something
+    /// may go slowly as long as it comes no closer. For getting out of a
+    /// tight place, not for normal driving.
+    pub fn limit_escape(&self, linear: f64, angular: f64, points: &[Point2D]) -> (f64, f64) {
+        let cap = match self.depth(points) {
+            Some(_) => ESCAPE_SPEED / linear.abs().max(ESCAPE_SPEED),
+            None => 1.0,
+        };
+        let (linear, angular) = (cap * linear, cap * angular);
+        let time = self.time_to_deeper_collision(linear, angular, points);
+        self.scale(time, linear, angular)
+    }
+
+    fn scale(&self, time: Option<f64>, linear: f64, angular: f64) -> (f64, f64) {
+        let scale = time.map_or(1.0, |t| t / self.config.time_before_collision);
+        (scale * linear, scale * angular)
     }
 }
 
@@ -113,6 +178,23 @@ mod tests {
         assert_eq!(monitor.limit(-0.2, 0.0, &wall(0.4)), (-0.2, 0.0));
         // Fewer than `min_points` are taken for noise.
         assert_eq!(monitor.limit(0.5, 0.0, &wall(0.4)[..5]), (0.5, 0.0));
+    }
+
+    #[test]
+    fn drives_away_from_what_it_touches_but_no_closer() {
+        let monitor = CollisionMonitor::new(CollisionMonitorConfig::default()).unwrap();
+        let points = wall(0.2);
+        assert_eq!(monitor.limit_escape(-0.5, 0.4, &points), (-0.15, 0.12));
+        assert!(monitor.limit_escape(0.1, 0.0, &points).0 < 0.02);
+        assert_eq!(monitor.limit_escape(0.0, 1.0, &points), (0.0, 0.0));
+        // Not in normal driving.
+        assert_eq!(monitor.limit(-0.5, 0.4, &points), (0.0, 0.0));
+        // Between two walls 0.42 m apart: along them, but not into one.
+        let side = |y: f64| (0..60).map(move |i| Point2D::new(0.02 * f64::from(i) - 0.6, y));
+        let gap: Vec<Point2D> = side(0.21).chain(side(-0.21)).collect();
+        assert_eq!(monitor.limit_escape(0.1, 0.0, &gap), (0.1, 0.0));
+        assert_eq!(monitor.limit_escape(-0.1, 0.0, &gap), (-0.1, 0.0));
+        assert!(monitor.limit_escape(0.1, 0.5, &gap).0 < 0.06);
     }
 
     #[test]

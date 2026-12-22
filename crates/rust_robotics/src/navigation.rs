@@ -39,6 +39,7 @@
 //! scan shows, so an obstacle the sensor cannot see is not avoided unless it
 //! is on the map; this does not replace a safety-rated stop.
 
+use std::any::Any;
 use std::collections::VecDeque;
 
 use rust_robotics_control::collision_monitor::CollisionMonitorConfig;
@@ -55,11 +56,16 @@ use rust_robotics_control::recovery::{
 };
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
 use rust_robotics_planning::costmap::{
-    Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer, InflationLayerConfig,
-    LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, RouteKeeper, RouteKeeperConfig,
-    StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
+    CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer,
+    InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, RouteKeeper,
+    RouteKeeperConfig, StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
+    LETHAL_OBSTACLE,
 };
 
+/// Distance between the places remembered for going back \[m\], and their
+/// number.
+const TRAIL_SPACING: f64 = 0.1;
+const TRAIL_LENGTH: usize = 50;
 /// Scan points this close to a moving obstacle belong to it \[m\].
 const MOVING_MARGIN: f64 = 0.1;
 
@@ -306,6 +312,8 @@ pub struct Navigator {
     pending: VecDeque<(f64, f64)>,
     /// Recovery movement under way.
     motion: Option<(Movement, RecoveryMotion)>,
+    /// Places the robot came through lately, oldest first, without loops.
+    trail: VecDeque<Point2D>,
     replan: bool,
     last_plan: Option<f64>,
     /// How long the controller has been failing \[s\].
@@ -381,6 +389,7 @@ impl Navigator {
         let mut global = LayeredCostmap::new(blank(map.width, map.height, map.origin)?);
         global.add_layer(layer()?)?;
         global.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
+        global.add_layer(StuckPlaces::new(config.robot_radius))?;
         global.add_layer(InflationLayer::new(config.inflation.clone())?)?;
         let side = (config.local_size / map.resolution).round().max(1.0) as usize;
         let mut local =
@@ -404,6 +413,7 @@ impl Navigator {
             scan: None,
             pending: VecDeque::from(vec![(0.0, 0.0); delay]),
             motion: None,
+            trail: VecDeque::new(),
             replan: false,
             last_plan: None,
             failing: 0.0,
@@ -473,6 +483,7 @@ impl Navigator {
     /// seconds and send what it returns, zeros included.
     pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
         let mut planned = false;
+        self.record(state.pose);
         let command = if self.goals.is_empty() {
             (0.0, 0.0)
         } else if !self.sensors_ready(state) {
@@ -547,6 +558,33 @@ impl Navigator {
         self.local.costmap()
     }
 
+    /// Add a place to the trail, or cut off what came after an earlier visit.
+    fn record(&mut self, pose: Pose2D) {
+        if !(pose.x.is_finite() && pose.y.is_finite()) {
+            return;
+        }
+        let away = |p: &Point2D| (p.x - pose.x).hypot(p.y - pose.y);
+        if let Some(k) = self
+            .trail
+            .iter()
+            .position(|p| away(p) < 0.8 * TRAIL_SPACING)
+        {
+            self.trail.truncate(k + 1);
+            return;
+        }
+        let gone = self.trail.back().map_or(f64::INFINITY, away);
+        if gone > 5.0 * TRAIL_SPACING {
+            // The start, or a jump of the localization.
+            self.trail.clear();
+        }
+        if gone >= TRAIL_SPACING {
+            self.trail.push_back(Point2D::new(pose.x, pose.y));
+            if self.trail.len() > TRAIL_LENGTH {
+                self.trail.pop_front();
+            }
+        }
+    }
+
     fn sensors_ready(&self, state: &RobotState) -> bool {
         let p = state.pose;
         [p.x, p.y, p.yaw, state.linear, state.angular, state.time]
@@ -560,6 +598,7 @@ impl Navigator {
 
     fn begin_goal(&mut self) {
         self.recovery.reset();
+        self.forget_stuck_places();
         self.motion = None;
         self.turning_since = None;
         self.failing = 0.0;
@@ -645,17 +684,31 @@ impl Navigator {
             self.replan = false;
             *planned = true;
             failed = !self.plan(goal.position, pose, time);
+            if failed && self.forget_stuck_places() {
+                // The only way may be through one of them after all.
+                self.global.update_map(pose);
+                failed = !self.plan(goal.position, pose, time);
+            }
         }
 
         let mut command = (0.0, 0.0);
-        if let Some((_, motion)) = &mut self.motion {
+        if let Some((movement, motion)) = &mut self.motion {
             let map = self.local.costmap();
+            let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
+            let touching = self.monitor.is_touching(pose, fixed);
+            let retracing = matches!(movement, Movement::Retrace(_));
             let status = motion.update(pose, self.config.controller.model_dt, |p| {
-                // Turning on the spot is safe for a round robot.
-                (p.x, p.y) == (pose.x, pose.y)
-                    || map
-                        .cost_at_world(p.x, p.y)
-                        .is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+                // Turning on the spot is safe for a round robot with room.
+                let turning = (p.x, p.y) == (pose.x, pose.y);
+                // It got here this way, however tight the map says it is;
+                // the monitor keeps it from coming closer to anything.
+                let limit = if retracing {
+                    LETHAL_OBSTACLE
+                } else {
+                    INSCRIBED_INFLATED_OBSTACLE
+                };
+                (turning && (retracing || !touching))
+                    || (!turning && map.cost_at_world(p.x, p.y).is_some_and(|c| c < limit))
             });
             match status {
                 MotionStatus::Running(linear, angular) => command = (linear, angular),
@@ -741,9 +794,14 @@ impl Navigator {
             Some(RecoveryAction::Move(movement)) => {
                 let config = self.config.recovery_motion;
                 // A movement of invalid size is skipped.
-                self.motion = RecoveryMotion::new(config, movement, state.pose)
-                    .ok()
-                    .map(|motion| (movement, motion));
+                let motion = if let Movement::Retrace(length) = movement {
+                    self.avoid_place(state.pose);
+                    let trail = self.trail.make_contiguous();
+                    RecoveryMotion::retrace(config, length, trail, state.pose)
+                } else {
+                    RecoveryMotion::new(config, movement, state.pose)
+                };
+                self.motion = motion.ok().map(|motion| (movement, motion));
             }
             None => {
                 self.finish(NavigationStatus::Failed);
@@ -762,6 +820,31 @@ impl Navigator {
         true
     }
 
+    /// Plan round this place from now on, unless the goal is there.
+    fn avoid_place(&mut self, pose: Pose2D) {
+        let near = |g: &Goal| {
+            let away = (g.position.x - pose.x).hypot(g.position.y - pose.y);
+            away <= self.config.robot_radius + self.config.goal_tolerance
+        };
+        if self.goals.front().is_some_and(near) {
+            return;
+        }
+        if let Some(layer) = self.global.layer_mut::<StuckPlaces>() {
+            layer.places.push(Point2D::new(pose.x, pose.y));
+        }
+        self.global.request_full_update();
+    }
+
+    /// Whether there were any.
+    fn forget_stuck_places(&mut self) -> bool {
+        let layer = self.global.layer_mut::<StuckPlaces>();
+        let any = layer.is_some_and(|l| !std::mem::take(&mut l.places).is_empty());
+        if any {
+            self.global.request_full_update();
+        }
+        any
+    }
+
     /// Keep a command from causing a collision.
     fn limit(&mut self, command: (f64, f64), state: &RobotState) -> (f64, f64) {
         let moving = self.tracker.obstacles(state.time);
@@ -772,7 +855,64 @@ impl Navigator {
             pending: self.pending.make_contiguous(),
         };
         let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
-        self.monitor.limit(&motion, command, fixed, &moving)
+        if matches!(self.motion, Some((Movement::Retrace(_), _))) {
+            self.monitor.limit_escape(&motion, command, fixed, &moving)
+        } else {
+            self.monitor.limit(&motion, command, fixed, &moving)
+        }
+    }
+}
+
+/// Blocks the places where the robot could not get on.
+#[derive(Debug)]
+struct StuckPlaces {
+    places: Vec<Point2D>,
+    /// How far round them paths are kept away \[m\].
+    radius: f64,
+}
+
+impl StuckPlaces {
+    fn new(radius: f64) -> Self {
+        let places = Vec::new();
+        Self { places, radius }
+    }
+}
+
+impl Layer for StuckPlaces {
+    fn name(&self) -> &str {
+        "stuck_places"
+    }
+
+    /// Changes come with a request for a full update.
+    fn update_bounds(&mut self, _: Pose2D, _: &Costmap2D, _: &mut CellBounds) {}
+
+    fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
+        let width = master.width();
+        for p in &self.places {
+            let (x, y) = master.world_to_map_unbounded(p.x, p.y);
+            let reach = (self.radius / master.resolution()).ceil() as i64;
+            for (dx, dy) in (-reach..=reach).flat_map(|i| (-reach..=reach).map(move |j| (i, j))) {
+                let away = (dx as f64).hypot(dy as f64) * master.resolution();
+                let (Ok(mx), Ok(my)) = (usize::try_from(x + dx), usize::try_from(y + dy)) else {
+                    continue;
+                };
+                let inside = (bounds.min_x..bounds.max_x).contains(&mx)
+                    && (bounds.min_y..bounds.max_y).contains(&my);
+                if inside && away <= self.radius {
+                    // Centres are kept out; it is not an obstacle to inflate.
+                    let cell = &mut master.data_mut()[my * width + mx];
+                    *cell = (*cell).max(INSCRIBED_INFLATED_OBSTACLE);
+                }
+            }
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 

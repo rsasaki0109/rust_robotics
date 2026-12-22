@@ -16,6 +16,8 @@ struct World {
     sent: VecDeque<(f64, f64)>,
     step: usize,
     scanning: bool,
+    /// Something the laser misses, which the base cannot drive onto.
+    snag: Option<Block>,
 }
 
 type Block = [f64; 4];
@@ -58,6 +60,7 @@ impl World {
             sent: vec![(0.0, 0.0); delay].into(),
             step: 0,
             scanning: true,
+            snag: None,
         }
     }
 
@@ -95,7 +98,16 @@ impl World {
         let (v, w) = self.sent.pop_front().unwrap();
         self.speed.0 += (v - self.speed.0).clamp(-0.125, 0.125);
         self.speed.1 += (w - self.speed.1).clamp(-0.16, 0.16);
-        self.pose = unicycle_step(self.pose, self.speed.0, self.speed.1, 0.05);
+        let next = unicycle_step(self.pose, self.speed.0, self.speed.1, 0.05);
+        let caught = |p: Pose2D| {
+            self.snag
+                .is_some_and(|b| p.x >= b[0] && p.y >= b[1] && p.x < b[2] && p.y < b[3])
+        };
+        if caught(next) {
+            self.speed = (0.0, 0.0);
+        } else {
+            self.pose = next;
+        }
         let touching = (0..W * H).any(|i| {
             let (x, y) = ((i % W) as f64 + 0.5, (i / W) as f64 + 0.5);
             self.cells[i] && (x * RES - self.pose.x).hypot(y * RES - self.pose.y) < RADIUS - 0.02
@@ -178,12 +190,38 @@ fn tries_to_recover_then_gives_up_and_accepts_another_goal() {
     let spin = Movement::Spin(1.57);
     assert_eq!(
         movements,
-        [spin, Movement::Wait(5.0), Movement::Drive(-0.3), spin]
+        [spin, Movement::Wait(5.0), Movement::Retrace(0.6), spin]
     );
     assert_eq!(world.navigator.recoveries(), 6);
     world.navigator.set_goal(Goal::position(2.5, 3.0)).unwrap();
     assert_eq!(world.navigator.recoveries(), 0);
     assert_eq!(world.run(20.0), NavigationStatus::Reached);
+}
+
+#[test]
+fn goes_back_and_takes_another_way_where_it_gets_stuck() {
+    // Two gaps in a wall; the robot cannot get through the nearer one.
+    let wall = [
+        [3.0, 0.0, 3.2, 0.6],
+        [3.0, 1.4, 3.2, 1.7],
+        [3.0, 2.4, 3.2, 4.0],
+    ];
+    let mut world = World::new(&wall, &[], 0);
+    world.snag = Some([3.0, 1.5, 3.2, 2.6]);
+    world.navigator.config.progress_time = 2.0;
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    assert_eq!(world.run(45.0), NavigationStatus::Reached);
+    assert!(world.navigator.recoveries() >= 3);
+
+    // With only that way, it is tried again and then given up.
+    let mut world = World::new(&[[3.0, 0.0, 3.2, 1.7], wall[2]], &[], 0);
+    world.snag = Some([3.0, 1.5, 3.2, 2.6]);
+    world.navigator.config.progress_time = 2.0;
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    assert_eq!(world.run(60.0), NavigationStatus::Failed);
+    world.snag = None;
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    assert_eq!(world.run(30.0), NavigationStatus::Reached);
 }
 
 #[test]

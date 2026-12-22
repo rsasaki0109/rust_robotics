@@ -15,12 +15,17 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use num_traits::Float;
 
-use rust_robotics_core::{normalize_angle, Pose2D, RoboticsError, RoboticsResult};
+use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
 
 /// Distance between collision checks along a recovery motion \[m\].
 const CHECK_SPACING: f64 = 0.05;
 /// Angle between collision checks of a spin \[rad\].
 const CHECK_ANGLE: f64 = 0.05;
+/// Going back along a trail: close enough to a place on it and to its end,
+/// and distance of the place to steer for \[m\].
+const TRAIL_REACHED: f64 = 0.08;
+const TRAIL_END: f64 = 0.12;
+const TRAIL_AIM: f64 = 0.2;
 
 /// Whether the robot is getting anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +90,9 @@ pub enum Movement {
     Drive(f64),
     /// Stand still \[s\].
     Wait(f64),
+    /// Go back this far along the way the robot came \[m\]; straight back if
+    /// that is not known. See [`RecoveryMotion::retrace`].
+    Retrace(f64),
 }
 
 /// Parameters of [`RecoveryMotion`]. Defaults follow nav2_bringup.
@@ -128,7 +136,7 @@ pub enum MotionStatus {
 }
 
 /// One movement being carried out.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryMotion {
     config: RecoveryMotionConfig,
     movement: Movement,
@@ -137,6 +145,8 @@ pub struct RecoveryMotion {
     /// Angle left to turn or time left to wait.
     left: f64,
     elapsed: f64,
+    /// Places still to go back through, the next one last.
+    way_back: Vec<Point2D>,
 }
 
 impl RecoveryMotion {
@@ -150,7 +160,7 @@ impl RecoveryMotion {
         let (slow, fast) = config.spin_speed;
         let size = match movement {
             Movement::Spin(v) | Movement::Drive(v) => v.abs(),
-            Movement::Wait(v) => v,
+            Movement::Wait(v) | Movement::Retrace(v) => v,
         };
         if ![
             config.drive_speed,
@@ -176,7 +186,34 @@ impl RecoveryMotion {
             last_yaw: pose.yaw,
             left: size,
             elapsed: 0.0,
+            way_back: Vec::new(),
         })
+    }
+
+    /// Go back `length` metres along `trail`, the places the robot came
+    /// through, oldest first. It drives backwards where it came forwards.
+    /// Without a trail it is a straight drive backwards.
+    pub fn retrace(
+        config: RecoveryMotionConfig,
+        length: f64,
+        trail: &[Point2D],
+        pose: Pose2D,
+    ) -> RoboticsResult<Self> {
+        let mut motion = Self::new(config, Movement::Retrace(length), pose)?;
+        let (mut last, mut way) = (Point2D::new(pose.x, pose.y), 0.0);
+        for &p in trail.iter().rev() {
+            way += (p.x - last.x).hypot(p.y - last.y);
+            last = p;
+            motion.way_back.push(p);
+            if way >= length {
+                break;
+            }
+        }
+        motion.way_back.reverse();
+        if !motion.way_back.is_empty() && way < TRAIL_END {
+            motion.way_back.clear();
+        }
+        Ok(motion)
     }
 
     /// The next command, `dt` seconds after the last one. `is_free` tells
@@ -220,7 +257,12 @@ impl RecoveryMotion {
                     MotionStatus::Blocked
                 }
             }
-            Movement::Drive(length) => {
+            Movement::Retrace(_) if !self.way_back.is_empty() => self.go_back(pose, late, is_free),
+            Movement::Drive(_) | Movement::Retrace(_) => {
+                let length = match self.movement {
+                    Movement::Drive(length) => length,
+                    _ => -self.left,
+                };
                 let left = length.abs() - distance(self.start, pose);
                 if left <= 0.0 {
                     return MotionStatus::Finished;
@@ -241,6 +283,56 @@ impl RecoveryMotion {
                 }
             }
         }
+    }
+}
+
+impl RecoveryMotion {
+    /// One step of following the trail back.
+    fn go_back(
+        &mut self,
+        pose: Pose2D,
+        late: bool,
+        is_free: impl Fn(Pose2D) -> bool,
+    ) -> MotionStatus {
+        let c = self.config;
+        let away = |p: &Point2D| (p.x - pose.x).hypot(p.y - pose.y);
+        let end = self.way_back[0];
+        if away(&end) <= TRAIL_END {
+            return MotionStatus::Finished;
+        }
+        if late {
+            return MotionStatus::TimedOut;
+        }
+        // Drop what it is at or, a little to the side, has gone past.
+        while let [.., next, last] = self.way_back[..] {
+            if away(&last) > TRAIL_REACHED && away(&next) > away(&last) {
+                break;
+            }
+            self.way_back.pop();
+        }
+        let reach = c.drive_speed * c.look_ahead;
+        let blocked = |p: &&Point2D| !is_free(Pose2D::new(p.x, p.y, pose.yaw));
+        let near = self.way_back.iter().rev().take_while(|p| away(p) <= reach);
+        if near.into_iter().any(|p| blocked(&p)) {
+            return MotionStatus::Blocked;
+        }
+        let target = self
+            .way_back
+            .iter()
+            .rev()
+            .find(|p| away(p) > TRAIL_AIM)
+            .unwrap_or(&end);
+        let (sin, cos) = pose.yaw.sin_cos();
+        let (dx, dy) = (target.x - pose.x, target.y - pose.y);
+        let (x, y) = (cos * dx + sin * dy, cos * dy - sin * dx);
+        if y.abs() > 2.0 * x.abs() {
+            // It turned on the spot here; line up, whichever way is shorter.
+            return MotionStatus::Running(0.0, c.spin_speed.0 * (x * y).signum());
+        }
+        // Pure pursuit, in either direction.
+        let speed = c.drive_speed * x.signum();
+        let turn = (speed * 2.0 * y / (x * x + y * y)).clamp(-c.spin_speed.1, c.spin_speed.1);
+        MotionStatus::Running(speed, turn)
     }
 }
 
@@ -272,14 +364,15 @@ pub struct RecoverySequence {
 }
 
 impl Default for RecoverySequence {
-    /// Clear, spin a quarter turn, wait 5 s, back up 0.3 m; six in all.
+    /// Clear, spin a quarter turn, wait 5 s, go back 0.6 m; six in all.
+    /// Nav2 backs up 0.3 m in a straight line instead.
     fn default() -> Self {
         Self {
             actions: vec![
                 RecoveryAction::ClearCostmaps,
                 RecoveryAction::Move(Movement::Spin(1.57)),
                 RecoveryAction::Move(Movement::Wait(5.0)),
-                RecoveryAction::Move(Movement::Drive(-0.3)),
+                RecoveryAction::Move(Movement::Retrace(0.6)),
             ],
             max_recoveries: 6,
             recoveries: 0,
@@ -394,6 +487,49 @@ mod tests {
         // Touching something in front does not keep it from backing away.
         let (_, end, _) = carry_out(Movement::Drive(-0.3), start, |p| p.y < -0.01);
         assert_eq!(end, MotionStatus::Finished);
+    }
+
+    #[test]
+    fn goes_back_the_way_it_came() {
+        // Forward along a curve, then a turn on the spot, then forward.
+        let mut pose = Pose2D::origin();
+        let mut trail = vec![Point2D::new(0.0, 0.0)];
+        for k in 0..160 {
+            let (v, w) = match k {
+                0..=79 => (0.2, 0.8),
+                80..=110 => (0.0, 1.0),
+                _ => (0.2, 0.0),
+            };
+            pose = unicycle_step(pose, v, w, DT);
+            trail.push(Point2D::new(pose.x, pose.y));
+        }
+        let config = RecoveryMotionConfig {
+            time_allowance: 30.0,
+            ..Default::default()
+        };
+        let off = |p: Pose2D| {
+            let away = |q: &Point2D| (q.x - p.x).hypot(q.y - p.y);
+            trail.iter().map(away).fold(f64::INFINITY, f64::min)
+        };
+        let mut back = RecoveryMotion::retrace(config, 5.0, &trail, pose).unwrap();
+        let end = loop {
+            match back.update(pose, DT, |_| true) {
+                MotionStatus::Running(v, w) => pose = unicycle_step(pose, v, w, DT),
+                end => break end,
+            }
+            assert!(off(pose) < 0.05, "{pose:?}");
+        };
+        assert_eq!(end, MotionStatus::Finished);
+        assert!(pose.x.hypot(pose.y) < 0.13, "{pose:?}");
+
+        // Without a trail it backs straight up; with one it stops for obstacles.
+        let mut back = RecoveryMotion::retrace(config, 0.6, &[], pose).unwrap();
+        let first = back.update(pose, DT, |_| true);
+        assert_eq!(first, MotionStatus::Running(-0.15, 0.0));
+        let trail = [Point2D::new(0.0, 0.0), Point2D::new(0.2, 0.0)];
+        let here = Pose2D::new(0.4, 0.0, 0.0);
+        let mut back = RecoveryMotion::retrace(config, 0.6, &trail, here).unwrap();
+        assert_eq!(back.update(here, DT, |p| p.x > 0.3), MotionStatus::Blocked);
     }
 
     #[test]

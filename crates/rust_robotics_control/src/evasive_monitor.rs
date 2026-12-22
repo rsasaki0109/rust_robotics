@@ -107,6 +107,12 @@ impl EvasiveMonitor {
         &self.config
     }
 
+    /// Whether some of `points` are inside a robot at `pose` already. It can
+    /// then only get away with [`limit_escape`](Self::limit_escape).
+    pub fn is_touching(&self, pose: Pose2D, points: &[Point2D]) -> bool {
+        self.fixed.depth(&to_robot(pose, points)).is_some()
+    }
+
     /// The command to send instead of `command`. `points` are the sensor
     /// points that do not belong to `moving` (see [`fixed_points`]);
     /// everything is in the frame of `state.pose` and at the present time.
@@ -117,8 +123,35 @@ impl EvasiveMonitor {
         points: &[Point2D],
         moving: &[MovingObstacle],
     ) -> (f64, f64) {
+        self.limit_with(state, command, points, moving, false)
+    }
+
+    /// Like [`limit`](Self::limit), for getting out of a tight place: see
+    /// [`CollisionMonitor::limit_escape`].
+    pub fn limit_escape(
+        &self,
+        state: &MotionState<'_>,
+        command: (f64, f64),
+        points: &[Point2D],
+        moving: &[MovingObstacle],
+    ) -> (f64, f64) {
+        self.limit_with(state, command, points, moving, true)
+    }
+
+    fn limit_with(
+        &self,
+        state: &MotionState<'_>,
+        command: (f64, f64),
+        points: &[Point2D],
+        moving: &[MovingObstacle],
+        escape: bool,
+    ) -> (f64, f64) {
         let points = to_robot(state.pose, points);
-        let command = self.fixed.limit(command.0, command.1, &points);
+        let command = if escape {
+            self.fixed.limit_escape(command.0, command.1, &points)
+        } else {
+            self.fixed.limit(command.0, command.1, &points)
+        };
         let mut best = (command, self.outcome(state, command, moving));
         if best.1 .0 == f64::INFINITY {
             return command;

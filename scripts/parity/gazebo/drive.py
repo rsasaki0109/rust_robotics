@@ -111,6 +111,21 @@ def scenario(world, count, boxes, seed):
     return goals, placed
 
 
+def wedge(world, goals, seed):
+    """A start with a pillar on one side and a box on the other, 1 cm from
+    the body each, and that box."""
+    rng = random.Random(seed)
+    for _ in range(1000):
+        pillar = [1.1 * rng.choice((-1, 0, 1)) for _ in range(2)]
+        side = rng.randrange(4) * math.pi / 2
+        out = lambda d: (pillar[0] + d * math.cos(side), pillar[1] + d * math.sin(side))
+        robot, box = out(0.15 + 0.01 + BODY[2]), out(0.15 + 0.02 + 2 * BODY[2] + BOX / 2)
+        others = [o for o in world.occupied if math.dist(o, pillar) > 0.25]
+        if (all(math.dist(box, o) > 0.2 and math.dist(robot, o) > 0.6 for o in others)
+                and all(math.dist(box, g[:2]) > 0.8 for g in goals) and math.dist(robot, goals[0][:2]) > 1.0):
+            return (*robot, side + rng.choice((-1, 1)) * math.pi / 2), [box]
+    raise RuntimeError("no place for this")
+
 def world_file(folder, boxes):
     """nav2's sandbox with our boxes in it."""
     path = os.path.join(folder, "world.sdf")
@@ -208,7 +223,8 @@ class Driver(Node):
                 m = PoseWithCovarianceStamped()
                 m.header.frame_id, m.header.stamp = "map", self.get_clock().now().to_msg()
                 m.pose.pose.position.x, m.pose.pose.position.y = START[:2]
-                m.pose.pose.orientation.w = 1.0
+                m.pose.pose.orientation.z = math.sin(START[2] / 2)
+                m.pose.pose.orientation.w = math.cos(START[2] / 2)
                 m.pose.covariance[0] = m.pose.covariance[7] = 0.25
                 m.pose.covariance[35] = 0.068
                 self.initial.publish(m)
@@ -294,12 +310,17 @@ def main():
     args.add_argument("--goals", type=int, default=5)
     args.add_argument("--boxes", type=int, default=0)
     args.add_argument("--seed", type=int, default=0)
+    args.add_argument("--wedged", action="store_true", help="start squeezed in between a pillar and a box")
     args.add_argument("--node", default=os.path.join(REPO, "ros2_nodes/navigator_node/target/release/navigator_node"))
     args = args.parse_args()
     # Clean up when told to stop, as by timeout(1).
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
     goals, boxes = scenario(Map(MAP), args.goals, args.boxes, args.seed)
+    if args.wedged:
+        global START
+        START, boxes = wedge(Map(MAP), goals, args.seed)
+        print("start", [round(v, 2) for v in START], "box", [round(v, 2) for v in boxes[0]], "goals", goals)
     folder = tempfile.mkdtemp(prefix=f"drive_{args.stack}_")
     print("logs in", folder)
     os.environ["GZ_SIM_RESOURCE_PATH"] = ":".join((os.path.join(SIM, "models"), os.path.dirname(SIM)))
@@ -326,7 +347,8 @@ def main():
                   "-p", "config_file:=" + bridge,
                   "-p", "expand_gz_topic_names:=true"])
         subprocess.run([os.path.join(lib, "ros_gz_sim", "create"), "-name", "turtlebot3_waffle",
-                        "-file", sdf, "-x", str(START[0]), "-y", str(START[1]), "-z", "0.01"],
+                        "-file", sdf, "-x", str(START[0]), "-y", str(START[1]), "-z", "0.01",
+                        "-Y", str(START[2])],
                        check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with open(os.path.join(SIM, "urdf", "turtlebot3_waffle.urdf")) as f:
             urdf = f.read()
