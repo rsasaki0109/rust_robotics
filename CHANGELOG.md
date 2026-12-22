@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
+  instead of a dense solve: the same results, and graph SLAM on the Intel log
+  takes 17 s instead of about half an hour.
+- `LidarGraphSlam` also finds loops that drift has moved out of reach of the
+  local search (`loop_drift_rate`, on by default; 0 turns it off). The ACES
+  log's error drops from 0.55 m to 0.047 m.
 - A\*, Greedy Best-First, BFS and DFS grid planners keep their closed set in a
   grid bitmap instead of a hash map: the same paths, 1.4–2.5x faster (A\* on
   the 100x100 speed-comparison map: 2.78 ms → 1.54 ms).

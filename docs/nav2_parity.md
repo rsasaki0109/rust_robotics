@@ -379,7 +379,7 @@ people and how many are false alarms is unknown.
 
 1. Contacts with moving obstacles that are the robot's own fault: slow down
    where one may come out of a doorway, allow for the command delay; gaps close to the robot's width under localization error;
-   our SLAM on the ACES log, whose map comes out wrong
+   our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
 3. Behaviors, velocity smoother, then a BT navigator that
