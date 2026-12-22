@@ -42,10 +42,10 @@ or if the robot body comes closer to an obstacle than its radius.
 | RPP collision look-ahead | `first_collision_along_arc` | done |
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); can allow for command delay |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
-| Behaviors (spin, backup, wait, clear costmap) | — (only inside the benchmark) | todo |
+| Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
 | `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
-| `nav2_velocity_smoother` | — | todo |
+| `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
 | `nav2_bt_navigator` | `control::behavior_tree` (generic) | integrate |
 | `nav2_waypoint_follower` | `ros2_nodes/waypoint_navigator_node` | partial |
 
@@ -479,12 +479,25 @@ window moved by, say, 5.999999 cells, the obstacle layer moved by 5 and sat
 (Freiburg) and 16 % (MIT) of the updates. The logs have no labels, so how many of these are
 people and how many are false alarms is unknown.
 
+## Recovery and velocity smoothing
+
+`control::recovery` holds what the benchmark's supervisor used to do itself:
+notice a lack of progress, choose the next action, and carry out a spin, wait
+or straight drive that stops in front of obstacles. The benchmark now uses
+it. On 144 runs over four development maps, 141 came out the same as before;
+the other three gave up in both versions, at slightly different times. The
+behaviors have unit tests but were not compared with Nav2's behavior server.
+
+`control::velocity_smoother` is tested against the real node: for 400
+requests in two configurations its answers equal Nav2 1.3.14's to within
+1e-9, including the option that keeps the curvature and the deadband. The
+benchmark does not use it, since its controllers already respect the limits.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. Behaviors, velocity smoother, then a BT navigator that
-   drives them; swap the stack into the TurtleBot3 Gazebo demo in
+3. A BT navigator that drives planner, controller and `control::recovery`; swap the stack into the TurtleBot3 Gazebo demo in
    [ROS2 integration](ros2_integration.md).

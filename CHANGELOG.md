@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (about 12x faster).
 
 ### Added
+- `control::recovery`: progress checker, spin / wait / straight-drive
+  movements that stop in front of obstacles, and the order to try them in.
+- `control::velocity_smoother`: speed and acceleration limits, a stop when
+  commands cease; its answers match Nav2's velocity smoother. Both modules
+  build without `std`.
 - `EvasiveMonitor`: a collision monitor that plays moving obstacles forward
   and slows down, stops or drives out of the way, whichever puts contact off
   longest. `DiffDriveMppi::set_pending_commands` plans around commands the

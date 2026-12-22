@@ -83,6 +83,7 @@ pub mod racing_mppi_powertrain;
 pub mod racing_mppi_quadrotor;
 #[cfg(feature = "std")]
 pub mod rear_wheel_feedback;
+pub mod recovery;
 pub mod regulated_pure_pursuit;
 #[cfg(feature = "std")]
 pub mod rocket_landing;
@@ -96,6 +97,7 @@ pub mod stanley_controller;
 pub mod state_machine;
 #[cfg(feature = "std")]
 pub mod two_joint_arm_control;
+pub mod velocity_smoother;
 
 // Re-exports
 #[cfg(feature = "std")]

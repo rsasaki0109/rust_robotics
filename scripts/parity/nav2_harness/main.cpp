@@ -534,7 +534,7 @@ static void run_navigation(
     std::string status = "timeout", error;
     enum { FOLLOW, WAIT, SPIN, BACK_UP } mode = FOLLOW;
     double left = 0, last_yaw = 0;
-    Pose last{0, 0, 0};
+    Pose start{0, 0, 0};
     bool has_path = false, replan = true, cleared = false;
     double failing = 0, anchor_time = 0;
     int recoveries = 0;
@@ -629,8 +629,7 @@ static void run_navigation(
         last_yaw = seen.yaw;
         if (left <= 0) {mode = FOLLOW;} else {cw = 1.0;}
       } else {
-        left -= std::hypot(seen.x - last.x, seen.y - last.y);
-        last = seen;
+        left = 0.3 - std::hypot(seen.x - start.x, seen.y - start.y);
         bool blocked = false;
         for (int i = 1; i <= 6; ++i) {
           const double d = 0.05 * i;
@@ -664,7 +663,7 @@ static void run_navigation(
             case 0: clear(); break;
             case 1: mode = SPIN; left = 1.57; last_yaw = seen.yaw; break;
             case 2: mode = WAIT; left = 5.0; break;
-            default: mode = BACK_UP; left = 0.3; last = seen;
+            default: mode = BACK_UP; start = seen;
           }
           ++recoveries;
           has_path = false;

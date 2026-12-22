@@ -25,7 +25,7 @@ with a simulator that matches the one in
 ```bash
 source /opt/ros/jazzy/setup.bash
 cmake -S scripts/parity/nav2_harness -B target/nav2_harness   # add -DPython3_EXECUTABLE=/usr/bin/python3.12 if needed
-cmake --build target/nav2_harness
+cmake --build target/nav2_harness   # also builds nav2_smoother (test data) if ros-jazzy-nav2-velocity-smoother is installed
 for mode in planners RPP MPPI navigation; do
   target/nav2_harness/nav2_harness target/parity $mode \
     --ros-args --params-file scripts/parity/nav2_harness/params.yaml

@@ -25,6 +25,10 @@ use rust_robotics::control::evasive_monitor::{
 use rust_robotics::control::moving_obstacle_tracker::{
     MovingObstacleTracker, MovingObstacleTrackerConfig,
 };
+use rust_robotics::control::recovery::{
+    MotionStatus, Progress, ProgressChecker, RecoveryAction, RecoveryMotion, RecoveryMotionConfig,
+    RecoverySequence,
+};
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::planning::costmap::{
@@ -60,7 +64,6 @@ const INFLATION: InflationLayerConfig = InflationLayerConfig {
 const FAILURE_TOLERANCE: f64 = 0.3;
 const PROGRESS_RADIUS: f64 = 0.5;
 const PROGRESS_TIME: f64 = 10.0;
-const MAX_RECOVERIES: usize = 6;
 
 /// Standard normal noise of beam `i` in scan `k`; the harness computes the
 /// same.
@@ -251,17 +254,6 @@ fn grid(map: &Costmap2D) -> Result<CostGrid<'_>> {
     )?)
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Follow,
-    /// Seconds left.
-    Wait(f64),
-    /// Yaw left and yaw at the last step.
-    Spin(f64, f64),
-    /// Distance left and position at the last step.
-    BackUp(f64, Point2D),
-}
-
 /// One run; `run_navigation` in the harness must stay identical outside the
 /// stack itself.
 fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
@@ -291,10 +283,17 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
     let mut states = vec![[pose.x, pose.y, pose.yaw, v, w]];
     let (mut control_ms, mut plan_ms) = (Vec::new(), Vec::new());
     let mut status = "timeout";
-    let mut mode = Mode::Follow;
+    // `None` while following the path.
+    let mut motion: Option<RecoveryMotion> = None;
+    let motion_config = RecoveryMotionConfig {
+        spin_speed: (1.0, 1.0),
+        ..Default::default()
+    };
+    let mut recovery = RecoverySequence::default();
+    let mut progress = ProgressChecker::new(PROGRESS_RADIUS, PROGRESS_TIME)?;
+    progress.restart(pose, 0.0);
     let (mut has_path, mut replan) = (false, true);
-    let (mut failing, mut recoveries, mut cleared) = (0.0, 0, false);
-    let (mut anchor, mut anchor_time) = (Point2D::new(pose.x, pose.y), 0.0);
+    let mut failing = 0.0;
 
     for k in 0..(number(&scenario["time_limit"]) / DT) as usize {
         let time = k as f64 * DT;
@@ -317,7 +316,7 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
             observe(&mut stack.global, seen, &hits, &misses);
             replan = true;
         }
-        if replan && matches!(mode, Mode::Follow) {
+        if replan && motion.is_none() {
             replan = false;
             let t = Instant::now();
             let plan = stack.planner.plan(stack.global.costmap(), here, goal, time);
@@ -334,101 +333,74 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
         let t = Instant::now();
         let local = grid(stack.local.costmap())?;
         let mut command = (0.0, 0.0);
-        match &mut mode {
-            Mode::Follow => {
-                let output = if has_path {
-                    stack
-                        .controller
-                        .set_moving_obstacles(&stack.tracker.obstacles(time));
-                    stack
-                        .controller
-                        .set_pending_commands(pending.iter().copied());
-                    stack
-                        .controller
-                        .compute_velocity_commands(seen, v + m[3], w + m[4], &local)
-                        .ok()
-                } else {
-                    None
-                };
-                if let Some(c) = output {
-                    control_ms.push(t.elapsed().as_secs_f64() * 1e3);
-                    command = (c.linear, c.angular);
-                    failing = 0.0;
-                } else {
-                    failing += DT;
-                    failed |= failing > FAILURE_TOLERANCE;
-                }
-                if (here.x - anchor.x).hypot(here.y - anchor.y) >= PROGRESS_RADIUS {
-                    (anchor, anchor_time) = (here, time);
-                    cleared = false;
-                }
-                failed |= time - anchor_time > PROGRESS_TIME;
+        if let Some(active) = &mut motion {
+            let status = active.update(seen, DT, |p| {
+                let cost = stack.local.costmap().cost_at_world(p.x, p.y);
+                // Turning on the spot is safe for a round robot.
+                (p.x, p.y) == (seen.x, seen.y)
+                    || cost.is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+            });
+            if let MotionStatus::Running(linear, angular) = status {
+                command = (linear, angular);
+            } else {
+                motion = None;
             }
-            Mode::Wait(left) => {
-                *left -= DT;
-                if *left <= 0.0 {
-                    mode = Mode::Follow;
-                }
+        } else {
+            let output = if has_path {
+                stack
+                    .controller
+                    .set_moving_obstacles(&stack.tracker.obstacles(time));
+                stack
+                    .controller
+                    .set_pending_commands(pending.iter().copied());
+                stack
+                    .controller
+                    .compute_velocity_commands(seen, v + m[3], w + m[4], &local)
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(c) = output {
+                control_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                command = (c.linear, c.angular);
+                failing = 0.0;
+            } else {
+                failing += DT;
+                failed |= failing > FAILURE_TOLERANCE;
             }
-            Mode::Spin(left, last) => {
-                let turned = seen.yaw - *last;
-                *left -= turned;
-                *last = seen.yaw;
-                if *left <= 0.0 {
-                    mode = Mode::Follow;
-                } else {
-                    command = (0.0, 1.0);
-                }
-            }
-            Mode::BackUp(left, last) => {
-                *left -= (here.x - last.x).hypot(here.y - last.y);
-                *last = here;
-                let (sin, cos) = seen.yaw.sin_cos();
-                let blocked = (1..=6).map(|i| 0.05 * i as f64).any(|d| {
-                    d <= left.max(0.05)
-                        && stack
-                            .local
-                            .costmap()
-                            .cost_at_world(seen.x - d * cos, seen.y - d * sin)
-                            .map_or(true, |c| c >= INSCRIBED_INFLATED_OBSTACLE)
-                });
-                if *left <= 0.0 || blocked {
-                    mode = Mode::Follow;
-                } else {
-                    command = (-0.15, 0.0);
-                }
+            match progress.update(seen, time) {
+                Progress::Moved => recovery.progressed(),
+                Progress::Waiting => {}
+                Progress::Stuck => failed = true,
             }
         }
 
         if failed {
-            // First clear the costmaps; if that did not help, go round the
-            // recovery actions of Nav2's default tree.
             command = (0.0, 0.0);
-            (anchor, anchor_time, failing) = (here, time, 0.0);
+            failing = 0.0;
+            progress.restart(seen, time);
             replan = true;
-            if !cleared {
-                cleared = true;
-                stack.clear();
-            } else {
-                if recoveries == MAX_RECOVERIES {
+            let before = recovery.recoveries();
+            match recovery.next_action() {
+                Some(RecoveryAction::ClearCostmaps) => stack.clear(),
+                Some(RecoveryAction::Move(movement)) => {
+                    motion = Some(RecoveryMotion::new(motion_config, movement, seen)?);
+                }
+                None => {
                     status = "gave up";
                     break;
                 }
-                match recoveries % 4 {
-                    0 => stack.clear(),
-                    1 => mode = Mode::Spin(1.57, seen.yaw),
-                    2 => mode = Mode::Wait(5.0),
-                    _ => mode = Mode::BackUp(0.3, here),
-                }
-                recoveries += 1;
+            }
+            if recovery.recoveries() > before {
                 has_path = false;
                 stack.controller.reset();
                 stack.planner.reset();
             }
             observe(&mut stack.local, seen, &hits, &misses);
             observe(&mut stack.global, seen, &hits, &misses);
-        } else if !matches!(mode, Mode::Follow) {
-            (anchor, anchor_time, replan) = (here, time, true);
+        } else if motion.is_some() {
+            progress.restart(seen, time);
+            replan = true;
         }
 
         let state = MotionState {
@@ -447,7 +419,7 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
         states.push([pose.x, pose.y, pose.yaw, v, w]);
     }
     Ok(json!({
-        "id": scenario["id"], "status": status, "states": states, "recoveries": recoveries,
+        "id": scenario["id"], "status": status, "states": states, "recoveries": recovery.recoveries(),
         "compute_ms": control_ms, "plan_ms": plan_ms,
     }))
 }

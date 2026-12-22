@@ -13,3 +13,10 @@ find_package(tf2_ros REQUIRED)
 find_package(ament_cmake REQUIRED)
 add_executable(nav2_harness main.cpp)
 ament_target_dependencies(nav2_harness rclcpp rclcpp_lifecycle nav2_core nav2_costmap_2d pluginlib tf2_ros)
+
+# Optional: test data from Nav2's velocity smoother.
+find_package(nav2_velocity_smoother QUIET)
+if(nav2_velocity_smoother_FOUND)
+  add_executable(nav2_smoother smoother.cpp)
+  ament_target_dependencies(nav2_smoother rclcpp geometry_msgs nav2_velocity_smoother)
+endif()
