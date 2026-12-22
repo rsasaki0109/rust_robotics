@@ -529,7 +529,10 @@ Here nothing of Nav2 is reimplemented. `ros2_nodes/navigator_node` wraps
 1.3.14 with the parameters it ships, between Nav2's AMCL and a simulated
 TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
 heading). Scores come from the simulator's true poses and the robot's
-rectangular body. Seeds 20–24, six goals each:
+rectangular body.
+
+The tables up to "Gentler defaults" are from before `Navigator` was made
+gentler; that section has the present state. Seeds 20–24, six goals each:
 
 | | Ours | Nav2 |
 |---|---|---|
@@ -614,12 +617,60 @@ each, not used before:
   how people move. Meetings differ between the two, since each arrives at its
   own time. Settings differ as above.
 
+### Gentler defaults
+
+Ours was faster above but came closer to things, turned more abruptly and
+stopped further from the goal. The defaults now drive on to within 0.12 m of
+the goal, limit turning unless a moving obstacle is near, and weigh distance
+from obstacles more, in planning and in driving. All three conditions again,
+on seeds not used before (70–74 with boxes, 70–72 map only, 70–78 with
+posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 17.4 s | **15.8 s** | +1.6 s (+0.7 to +2.3) |
+| Path length | **3.69 m** | 3.79 m | −0.10 m (−0.17 to −0.02) |
+| Mean smallest gap | 0.207 m | 0.215 m | −0.008 m (−0.023 to +0.006) |
+| RMS yaw acceleration | 0.325 rad/s² | 0.323 rad/s² | +0.002 (−0.024 to +0.025) |
+| Distance from the goal | 0.117 m | 0.095 m | +0.022 m (−0.013 to +0.056) |
+| Heading error at the goal, mean | 0.06 rad | 0.21 rad | |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 16.8 s | **14.3 s** | +2.5 s (+1.6 to +3.3) |
+| Mean smallest gap | 0.228 m | 0.234 m | −0.006 m (−0.020 to +0.008) |
+| RMS yaw acceleration | 0.299 rad/s² | 0.306 rad/s² | −0.007 (−0.025 to +0.010) |
+| Distance from the goal | 0.121 m | 0.107 m | +0.014 m (−0.028 to +0.056) |
+| **Two posts:** reached | 54/54 | 54/54 | |
+| Reached without a hit | **51/54** | 40/54 | +11 (over sessions, +6 to +16) |
+| Hits | 8 | 14 | −6 (over sessions, −16 to +8) |
+| – while the robot was moving | **2** | 13 | −11 (over sessions, −17 to −6) |
+| Mean time | 21.0 s | 17.5 s | +3.5 s (−0.1 to +7.7) |
+| Mean smallest gap to a pillar | 0.212 m | 0.208 m | +0.004 m (−0.010 to +0.018) |
+| RMS yaw acceleration | 0.42 rad/s² | **0.34 rad/s²** | +0.08 (+0.05 to +0.10) |
+| Distance from the goal | 0.110 m | 0.105 m | +0.005 m (−0.014 to +0.024) |
+
+- **What it bought and cost:** gap and distance from the goal no longer differ
+  measurably from Nav2's, nor does turning except among posts. The time
+  advantage is gone: ours is now the slower one.
+- **The smallest gap of all** is still smaller with ours: 0.099 against 0.112 m
+  with boxes, 0.125 against 0.177 m map only, 0.069 against 0.109 m with posts.
+- **Two slow drives among posts:** on seed 73 two goals in a row took 97 and
+  89 s; the next longest took 42 s. The robot stood so close to something that
+  no path could be planned from there, and turning, waiting and going back
+  took about half a minute. Six of the eight hits are one post touching it
+  again and again while it stood there.
+- **Office benchmark:** old and new defaults on 13 seeds, 156 runs each:
+  reached 144 → 146, contacts 12 → 11, of which own 5 → 4. More room and
+  smoother turns in all three kinds of run, for up to about 10 % more time.
+- **Limits:** seed 79 had no room for the posts, for either. Nav2 has its
+  shipped parameters throughout; tuning was done for ours only.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: a larger world, stopping nearer to the goal, more room and
-   smoother turns, and choosing the better way out of a tight place; then a
-   real robot.
+3. In Gazebo: winning back time without giving up the gentler driving, a
+   quicker way out when no path starts where the robot stands, a larger world,
+   and choosing the better way out of a tight place; then a real robot.
