@@ -656,8 +656,8 @@ posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
   with boxes, 0.125 against 0.177 m map only, 0.069 against 0.109 m with posts.
 - **Two slow drives among posts:** on seed 73 two goals in a row took 97 and
   89 s; the next longest took 42 s. The robot stood so close to something that
-  no path could be planned from there, and turning, waiting and going back
-  took about half a minute. Six of the eight hits are one post touching it
+  it could not move, and it took over half a minute to get to going back:
+  each failed attempt had to run out its ten seconds first. Six of the eight hits are one post touching it
   again and again while it stood there.
 - **Office benchmark:** old and new defaults on 13 seeds, 156 runs each:
   reached 144 → 146, contacts 12 → 11, of which own 5 → 4. More room and
@@ -672,5 +672,5 @@ posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
 3. In Gazebo: winning back time without giving up the gentler driving, a
-   quicker way out when no path starts where the robot stands, a larger world,
+   quicker way out when something is too close to move, a larger world,
    and choosing the better way out of a tight place; then a real robot.

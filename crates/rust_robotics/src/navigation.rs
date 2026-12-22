@@ -66,6 +66,17 @@ use rust_robotics_planning::costmap::{
 /// for it \[s\].
 const APPROACH_STEP: f64 = 0.01;
 const APPROACH_PATIENCE: f64 = 0.7;
+/// Within `APPROACH_REACH` \[m\] of a goal the robot brakes no harder than
+/// `APPROACH_DECEL` \[m/s^2\], where the controller alone would creep, and
+/// changes its yaw rate by no more than `APPROACH_TURN` \[rad/s^2\].
+const APPROACH_REACH: f64 = 0.7;
+const APPROACH_DECEL: f64 = 0.6;
+const APPROACH_TURN: f64 = 0.3;
+/// Standing still for this long \[s\] with something within this distance of
+/// the robot's radius \[m\], it is hemmed in and goes back at once.
+const HEMMED_IN: (f64, f64) = (1.0, 0.03);
+/// Commands below these count as standing still \[m/s\], \[rad/s\].
+const STILL: (f64, f64) = (0.02, 0.05);
 /// Deceleration into the turn to a goal's heading \[m/s^2\].
 const STOP_DECEL: f64 = 1.0;
 /// The turn ends within the tolerance once it is this slow \[rad/s\] or
@@ -173,7 +184,9 @@ impl Default for NavigatorConfig {
             route: RouteKeeperConfig::default(),
             // Gentler, and further from obstacles, than the controller alone.
             controller: DiffDriveMppiConfig {
-                calm_az_max: 1.2,
+                calm_az_max: 0.8,
+                temperature: 3.0,
+                smoothness_weight: 40.0,
                 obstacle_weight: 20.0,
                 path_weight: 1000.0,
                 ..Default::default()
@@ -346,6 +359,8 @@ pub struct Navigator {
     last_plan: Option<f64>,
     /// How long the controller has been failing \[s\].
     failing: f64,
+    /// How long the robot has been standing although it has a path \[s\].
+    standing: f64,
     /// When the turn to the goal's heading began.
     turning_since: Option<f64>,
     /// Closest the robot has come within `goal_tolerance`, and when.
@@ -450,6 +465,7 @@ impl Navigator {
             replan: false,
             last_plan: None,
             failing: 0.0,
+            standing: 0.0,
             turning_since: None,
             closest: None,
             config,
@@ -638,6 +654,7 @@ impl Navigator {
         self.turning_since = None;
         self.closest = None;
         self.failing = 0.0;
+        self.standing = 0.0;
         self.path.clear();
         self.replan = true;
         self.status = NavigationStatus::Driving;
@@ -758,6 +775,7 @@ impl Navigator {
         }
 
         let mut command = (0.0, 0.0);
+        let mut hemmed_in = false;
         if let Some((movement, motion)) = &mut self.motion {
             let map = self.local.costmap();
             let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
@@ -782,7 +800,7 @@ impl Navigator {
             }
         } else {
             if let Some(c) = self.control(state) {
-                command = c;
+                command = self.approach(c, goal.position, state);
                 self.failing = 0.0;
             } else {
                 self.failing += self.period();
@@ -793,11 +811,18 @@ impl Navigator {
                 Progress::Waiting => {}
                 Progress::Stuck => failed = true,
             }
+            // The last command, since the collision check may have stopped it.
+            if self.last.0.abs() < STILL.0 && self.last.1.abs() < STILL.1 {
+                self.standing += self.period();
+            } else {
+                self.standing = 0.0;
+            }
+            hemmed_in = self.standing > HEMMED_IN.0 && self.is_hemmed_in(pose);
         }
 
-        if failed {
+        if failed || hemmed_in {
             command = (0.0, 0.0);
-            if !self.recover(state) {
+            if !self.recover(state, hemmed_in) {
                 return command;
             }
         } else if self.motion.is_some() {
@@ -842,14 +867,47 @@ impl Navigator {
         Some((command.linear, command.angular))
     }
 
-    /// Start the next recovery action; false when there is nothing left to
-    /// try.
-    fn recover(&mut self, state: &RobotState) -> bool {
+    /// Keep up speed towards a goal close by, along the arc of `command`.
+    fn approach(&self, command: (f64, f64), goal: Point2D, state: &RobotState) -> (f64, f64) {
+        let (v, w) = command;
+        let left = (goal.x - state.pose.x).hypot(goal.y - state.pose.y);
+        let c = &self.config.controller;
+        let speed = (2.0 * APPROACH_DECEL * left).sqrt().min(c.vx_max);
+        // Among moving obstacles slowing down may be on purpose.
+        if v < STILL.0 || left > APPROACH_REACH || !self.tracker.obstacles(state.time).is_empty() {
+            return command;
+        }
+        // Not beyond the present speed.
+        let scale = (speed.min(self.last.0) / v).max(1.0);
+        let step = APPROACH_TURN * self.period();
+        let turn = (w * scale).clamp(self.last.1 - step, self.last.1 + step);
+        (v * scale, turn)
+    }
+
+    /// Whether something fixed is so close that there is no room to turn or
+    /// drive on.
+    fn is_hemmed_in(&self, pose: Pose2D) -> bool {
+        let reach = self.config.robot_radius + HEMMED_IN.1;
+        self.scan.as_ref().is_some_and(|s| {
+            let near = |p: &Point2D| (p.x - pose.x).hypot(p.y - pose.y) < reach;
+            s.fixed.iter().any(near)
+        })
+    }
+
+    /// Start the next recovery action, or the next one that goes back; false
+    /// when there is nothing left to try.
+    fn recover(&mut self, state: &RobotState, go_back: bool) -> bool {
         self.failing = 0.0;
+        self.standing = 0.0;
         self.progress.restart(state.pose, state.time);
         self.replan = true;
         let before = self.recovery.recoveries();
-        match self.recovery.next_action() {
+        let action = if go_back {
+            self.recovery.next_retrace()
+        } else {
+            self.recovery.next_action()
+        };
+        match action {
             Some(RecoveryAction::ClearCostmaps) => {
                 for map in [&mut self.global, &mut self.local] {
                     if let Some(layer) = map.layer_mut::<ObstacleLayer>() {

@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep further from obstacles and, with `DiffDriveMppiConfig::calm_az_max`,
   turn less abruptly unless a moving obstacle is near. Drives take longer
   than with the earlier defaults.
+- `RecoverySequence::next_retrace`: `Navigator` goes back at once when it
+  stands with no room to move, instead of trying to turn and waiting first.
+  It also no longer creeps over the last half metre to a goal.
 - `Movement::Retrace`: go back the way the robot came. The default
   `RecoverySequence` uses it instead of backing up 0.3 m, and `Navigator`
   then plans round the place where it got stuck. `limit_escape` of the

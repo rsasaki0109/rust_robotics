@@ -172,6 +172,39 @@ fn stops_near_the_goal_and_turns_gently() {
 }
 
 #[test]
+fn does_not_creep_towards_the_goal() {
+    let mut world = World::new(&[], &[], 0);
+    world.navigator.set_goal(Goal::position(4.0, 2.0)).unwrap();
+    let mut near = 0;
+    while world.tick().status != NavigationStatus::Reached {
+        near += usize::from(world.distance(4.0, 2.0) < 0.5);
+        assert!(world.step < 400, "too slow");
+    }
+    assert!(near < 35, "the last 0.5 m took {near} periods");
+    for _ in 0..10 {
+        world.tick();
+    }
+    assert!(world.distance(4.0, 2.0) < 0.15);
+}
+
+#[test]
+fn goes_back_at_once_when_it_has_no_room() {
+    // The robot starts 1 cm too close to a box in front of it.
+    let mut world = World::new(&[], &[[1.25, 1.7, 1.5, 2.3]], 0);
+    world.pose.x = 1.04;
+    world.navigator.set_goal(Goal::position(4.0, 2.0)).unwrap();
+    let first = loop {
+        if let NavigationStatus::Recovering(movement) = world.tick().status {
+            break movement;
+        }
+        assert!(world.step < 50, "waited too long");
+    };
+    assert_eq!(first, Movement::Retrace(0.6));
+    assert_eq!(world.run(20.0), NavigationStatus::Reached);
+    assert_eq!(world.navigator.recoveries(), 1);
+}
+
+#[test]
 fn visits_goals_in_turn_and_takes_new_ones_on_the_way() {
     let mut world = World::new(&[], &[], 0);
     let stops = [(2.5, 3.0), (2.5, 3.1), (4.0, 1.0)];

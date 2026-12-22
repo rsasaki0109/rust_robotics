@@ -360,6 +360,8 @@ pub struct RecoverySequence {
     actions: Vec<RecoveryAction>,
     max_recoveries: usize,
     recoveries: usize,
+    /// Index of the next action.
+    next: usize,
     cleared: bool,
 }
 
@@ -376,6 +378,7 @@ impl Default for RecoverySequence {
             ],
             max_recoveries: 6,
             recoveries: 0,
+            next: 0,
             cleared: false,
         }
     }
@@ -393,6 +396,7 @@ impl RecoverySequence {
             actions,
             max_recoveries,
             recoveries: 0,
+            next: 0,
             cleared: false,
         })
     }
@@ -406,9 +410,27 @@ impl RecoverySequence {
         if self.recoveries >= self.max_recoveries {
             return None;
         }
-        let action = self.actions[self.recoveries % self.actions.len()];
+        let action = self.actions[self.next % self.actions.len()];
+        self.next = (self.next + 1) % self.actions.len();
         self.recoveries += 1;
         Some(action)
+    }
+
+    /// The next [`Movement::Retrace`], passing over what comes before it,
+    /// for a robot with no room to do anything else; the next action if
+    /// there is none. `None` when it is time to give up.
+    pub fn next_retrace(&mut self) -> Option<RecoveryAction> {
+        let back = |a: &RecoveryAction| matches!(a, RecoveryAction::Move(Movement::Retrace(_)));
+        if self.recoveries >= self.max_recoveries || !self.actions.iter().any(back) {
+            return self.next_action();
+        }
+        self.cleared = true;
+        // Passed over, they do not count.
+        let n = self.actions.len();
+        let start = self.next % n;
+        let skip = (0..n).find(|i| back(&self.actions[(start + i) % n]))?;
+        self.next = start + skip;
+        self.next_action()
     }
 
     /// The robot is moving again; the next failure starts with a clearing.
@@ -423,7 +445,7 @@ impl RecoverySequence {
 
     /// Start over, for a new goal.
     pub fn reset(&mut self) {
-        (self.recoveries, self.cleared) = (0, false);
+        (self.recoveries, self.next, self.cleared) = (0, 0, false);
     }
 }
 
@@ -564,6 +586,26 @@ mod tests {
         sequence.reset();
         assert_eq!(sequence.next_action(), clear);
         assert!(RecoverySequence::new(Vec::new(), 3).is_err());
+    }
+
+    #[test]
+    fn goes_back_first_without_room_for_anything_else() {
+        let mut sequence = RecoverySequence::default();
+        let back = Some(RecoveryAction::Move(Movement::Retrace(0.6)));
+        assert_eq!(sequence.next_retrace(), back);
+        assert_eq!(sequence.recoveries(), 1);
+        // The usual order goes on from there.
+        assert_eq!(sequence.next_action(), Some(RecoveryAction::ClearCostmaps));
+        for _ in 0..4 {
+            assert_eq!(sequence.next_retrace(), back);
+        }
+        assert_eq!(sequence.next_retrace(), None);
+        // Nothing goes back: whatever comes next.
+        let wait = RecoveryAction::Move(Movement::Wait(1.0));
+        let mut sequence = RecoverySequence::new(vec![wait], 1).unwrap();
+        assert_eq!(sequence.next_retrace(), Some(RecoveryAction::ClearCostmaps));
+        assert_eq!(sequence.next_retrace(), Some(wait));
+        assert_eq!(sequence.next_retrace(), None);
     }
 
     #[test]
