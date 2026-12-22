@@ -25,6 +25,7 @@
 //! | `control` | `control` | `rust_robotics_control` | PID, Pure Pursuit, Stanley, LQR, MPC, MPPI, iLQR, Controller Arena |
 //! | `mapping` | `mapping` | `rust_robotics_mapping` | Occupancy / Gaussian grid maps, NDT, clustering, shape fitting |
 //! | `slam` | `slam` | `rust_robotics_slam` | EKF-SLAM, FastSLAM, ICP, scan-to-map odometry, LiDAR loop closure, pose graphs, IMU preintegration, bundle adjustment |
+//! | `navigation` | `planning` + `control` | this crate | `Navigator`: map, scans and a goal in, velocity commands out |
 //! | `viz` | `viz` | `rust_robotics_viz` | gnuplot plotting and pure-Rust GIF recording (`gif`) |
 //!
 //! # Feature flags
@@ -153,6 +154,9 @@ pub use rust_robotics_slam as slam;
 
 #[cfg(feature = "manipulation")]
 pub use rust_robotics_manipulation as manipulation;
+
+#[cfg(all(feature = "planning", feature = "control"))]
+pub mod navigation;
 
 #[cfg(feature = "viz")]
 pub use rust_robotics_viz as viz;

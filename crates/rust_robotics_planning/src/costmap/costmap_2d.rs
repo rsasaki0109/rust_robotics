@@ -230,8 +230,12 @@ impl Costmap2D {
         self.data[index] = cost;
     }
 
-    /// Cell containing world point `(wx, wy)`, or `None` outside the map.
+    /// Cell containing world point `(wx, wy)`, or `None` outside the map or
+    /// if a coordinate is NaN.
     pub fn world_to_map(&self, wx: f64, wy: f64) -> Option<(usize, usize)> {
+        if wx.is_nan() || wy.is_nan() {
+            return None;
+        }
         let (mx, my) = self.world_to_map_unbounded(wx, wy);
         if mx < 0 || my < 0 || mx >= self.width as i64 || my >= self.height as i64 {
             None
@@ -391,6 +395,14 @@ fn whole_cells(shift: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nan_is_outside_the_map() {
+        let map = Costmap2D::new(10, 10, 0.1, 0.0, 0.0, 0).unwrap();
+        assert_eq!(map.world_to_map(f64::NAN, 0.5), None);
+        assert_eq!(map.cost_at_world(0.5, f64::NAN), None);
+        assert_eq!(map.world_to_map(f64::INFINITY, 0.5), None);
+    }
 
     #[test]
     fn world_map_round_trip() {

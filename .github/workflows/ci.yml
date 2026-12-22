@@ -50,6 +50,7 @@ jobs:
         cargo run -p rust_robotics --example headless_localizers --features localization
         cargo run -p rust_robotics --example headless_navigation_loop --features "planning,localization,control"
         cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"
+        cargo run -p rust_robotics --example headless_navigator --features "planning,control"
         cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation
         cargo run --release -p rust_robotics --example parity_benchmark --features "planning,control,manipulation" -- target/parity --problems 5 --queries 3 --repeats 1 --runs 1
         cargo run -p rust_robotics --example headless_mission_recovery --features "planning,localization,control"

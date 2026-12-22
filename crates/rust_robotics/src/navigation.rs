@@ -1,0 +1,803 @@
+//! Drives a differential-drive robot to a goal: costmaps, replanning,
+//! control, collision monitor and recovery wired together, the counterpart
+//! of Nav2's `bt_navigator` with its default behavior tree.
+//!
+//! Give a [`Navigator`] a map and a [`Goal`], hand it every laser scan, and
+//! call [`Navigator::update`] once per control period for the command to
+//! send. It has no clock, threads or middleware of its own.
+//!
+//! ```
+//! use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
+//! use rust_robotics::navigation::*;
+//! use rust_robotics::prelude::*;
+//!
+//! # fn main() -> RoboticsResult<()> {
+//! // An empty room of 4 m x 4 m.
+//! let map = OccupancyMap { width: 80, height: 80, resolution: 0.05, origin: Point2D::new(0.0, 0.0), cells: &[0; 6400] };
+//! let mut navigator = Navigator::new(NavigatorConfig::default(), &map)?;
+//! navigator.set_goal(Goal::position(3.0, 2.0))?;
+//!
+//! let (mut pose, mut speed) = (Pose2D::new(1.0, 2.0, 0.0), (0.0, 0.0));
+//! for k in 0..200 {
+//!     let time = k as f64 * navigator.period();
+//!     // Nothing within the range of 3.5 m in any of 90 directions.
+//!     let scan = Scan::from_ranges(pose, time, -3.14, 0.07, &[f64::INFINITY; 90], (0.1, 3.5));
+//!     navigator.observe_scan(&scan);
+//!     let update = navigator.update(&RobotState { pose, linear: speed.0, angular: speed.1, time });
+//!     if update.status == NavigationStatus::Reached {
+//!         break;
+//!     }
+//!     speed = (update.linear, update.angular);
+//!     pose = unicycle_step(pose, speed.0, speed.1, navigator.period());
+//! }
+//! assert_eq!(navigator.status(), NavigationStatus::Reached);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The robot is taken to be round. Commands are kept away from what the last
+//! scan shows, so an obstacle the sensor cannot see is not avoided unless it
+//! is on the map; this does not replace a safety-rated stop.
+
+use std::collections::VecDeque;
+
+use rust_robotics_control::collision_monitor::CollisionMonitorConfig;
+use rust_robotics_control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
+use rust_robotics_control::evasive_monitor::{
+    fixed_points, EvasiveMonitor, EvasiveMonitorConfig, MotionState,
+};
+use rust_robotics_control::moving_obstacle_tracker::{
+    MovingObstacle, MovingObstacleTracker, MovingObstacleTrackerConfig,
+};
+use rust_robotics_control::recovery::{
+    MotionStatus, Movement, Progress, ProgressChecker, RecoveryAction, RecoveryMotion,
+    RecoveryMotionConfig, RecoverySequence,
+};
+use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
+use rust_robotics_planning::costmap::{
+    Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer, InflationLayerConfig,
+    LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, RouteKeeper, RouteKeeperConfig,
+    StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
+};
+
+/// Scan points this close to a moving obstacle belong to it \[m\].
+const MOVING_MARGIN: f64 = 0.1;
+
+/// A ROS-style occupancy grid, row by row from the origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OccupancyMap<'a> {
+    /// Cells along x.
+    pub width: usize,
+    /// Cells along y.
+    pub height: usize,
+    /// Side of a cell \[m\].
+    pub resolution: f64,
+    /// Corner of the first cell.
+    pub origin: Point2D,
+    /// `-1` for unknown, otherwise the occupancy in percent.
+    pub cells: &'a [i8],
+}
+
+/// Parameters of [`Navigator`]. The defaults are the ones measured against
+/// Nav2 in `docs/nav2_parity.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavigatorConfig {
+    /// Radius of the robot \[m\]. Replaces the radius in `inflation`,
+    /// `controller` and `monitor`.
+    pub robot_radius: f64,
+    /// Close enough to a goal \[m\].
+    pub goal_tolerance: f64,
+    /// Close enough to a goal's heading, if it has one \[rad\].
+    pub yaw_tolerance: f64,
+    /// Time from sending a command to the base acting on it \[s\].
+    pub command_delay: f64,
+    /// Without a scan for this long the robot stops \[s\].
+    pub scan_timeout: f64,
+    /// Update the global costmap and plan again this often \[s\].
+    pub plan_period: f64,
+    /// Side of the local costmap \[m\].
+    pub local_size: f64,
+    /// How to read the map.
+    pub map: StaticLayerConfig,
+    /// How scans enter both costmaps.
+    pub obstacles: ObstacleLayerConfig,
+    /// Inflation of both costmaps.
+    pub inflation: InflationLayerConfig,
+    /// The global planner.
+    pub planner: CostmapPlannerConfig,
+    /// When to change to another route.
+    pub route: RouteKeeperConfig,
+    /// The controller, with the limits of the robot; its `model_dt` is the
+    /// control period.
+    pub controller: DiffDriveMppiConfig,
+    /// Finds moving obstacles.
+    pub tracker: MovingObstacleTrackerConfig,
+    /// Checks every command. Its period and limits are replaced by those of
+    /// `controller`.
+    pub monitor: EvasiveMonitorConfig,
+    /// The controller may fail for this long before it counts \[s\].
+    pub failure_tolerance: f64,
+    /// The robot is stuck unless it comes this far \[m\]...
+    pub progress_radius: f64,
+    /// ...within this time \[s\].
+    pub progress_time: f64,
+    /// What to try when stuck, and how often.
+    pub recovery: RecoverySequence,
+    /// How recovery movements, and the turn to a goal's heading, are driven.
+    pub recovery_motion: RecoveryMotionConfig,
+}
+
+impl Default for NavigatorConfig {
+    fn default() -> Self {
+        Self {
+            robot_radius: 0.22,
+            goal_tolerance: 0.25,
+            yaw_tolerance: 0.25,
+            command_delay: 0.0,
+            scan_timeout: 1.0,
+            plan_period: 1.0,
+            local_size: 3.0,
+            map: StaticLayerConfig::default(),
+            obstacles: ObstacleLayerConfig::default(),
+            inflation: InflationLayerConfig {
+                inflation_radius: 0.7,
+                cost_scaling_factor: 3.0,
+                ..Default::default()
+            },
+            planner: CostmapPlannerConfig::default(),
+            route: RouteKeeperConfig::default(),
+            controller: DiffDriveMppiConfig::default(),
+            tracker: MovingObstacleTrackerConfig {
+                map_margin: 0.15,
+                ..Default::default()
+            },
+            monitor: EvasiveMonitorConfig::default(),
+            failure_tolerance: 0.3,
+            progress_radius: 0.5,
+            progress_time: 10.0,
+            recovery: RecoverySequence::default(),
+            recovery_motion: RecoveryMotionConfig::default(),
+        }
+    }
+}
+
+/// Where to go, in map coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Goal {
+    pub position: Point2D,
+    /// Heading to turn to on arrival \[rad\], if it matters.
+    pub yaw: Option<f64>,
+}
+
+impl Goal {
+    /// A place to reach with any heading.
+    pub fn position(x: f64, y: f64) -> Self {
+        Self {
+            position: Point2D::new(x, y),
+            yaw: None,
+        }
+    }
+
+    /// A place to reach with this heading.
+    pub fn pose(pose: Pose2D) -> Self {
+        Self {
+            position: Point2D::new(pose.x, pose.y),
+            yaw: Some(pose.yaw),
+        }
+    }
+}
+
+/// One turn of a laser scanner. Merge the scans of several.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scan {
+    /// Where the sensor was, in map coordinates.
+    pub sensor: Pose2D,
+    /// When \[s\], on the clock of [`RobotState::time`].
+    pub time: f64,
+    /// Points hit, in the sensor's frame.
+    pub hits: Vec<Point2D>,
+    /// Ends of the beams that hit nothing, in the sensor's frame.
+    pub misses: Vec<Point2D>,
+}
+
+impl Scan {
+    /// From ranges at equal angles, as in ROS's `LaserScan`: beams beyond
+    /// `limits` (shortest and longest valid range) hit nothing, shorter and
+    /// NaN ones are dropped.
+    pub fn from_ranges(
+        sensor: Pose2D,
+        time: f64,
+        angle_min: f64,
+        angle_increment: f64,
+        ranges: &[f64],
+        limits: (f64, f64),
+    ) -> Self {
+        let (mut hits, mut misses) = (Vec::new(), Vec::new());
+        for (i, &range) in ranges.iter().enumerate() {
+            let (sin, cos) = (angle_min + i as f64 * angle_increment).sin_cos();
+            if range > limits.1 {
+                misses.push(Point2D::new(limits.1 * cos, limits.1 * sin));
+            } else if range >= limits.0 {
+                hits.push(Point2D::new(range * cos, range * sin));
+            }
+        }
+        Self {
+            sensor,
+            time,
+            hits,
+            misses,
+        }
+    }
+}
+
+/// What the robot measures about itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RobotState {
+    /// In map coordinates.
+    pub pose: Pose2D,
+    /// Forward speed \[m/s\].
+    pub linear: f64,
+    /// Yaw rate \[rad/s\].
+    pub angular: f64,
+    /// Present time \[s\], from any starting point.
+    pub time: f64,
+}
+
+/// What a [`Navigator`] is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NavigationStatus {
+    /// It has no goal.
+    Idle,
+    /// It stands still for lack of a recent scan or a valid state, and will
+    /// go on when they come.
+    WaitingForSensors,
+    /// On the way.
+    Driving,
+    /// At the goal, turning to its heading.
+    Turning,
+    /// Stuck and trying this.
+    Recovering(Movement),
+    /// It has reached the last goal.
+    Reached,
+    /// It has given up. A new goal starts afresh.
+    Failed,
+}
+
+/// Answer of [`Navigator::update`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavigationUpdate {
+    /// Forward speed to send \[m/s\].
+    pub linear: f64,
+    /// Yaw rate to send \[rad/s\].
+    pub angular: f64,
+    pub status: NavigationStatus,
+    /// The planner ran in this update.
+    pub planned: bool,
+}
+
+/// The last scan, in map coordinates.
+#[derive(Debug, Clone)]
+struct Seen {
+    sensor: Pose2D,
+    time: f64,
+    hits: Vec<Point2D>,
+    misses: Vec<Point2D>,
+    /// Hits that do not belong to a moving obstacle.
+    fixed: Vec<Point2D>,
+}
+
+/// Takes a robot to its goals.
+#[derive(Debug)]
+pub struct Navigator {
+    config: NavigatorConfig,
+    global: LayeredCostmap,
+    local: LayeredCostmap,
+    planner: RouteKeeper,
+    controller: DiffDriveMppi,
+    tracker: MovingObstacleTracker,
+    monitor: EvasiveMonitor,
+    progress: ProgressChecker,
+    recovery: RecoverySequence,
+    status: NavigationStatus,
+    goals: VecDeque<Goal>,
+    path: Vec<Point2D>,
+    scan: Option<Seen>,
+    /// Commands the base has not acted on yet, oldest first.
+    pending: VecDeque<(f64, f64)>,
+    /// Recovery movement under way.
+    motion: Option<(Movement, RecoveryMotion)>,
+    replan: bool,
+    last_plan: Option<f64>,
+    /// How long the controller has been failing \[s\].
+    failing: f64,
+    /// When the turn to the goal's heading began.
+    turning_since: Option<f64>,
+}
+
+impl Navigator {
+    /// Fails if a parameter is out of range or the map's size does not
+    /// match its cells.
+    pub fn new(mut config: NavigatorConfig, map: &OccupancyMap<'_>) -> RoboticsResult<Self> {
+        let period = config.controller.model_dt;
+        for (name, value) in [
+            ("robot_radius", config.robot_radius),
+            ("goal_tolerance", config.goal_tolerance),
+            ("yaw_tolerance", config.yaw_tolerance),
+            ("scan_timeout", config.scan_timeout),
+            ("plan_period", config.plan_period),
+            ("local_size", config.local_size),
+        ] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(invalid(&format!("{name} must be positive and finite")));
+            }
+        }
+        for (name, value) in [
+            ("command_delay", config.command_delay),
+            ("failure_tolerance", config.failure_tolerance),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(invalid(&format!("{name} must be finite and not negative")));
+            }
+        }
+        config.inflation.inscribed_radius = config.robot_radius;
+        config.controller.robot_radius = config.robot_radius;
+        let c = &config.controller;
+        config.monitor = EvasiveMonitorConfig {
+            fixed: CollisionMonitorConfig {
+                robot_radius: config.robot_radius,
+                ..config.monitor.fixed
+            },
+            horizon: config.monitor.horizon,
+            dt: period,
+            vx_max: c.vx_max,
+            vx_min: c.vx_min,
+            wz_max: c.wz_max,
+            ax_max: c.ax_max,
+            az_max: c.az_max,
+        };
+        // Checked now, since a later failure would strand the robot.
+        RecoveryMotion::new(
+            config.recovery_motion,
+            Movement::Wait(0.0),
+            Pose2D::origin(),
+        )?;
+
+        let blank = |width, height, origin: Point2D| {
+            Costmap2D::new(width, height, map.resolution, origin.x, origin.y, 0)
+        };
+        let layer = || {
+            StaticLayer::from_occupancy_with_config(
+                map.width,
+                map.height,
+                map.cells,
+                config.map.clone(),
+            )
+        };
+        let mut known = LayeredCostmap::new(blank(map.width, map.height, map.origin)?);
+        known.add_layer(layer()?)?;
+        known.update_map(Pose2D::origin());
+        let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known.costmap())?)?;
+
+        let mut global = LayeredCostmap::new(blank(map.width, map.height, map.origin)?);
+        global.add_layer(layer()?)?;
+        global.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
+        global.add_layer(InflationLayer::new(config.inflation.clone())?)?;
+        let side = (config.local_size / map.resolution).round().max(1.0) as usize;
+        let mut local =
+            LayeredCostmap::new(blank(side, side, map.origin)?).with_rolling_window(true);
+        local.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
+        local.add_layer(InflationLayer::new(config.inflation.clone())?)?;
+
+        let delay = (config.command_delay / period).round() as usize;
+        Ok(Self {
+            global,
+            local,
+            planner: RouteKeeper::new(CostmapPlanner::new(config.planner.clone())?, config.route)?,
+            controller: DiffDriveMppi::new(config.controller.clone())?,
+            tracker,
+            monitor: EvasiveMonitor::new(config.monitor)?,
+            progress: ProgressChecker::new(config.progress_radius, config.progress_time)?,
+            recovery: config.recovery.clone(),
+            status: NavigationStatus::Idle,
+            goals: VecDeque::new(),
+            path: Vec::new(),
+            scan: None,
+            pending: VecDeque::from(vec![(0.0, 0.0); delay]),
+            motion: None,
+            replan: false,
+            last_plan: None,
+            failing: 0.0,
+            turning_since: None,
+            config,
+        })
+    }
+
+    /// Drive to `goal`, dropping any earlier ones. The robot need not stop
+    /// first.
+    pub fn set_goal(&mut self, goal: Goal) -> RoboticsResult<()> {
+        self.set_goals([goal])
+    }
+
+    /// Visit these goals in turn. Fails, leaving everything as it was, if
+    /// there are none or one is not on the map.
+    pub fn set_goals(&mut self, goals: impl IntoIterator<Item = Goal>) -> RoboticsResult<()> {
+        let goals: VecDeque<Goal> = goals.into_iter().collect();
+        let on_map = |g: &Goal| {
+            let map = self.global.costmap();
+            map.cost_at_world(g.position.x, g.position.y).is_some()
+                && g.yaw.map_or(true, f64::is_finite)
+        };
+        if goals.is_empty() || !goals.iter().all(on_map) {
+            return Err(invalid("every goal must be a finite pose on the map"));
+        }
+        self.goals = goals;
+        self.begin_goal();
+        Ok(())
+    }
+
+    /// Forget the goals; the next commands are zero.
+    pub fn cancel(&mut self) {
+        self.finish(NavigationStatus::Idle);
+    }
+
+    /// Take in a scan. Points that are not finite are ignored, as is a scan
+    /// whose sensor pose is not.
+    pub fn observe_scan(&mut self, scan: &Scan) {
+        let s = scan.sensor;
+        if ![s.x, s.y, s.yaw, scan.time].iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let (sin, cos) = s.yaw.sin_cos();
+        let to_map = |points: &[Point2D]| -> Vec<Point2D> {
+            points
+                .iter()
+                .filter(|p| p.x.is_finite() && p.y.is_finite())
+                .map(|p| Point2D::new(s.x + cos * p.x - sin * p.y, s.y + sin * p.x + cos * p.y))
+                .collect()
+        };
+        let (hits, misses) = (to_map(&scan.hits), to_map(&scan.misses));
+        self.tracker.update_scan(&hits, scan.time);
+        let moving = self.tracker.obstacles(scan.time);
+        let seen = Seen {
+            sensor: s,
+            time: scan.time,
+            fixed: fixed_points(&hits, &moving, MOVING_MARGIN),
+            hits,
+            misses,
+        };
+        mark(&mut self.local, &seen, s);
+        self.scan = Some(seen);
+    }
+
+    /// The command for the next period. Call it every [`period`](Self::period)
+    /// seconds and send what it returns, zeros included.
+    pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
+        let mut planned = false;
+        let command = if self.goals.is_empty() {
+            (0.0, 0.0)
+        } else if !self.sensors_ready(state) {
+            self.status = NavigationStatus::WaitingForSensors;
+            if state.pose.x.is_finite() && state.pose.y.is_finite() {
+                self.progress.restart(state.pose, state.time);
+            }
+            (0.0, 0.0)
+        } else {
+            self.arrive(state);
+            match self.goals.front().copied() {
+                Some(goal) => {
+                    let wanted = self.pursue(goal, state, &mut planned);
+                    self.limit(wanted, state)
+                }
+                None => (0.0, 0.0),
+            }
+        };
+        self.pending.push_back(command);
+        self.pending.pop_front();
+        NavigationUpdate {
+            linear: command.0,
+            angular: command.1,
+            status: self.status,
+            planned,
+        }
+    }
+
+    /// Time between calls of [`update`](Self::update) \[s\].
+    pub fn period(&self) -> f64 {
+        self.config.controller.model_dt
+    }
+
+    /// The configuration in use.
+    pub fn config(&self) -> &NavigatorConfig {
+        &self.config
+    }
+
+    /// What it was doing at the last update.
+    pub fn status(&self) -> NavigationStatus {
+        self.status
+    }
+
+    /// Goals left, the present one first.
+    pub fn goals(&self) -> impl Iterator<Item = &Goal> {
+        self.goals.iter()
+    }
+
+    /// The path being followed; empty if there is none.
+    pub fn path(&self) -> &[Point2D] {
+        &self.path
+    }
+
+    /// Recovery actions taken since the present goal was set, not counting
+    /// the first clearing of the costmaps.
+    pub fn recoveries(&self) -> usize {
+        self.recovery.recoveries()
+    }
+
+    /// Obstacles that are on the move at `time`.
+    pub fn moving_obstacles(&self, time: f64) -> Vec<MovingObstacle> {
+        self.tracker.obstacles(time)
+    }
+
+    /// Map and observed obstacles, used for planning.
+    pub fn global_costmap(&self) -> &Costmap2D {
+        self.global.costmap()
+    }
+
+    /// Observed obstacles around the robot, used for control.
+    pub fn local_costmap(&self) -> &Costmap2D {
+        self.local.costmap()
+    }
+
+    fn sensors_ready(&self, state: &RobotState) -> bool {
+        let p = state.pose;
+        [p.x, p.y, p.yaw, state.linear, state.angular, state.time]
+            .iter()
+            .all(|v| v.is_finite())
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|s| (state.time - s.time).abs() <= self.config.scan_timeout)
+    }
+
+    fn begin_goal(&mut self) {
+        self.recovery.reset();
+        self.motion = None;
+        self.turning_since = None;
+        self.failing = 0.0;
+        self.path.clear();
+        self.replan = true;
+        self.status = NavigationStatus::Driving;
+        self.progress = self.new_progress();
+    }
+
+    /// A checker that starts counting at its first pose.
+    fn new_progress(&self) -> ProgressChecker {
+        ProgressChecker::new(self.config.progress_radius, self.config.progress_time)
+            .unwrap_or(self.progress)
+    }
+
+    fn finish(&mut self, status: NavigationStatus) {
+        self.goals.clear();
+        self.path.clear();
+        self.motion = None;
+        self.turning_since = None;
+        self.controller.reset();
+        self.planner.reset();
+        self.status = status;
+    }
+
+    /// Tick off the goals the robot is at.
+    fn arrive(&mut self, state: &RobotState) {
+        while let Some(goal) = self.goals.front().copied() {
+            let distance = (state.pose.x - goal.position.x).hypot(state.pose.y - goal.position.y);
+            // Once there, a turn on the spot must not be broken off.
+            if self.turning_since.is_none() && distance > self.config.goal_tolerance {
+                return;
+            }
+            if let Some(yaw) = goal.yaw {
+                if self.yaw_error(yaw, state).abs() > self.config.yaw_tolerance {
+                    self.motion = None;
+                    let since = *self.turning_since.get_or_insert(state.time);
+                    if state.time - since > self.config.recovery_motion.time_allowance {
+                        self.finish(NavigationStatus::Failed);
+                    }
+                    return;
+                }
+            }
+            if self.goals.len() == 1 {
+                self.finish(NavigationStatus::Reached);
+            } else {
+                self.goals.pop_front();
+                self.begin_goal();
+            }
+        }
+    }
+
+    /// Angle left to turn once the commands under way have taken effect.
+    fn yaw_error(&self, yaw: f64, state: &RobotState) -> f64 {
+        let coming: f64 = self.pending.iter().map(|c| c.1 * self.period()).sum();
+        normalize_angle(yaw - state.pose.yaw - coming)
+    }
+
+    /// The command that serves `goal` best, before the collision check.
+    fn pursue(&mut self, goal: Goal, state: &RobotState, planned: &mut bool) -> (f64, f64) {
+        if let (Some(yaw), Some(_)) = (goal.yaw, self.turning_since) {
+            self.status = NavigationStatus::Turning;
+            let error = self.yaw_error(yaw, state);
+            let m = &self.config.recovery_motion;
+            let speed = (2.0 * m.spin_decel * error.abs())
+                .sqrt()
+                .clamp(m.spin_speed.0, m.spin_speed.1);
+            return (0.0, speed * error.signum());
+        }
+
+        let (pose, time) = (state.pose, state.time);
+        let mut failed = false;
+        // Half a period of slack, for a caller's clock that jitters.
+        let due = self.config.plan_period - 0.5 * self.period();
+        if self.last_plan.map_or(true, |t| time - t >= due) {
+            self.last_plan = Some(time);
+            if let Some(seen) = &self.scan {
+                mark(&mut self.global, seen, pose);
+            }
+            self.replan = true;
+        }
+        if self.replan && self.motion.is_none() {
+            self.replan = false;
+            *planned = true;
+            failed = !self.plan(goal.position, pose, time);
+        }
+
+        let mut command = (0.0, 0.0);
+        if let Some((_, motion)) = &mut self.motion {
+            let map = self.local.costmap();
+            let status = motion.update(pose, self.config.controller.model_dt, |p| {
+                // Turning on the spot is safe for a round robot.
+                (p.x, p.y) == (pose.x, pose.y)
+                    || map
+                        .cost_at_world(p.x, p.y)
+                        .is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+            });
+            match status {
+                MotionStatus::Running(linear, angular) => command = (linear, angular),
+                _ => self.motion = None,
+            }
+        } else {
+            if let Some(c) = self.control(state) {
+                command = c;
+                self.failing = 0.0;
+            } else {
+                self.failing += self.period();
+                failed |= self.failing > self.config.failure_tolerance;
+            }
+            match self.progress.update(pose, time) {
+                Progress::Moved => self.recovery.progressed(),
+                Progress::Waiting => {}
+                Progress::Stuck => failed = true,
+            }
+        }
+
+        if failed {
+            command = (0.0, 0.0);
+            if !self.recover(state) {
+                return command;
+            }
+        } else if self.motion.is_some() {
+            self.progress.restart(pose, time);
+            self.replan = true;
+        }
+        self.status = match self.motion {
+            Some((movement, _)) => NavigationStatus::Recovering(movement),
+            None => NavigationStatus::Driving,
+        };
+        command
+    }
+
+    /// Find a path; false if there is none.
+    fn plan(&mut self, goal: Point2D, pose: Pose2D, time: f64) -> bool {
+        let here = Point2D::new(pose.x, pose.y);
+        match self.planner.plan(self.global.costmap(), here, goal, time) {
+            Ok(path)
+                if path.points.len() >= 2 && self.controller.set_path(&path.points).is_ok() =>
+            {
+                self.path = path.points;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Command along the path, `None` if there is no path or no safe way.
+    fn control(&mut self, state: &RobotState) -> Option<(f64, f64)> {
+        if self.path.is_empty() {
+            return None;
+        }
+        self.controller
+            .set_moving_obstacles(&self.tracker.obstacles(state.time));
+        self.controller
+            .set_pending_commands(self.pending.iter().copied());
+        let local = grid(self.local.costmap()).ok()?;
+        let command = self
+            .controller
+            .compute_velocity_commands(state.pose, state.linear, state.angular, &local)
+            .ok()?;
+        Some((command.linear, command.angular))
+    }
+
+    /// Start the next recovery action; false when there is nothing left to
+    /// try.
+    fn recover(&mut self, state: &RobotState) -> bool {
+        self.failing = 0.0;
+        self.progress.restart(state.pose, state.time);
+        self.replan = true;
+        let before = self.recovery.recoveries();
+        match self.recovery.next_action() {
+            Some(RecoveryAction::ClearCostmaps) => {
+                for map in [&mut self.global, &mut self.local] {
+                    if let Some(layer) = map.layer_mut::<ObstacleLayer>() {
+                        layer.reset();
+                    }
+                }
+            }
+            Some(RecoveryAction::Move(movement)) => {
+                let config = self.config.recovery_motion;
+                // A movement of invalid size is skipped.
+                self.motion = RecoveryMotion::new(config, movement, state.pose)
+                    .ok()
+                    .map(|motion| (movement, motion));
+            }
+            None => {
+                self.finish(NavigationStatus::Failed);
+                return false;
+            }
+        }
+        if self.recovery.recoveries() > before {
+            self.path.clear();
+            self.controller.reset();
+            self.planner.reset();
+        }
+        if let Some(seen) = &self.scan {
+            mark(&mut self.local, seen, state.pose);
+            mark(&mut self.global, seen, state.pose);
+        }
+        true
+    }
+
+    /// Keep a command from causing a collision.
+    fn limit(&mut self, command: (f64, f64), state: &RobotState) -> (f64, f64) {
+        let moving = self.tracker.obstacles(state.time);
+        let motion = MotionState {
+            pose: state.pose,
+            linear: state.linear,
+            angular: state.angular,
+            pending: self.pending.make_contiguous(),
+        };
+        let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
+        self.monitor.limit(&motion, command, fixed, &moving)
+    }
+}
+
+/// Enter a scan into a costmap centred on the robot.
+fn mark(map: &mut LayeredCostmap, seen: &Seen, robot: Pose2D) {
+    if let Some(layer) = map.layer_mut::<ObstacleLayer>() {
+        let sensor = Point2D::new(seen.sensor.x, seen.sensor.y);
+        layer.add_scan_with_misses(sensor, &seen.hits, &seen.misses);
+    }
+    map.update_map(robot);
+}
+
+fn grid(map: &Costmap2D) -> RoboticsResult<CostGrid<'_>> {
+    CostGrid::new(
+        map.data(),
+        map.width(),
+        map.height(),
+        map.resolution(),
+        Point2D::new(map.origin_x(), map.origin_y()),
+    )
+}
+
+fn invalid(message: &str) -> RoboticsError {
+    RoboticsError::InvalidParameter(message.to_string())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,255 @@
+use super::*;
+use rust_robotics_control::regulated_pure_pursuit::unicycle_step;
+
+const RES: f64 = 0.05;
+const W: usize = 120;
+const H: usize = 80;
+const RADIUS: f64 = 0.22;
+
+/// A walled room of 6 m x 4 m, a simulated laser and a base that reacts
+/// `delay` periods late.
+struct World {
+    navigator: Navigator,
+    cells: Vec<bool>,
+    pose: Pose2D,
+    speed: (f64, f64),
+    sent: VecDeque<(f64, f64)>,
+    step: usize,
+    scanning: bool,
+}
+
+type Block = [f64; 4];
+
+fn cells(blocks: &[Block]) -> Vec<bool> {
+    let wall = |x: usize, y: usize| x == 0 || y == 0 || x == W - 1 || y == H - 1;
+    (0..W * H)
+        .map(|i| {
+            let (x, y) = ((i % W) as f64 * RES, (i / W) as f64 * RES);
+            let inside = |b: &Block| x >= b[0] && y >= b[1] && x < b[2] && y < b[3];
+            wall(i % W, i / W) || blocks.iter().any(inside)
+        })
+        .collect()
+}
+
+impl World {
+    /// `known` blocks are on the map, `hidden` ones are not.
+    fn new(known: &[Block], hidden: &[Block], delay: usize) -> Self {
+        let occupancy: Vec<i8> = cells(known).iter().map(|&o| 100 * i8::from(o)).collect();
+        let config = NavigatorConfig {
+            command_delay: delay as f64 * 0.05,
+            controller: DiffDriveMppiConfig {
+                batch_size: 500,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let map = OccupancyMap {
+            width: W,
+            height: H,
+            resolution: RES,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &occupancy,
+        };
+        Self {
+            navigator: Navigator::new(config, &map).unwrap(),
+            cells: cells(&[known, hidden].concat()),
+            pose: Pose2D::new(1.0, 2.0, 0.0),
+            speed: (0.0, 0.0),
+            sent: vec![(0.0, 0.0); delay].into(),
+            step: 0,
+            scanning: true,
+        }
+    }
+
+    fn occupied(&self, x: f64, y: f64) -> bool {
+        self.cells[(y / RES) as usize * W + (x / RES) as usize]
+    }
+
+    fn scan(&self) -> Scan {
+        let ranges: Vec<f64> = (0..180)
+            .map(|i| {
+                let (s, c) = (self.pose.yaw + f64::from(i) * 0.0349).sin_cos();
+                let hit = (1..175)
+                    .map(|n| 0.02 * f64::from(n))
+                    .find(|r| self.occupied(self.pose.x + r * c, self.pose.y + r * s));
+                hit.unwrap_or(f64::INFINITY)
+            })
+            .collect();
+        let time = self.step as f64 * 0.05;
+        Scan::from_ranges(self.pose, time, 0.0, 0.0349, &ranges, (0.02, 3.5))
+    }
+
+    fn tick(&mut self) -> NavigationUpdate {
+        if self.scanning && self.step % 4 == 0 {
+            let scan = self.scan();
+            self.navigator.observe_scan(&scan);
+        }
+        let update = self.navigator.update(&RobotState {
+            pose: self.pose,
+            linear: self.speed.0,
+            angular: self.speed.1,
+            time: self.step as f64 * 0.05,
+        });
+        self.step += 1;
+        self.sent.push_back((update.linear, update.angular));
+        let (v, w) = self.sent.pop_front().unwrap();
+        self.speed.0 += (v - self.speed.0).clamp(-0.125, 0.125);
+        self.speed.1 += (w - self.speed.1).clamp(-0.16, 0.16);
+        self.pose = unicycle_step(self.pose, self.speed.0, self.speed.1, 0.05);
+        let touching = (0..W * H).any(|i| {
+            let (x, y) = ((i % W) as f64 + 0.5, (i / W) as f64 + 0.5);
+            self.cells[i] && (x * RES - self.pose.x).hypot(y * RES - self.pose.y) < RADIUS - 0.02
+        });
+        assert!(!touching, "collision at {:?}", self.pose);
+        update
+    }
+
+    /// Runs until the navigator ends or `seconds` pass.
+    fn run(&mut self, seconds: f64) -> NavigationStatus {
+        for _ in 0..(seconds / 0.05) as usize {
+            let status = self.tick().status;
+            if matches!(status, NavigationStatus::Reached | NavigationStatus::Failed) {
+                return status;
+            }
+        }
+        self.navigator.status()
+    }
+
+    fn distance(&self, x: f64, y: f64) -> f64 {
+        (self.pose.x - x).hypot(self.pose.y - y)
+    }
+}
+
+#[test]
+fn drives_round_an_unknown_box_and_turns_to_the_heading() {
+    for delay in [0, 3] {
+        let mut world = World::new(&[], &[[2.8, 1.7, 3.1, 2.3]], delay);
+        let goal = Pose2D::new(5.0, 2.0, -2.5);
+        world.navigator.set_goal(Goal::pose(goal)).unwrap();
+        assert_eq!(world.run(40.0), NavigationStatus::Reached, "delay {delay}");
+        assert!(world.distance(5.0, 2.0) < 0.3);
+        // Coast to a stop.
+        for _ in 0..10 {
+            let update = world.tick();
+            assert_eq!((update.linear, update.angular), (0.0, 0.0));
+        }
+        let error = normalize_angle(world.pose.yaw - goal.yaw);
+        assert!(error.abs() < 0.27, "delay {delay}: off by {error}");
+    }
+}
+
+#[test]
+fn visits_goals_in_turn_and_takes_new_ones_on_the_way() {
+    let mut world = World::new(&[], &[], 0);
+    let stops = [(2.5, 3.0), (2.5, 3.1), (4.0, 1.0)];
+    world
+        .navigator
+        .set_goals(stops.map(|(x, y)| Goal::position(x, y)))
+        .unwrap();
+    let mut closest = [f64::INFINITY; 3];
+    while world.tick().status != NavigationStatus::Reached {
+        assert!(world.step < 600, "too slow");
+        for (c, (x, y)) in closest.iter_mut().zip(stops) {
+            *c = c.min(world.distance(x, y));
+        }
+    }
+    assert!(closest.iter().all(|&c| c < 0.3), "{closest:?}");
+
+    world.navigator.set_goal(Goal::position(1.0, 1.0)).unwrap();
+    world.run(2.0);
+    world.navigator.set_goal(Goal::position(5.0, 3.0)).unwrap();
+    assert_eq!(world.run(30.0), NavigationStatus::Reached);
+    assert!(world.distance(5.0, 3.0) < 0.3);
+}
+
+#[test]
+fn tries_to_recover_then_gives_up_and_accepts_another_goal() {
+    // The goal is in a closed-off part of the room.
+    let mut world = World::new(&[[3.5, 0.0, 3.7, 4.0]], &[], 0);
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    let mut movements = Vec::new();
+    loop {
+        match world.tick().status {
+            NavigationStatus::Recovering(m) if movements.last() != Some(&m) => movements.push(m),
+            NavigationStatus::Failed => break,
+            _ => assert!(world.step < 1200, "too slow"),
+        }
+    }
+    let spin = Movement::Spin(1.57);
+    assert_eq!(
+        movements,
+        [spin, Movement::Wait(5.0), Movement::Drive(-0.3), spin]
+    );
+    assert_eq!(world.navigator.recoveries(), 6);
+    world.navigator.set_goal(Goal::position(2.5, 3.0)).unwrap();
+    assert_eq!(world.navigator.recoveries(), 0);
+    assert_eq!(world.run(20.0), NavigationStatus::Reached);
+}
+
+#[test]
+fn stops_without_sensors_and_goes_on_when_they_return() {
+    let mut world = World::new(&[], &[], 0);
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    world.scanning = false;
+    let update = world.tick();
+    assert_eq!(update.status, NavigationStatus::WaitingForSensors);
+    world.scanning = true;
+    world.run(2.0);
+    assert!(world.speed.0 > 0.2);
+    world.scanning = false;
+    // Longer than it takes to be called stuck.
+    assert_eq!(world.run(15.0), NavigationStatus::WaitingForSensors);
+    assert_eq!(world.speed, (0.0, 0.0));
+    let lost = RobotState {
+        pose: Pose2D::new(f64::NAN, 0.0, 0.0),
+        linear: 0.0,
+        angular: 0.0,
+        time: 0.0,
+    };
+    let update = world.navigator.update(&lost);
+    assert_eq!((update.linear, update.angular), (0.0, 0.0));
+    world.scanning = true;
+    assert_eq!(world.run(20.0), NavigationStatus::Reached);
+    assert_eq!(world.navigator.recoveries(), 0);
+}
+
+#[test]
+fn cancels_and_rejects_bad_input() {
+    let mut world = World::new(&[], &[], 0);
+    assert_eq!(world.tick().status, NavigationStatus::Idle);
+    let goal = Goal::position(5.0, 2.0);
+    world.navigator.set_goal(goal).unwrap();
+    world.run(1.0);
+    for bad in [
+        Goal::position(-1.0, 2.0),
+        Goal::position(f64::NAN, 2.0),
+        Goal::pose(Pose2D::new(2.0, 2.0, f64::NAN)),
+    ] {
+        assert!(world.navigator.set_goals([goal, bad]).is_err());
+    }
+    assert!(world.navigator.set_goals([]).is_err());
+    assert_eq!(world.navigator.goals().count(), 1);
+    world.navigator.cancel();
+    let update = world.tick();
+    assert_eq!((update.linear, update.angular), (0.0, 0.0));
+    assert_eq!(update.status, NavigationStatus::Idle);
+
+    let map = OccupancyMap {
+        width: 10,
+        height: 10,
+        resolution: 0.05,
+        origin: Point2D::new(0.0, 0.0),
+        cells: &[0; 99],
+    };
+    assert!(Navigator::new(NavigatorConfig::default(), &map).is_err());
+    let config = NavigatorConfig {
+        plan_period: f64::NAN,
+        ..Default::default()
+    };
+    let map = OccupancyMap {
+        cells: &[0; 100],
+        ..map
+    };
+    assert!(Navigator::new(config, &map).is_err());
+    assert!(Navigator::new(NavigatorConfig::default(), &map).is_ok());
+}

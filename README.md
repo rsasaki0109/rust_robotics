@@ -72,10 +72,19 @@ cargo run -p rust_robotics --example headless_navigation_loop \
 
 [Controller inspector guide](docs/controller_inspector.md)
 
-### Nav2-style costmap navigation
+### Nav2-style navigation
 
-Layered costmap (static, obstacle and inflation layers with Nav2 cost
-semantics), cost-aware A* and Regulated Pure Pursuit, replanning around an
+`Navigator` takes a map, laser scans and goals and returns velocity commands;
+it replans, avoids unmapped and moving obstacles, and recovers when stuck:
+
+```bash
+cargo run --release -p rust_robotics --example headless_navigator \
+  --features "planning,control"
+```
+
+The parts can also be used one by one. This example combines a
+layered costmap (static, obstacle and inflation layers with Nav2 cost
+semantics), cost-aware A* and Regulated Pure Pursuit, and replans around an
 obstacle that is missing from the prior map:
 
 ```bash

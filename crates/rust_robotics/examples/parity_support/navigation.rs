@@ -4,8 +4,9 @@
 //!
 //! Only the map is known. Both stacks get the same scans, pose error, delay
 //! and base; both run under the same supervisor, which follows Nav2's
-//! default behavior tree. Ours checks its commands with `EvasiveMonitor`, the
-//! Nav2 side with a counterpart of Nav2's collision monitor. That side
+//! default behavior tree. Ours is `rust_robotics::navigation::Navigator`,
+//! which checks its commands with `EvasiveMonitor`; the Nav2 side has a
+//! counterpart of Nav2's collision monitor. That side
 //! (`run_navigation` in
 //! scripts/parity/nav2_harness/main.cpp) uses Nav2's costmap layers, NavFn
 //! and MPPI with nav2_bringup's parameters.
@@ -17,31 +18,19 @@ use std::time::Instant;
 
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rust_robotics::control::collision_monitor::CollisionMonitorConfig;
-use rust_robotics::control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
-use rust_robotics::control::evasive_monitor::{
-    fixed_points, EvasiveMonitor, EvasiveMonitorConfig, MotionState,
-};
-use rust_robotics::control::moving_obstacle_tracker::{
-    MovingObstacleTracker, MovingObstacleTrackerConfig,
-};
-use rust_robotics::control::recovery::{
-    MotionStatus, Progress, ProgressChecker, RecoveryAction, RecoveryMotion, RecoveryMotionConfig,
-    RecoverySequence,
-};
+use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
+use rust_robotics::control::recovery::RecoveryMotionConfig;
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{Point2D, Pose2D};
-use rust_robotics::planning::costmap::{
-    Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer, InflationLayerConfig,
-    LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, RouteKeeper, RouteKeeperConfig,
-    StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
+use rust_robotics::navigation::{
+    Goal, NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
+use rust_robotics::planning::costmap::{CostmapPlanner, CostmapPlannerConfig};
 use serde_json::{json, Value};
 
 use super::control::{
-    boxes, clearance, disturbances, local_costmap, movers, path_length, place_boxes, points, rms,
-    with_boxes, CellBox, Mover, COSTMAP_PERIOD, DT, GOAL_TOLERANCE, MAX_ANGULAR_ACCEL,
-    MAX_LINEAR_ACCEL,
+    boxes, clearance, disturbances, movers, path_length, place_boxes, points, rms, with_boxes,
+    CellBox, Mover, COSTMAP_PERIOD, DT, GOAL_TOLERANCE, MAX_ANGULAR_ACCEL, MAX_LINEAR_ACCEL,
 };
 use super::{mean, median, read_pgm, write, Result, RES, ROBOT_RADIUS, SIZE};
 
@@ -51,20 +40,6 @@ const RANGE: f64 = 3.5;
 const RANGE_NOISE: f64 = 0.01;
 /// Global costmap update and replanning period, in steps (1 Hz).
 const PLAN_PERIOD: usize = 20;
-/// Side of the local costmap in cells (3 m).
-const WINDOW: usize = 60;
-/// nav2_bringup's inflation, for both costmaps.
-const INFLATION: InflationLayerConfig = InflationLayerConfig {
-    inflation_radius: 0.7,
-    cost_scaling_factor: 3.0,
-    inscribed_radius: ROBOT_RADIUS,
-    inflate_unknown: false,
-};
-/// controller_server's `failure_tolerance` and progress checker.
-const FAILURE_TOLERANCE: f64 = 0.3;
-const PROGRESS_RADIUS: f64 = 0.5;
-const PROGRESS_TIME: f64 = 10.0;
-
 /// Standard normal noise of beam `i` in scan `k`; the harness computes the
 /// same.
 fn beam_noise(k: usize, i: usize) -> f64 {
@@ -116,14 +91,6 @@ fn scan(
         }
     }
     (hits, misses)
-}
-
-fn to_world(pose: Pose2D, points: &[Point2D]) -> Vec<Point2D> {
-    let (s, c) = pose.yaw.sin_cos();
-    points
-        .iter()
-        .map(|p| Point2D::new(pose.x + c * p.x - s * p.y, pose.y + s * p.x + c * p.y))
-        .collect()
 }
 
 /// Write `scenarios.json` and our stack's results.
@@ -183,84 +150,12 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     Ok(())
 }
 
-/// Our costmaps, planner and controller.
-struct Stack {
-    global: LayeredCostmap,
-    local: LayeredCostmap,
-    planner: RouteKeeper,
-    controller: DiffDriveMppi,
-    tracker: MovingObstacleTracker,
-}
-
-impl Stack {
-    fn new(occ: &[bool]) -> Result<Self> {
-        let occupancy: Vec<i8> = occ.iter().map(|&o| if o { 100 } else { 0 }).collect();
-        let mut global = LayeredCostmap::new(Costmap2D::new(SIZE, SIZE, RES, 0.0, 0.0, 0)?);
-        global.add_layer(StaticLayer::from_occupancy_with_config(
-            SIZE,
-            SIZE,
-            &occupancy,
-            StaticLayerConfig::default(),
-        )?)?;
-        global.add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))?;
-        global.add_layer(InflationLayer::new(INFLATION)?)?;
-        let mut local = LayeredCostmap::new(Costmap2D::new(WINDOW, WINDOW, RES, 0.0, 0.0, 0)?)
-            .with_rolling_window(true);
-        local.add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))?;
-        local.add_layer(InflationLayer::new(INFLATION)?)?;
-        let known = local_costmap(occ)?;
-        let tracker = MovingObstacleTracker::new(
-            MovingObstacleTrackerConfig {
-                map_margin: 0.15,
-                ..Default::default()
-            },
-            &grid(&known)?,
-        )?;
-        Ok(Self {
-            global,
-            local,
-            planner: RouteKeeper::new(
-                CostmapPlanner::new(CostmapPlannerConfig::default())?,
-                RouteKeeperConfig::default(),
-            )?,
-            controller: DiffDriveMppi::new(DiffDriveMppiConfig::default())?,
-            tracker,
-        })
-    }
-
-    fn clear(&mut self) {
-        for map in [&mut self.global, &mut self.local] {
-            if let Some(layer) = map.layer_mut::<ObstacleLayer>() {
-                layer.reset();
-            }
-        }
-    }
-}
-
-fn observe(map: &mut LayeredCostmap, seen: Pose2D, hits: &[Point2D], misses: &[Point2D]) {
-    if let Some(layer) = map.layer_mut::<ObstacleLayer>() {
-        layer.add_scan_with_misses(Point2D::new(seen.x, seen.y), hits, misses);
-    }
-    map.update_map(seen);
-}
-
-fn grid(map: &Costmap2D) -> Result<CostGrid<'_>> {
-    Ok(CostGrid::new(
-        map.data(),
-        map.width(),
-        map.height(),
-        map.resolution(),
-        Point2D::new(map.origin_x(), map.origin_y()),
-    )?)
-}
-
 /// One run; `run_navigation` in the harness must stay identical outside the
 /// stack itself.
 fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
     let number = |v: &Value| v.as_f64().unwrap_or(0.0);
     let s = &scenario["start"];
     let mut pose = Pose2D::new(number(&s[0]), number(&s[1]), number(&s[2]));
-    let goal = Point2D::new(number(&scenario["goal"][0]), number(&scenario["goal"][1]));
     let world = with_boxes(occ, &boxes(scenario));
     let crossing: Vec<Mover> = serde_json::from_value(scenario["movers"].clone())?;
     let noise = &scenario["disturbances"];
@@ -269,148 +164,77 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
     let delay = noise["delay"].as_u64().unwrap_or(0) as usize;
     let mut pending = VecDeque::from(vec![(0.0, 0.0); delay]);
 
-    let mut stack = Stack::new(occ)?;
-    let monitor = EvasiveMonitor::new(EvasiveMonitorConfig {
-        fixed: CollisionMonitorConfig {
-            robot_radius: ROBOT_RADIUS,
+    let occupancy: Vec<i8> = occ.iter().map(|&o| if o { 100 } else { 0 }).collect();
+    let config = NavigatorConfig {
+        robot_radius: ROBOT_RADIUS,
+        goal_tolerance: GOAL_TOLERANCE,
+        command_delay: delay as f64 * DT,
+        plan_period: PLAN_PERIOD as f64 * DT,
+        controller: DiffDriveMppiConfig {
+            model_dt: DT,
+            ax_max: MAX_LINEAR_ACCEL,
+            az_max: MAX_ANGULAR_ACCEL,
+            ..Default::default()
+        },
+        // Spins at one speed, as the supervisor of the Nav2 side does.
+        recovery_motion: RecoveryMotionConfig {
+            spin_speed: (1.0, 1.0),
             ..Default::default()
         },
         ..Default::default()
-    })?;
-    let mut fixed = Vec::new();
-    let (mut hits, mut misses) = (Vec::new(), Vec::new());
+    };
+    let map = OccupancyMap {
+        width: SIZE,
+        height: SIZE,
+        resolution: RES,
+        origin: Point2D::new(0.0, 0.0),
+        cells: &occupancy,
+    };
+    let mut navigator = Navigator::new(config, &map)?;
+    let goal = &scenario["goal"];
+    navigator.set_goal(Goal::position(number(&goal[0]), number(&goal[1])))?;
+
     let (mut v, mut w) = (0.0, 0.0);
     let mut states = vec![[pose.x, pose.y, pose.yaw, v, w]];
     let (mut control_ms, mut plan_ms) = (Vec::new(), Vec::new());
     let mut status = "timeout";
-    // `None` while following the path.
-    let mut motion: Option<RecoveryMotion> = None;
-    let motion_config = RecoveryMotionConfig {
-        spin_speed: (1.0, 1.0),
-        ..Default::default()
-    };
-    let mut recovery = RecoverySequence::default();
-    let mut progress = ProgressChecker::new(PROGRESS_RADIUS, PROGRESS_TIME)?;
-    progress.restart(pose, 0.0);
-    let (mut has_path, mut replan) = (false, true);
-    let mut failing = 0.0;
-
+    let mut recoveries = 0;
     for k in 0..(number(&scenario["time_limit"]) / DT) as usize {
         let time = k as f64 * DT;
         let m = measurement.get(k).copied().unwrap_or([0.0; 5]);
         let seen = Pose2D::new(pose.x + m[0], pose.y + m[1], pose.yaw + m[2]);
-        let here = Point2D::new(seen.x, seen.y);
-        if (seen.x - goal.x).hypot(seen.y - goal.y) <= GOAL_TOLERANCE {
-            status = "reached";
-            break;
-        }
         if k % COSTMAP_PERIOD == 0 {
-            let (h, m) = scan(&world, &crossing, pose, k, time);
-            (hits, misses) = (to_world(seen, &h), to_world(seen, &m));
-            observe(&mut stack.local, seen, &hits, &misses);
-            stack.tracker.update_scan(&hits, time);
-            fixed = fixed_points(&hits, &stack.tracker.obstacles(time), 0.1);
-        }
-        let mut failed = false;
-        if k % PLAN_PERIOD == 0 {
-            observe(&mut stack.global, seen, &hits, &misses);
-            replan = true;
-        }
-        if replan && motion.is_none() {
-            replan = false;
-            let t = Instant::now();
-            let plan = stack.planner.plan(stack.global.costmap(), here, goal, time);
-            plan_ms.push(t.elapsed().as_secs_f64() * 1e3);
-            match plan {
-                Ok(path) if path.points.len() >= 2 => {
-                    stack.controller.set_path(&path.points)?;
-                    has_path = true;
-                }
-                _ => failed = true,
-            }
-        }
-
-        let t = Instant::now();
-        let local = grid(stack.local.costmap())?;
-        let mut command = (0.0, 0.0);
-        if let Some(active) = &mut motion {
-            let status = active.update(seen, DT, |p| {
-                let cost = stack.local.costmap().cost_at_world(p.x, p.y);
-                // Turning on the spot is safe for a round robot.
-                (p.x, p.y) == (seen.x, seen.y)
-                    || cost.is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+            let (hits, misses) = scan(&world, &crossing, pose, k, time);
+            navigator.observe_scan(&Scan {
+                sensor: seen,
+                time,
+                hits,
+                misses,
             });
-            if let MotionStatus::Running(linear, angular) = status {
-                command = (linear, angular);
-            } else {
-                motion = None;
-            }
-        } else {
-            let output = if has_path {
-                stack
-                    .controller
-                    .set_moving_obstacles(&stack.tracker.obstacles(time));
-                stack
-                    .controller
-                    .set_pending_commands(pending.iter().copied());
-                stack
-                    .controller
-                    .compute_velocity_commands(seen, v + m[3], w + m[4], &local)
-                    .ok()
-            } else {
-                None
-            };
-            if let Some(c) = output {
-                control_ms.push(t.elapsed().as_secs_f64() * 1e3);
-                command = (c.linear, c.angular);
-                failing = 0.0;
-            } else {
-                failing += DT;
-                failed |= failing > FAILURE_TOLERANCE;
-            }
-            match progress.update(seen, time) {
-                Progress::Moved => recovery.progressed(),
-                Progress::Waiting => {}
-                Progress::Stuck => failed = true,
-            }
         }
-
-        if failed {
-            command = (0.0, 0.0);
-            failing = 0.0;
-            progress.restart(seen, time);
-            replan = true;
-            let before = recovery.recoveries();
-            match recovery.next_action() {
-                Some(RecoveryAction::ClearCostmaps) => stack.clear(),
-                Some(RecoveryAction::Move(movement)) => {
-                    motion = Some(RecoveryMotion::new(motion_config, movement, seen)?);
-                }
-                None => {
-                    status = "gave up";
-                    break;
-                }
-            }
-            if recovery.recoveries() > before {
-                has_path = false;
-                stack.controller.reset();
-                stack.planner.reset();
-            }
-            observe(&mut stack.local, seen, &hits, &misses);
-            observe(&mut stack.global, seen, &hits, &misses);
-        } else if motion.is_some() {
-            progress.restart(seen, time);
-            replan = true;
-        }
-
-        let state = MotionState {
+        let t = Instant::now();
+        let update = navigator.update(&RobotState {
             pose: seen,
             linear: v + m[3],
             angular: w + m[4],
-            pending: pending.make_contiguous(),
-        };
-        let command = monitor.limit(&state, command, &fixed, &stack.tracker.obstacles(time));
-        pending.push_back(command);
+            time,
+        });
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        recoveries = navigator.recoveries();
+        match update.status {
+            NavigationStatus::Reached => status = "reached",
+            NavigationStatus::Failed => status = "gave up",
+            _ => {}
+        }
+        if status != "timeout" {
+            break;
+        }
+        if update.planned {
+            plan_ms.push(ms);
+        } else if update.status == NavigationStatus::Driving {
+            control_ms.push(ms);
+        }
+        pending.push_back((update.linear, update.angular));
         let (cv, cw) = pending.pop_front().unwrap_or((0.0, 0.0));
         let (dv, dw) = (MAX_LINEAR_ACCEL * DT, MAX_ANGULAR_ACCEL * DT);
         v += (gain[0] * cv - v).clamp(-dv, dv);
@@ -418,8 +242,14 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
         pose = unicycle_step(pose, v, w, DT);
         states.push([pose.x, pose.y, pose.yaw, v, w]);
     }
+    // An update that plans also updates the global costmap and controls.
+    // Only the control part is known on its own; take it off.
+    let control = median(&control_ms);
+    for ms in &mut plan_ms {
+        *ms = (*ms - control).max(0.0);
+    }
     Ok(json!({
-        "id": scenario["id"], "status": status, "states": states, "recoveries": recovery.recoveries(),
+        "id": scenario["id"], "status": status, "states": states, "recoveries": recoveries,
         "compute_ms": control_ms, "plan_ms": plan_ms,
     }))
 }

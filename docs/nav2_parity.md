@@ -11,6 +11,9 @@ missing.
 ## Run it
 
 ```bash
+# Map, scans and goals in, commands out: the whole stack behind one type
+cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"
+
 # Closed loop: costmap + cost-aware A* + Regulated Pure Pursuit
 cargo run --release -p rust_robotics --example headless_costmap_navigation --features "planning,control"
 
@@ -46,8 +49,8 @@ or if the robot body comes closer to an obstacle than its radius.
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
 | `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
-| `nav2_bt_navigator` | `control::behavior_tree` (generic) | integrate |
-| `nav2_waypoint_follower` | `ros2_nodes/waypoint_navigator_node` | partial |
+| `nav2_bt_navigator` (navigate to pose, through poses) | `rust_robotics::navigation::Navigator` | done for the default tree's behavior; the order is fixed in code except for the list of recovery actions, no XML trees. `control::behavior_tree` is generic and separate |
+| `nav2_waypoint_follower` | `Navigator::set_goals`; `ros2_nodes/waypoint_navigator_node` | visits goals in turn; no task to run at each, and it does not skip a goal it cannot reach |
 
 ## Where we already differ on purpose
 
@@ -493,11 +496,35 @@ requests in two configurations its answers equal Nav2 1.3.14's to within
 1e-9, including the option that keeps the curvature and the deadband. The
 benchmark does not use it, since its controllers already respect the limits.
 
+## One type for the whole stack
+
+`rust_robotics::navigation::Navigator` takes a map, laser scans and goals and
+returns velocity commands. It owns the costmaps, `RouteKeeper`,
+`DiffDriveMppi`, `MovingObstacleTracker`, `EvasiveMonitor` and the recovery
+sequence, and hands one set of limits, radius and control period to all of
+them. It has no clock, threads or middleware.
+
+- **Same driving as measured above.** The benchmark's own supervisor is gone;
+  it now runs `Navigator`. On 144 runs over four development maps (0, 100,
+  Freiburg and MIT CSAIL pieces) every state of every run was identical to
+  the old supervisor's.
+- **New, and covered by tests only:** turning to a goal's heading, several
+  goals in turn, a new goal on the way, cancelling, and standing still while
+  scans are missing or the pose is not finite. These were not compared with
+  Nav2.
+- **Timing now covers more.** The benchmark's control time is a whole update,
+  including the collision monitor (2.04 ms against 1.96 ms before), and its
+  plan time includes the global costmap update (1.45 ms against 0.54 ms). The
+  Nav2 columns time the planner and controller calls alone, so this favours
+  Nav2. Tables above were made before the change.
+- **Limits:** a round robot with differential drive and one planar laser. The
+  map cannot be replaced while running. It has run in simulation only.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. A BT navigator that drives planner, controller and `control::recovery`; swap the stack into the TurtleBot3 Gazebo demo in
+3. Put `Navigator` into the TurtleBot3 Gazebo demo in
    [ROS2 integration](ros2_integration.md).

@@ -33,7 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `calc_spline_course` no longer clones the spline three times per sample
   (about 12x faster).
 
+### Fixed
+- `Costmap2D::world_to_map` and `cost_at_world` take NaN for outside the map;
+  it used to land in cell (0, 0).
+
 ### Added
+- `rust_robotics::navigation::Navigator`: map, laser scans and goals in,
+  velocity commands out. Costmaps, replanning, MPPI, collision monitor and
+  recovery behind one type; see the `headless_navigator` example.
 - `control::recovery`: progress checker, spin / wait / straight-drive
   movements that stop in front of obstacles, and the order to try them in.
 - `control::velocity_smoother`: speed and acceleration limits, a stop when
