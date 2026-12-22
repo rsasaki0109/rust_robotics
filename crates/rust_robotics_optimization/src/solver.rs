@@ -23,6 +23,10 @@ pub enum LinearSolver {
         max_iterations: usize,
         tolerance: f64,
     },
+    /// Keep the Hessian block-sparse and factor it exactly (block Cholesky,
+    /// smallest degree first). Fast when each variable shares factors with
+    /// few others, as in pose graphs.
+    BlockSparseCholesky,
     /// Eliminate independent trailing variable blocks, then solve the reduced
     /// retained system densely. This is the classic bundle-adjustment Schur
     /// complement when cameras precede landmarks.
@@ -418,6 +422,9 @@ fn solve_linear_system(
             max_iterations,
             tolerance,
         } => hessian.solve_pcg(right_hand_side, max_iterations, tolerance),
+        LinearSolver::BlockSparseCholesky => hessian
+            .solve_cholesky(right_hand_side)
+            .map(|solution| (solution, 1)),
         LinearSolver::SchurComplement { retained_dimension } => hessian
             .solve_schur(right_hand_side, retained_dimension)
             .map(|solution| (solution, 1)),
