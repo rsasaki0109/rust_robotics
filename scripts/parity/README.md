@@ -40,6 +40,27 @@ stack on simulated laser scans; its counterpart is
 `parity_support/navigation.rs`. Give parallel runs different
 `ROS_DOMAIN_ID`s.
 
+## Real maps and recorded scans
+
+Logs come from
+<http://ais.informatik.uni-freiburg.de/slamevaluation/datasets.php>. SLAM
+takes two to four minutes for these two (`fr079`, `mit-csail`).
+
+```bash
+cargo run --release -p rust_robotics --example carmen_lidar_slam --no-default-features --features slam -- \
+  fr079.clf fr079.relations --occupancy fr079.pgm --scans fr079_scans.json
+
+# Problems on a random 20 m piece of the map; then nav2_harness and compare as above
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/real --map fr079.pgm --seed 1
+
+# The recorded scans through both costmaps
+mkdir -p target/replay/nav2_replay
+cp fr079.pgm target/replay/nav2_replay/map.pgm
+cp fr079_scans.json target/replay/nav2_replay/scans.json
+target/nav2_harness/nav2_harness target/replay replay --ros-args --params-file scripts/parity/nav2_harness/params.yaml
+cargo run --release -p rust_robotics --example parity_benchmark -- replay target/replay
+```
+
 ## What is exported
 
 `target/parity/nav2/`

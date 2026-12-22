@@ -367,7 +367,9 @@ fn map_piece(path: &Path, seed: u64) -> Result<Vec<bool>> {
         let mut occ = vec![true; SIZE * SIZE];
         for (i, o) in occ.iter_mut().enumerate() {
             let (x, y) = (x0 + (i % SIZE) as i64, y0 + (i / SIZE) as i64);
-            if (0..w as i64).contains(&x) && (0..h as i64).contains(&y) {
+            // The simulated laser sees a wall at the edge, so the map needs one.
+            let edge = [0, SIZE - 1].contains(&(i % SIZE)) || [0, SIZE - 1].contains(&(i / SIZE));
+            if !edge && (0..w as i64).contains(&x) && (0..h as i64).contains(&y) {
                 *o = pixels[y as usize * w + x as usize] < 250;
             }
         }

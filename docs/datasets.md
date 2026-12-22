@@ -135,7 +135,22 @@ relations):
 | scan-to-map | 0.057 ± 0.091 | 0.45 ± 0.64 |
 | graph SLAM | 0.015 ± 0.017 | 0.14 ± 0.12 |
 
-Real-data results are not recorded yet: the benchmark host was not reachable
-from the development environment. The defaults (0.1–25 m usable range, a scan
-processed every 0.1 m / 0.05 rad) are starting points, not tuned values.
+Real logs, default configuration, translation error \[m\] / rotation error
+\[deg\] (mean absolute):
 
+| log | scans | odometry | scan-to-map | graph SLAM |
+| --- | ---: | ---: | ---: | ---: |
+| Freiburg 079 | 4934 | 6.51 / 30.3 | 0.49 / 2.6 | **0.049 / 0.85** |
+| MIT CSAIL | 1988 | 1.68 / 5.1 | 0.30 / 1.2 | **0.036 / 0.91** |
+| ACES | 7374 | 0.55 / 2.3 | 0.73 / 1.9 | 0.55 / 1.4 |
+
+- ACES fails: the map ends up with crossing corridors, so graph SLAM is no
+  better than odometry there. Not investigated yet.
+- Intel (13631 scans) had not finished after about 20 minutes and was
+  stopped; the others took 2 to 4 minutes. The run time grows faster than
+  the length of the log.
+
+The defaults (0.1–25 m usable range, a scan processed every 0.1 m / 0.05 rad)
+are starting points, not tuned values. `--occupancy map.pgm --scans
+scans.json` also writes a `map_server`-style map and the scans at their
+optimized poses.

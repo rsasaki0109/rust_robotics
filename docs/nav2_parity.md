@@ -219,22 +219,21 @@ driving and recover when stuck. `parity_benchmark` runs ours and
   collision monitor like Nav2's "approach" action. These are
   reimplementations; the BT navigator and its servers are not running.
 
-> The "Ours" column was measured before a fix: the obstacle layer of a rolling
-> costmap could sit one cell (5 cm) off. It is being measured again.
-
-Development used seeds 0–300. These are seeds 700, 800 and 900, run once the
-code was fixed: 36 runs per situation. A contact is anything within 0.20 m of
+Development used seeds 0–300. These are seeds 700, 800 and 900: 36
+runs per situation. Success of ours is given for three random seeds of the
+controller, because a single one is noisy; the rest of the column is the
+first of them. A contact is anything within 0.20 m of
 the robot's centre (the stacks plan with a radius of 0.22 m).
 
 | | Ours | Nav2 |
 |---|---|---|
-| Nothing off the map: reached without contact | 35/36 | **36/36** |
-| Two unknown boxes: reached without contact | 29/36 | 27/36 |
-| Boxes and moving obstacles: reached without contact | **21/36** | 3/36 |
+| Nothing off the map: reached without contact | 35, 35, 35 of 36 | **36/36** |
+| Two unknown boxes: reached without contact | 30, 30, 32 of 36 | 27/36 |
+| Boxes and moving obstacles: reached without contact | **13, 17, 12 of 36** | 3/36 |
 | – reached at all | 31/36 | 24/36 |
-| – runs with a contact | 10 | 30 |
-| – runs with a contact while driving at the obstacle | 3 | 17 |
-| Recoveries, boxes / moving | 16 / 17 | 41 / 54 |
+| – runs with a contact | 18 | 30 |
+| – runs with a contact while driving at the obstacle | 7 | 17 |
+| Recoveries, boxes / moving | 15 / 26 | 41 / 54 |
 | Control step, median / p99 | 1.8 / 2.7 ms | 4.6 / 6.1 ms |
 | Plan, median / p99 | 1.6 / 9.5 ms | 2.8 / 8.5 ms |
 
@@ -243,13 +242,14 @@ Averages over the runs both finished, with the paired 95 % interval:
 | | Ours | Nav2 | Difference |
 |---|---|---|---|
 | Time, nothing off the map | 36.0 s | 40.7 s | −4.7 ± 1.7 s |
-| Time, boxes | 40.7 s | 55.6 s | −14.9 ± 7.4 s |
-| Path length, boxes | 15.9 m | 17.2 m | −1.3 ± 0.8 m |
-| Min clearance, boxes | 0.311 m | **0.341 m** | −0.030 ± 0.014 m |
-| RMS yaw acceleration, map only | 0.38 rad/s² | 0.37 rad/s² | +0.01 ± 0.02 |
-| RMS yaw acceleration, boxes | 0.53 rad/s² | **0.39 rad/s²** | +0.14 ± 0.03 |
+| Time, boxes | 39.8 s | 55.6 s | −15.8 ± 7.6 s |
+| Path length, boxes | 15.8 m | 17.2 m | −1.4 ± 0.9 m |
+| Min clearance, boxes | 0.315 m | **0.341 m** | −0.026 ± 0.015 m |
+| RMS yaw acceleration, map only | 0.39 rad/s² | 0.37 rad/s² | +0.02 ± 0.02 |
+| RMS yaw acceleration, boxes | 0.53 rad/s² | **0.39 rad/s²** | +0.13 ± 0.04 |
 
-- **With unknown boxes the success rates are level** (two runs apart). Ours
+- **With unknown boxes the success rates are close** (three to five runs
+  apart). Ours
   gets there sooner, but passes closer and turns harder.
 - **Moving obstacles are the clear difference**, and a contact is not always
   the robot's fault: the boxes ram whatever stands in their way. Nav2's
@@ -261,18 +261,82 @@ Averages over the runs both finished, with the paired 95 % interval:
 - **Our failure without boxes** is what it does not solve: a goal in a
   doorway with two ways to it, between which the robot commuted for 100 s.
   Doubling the patience at each change did not help.
-- Both stacks lose about a quarter of the box runs, mostly at gaps that are
+- **An earlier version of this table was too good:** 21 of 36 with moving
+  obstacles. That was one run per scenario, and the local costmap had a bug
+  (see "Costmaps from recorded scans"). On the development seeds the fix itself does no
+  harm: 51 of 96 with it, 45 without; the rest is the noise of one run.
+- Both stacks lose up to a quarter of the box runs, mostly at gaps that are
   barely wider than the robot once the pose error is added.
 
 Limits: Nav2 ran with stock parameters, ours was developed on maps of the
 same style. The world is 2-D, there are no ROS message delays, and nothing
-ran on recorded data or a real robot. Recovery and collision monitoring are
+ran on a real robot. Recovery and collision monitoring are
 the same code for both, so this says nothing about Nav2's own.
+
+## On maps of real buildings
+
+The same comparison on maps built by our graph SLAM from two public laser
+logs of the
+[SLAM benchmark](http://ais.informatik.uni-freiburg.de/slamevaluation/datasets.php),
+Freiburg 079 (offices) and MIT CSAIL (corridors): three random 20 m pieces
+of each, 36 runs per situation and building. Nothing was tuned on them.
+Robot, laser and obstacles are still simulated.
+
+| Reached without contact | Freiburg, ours | Nav2 | MIT, ours | Nav2 |
+|---|---|---|---|---|
+| Nothing off the map | 35/36 | 35/36 | 32/36 | 32/36 |
+| Two unknown boxes | 32/36 | 30/36 | 32/36 | 31/36 |
+| Boxes and moving obstacles | 17/36 | 12/36 | **12/36** | 3/36 |
+
+Both buildings together, runs both finished, paired 95 % interval:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Time, nothing off the map | 32.2 s | 35.6 s | −3.4 ± 1.9 s |
+| Time, boxes | 34.9 s | 40.4 s | −5.5 ± 3.0 s |
+| Min clearance, boxes | 0.312 m | 0.319 m | −0.007 ± 0.007 m |
+| RMS yaw acceleration, boxes | 0.55 rad/s² | **0.41 rad/s²** | +0.14 ± 0.03 |
+
+- The lead is smaller than on the generated maps. Without moving obstacles
+  the success rates are level; ours is faster on average, though not in the
+  MIT corridors with nothing off the map.
+- With moving obstacles ours succeeds more often (29 against 15 of 72), but
+  drives at an obstacle about as often (25 against 28 runs). The low count
+  on the generated maps did not carry over.
+- Failures with nothing off the map are the same runs for both. One per
+  building starts 0.19 m from a wall and so counts as a contact. In a first look at
+  MIT these were goals in slivers of free space seen through a door or
+  glass. That look also showed goals next to the cut edge of a piece, which
+  the laser saw as a wall and the map did not; pieces now have a wall there,
+  and both stacks were run again.
+
+## Costmaps from recorded scans
+
+`parity_benchmark replay` and `nav2_harness DIR replay` feed every recorded
+scan of the two logs to both rolling local costmaps (obstacle layer +
+inflation) and compare every tenth result cell by cell.
+
+| | Freiburg 079 | MIT CSAIL |
+|---|---|---|
+| Scans | 4934 | 1988 |
+| Obstacle cells in both, of those in either | 98.1 % | 99.1 % |
+| Costs that differ by more than 10 | 3.0 % | 1.9 % |
+| Update, median, ours / Nav2 | 0.14 / 0.20 ms | 0.15 / 0.19 ms |
+
+This found a bug: at first only 43 % of the obstacle cells agreed. When the
+window moved by, say, 5.999999 cells, the obstacle layer moved by 5 and sat
+5 cm off the map. The earlier tests used rounder numbers and passed.
+
+`MovingObstacleTracker` reports something moving in 21 % (Freiburg) and 13 %
+(MIT) of the updates. The logs have no labels, so how many of these are
+people and how many are false alarms is unknown.
 
 ## Next steps
 
-1. Recorded real maps and scans; gaps close to the robot's width under
-   localization error.
+1. Moving obstacles on real maps, where ours still drives at them about as
+   often as Nav2; gaps close to the robot's width under localization error;
+   our SLAM on the ACES log, whose map comes out wrong
+   ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
 3. Behaviors, velocity smoother, then a BT navigator that
    drives them; swap the stack into the TurtleBot3 Gazebo demo in
