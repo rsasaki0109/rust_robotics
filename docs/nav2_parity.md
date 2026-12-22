@@ -518,7 +518,42 @@ them. It has no clock, threads or middleware.
   Nav2 columns time the planner and controller calls alone, so this favours
   Nav2. Tables above were made before the change.
 - **Limits:** a round robot with differential drive and one planar laser. The
-  map cannot be replaced while running. It has run in simulation only.
+  map cannot be replaced while running. It has not driven a real robot.
+
+## In Gazebo, against all of Nav2
+
+Here nothing of Nav2 is reimplemented. `ros2_nodes/navigator_node` wraps
+`Navigator`; `scripts/parity/gazebo/drive.py` puts it, or the complete Nav2
+1.3.14 with the parameters it ships, between Nav2's AMCL and a simulated
+TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
+heading). Scores come from the simulator's true poses and the robot's
+rectangular body. Seeds 20–24, six goals each:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Map only: reached without contact | 18/18 | 18/18 |
+| Three unknown boxes: reached without contact | 30/30 | 30/30 |
+| Time, map only | **11.6 s** | 14.1 s |
+| Time, boxes | **12.1 s** | 17.6 s (difference −5.5 s, 95 % interval −7.3 to −3.6) |
+| Path length, boxes | **3.13 m** | 3.67 m |
+| Mean smallest gap to a pillar or box, boxes | 0.144 m | **0.189 m** |
+| – smallest of all | 0.106 m | 0.081 m |
+| RMS yaw acceleration, boxes | 0.52 rad/s² | **0.31 rad/s²** |
+| Distance from the goal, boxes | 0.22 m | **0.14 m** |
+
+- **The first attempt lost.** On seeds 10–14 ours reached 28 of 30 goals with
+  boxes and Nav2 30 of 30. Ours had entered a 0.51 m gap between a box and a
+  pillar, touched, and could not get out for this goal or the next. It had
+  been given Nav2's radius of 0.22 m, but the body reaches 0.25 m at its rear
+  corners. The table is with 0.25 m, on seeds not used before; Nav2 kept its
+  0.22 m.
+- **Getting out of such a gap is still unsolved.** The recovery actions were
+  used up within ten seconds, since each is refused where obstacles are close.
+- **Not the same settings.** Ours was also told the base's real limits (0.46
+  m/s, 1 m/s², 2 rad/s²), which Nav2's shipped parameters do not match. Part
+  of the time saved is that ours stops at the edge of the 0.25 m tolerance.
+- **Limits:** one small world, one simulated robot, no moving obstacles. The
+  outer wall is not part of the gap measurement.
 
 ## Next steps
 
@@ -526,5 +561,5 @@ them. It has no clock, threads or middleware.
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. Put `Navigator` into the TurtleBot3 Gazebo demo in
-   [ROS2 integration](ros2_integration.md).
+3. In Gazebo: moving obstacles, a larger world, and a way out of tight gaps;
+   then a real robot.
