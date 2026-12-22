@@ -195,7 +195,7 @@ impl Default for DiffDriveMppiConfig {
             robot_radius: 0.22,
             moving_weight: 500.0,
             moving_margin: 0.3,
-            moving_alert: 0.3,
+            moving_alert: 0.6,
             path_weight: 600.0,
             progress_weight: 50.0,
             heading_weight: 10.0,
@@ -1028,6 +1028,34 @@ mod tests {
         for (k, u) in plan.iter().enumerate().take(16) {
             assert!((u - f(k as f32)).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn stays_calm_about_an_obstacle_that_keeps_away() {
+        let data = grid_with_box(None);
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(-3.0, -3.0)).unwrap();
+        let path = [Point2D::new(-2.0, 0.0), Point2D::new(2.0, 0.0)];
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig {
+            calm_az_max: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+        mppi.set_path(&path).unwrap();
+        let mut limit = |y: f64, vy: f64| {
+            mppi.reset();
+            mppi.set_moving_obstacles(&[MovingObstacle {
+                position: Point2D::new(-1.0, y),
+                velocity: (0.0, vy),
+                radius: 0.15,
+            }]);
+            mppi.compute_velocity_commands(Pose2D::new(-2.0, 0.0, 0.0), 0.0, 0.0, &grid)
+                .unwrap();
+            mppi.az_now
+        };
+        assert_eq!(limit(2.0, 0.3), 0.8, "going away");
+        assert!(limit(2.0, -0.7) > 0.8, "coming this way");
+        let near = limit(0.6, -0.2);
+        assert!(near > 0.8 && near < 3.2, "in part: {near}");
     }
 
     #[test]

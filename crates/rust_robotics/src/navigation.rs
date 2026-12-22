@@ -190,6 +190,7 @@ impl Default for NavigatorConfig {
                 calm_az_max: 0.8,
                 temperature: 3.0,
                 smoothness_weight: 40.0,
+                moving_smoothness_weight: 20.0,
                 obstacle_weight: 20.0,
                 path_weight: 1000.0,
                 ..Default::default()
