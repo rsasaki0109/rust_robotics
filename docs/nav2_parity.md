@@ -531,8 +531,8 @@ TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
 heading). Scores come from the simulator's true poses and the robot's
 rectangular body.
 
-The tables up to "Gentler defaults" are from before `Navigator` was made
-gentler; that section has the present state. Seeds 20–24, six goals each:
+The present state is in "Winning back time" below; the tables before it are
+from earlier versions of `Navigator`. Seeds 20–24, six goals each:
 
 | | Ours | Nav2 |
 |---|---|---|
@@ -657,13 +657,65 @@ posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
 - **Two slow drives among posts:** on seed 73 two goals in a row took 97 and
   89 s; the next longest took 42 s. The robot stood so close to something that
   it could not move, and it took over half a minute to get to going back:
-  each failed attempt had to run out its ten seconds first. Six of the eight hits are one post touching it
-  again and again while it stood there.
+  each failed attempt had to run out its ten seconds first. Six of the eight
+  hits are one post touching it again and again while it stood there.
 - **Office benchmark:** old and new defaults on 13 seeds, 156 runs each:
   reached 144 → 146, contacts 12 → 11, of which own 5 → 4. More room and
   smoother turns in all three kinds of run, for up to about 10 % more time.
 - **Limits:** seed 79 had no room for the posts, for either. Nav2 has its
   shipped parameters throughout; tuning was done for ours only.
+
+### Winning back time
+
+The defaults above had cost the time advantage. Since then `Navigator` no
+longer creeps over the last half metre to a goal, goes back at once when it
+stands with no room to move, and samples more boldly unless a moving obstacle
+is near. Again on seeds not used before (90–94 with boxes, 90–92 map only,
+90–97 without 91 with posts), six goals each:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 15.8 s | 15.6 s | +0.3 s (−1.1 to +1.7) |
+| Mean smallest gap | 0.187 m | 0.189 m | −0.002 m (−0.018 to +0.014) |
+| RMS yaw acceleration | 0.329 rad/s² | **0.299 rad/s²** | +0.030 (+0.016 to +0.044) |
+| Distance from the goal | 0.112 m | 0.120 m | −0.009 m (−0.042 to +0.026) |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 13.7 s | 14.5 s | −0.8 s (−2.6 to +0.9) |
+| Mean smallest gap | 0.183 m | **0.206 m** | −0.022 m (−0.046 to −0.002) |
+| RMS yaw acceleration | 0.326 rad/s² | 0.308 rad/s² | +0.018 (−0.005 to +0.040) |
+| Distance from the goal | 0.139 m | 0.122 m | +0.018 m (−0.025 to +0.060) |
+| **Two posts:** reached | 42/42 | 41/42 | |
+| Reached without a hit | 40/42 | 37/42 | +3 (over sessions, 0 to +7) |
+| Hits, all while the robot was moving | 3 | 5 | −2 (over sessions, −5 to +2) |
+| Time, where both reached the goal | 20.4 s | 20.4 s | +0.1 s (−5.5 to +4.3) |
+| Path length | 4.26 m | **3.96 m** | +0.30 m (+0.04 to +0.61) |
+| Mean smallest gap to a pillar | 0.191 m | 0.206 m | −0.015 m (−0.031 to +0.001) |
+| RMS yaw acceleration | 0.46 rad/s² | **0.34 rad/s²** | +0.13 (+0.10 to +0.15) |
+| Distance from the goal | 0.109 m | 0.099 m | +0.010 m (−0.019 to +0.039) |
+
+- **What it bought:** ours is no longer the slower one, but not measurably
+  faster either. The longest drive among posts took 44 s, against 97 s
+  before; Nav2 had one of 117 s and one that ran out of time at 120 s. The
+  typical drive among posts is slower with ours: median 18.5 against 15.1 s.
+- **What it cost:** turning is slightly less smooth than Nav2's with boxes
+  again, and the gap slightly smaller map only. The smallest gap of all was
+  0.092 against 0.082 m with boxes, 0.099 against 0.128 m map only, 0.046
+  against 0.111 m with posts.
+- **A first version was measured on seeds 80–88**, and changed because of
+  what it showed. It was bolder near moving obstacles too: there it kept less
+  room than Nav2 (0.177 against 0.199 m) and turned less smoothly (0.53
+  against 0.35 rad/s²), with 42 against 36 of 48 goals reached without a hit.
+  Times were level in all three conditions.
+- **To and fro:** a narrow gap can look blocked from near and open from afar,
+  and ours went back and forth between two ways because of it. A place that
+  has turned it back twice is now avoided until the goal is reached.
+- **Office benchmark**, 13 seeds, 156 runs each, also used for tuning:
+  reached 146 → 148, without contact 138 → 142, contacts 11 → 7, of which own
+  4 → 0. Room is about 1 cm less; times are 1–4 % shorter.
+- **Limits:** seeds 91 and 98 had no room for the posts, for either. With so
+  few hits, the difference among posts is not certain. Nav2 has its shipped
+  parameters; tuning was done for ours only.
 
 ## Next steps
 
@@ -671,6 +723,6 @@ posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: winning back time without giving up the gentler driving, a
-   quicker way out when something is too close to move, a larger world,
-   and choosing the better way out of a tight place; then a real robot.
+3. In Gazebo: smoother driving with more room among moving obstacles, a
+   larger world, and choosing the better way out of a tight place; then a
+   real robot.
