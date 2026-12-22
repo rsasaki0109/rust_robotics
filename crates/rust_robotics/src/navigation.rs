@@ -62,6 +62,15 @@ use rust_robotics_planning::costmap::{
     LETHAL_OBSTACLE,
 };
 
+/// While approaching a goal: progress that counts \[m\], and how long to wait
+/// for it \[s\].
+const APPROACH_STEP: f64 = 0.01;
+const APPROACH_PATIENCE: f64 = 0.7;
+/// Deceleration into the turn to a goal's heading \[m/s^2\].
+const STOP_DECEL: f64 = 1.0;
+/// The turn ends within the tolerance once it is this slow \[rad/s\] or
+/// this close \[rad\].
+const TURN_END: (f64, f64) = (0.25, 0.05);
 /// Distance between the places remembered for going back \[m\], and their
 /// number.
 const TRAIL_SPACING: f64 = 0.1;
@@ -93,6 +102,9 @@ pub struct NavigatorConfig {
     pub robot_radius: f64,
     /// Close enough to a goal \[m\].
     pub goal_tolerance: f64,
+    /// Inside `goal_tolerance` the robot goes on until it is this close \[m\],
+    /// or comes no closer.
+    pub goal_approach: f64,
     /// Close enough to a goal's heading, if it has one \[rad\].
     pub yaw_tolerance: f64,
     /// Time from sending a command to the base acting on it \[s\].
@@ -129,8 +141,11 @@ pub struct NavigatorConfig {
     pub progress_time: f64,
     /// What to try when stuck, and how often.
     pub recovery: RecoverySequence,
-    /// How recovery movements, and the turn to a goal's heading, are driven.
+    /// How recovery movements are driven. The turn to a goal's heading keeps
+    /// to its speeds and time.
     pub recovery_motion: RecoveryMotionConfig,
+    /// Yaw acceleration of the turn to a goal's heading \[rad/s^2\].
+    pub turn_accel: f64,
 }
 
 impl Default for NavigatorConfig {
@@ -138,6 +153,7 @@ impl Default for NavigatorConfig {
         Self {
             robot_radius: 0.22,
             goal_tolerance: 0.25,
+            goal_approach: 0.12,
             yaw_tolerance: 0.25,
             command_delay: 0.0,
             scan_timeout: 1.0,
@@ -147,12 +163,21 @@ impl Default for NavigatorConfig {
             obstacles: ObstacleLayerConfig::default(),
             inflation: InflationLayerConfig {
                 inflation_radius: 0.7,
-                cost_scaling_factor: 3.0,
+                cost_scaling_factor: 6.0,
                 ..Default::default()
             },
-            planner: CostmapPlannerConfig::default(),
+            planner: CostmapPlannerConfig {
+                cost_penalty: 10.0,
+                ..Default::default()
+            },
             route: RouteKeeperConfig::default(),
-            controller: DiffDriveMppiConfig::default(),
+            // Gentler, and further from obstacles, than the controller alone.
+            controller: DiffDriveMppiConfig {
+                calm_az_max: 1.2,
+                obstacle_weight: 20.0,
+                path_weight: 1000.0,
+                ..Default::default()
+            },
             tracker: MovingObstacleTrackerConfig {
                 map_margin: 0.15,
                 ..Default::default()
@@ -163,6 +188,7 @@ impl Default for NavigatorConfig {
             progress_time: 10.0,
             recovery: RecoverySequence::default(),
             recovery_motion: RecoveryMotionConfig::default(),
+            turn_accel: 0.5,
         }
     }
 }
@@ -310,6 +336,8 @@ pub struct Navigator {
     scan: Option<Seen>,
     /// Commands the base has not acted on yet, oldest first.
     pending: VecDeque<(f64, f64)>,
+    /// The last command.
+    last: (f64, f64),
     /// Recovery movement under way.
     motion: Option<(Movement, RecoveryMotion)>,
     /// Places the robot came through lately, oldest first, without loops.
@@ -320,6 +348,8 @@ pub struct Navigator {
     failing: f64,
     /// When the turn to the goal's heading began.
     turning_since: Option<f64>,
+    /// Closest the robot has come within `goal_tolerance`, and when.
+    closest: Option<(f64, f64)>,
 }
 
 impl Navigator {
@@ -330,6 +360,7 @@ impl Navigator {
         for (name, value) in [
             ("robot_radius", config.robot_radius),
             ("goal_tolerance", config.goal_tolerance),
+            ("turn_accel", config.turn_accel),
             ("yaw_tolerance", config.yaw_tolerance),
             ("scan_timeout", config.scan_timeout),
             ("plan_period", config.plan_period),
@@ -341,6 +372,7 @@ impl Navigator {
         }
         for (name, value) in [
             ("command_delay", config.command_delay),
+            ("goal_approach", config.goal_approach),
             ("failure_tolerance", config.failure_tolerance),
         ] {
             if !(value.is_finite() && value >= 0.0) {
@@ -412,12 +444,14 @@ impl Navigator {
             path: Vec::new(),
             scan: None,
             pending: VecDeque::from(vec![(0.0, 0.0); delay]),
+            last: (0.0, 0.0),
             motion: None,
             trail: VecDeque::new(),
             replan: false,
             last_plan: None,
             failing: 0.0,
             turning_since: None,
+            closest: None,
             config,
         })
     }
@@ -502,6 +536,7 @@ impl Navigator {
                 None => (0.0, 0.0),
             }
         };
+        self.last = command;
         self.pending.push_back(command);
         self.pending.pop_front();
         NavigationUpdate {
@@ -601,6 +636,7 @@ impl Navigator {
         self.forget_stuck_places();
         self.motion = None;
         self.turning_since = None;
+        self.closest = None;
         self.failing = 0.0;
         self.path.clear();
         self.replan = true;
@@ -629,11 +665,14 @@ impl Navigator {
         while let Some(goal) = self.goals.front().copied() {
             let distance = (state.pose.x - goal.position.x).hypot(state.pose.y - goal.position.y);
             // Once there, a turn on the spot must not be broken off.
-            if self.turning_since.is_none() && distance > self.config.goal_tolerance {
+            if self.turning_since.is_none() && !self.is_close(distance, state.time) {
                 return;
             }
             if let Some(yaw) = goal.yaw {
-                if self.yaw_error(yaw, state).abs() > self.config.yaw_tolerance {
+                let error = self.yaw_error(yaw, state).abs();
+                let slow = self.last.1.abs() <= TURN_END.0 || error <= TURN_END.1;
+                let still_turning = self.turning_since.is_some() && !slow;
+                if error > self.config.yaw_tolerance || still_turning {
                     self.motion = None;
                     let since = *self.turning_since.get_or_insert(state.time);
                     if state.time - since > self.config.recovery_motion.time_allowance {
@@ -651,6 +690,24 @@ impl Navigator {
         }
     }
 
+    /// Whether the robot is within the tolerance and as near as it gets.
+    fn is_close(&mut self, distance: f64, time: f64) -> bool {
+        let tolerance = self.config.goal_tolerance;
+        let Some((least, since)) = self.closest else {
+            if distance <= tolerance {
+                self.closest = Some((distance, time));
+            }
+            return distance <= self.config.goal_approach.min(tolerance);
+        };
+        if distance < least - APPROACH_STEP {
+            self.closest = Some((distance, time));
+        }
+        // Pushed out again it need not return: it has been there.
+        distance <= self.config.goal_approach
+            || distance > least + APPROACH_STEP
+            || time - since > APPROACH_PATIENCE
+    }
+
     /// Angle left to turn once the commands under way have taken effect.
     fn yaw_error(&self, yaw: f64, state: &RobotState) -> f64 {
         let coming: f64 = self.pending.iter().map(|c| c.1 * self.period()).sum();
@@ -662,11 +719,20 @@ impl Navigator {
         if let (Some(yaw), Some(_)) = (goal.yaw, self.turning_since) {
             self.status = NavigationStatus::Turning;
             let error = self.yaw_error(yaw, state);
-            let m = &self.config.recovery_motion;
-            let speed = (2.0 * m.spin_decel * error.abs())
+            let (slowest, fastest) = self.config.recovery_motion.spin_speed;
+            let accel = self.config.turn_accel;
+            let wanted = (2.0 * accel * error.abs())
                 .sqrt()
-                .clamp(m.spin_speed.0, m.spin_speed.1);
-            return (0.0, speed * error.signum());
+                .min(fastest)
+                .max(0.5 * slowest);
+            // From the last command on, within the acceleration.
+            let last = self.last.1;
+            let step = accel * self.period();
+            let turn = (wanted * error.signum()).clamp(last - step, last + step);
+            // Come to a stop as gently.
+            let last = self.last.0;
+            let step = STOP_DECEL * self.period();
+            return (last - last.clamp(-step, step), turn);
         }
 
         let (pose, time) = (state.pose, state.time);

@@ -174,7 +174,7 @@ fn run(scenario: &Value, occ: &[bool]) -> Result<Value> {
             model_dt: DT,
             ax_max: MAX_LINEAR_ACCEL,
             az_max: MAX_ANGULAR_ACCEL,
-            ..Default::default()
+            ..NavigatorConfig::default().controller
         },
         // Spins at one speed, as the supervisor of the Nav2 side does.
         recovery_motion: RecoveryMotionConfig {

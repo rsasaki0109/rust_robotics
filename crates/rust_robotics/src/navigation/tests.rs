@@ -151,6 +151,27 @@ fn drives_round_an_unknown_box_and_turns_to_the_heading() {
 }
 
 #[test]
+fn stops_near_the_goal_and_turns_gently() {
+    let mut world = World::new(&[], &[], 0);
+    let goal = Pose2D::new(4.0, 2.0, 3.0);
+    world.navigator.set_goal(Goal::pose(goal)).unwrap();
+    let mut last = 0.0;
+    loop {
+        let update = world.tick();
+        assert!(world.step < 600, "too slow");
+        if update.status == NavigationStatus::Turning {
+            assert!((update.angular - last).abs() <= 0.5 * 0.05 + 1e-9);
+        } else if update.status == NavigationStatus::Reached {
+            break;
+        }
+        last = update.angular;
+    }
+    // Well within the tolerances of 0.25 m and 0.25 rad.
+    assert!(world.distance(4.0, 2.0) < 0.15);
+    assert!(normalize_angle(world.pose.yaw - 3.0).abs() < 0.15);
+}
+
+#[test]
 fn visits_goals_in_turn_and_takes_new_ones_on_the_way() {
     let mut world = World::new(&[], &[], 0);
     let stops = [(2.5, 3.0), (2.5, 3.1), (4.0, 1.0)];
@@ -203,19 +224,19 @@ fn goes_back_and_takes_another_way_where_it_gets_stuck() {
     // Two gaps in a wall; the robot cannot get through the nearer one.
     let wall = [
         [3.0, 0.0, 3.2, 0.6],
-        [3.0, 1.4, 3.2, 1.7],
-        [3.0, 2.4, 3.2, 4.0],
+        [3.0, 1.4, 3.2, 1.6],
+        [3.0, 2.5, 3.2, 4.0],
     ];
     let mut world = World::new(&wall, &[], 0);
-    world.snag = Some([3.0, 1.5, 3.2, 2.6]);
+    world.snag = Some([3.0, 1.4, 3.2, 2.7]);
     world.navigator.config.progress_time = 2.0;
     world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
     assert_eq!(world.run(45.0), NavigationStatus::Reached);
     assert!(world.navigator.recoveries() >= 3);
 
     // With only that way, it is tried again and then given up.
-    let mut world = World::new(&[[3.0, 0.0, 3.2, 1.7], wall[2]], &[], 0);
-    world.snag = Some([3.0, 1.5, 3.2, 2.6]);
+    let mut world = World::new(&[[3.0, 0.0, 3.2, 1.6], wall[2]], &[], 0);
+    world.snag = Some([3.0, 1.4, 3.2, 2.7]);
     world.navigator.config.progress_time = 2.0;
     world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
     assert_eq!(world.run(60.0), NavigationStatus::Failed);

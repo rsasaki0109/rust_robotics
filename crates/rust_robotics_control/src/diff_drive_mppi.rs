@@ -122,6 +122,9 @@ pub struct DiffDriveMppiConfig {
     pub ax_max: f64,
     /// Angular acceleration limit \[rad/s^2\].
     pub az_max: f64,
+    /// Turn no more abruptly than this unless a moving obstacle is within
+    /// reach \[rad/s^2\]. Only matters below `az_max`.
+    pub calm_az_max: f64,
     /// Standard deviation of the forward speed noise \[m/s\].
     pub vx_std: f64,
     /// Standard deviation of the yaw rate noise \[rad/s\].
@@ -176,6 +179,7 @@ impl Default for DiffDriveMppiConfig {
             wz_max: 1.9,
             ax_max: 2.5,
             az_max: 3.2,
+            calm_az_max: 3.2,
             vx_std: 0.1,
             wz_std: 0.3,
             noise_correlation: 0.9,
@@ -210,6 +214,7 @@ impl DiffDriveMppiConfig {
             ("wz_max", self.wz_max),
             ("ax_max", self.ax_max),
             ("az_max", self.az_max),
+            ("calm_az_max", self.calm_az_max),
             ("vx_std", self.vx_std),
             ("wz_std", self.wz_std),
             ("temperature", self.temperature),
@@ -295,6 +300,8 @@ pub struct DiffDriveMppi {
     spacing: f64,
     closest: usize,
     moving: Vec<MovingObstacle>,
+    /// Yaw acceleration limit of this cycle.
+    az_now: f64,
     pending: Vec<(f64, f64)>,
     /// Current solution, one entry per step.
     v_plan: Vec<f32>,
@@ -334,6 +341,7 @@ impl DiffDriveMppi {
             spacing: PATH_SPACING,
             closest: 0,
             moving: Vec::new(),
+            az_now: config.az_max,
             pending: Vec::new(),
             v_plan: vec![0.0; steps],
             w_plan: vec![0.0; steps],
@@ -448,6 +456,12 @@ impl DiffDriveMppi {
         }
         let (linear, angular) = speeds;
         self.advance_closest(pose);
+        let near = self.moving_in_reach(pose);
+        self.az_now = if near.is_empty() {
+            self.config.az_max.min(self.config.calm_az_max)
+        } else {
+            self.config.az_max
+        };
         self.rollout(pose, linear as f32, angular as f32, grid);
         // An obstacle or a jump in localization may have put the robot inside
         // the inscribed margin. Let it drive out rather than wait for a hit.
@@ -456,7 +470,6 @@ impl DiffDriveMppi {
             ((pose.y - grid.origin.y) / grid.resolution) as f32,
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
-        let near = self.moving_in_reach(pose);
         let c = &self.config;
         let smoothness = if near.is_empty() {
             c.smoothness_weight
@@ -542,7 +555,7 @@ impl DiffDriveMppi {
         let (noise_v, noise_w) = noise.split_at(half / 2);
         let dt = c.model_dt as f32;
         let (std_v, std_w) = (c.vx_std as f32, c.wz_std as f32);
-        let (step_v, step_w) = (c.ax_max as f32 * dt, c.az_max as f32 * dt);
+        let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
         let (v_lo, v_hi, w_hi) = (c.vx_min as f32, c.vx_max as f32, c.wz_max as f32);
         let keep = c.noise_correlation as f32;
         let fresh = (1.0 - keep * keep).sqrt();
@@ -619,7 +632,7 @@ impl DiffDriveMppi {
     fn plan_collides(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> bool {
         let c = &self.config;
         let dt = c.model_dt as f32;
-        let (step_v, step_w) = (c.ax_max as f32 * dt, c.az_max as f32 * dt);
+        let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
         let mut x = ((pose.x - grid.origin.x) / grid.resolution) as f32;
         let mut y = ((pose.y - grid.origin.y) / grid.resolution) as f32;
         let mut yaw = pose.yaw as f32;

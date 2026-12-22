@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `NavigatorConfig::goal_approach` and `turn_accel`: `Navigator` drives on to
+  within 0.12 m of the goal and turns to its heading gently. Its defaults
+  keep further from obstacles and, with `DiffDriveMppiConfig::calm_az_max`,
+  turn less abruptly unless a moving obstacle is near.
 - `Movement::Retrace`: go back the way the robot came. The default
   `RecoverySequence` uses it instead of backing up 0.3 m, and `Navigator`
   then plans round the place where it got stuck. `limit_escape` of the
