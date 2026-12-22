@@ -40,11 +40,11 @@ or if the robot body comes closer to an obstacle than its radius.
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
 | RPP collision look-ahead | `first_collision_along_arc` | done |
-| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`) |
+| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); can allow for command delay |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, backup, wait, clear costmap) | — (only inside the benchmark) | todo |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
-| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std` |
+| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | — | todo |
 | `nav2_bt_navigator` | `control::behavior_tree` (generic) | integrate |
 | `nav2_waypoint_follower` | `ros2_nodes/waypoint_navigator_node` | partial |
@@ -354,6 +354,57 @@ All situations, both groups of maps together, first controller seed:
 - Ours still turns harder around boxes: 0.62 against 0.41 rad/s² on both
   groups of maps.
 
+## Getting out of the way
+
+Most remaining contacts came from the side, and in many of them the
+collision monitor had just cut the command to zero: it takes every point for
+a fixed one, so it stopped the robot in front of the obstacle. Two changes:
+
+- `EvasiveMonitor` plays tracked obstacles forward with the robot. If they
+  would meet, it compares slowing down, stopping and driving out of the way,
+  and takes what puts contact off longest. Fixed points are handled as
+  before.
+- `DiffDriveMppi::set_pending_commands`: the base reacts 0.1 s late, so the
+  controller now plans from where the robot will be by then.
+
+On the development maps (240 runs with moving obstacles) runs without contact
+rose from 128 to 168. The final runs use maps nothing was tried on: generated
+seeds 2000, 2100 and 2200, and three pieces of a fourth building, ACES. Three
+controller seeds, 36 runs each:
+
+| Boxes and moving obstacles | Generated | ACES | Together |
+|---|---|---|---|
+| Reached without contact, now | 28, 31, 27 | 22, 24, 26 | **158/216** |
+| – before | 26, 26, 23 | 22, 23, 23 | 143/216 |
+| – Nav2 (one run) | 10 | 5 | 15/72 |
+| Contacts while driving at the obstacle, now | 4, 4, 3 | 8, 6, 3 | **28** |
+| – before | 4, 6, 10 | 11, 13, 6 | 50 |
+
+- **Contacts that are our own fault fell by 44 %** (22 fewer; 95 % interval
+  over the 72 scenarios 2 to 43).
+- **The gain in successful runs is not certain:** 15 more, interval −2 to 34,
+  and much less than on the development maps.
+- With unknown boxes only, nothing changed: 209 of 216 before and after.
+- **The price is harder turning:** RMS yaw acceleration 0.88 instead of
+  0.78 rad/s² with moving obstacles, 0.68 instead of 0.65 with boxes.
+- Of the 72 contacts that remain (116 before), 44 are obstacles running into
+  the robot.
+
+All situations, both groups of maps, first controller seed:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map | 72/72 | 71/72 |
+| Two unknown boxes | 70/72 | 63/72 |
+| Boxes and moving obstacles | **50/72** | 15/72 |
+| – runs with a contact while driving at the obstacle | **9** | 31 |
+| Time, boxes, runs both finished | 40.5 s | 45.8 s (ours −5.3 ± 3.1 s) |
+| Min clearance, boxes | 0.313 m | **0.337 m** |
+| RMS yaw acceleration, boxes | 0.68 rad/s² | **0.41 rad/s²** |
+
+Nav2 runs with stock parameters and a copy of its own collision monitor,
+which has no notion of moving obstacles; it is not told about the delay.
+
 ## Costmaps from recorded scans
 
 `parity_benchmark replay` and `nav2_harness DIR replay` feed every recorded
@@ -377,8 +428,8 @@ people and how many are false alarms is unknown.
 
 ## Next steps
 
-1. Contacts with moving obstacles that are the robot's own fault: slow down
-   where one may come out of a doorway, allow for the command delay; gaps close to the robot's width under localization error;
+1. Slow down where an obstacle may come out of a doorway; smoother turns
+   around boxes; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.

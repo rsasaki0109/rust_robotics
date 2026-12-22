@@ -44,7 +44,7 @@ stack on simulated laser scans; its counterpart is
 
 Logs come from
 <http://ais.informatik.uni-freiburg.de/slamevaluation/datasets.php>. SLAM
-takes two to four minutes for these two (`fr079`, `mit-csail`).
+takes about ten seconds for these two (`fr079`, `mit-csail`).
 
 ```bash
 cargo run --release -p rust_robotics --example carmen_lidar_slam --no-default-features --features slam -- \
