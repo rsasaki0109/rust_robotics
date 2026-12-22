@@ -405,6 +405,59 @@ All situations, both groups of maps, first controller seed:
 Nav2 runs with stock parameters and a copy of its own collision monitor,
 which has no notion of moving obstacles; it is not told about the delay.
 
+## Turning more smoothly
+
+Ours turned harder than Nav2 around boxes. Part of the cause was a mistake:
+with nothing moving at all, `MovingObstacleTracker` reported a moving
+obstacle 37 % of the time, because the visible part of a box changes as the
+robot passes. An obstacle now has to come 0.2 m before it counts
+(`min_travel`). `DiffDriveMppi` also weighs smoothness four times as much,
+except while a moving obstacle is within reach; without that exception, runs
+without contact fell from 90 to 75 of 120 on the development maps.
+
+The final runs again use maps nothing was tried on: generated seeds 3000,
+3100 and 3200, and three pieces of MIT Killian Court (as a whole that map is
+wrong, but over 20 m it is good enough). Three controller seeds, 216 runs
+per situation:
+
+| | Now | Before |
+|---|---|---|
+| RMS yaw acceleration, nothing off the map | **0.31 rad/s²** | 0.36 rad/s² |
+| – boxes | **0.45 rad/s²** | 0.61 rad/s² |
+| – boxes and moving obstacles | **0.84 rad/s²** | 0.89 rad/s² |
+| Reached without contact, nothing off the map | 203/216 | 204/216 |
+| – boxes | 195/216 | 197/216 |
+| – boxes and moving obstacles | 162/216 | 167/216 |
+| Contacts while driving at the obstacle | 22 | 16 |
+
+The success rates and contacts differ by no more than chance would explain
+(moving obstacles: 95 % interval −22 to +11 runs, −6 to +20 contacts), which
+also means a small loss cannot be ruled out.
+
+Against Nav2, first controller seed, 72 runs per situation:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map: reached without contact | 68/72 | 67/72 |
+| Two unknown boxes: reached without contact | 65/72 | 66/72 |
+| Boxes and moving obstacles: reached without contact | **54/72** | 19/72 |
+| RMS yaw acceleration, nothing off the map | **0.31 rad/s²** | 0.37 rad/s² |
+| – boxes (paired difference +0.05 ± 0.03) | 0.45 rad/s² | **0.39 rad/s²** |
+| – boxes and moving obstacles (15 runs) | 0.80 rad/s² | **0.44 rad/s²** |
+| Time, boxes | **39.4 s** | 46.5 s |
+| Min clearance, boxes | 0.339 m | **0.358 m** |
+
+- **Around boxes most of the gap is gone**: 0.05 rad/s² instead of 0.27 on
+  the previous set of maps. With moving obstacles ours still turns nearly
+  twice as hard as Nav2, which mostly does not avoid them.
+- **On these maps the lead with boxes is gone too**: 65 against 66 runs. It
+  was 70 against 63 and 65 against 47 on earlier ones, so it depends on the
+  map.
+- Raising the softmax temperature as well reaches Nav2's smoothness, but
+  loses a few box runs (213 instead of 219 of 240 on the development maps).
+
+The tables further up were made before this change.
+
 ## Costmaps from recorded scans
 
 `parity_benchmark replay` and `nav2_harness DIR replay` feed every recorded
@@ -428,8 +481,7 @@ people and how many are false alarms is unknown.
 
 ## Next steps
 
-1. Slow down where an obstacle may come out of a doorway; smoother turns
-   around boxes; gaps close to the robot's width under localization error;
+1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.

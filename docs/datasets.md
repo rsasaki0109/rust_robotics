@@ -157,6 +157,9 @@ Real logs, default configuration, translation error \[m\] / rotation error
   still wrong**: some revisits are 90 to 120 m off, beyond
   `loop_wide_radius`. Raising that to 150 m (with
   `loop_drift_rate` 0.15) made the error worse, 13.2 / 9.0.
+- Outdoors it does not work: on the Freiburg clinic log (6917 scans of a
+  campus with trees and few walls, 40 s) graph SLAM is at 2.35 / 4.6, worse
+  than odometry alone (0.63 / 0.6).
 - Intel used to take about half an hour and Freiburg 5 minutes. Nearly all of
   it was a dense linear solve in the pose-graph optimizer; the block-sparse
   Cholesky solver that replaced it gives the same errors.
