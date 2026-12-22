@@ -61,6 +61,24 @@ target/nav2_harness/nav2_harness target/replay replay --ros-args --params-file s
 cargo run --release -p rust_robotics --example parity_benchmark -- replay target/replay
 ```
 
+## Gazebo
+
+`gazebo/drive.py` starts a headless simulation of Nav2's TurtleBot3 sandbox,
+Nav2's map server and AMCL, and either our `navigator_node` or all of Nav2
+with the parameters it ships. It sends the same goals to either, adds boxes
+the map does not show, and scores each drive from the simulator's true poses.
+
+```bash
+sudo apt install ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim
+source /opt/ros/jazzy/setup.bash
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
+python3 scripts/parity/gazebo/drive.py rust rust.json --goals 6 --boxes 3 --seed 10
+python3 scripts/parity/gazebo/drive.py nav2 nav2.json --goals 6 --boxes 3 --seed 10
+```
+
+Run one at a time: on four cores, two at once slow Nav2's control loop down.
+Give the shell its own `ROS_DOMAIN_ID` if other ROS programs are running.
+
 ## What is exported
 
 `target/parity/nav2/`

@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `ros2_nodes/navigator_node`: `Navigator` as a ROS 2 node, and
+  `scripts/parity/gazebo/drive.py`, which drives a simulated TurtleBot3 with
+  it or with Nav2.
 - `rust_robotics::navigation::Navigator`: map, laser scans and goals in,
   velocity commands out. Costmaps, replanning, MPPI, collision monitor and
   recovery behind one type; see the `headless_navigator` example.

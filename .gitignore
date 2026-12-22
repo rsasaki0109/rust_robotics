@@ -22,5 +22,8 @@
 /scripts/web_smoke/node_modules/
 /scripts/web_smoke/screenshots/
 
+# ROS2 node build outputs
+/ros2_nodes/*/target/
+
 # Embedded reference demo build output (excluded workspace crate)
 /crates/rust_robotics_embedded_demo/target/
