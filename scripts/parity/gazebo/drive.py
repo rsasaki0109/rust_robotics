@@ -334,17 +334,24 @@ def main():
                   "-p", "use_sim_time:=true", "-p", "robot_description:=" + urdf])
         pro.start("localization", [*launch, "nav2_bringup", "localization_launch.py",
                   "use_sim_time:=true", "map:=" + MAP])
+        rclpy.init()
+        driver = Driver(args.stack)
+        # One after the other: with everything starting at once a lifecycle
+        # reply is lost now and then, and AMCL never becomes active.
+        if not driver.localize():
+            raise RuntimeError("no localization")
         if args.stack == "nav2":
             pro.start("nav2", [*launch, "nav2_bringup", "navigation_launch.py", "use_sim_time:=true"])
         else:
             pro.start("navigator", [args.node], {
                 "NAVIGATOR_USE_SIM_TIME": "true", "NAVIGATOR_LASER_X": "-0.064",
+                # The body reaches 0.25 m from the axle centre at its rear
+                # corners, and with 0.22 m, Nav2's value, it got stuck in a gap.
+                "NAVIGATOR_ROBOT_RADIUS": "0.25",
                 # The limits of the simulated base.
                 "NAVIGATOR_MAX_SPEED": "0.46", "NAVIGATOR_MAX_ACCEL": "1.0",
                 "NAVIGATOR_MAX_YAW_ACCEL": "2.0"})
-        rclpy.init()
-        driver = Driver(args.stack)
-        ready = driver.localize()
+        ready = True
         if ready and args.stack == "nav2":
             ready = driver.action.wait_for_server(timeout_sec=60)
         elif ready:
@@ -370,7 +377,7 @@ def main():
         pro.stop()
         if driver:
             driver.destroy_node()
-            rclpy.shutdown()
+            rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

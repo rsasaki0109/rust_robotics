@@ -23,6 +23,8 @@ pub struct Localizer {
     odometry: VecDeque<Odometry>,
     /// The odometry frame's origin on the map.
     map_to_odom: Option<Pose2D>,
+    /// A pose on the map that came before any odometry.
+    early: Option<Pose2D>,
 }
 
 impl Localizer {
@@ -44,14 +46,25 @@ impl Localizer {
             self.odometry.clear();
         }
         self.odometry.push_back(new);
+        if let Some(pose) = self.early.take() {
+            self.correct(pose, new.time);
+        }
         while self.odometry[0].time < new.time - HISTORY {
             self.odometry.pop_front();
         }
     }
 
     /// The robot was at `pose` on the map at `time`.
+    ///
+    /// AMCL reports only when the robot has moved a little (0.25 m or
+    /// 0.2 rad), and a node started later gets its last report. That is
+    /// older than any odometry here, but the robot is still about there.
     pub fn correct(&mut self, pose: Pose2D, time: f64) {
-        if let Some(odom) = self.odometry_at(time) {
+        let Some(first) = self.odometry.front() else {
+            self.early = Some(pose);
+            return;
+        };
+        if let Some(odom) = self.odometry_at(time.max(first.time)) {
             self.map_to_odom = Some(compose(pose, inverse(odom)));
         }
     }
@@ -163,6 +176,21 @@ mod tests {
         l.add_odometry(odometry(0.0, 7.0, 0.0));
         near(l.pose_at(0.0).unwrap(), (7.0, 0.0, 0.0));
         assert_eq!(l.pose_at(1.5), None);
+    }
+
+    #[test]
+    fn takes_a_report_from_before_it_started() {
+        for odometry_first in [true, false] {
+            let mut l = Localizer::default();
+            if odometry_first {
+                l.add_odometry(odometry(50.0, 3.0, 0.0));
+            }
+            l.correct(Pose2D::new(-2.0, 1.0, 0.0), 10.0);
+            if !odometry_first {
+                l.add_odometry(odometry(50.0, 3.0, 0.0));
+            }
+            near(l.pose_at(50.0).unwrap(), (-2.0, 1.0, 0.0));
+        }
     }
 
     #[test]
