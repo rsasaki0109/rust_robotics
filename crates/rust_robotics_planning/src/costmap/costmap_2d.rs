@@ -266,8 +266,8 @@ impl Costmap2D {
     /// new windows and resetting the others to the default value (Nav2
     /// `Costmap2D::updateOrigin`). Returns whether the origin moved.
     pub fn update_origin(&mut self, new_origin_x: f64, new_origin_y: f64) -> bool {
-        let shift_x = ((new_origin_x - self.origin_x) / self.resolution).trunc() as i64;
-        let shift_y = ((new_origin_y - self.origin_y) / self.resolution).trunc() as i64;
+        let shift_x = whole_cells((new_origin_x - self.origin_x) / self.resolution);
+        let shift_y = whole_cells((new_origin_y - self.origin_y) / self.resolution);
         if shift_x == 0 && shift_y == 0 {
             return false;
         }
@@ -376,6 +376,18 @@ pub(crate) fn for_each_line_cell(
     }
 }
 
+/// Truncate towards zero, but take 5.999999 (rounding error in an origin that
+/// already lies on the grid) as 6. Otherwise a layer that follows the master
+/// ends up one cell behind it.
+fn whole_cells(shift: f64) -> i64 {
+    let nearest = shift.round();
+    if (shift - nearest).abs() < 1e-6 {
+        nearest as i64
+    } else {
+        shift.trunc() as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +483,25 @@ mod tests {
         assert!(!map.update_origin(2.9, 1.5));
         assert!(map.update_origin(-10.0, -10.0));
         assert!(map.data().iter().all(|&c| c == NO_INFORMATION));
+    }
+
+    #[test]
+    fn a_grid_that_follows_another_stays_aligned() {
+        let mut master = Costmap2D::new(60, 60, 0.05, 0.0, 0.0, 0).unwrap();
+        let mut layer = master.same_geometry();
+        for i in 0..2000 {
+            let x = 20.0 + 0.013 * f64::from(i);
+            master.update_origin(x, 9.0 - 0.37 * x);
+            layer.update_origin(master.origin_x(), master.origin_y());
+            assert!(
+                (layer.origin_x() - master.origin_x()).abs() < 1e-6,
+                "step {i}"
+            );
+            assert!(
+                (layer.origin_y() - master.origin_y()).abs() < 1e-6,
+                "step {i}"
+            );
+        }
     }
 
     #[test]

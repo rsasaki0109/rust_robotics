@@ -16,7 +16,9 @@
 //! Options (after the directory): `--problems N` (Nav2 problems, default
 //! 50), `--queries N` (MoveIt queries, default 30), `--repeats N` (timing
 //! repeats, default 5), `--seed S` (another map and query set, default 0),
-//! `--runs N` (closed-loop runs per kind, default 12). With no subcommand it runs `export` then `compare`.
+//! `--runs N` (closed-loop runs per kind, default 12), `--map FILE` (use a
+//! 20 m piece of this PGM map, chosen by the seed, instead of a generated
+//! office). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -45,6 +47,8 @@ use serde_json::{json, Value};
 mod control;
 #[path = "parity_support/navigation.rs"]
 mod navigation;
+#[path = "parity_support/replay.rs"]
+mod replay;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -57,6 +61,7 @@ struct Options {
     repeats: usize,
     seed: u64,
     runs: usize,
+    map: Option<PathBuf>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
@@ -67,6 +72,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         repeats: 5,
         seed: 0,
         runs: 12,
+        map: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -93,6 +99,10 @@ fn parse_options(args: &[String]) -> Result<Options> {
                 options.runs = value(i)?;
                 i += 1;
             }
+            "--map" => {
+                options.map = Some(args.get(i + 1).ok_or("--map needs a file")?.into());
+                i += 1;
+            }
             "--seed" => {
                 options.seed = value(i)? as u64;
                 i += 1;
@@ -108,6 +118,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("export") => export(&parse_options(&args[1..])?),
+        Some("replay") => replay::replay(&parse_options(&args[1..])?.dir),
         Some("compare") => compare(&parse_options(&args[1..])?.dir),
         _ => {
             let options = parse_options(&args)?;
@@ -238,9 +249,8 @@ fn nav2_costmap_with(occ: &[bool], inflation: InflationLayerConfig) -> Result<La
     Ok(costmap)
 }
 
-/// Random start/goal pairs on traversable cells of one connected
-/// component, at least 5 m apart.
-fn nav2_problems(map: &Costmap2D, count: usize, seed: u64) -> Vec<(Point2D, Point2D)> {
+/// Traversable cells of the largest connected component.
+fn largest_component(map: &Costmap2D) -> Vec<usize> {
     let free = |i: usize| map.data()[i] < INSCRIBED_INFLATED_OBSTACLE;
     // Largest 4-connected component.
     let mut label = vec![usize::MAX; SIZE * SIZE];
@@ -278,7 +288,13 @@ fn nav2_problems(map: &Costmap2D, count: usize, seed: u64) -> Vec<(Point2D, Poin
         sizes.push(size);
     }
     let main = (0..sizes.len()).max_by_key(|&i| sizes[i]).unwrap_or(0);
-    let candidates: Vec<usize> = (0..SIZE * SIZE).filter(|&c| label[c] == main).collect();
+    (0..SIZE * SIZE).filter(|&c| label[c] == main).collect()
+}
+
+/// Random start/goal pairs on traversable cells of one connected
+/// component, at least 5 m apart.
+fn nav2_problems(map: &Costmap2D, count: usize, seed: u64) -> Vec<(Point2D, Point2D)> {
+    let candidates = largest_component(map);
     let mut rng = StdRng::seed_from_u64(seed);
     let mut problems = Vec::new();
     while problems.len() < count {
@@ -303,7 +319,8 @@ fn write_pgm(path: &Path, occ: &[bool]) -> Result<()> {
     write(path, bytes)
 }
 
-fn read_pgm(path: &Path) -> Result<Vec<bool>> {
+/// Width, height and pixels of a binary PGM, bottom row first.
+fn read_any_pgm(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
     let bytes = fs::read(path)?;
     // Header: P5, width, height, maxval, each separated by whitespace.
     let mut fields = Vec::new();
@@ -320,17 +337,46 @@ fn read_pgm(path: &Path) -> Result<Vec<bool>> {
     }
     pos += 1;
     let (w, h): (usize, usize) = (fields[1].parse()?, fields[2].parse()?);
+    let pixels = bytes
+        .get(pos..pos + w * h)
+        .ok_or("the PGM file is too short")?;
+    Ok((w, h, pixels.chunks(w).rev().flatten().copied().collect()))
+}
+
+fn read_pgm(path: &Path) -> Result<Vec<bool>> {
+    let (w, h, pixels) = read_any_pgm(path)?;
     if w != SIZE || h != SIZE {
         return Err(format!("map is {w}x{h}, expected {SIZE}x{SIZE}").into());
     }
-    let pixels = &bytes[pos..pos + w * h];
-    let mut occ = vec![false; w * h];
-    for row in 0..h {
-        for x in 0..w {
-            occ[(h - 1 - row) * w + x] = pixels[row * w + x] < 128;
+    Ok(pixels.iter().map(|&p| p < 128).collect())
+}
+
+/// A random 20 m x 20 m piece of a larger map with at least 60 m^2 of
+/// connected room for the robot. Cells that are not known to be free count
+/// as occupied.
+fn map_piece(path: &Path, seed: u64) -> Result<Vec<bool>> {
+    let (w, h, pixels) = read_any_pgm(path)?;
+    let mut rng = StdRng::seed_from_u64(seed);
+    for _ in 0..500 {
+        let mut corner = |n: usize| {
+            // May stick out where the map is smaller than the piece.
+            let (a, b) = (0, n as i64 - SIZE as i64);
+            rng.random_range(a.min(b)..=a.max(b))
+        };
+        let (x0, y0) = (corner(w), corner(h));
+        let mut occ = vec![true; SIZE * SIZE];
+        for (i, o) in occ.iter_mut().enumerate() {
+            let (x, y) = (x0 + (i % SIZE) as i64, y0 + (i / SIZE) as i64);
+            if (0..w as i64).contains(&x) && (0..h as i64).contains(&y) {
+                *o = pixels[y as usize * w + x as usize] < 250;
+            }
+        }
+        let room = largest_component(nav2_costmap(&occ)?.costmap()).len();
+        if room as f64 * RES * RES >= 60.0 {
+            return Ok(occ);
         }
     }
-    Ok(occ)
+    Err("no piece of this map has enough connected free space".into())
 }
 
 const NAV2_PARAMS: &str = r#"# Nav2 parameters matching the RustRobotics side of the benchmark.
@@ -381,7 +427,10 @@ global_costmap:
 
 fn export_nav2(dir: &Path, options: &Options) -> Result<()> {
     let dir = dir.join("nav2");
-    let occ = office_map(42 + options.seed);
+    let occ = match &options.map {
+        Some(path) => map_piece(path, options.seed)?,
+        None => office_map(42 + options.seed),
+    };
     write_pgm(&dir.join("map.pgm"), &occ)?;
     write(
         &dir.join("map.yaml"),

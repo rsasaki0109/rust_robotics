@@ -219,6 +219,9 @@ driving and recover when stuck. `parity_benchmark` runs ours and
   collision monitor like Nav2's "approach" action. These are
   reimplementations; the BT navigator and its servers are not running.
 
+> The "Ours" column was measured before a fix: the obstacle layer of a rolling
+> costmap could sit one cell (5 cm) off. It is being measured again.
+
 Development used seeds 0–300. These are seeds 700, 800 and 900, run once the
 code was fixed: 36 runs per situation. A contact is anything within 0.20 m of
 the robot's centre (the stacks plan with a radius of 0.22 m).

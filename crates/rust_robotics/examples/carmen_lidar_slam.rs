@@ -6,6 +6,10 @@
 //! cargo run --release -p rust_robotics --example carmen_lidar_slam --no-default-features \
 //!     --features slam -- intel.clf intel.relations --map intel_map.png
 //!
+//! # Also write a map_server-style occupancy map and the scans at their
+//! # optimized poses, for scripts/parity/README.md:
+//! ... -- fr079.clf fr079.relations --occupancy fr079.pgm --scans fr079_scans.json
+//!
 //! # No arguments: a synthetic 180° front-laser log of the corridor loop is
 //! # generated, written as CARMEN text, parsed back, and scored (used in CI).
 //! cargo run -p rust_robotics --example carmen_lidar_slam --no-default-features --features slam
@@ -49,6 +53,8 @@ struct Args {
     log: Option<String>,
     relations: Option<String>,
     map: Option<String>,
+    occupancy: Option<String>,
+    scans: Option<String>,
 }
 
 fn parse_args() -> DemoResult<Args> {
@@ -56,11 +62,17 @@ fn parse_args() -> DemoResult<Args> {
         log: None,
         relations: None,
         map: None,
+        occupancy: None,
+        scans: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--map" {
             args.map = Some(iter.next().ok_or("--map needs a path")?);
+        } else if arg == "--occupancy" {
+            args.occupancy = Some(iter.next().ok_or("--occupancy needs a path")?);
+        } else if arg == "--scans" {
+            args.scans = Some(iter.next().ok_or("--scans needs a path")?);
         } else if args.log.is_none() {
             args.log = Some(arg);
         } else if args.relations.is_none() {
@@ -245,6 +257,135 @@ fn write_map_png(path: &str, slam: &LidarGraphSlam) -> DemoResult<()> {
     Ok(())
 }
 
+/// Hit and pass-through counts per cell.
+struct OccupancyGrid {
+    origin: (f64, f64),
+    width: usize,
+    height: usize,
+    hits: Vec<u32>,
+    passes: Vec<u32>,
+}
+
+impl OccupancyGrid {
+    const RESOLUTION: f64 = 0.05;
+    /// Farther returns blur the map more than they add.
+    const MAX_RANGE: f64 = 15.0;
+    /// A cell is occupied if at least this share of the beams that reached
+    /// it ended there; people walking by stay below it.
+    const OCCUPIED: f64 = 0.25;
+
+    fn from_scans(scans: &[CarmenScan], poses: &[(f64, Pose2D)]) -> Self {
+        let world: Vec<(Pose2D, Vec<Vector2<f64>>)> = scans
+            .iter()
+            .zip(poses)
+            .map(|(scan, (_, pose))| {
+                let points = scan.points(MIN_RANGE, Self::MAX_RANGE);
+                (*pose, transform_scan_to_world(&points, *pose))
+            })
+            .collect();
+        let (mut low, mut high) = (
+            Vector2::new(f64::INFINITY, f64::INFINITY),
+            Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for point in world.iter().flat_map(|(_, points)| points) {
+            low = low.inf(point);
+            high = high.sup(point);
+        }
+        let r = Self::RESOLUTION;
+        let origin = ((low.x / r).floor() * r, (low.y / r).floor() * r);
+        let width = ((high.x - origin.0) / r) as usize + 1;
+        let height = ((high.y - origin.1) / r) as usize + 1;
+        let mut grid = Self {
+            origin,
+            width,
+            height,
+            hits: vec![0; width * height],
+            passes: vec![0; width * height],
+        };
+        for (pose, points) in &world {
+            for p in points {
+                let end = grid.index(p.x, p.y);
+                let (dx, dy) = (p.x - pose.x, p.y - pose.y);
+                let steps = (dx.hypot(dy) / (0.5 * r)) as usize;
+                let mut last = None;
+                for k in 0..steps {
+                    let t = k as f64 / steps as f64;
+                    let cell = grid.index(pose.x + t * dx, pose.y + t * dy);
+                    if cell != last && cell != end {
+                        if let Some(i) = cell {
+                            grid.passes[i] += 1;
+                        }
+                        last = cell;
+                    }
+                }
+                if let Some(i) = end {
+                    grid.hits[i] += 1;
+                }
+            }
+        }
+        grid
+    }
+
+    fn index(&self, x: f64, y: f64) -> Option<usize> {
+        let mx = ((x - self.origin.0) / Self::RESOLUTION).floor();
+        let my = ((y - self.origin.1) / Self::RESOLUTION).floor();
+        let inside = mx >= 0.0 && my >= 0.0 && mx < self.width as f64 && my < self.height as f64;
+        inside.then(|| my as usize * self.width + mx as usize)
+    }
+
+    /// Black occupied, white free, grey (205) never seen; top row first.
+    fn write_pgm(&self, path: &str) -> DemoResult<()> {
+        let mut bytes = format!("P5\n{} {}\n255\n", self.width, self.height).into_bytes();
+        for y in (0..self.height).rev() {
+            for i in y * self.width..(y + 1) * self.width {
+                let (hits, passes) = (f64::from(self.hits[i]), f64::from(self.passes[i]));
+                bytes.push(if hits >= 2.0 && hits >= Self::OCCUPIED * (hits + passes) {
+                    0
+                } else if passes > 0.0 {
+                    254
+                } else {
+                    205
+                });
+            }
+        }
+        std::fs::write(path, bytes)?;
+        println!(
+            "Wrote occupancy map {path} ({}×{})",
+            self.width, self.height
+        );
+        Ok(())
+    }
+}
+
+/// One JSON object: `[time, x, y, yaw, angle_min, angle_increment, [ranges]]`
+/// per scan, in the frame of the occupancy map (origin at its lower left).
+fn write_scans(
+    path: &str,
+    scans: &[CarmenScan],
+    poses: &[(f64, Pose2D)],
+    origin: (f64, f64),
+) -> DemoResult<()> {
+    let rows: Vec<String> = scans
+        .iter()
+        .zip(poses)
+        .map(|(scan, (time, pose))| {
+            let ranges: Vec<String> = scan.ranges.iter().map(|r| format!("{r:.3}")).collect();
+            format!(
+                "[{time:.4},{:.5},{:.5},{:.6},{:.8},{:.8},[{}]]",
+                pose.x - origin.0,
+                pose.y - origin.1,
+                pose.yaw,
+                scan.angle_min,
+                scan.angle_increment,
+                ranges.join(",")
+            )
+        })
+        .collect();
+    std::fs::write(path, format!("{{\"scans\":[{}]}}", rows.join(",\n")))?;
+    println!("Wrote {} scans to {path}", rows.len());
+    Ok(())
+}
+
 fn print_errors(name: &str, errors: &RelationErrors) {
     println!(
         "{name:<18} {:>8} {:>10.4} ± {:<8.4} {:>10.5} {:>9.3} ± {:<7.3}",
@@ -289,6 +430,16 @@ fn main() -> DemoResult<()> {
     );
     if let Some(path) = &args.map {
         write_map_png(path, &slam)?;
+    }
+
+    if args.occupancy.is_some() || args.scans.is_some() {
+        let grid = OccupancyGrid::from_scans(&scans, &trajectories.slam);
+        if let Some(path) = &args.occupancy {
+            grid.write_pgm(path)?;
+        }
+        if let Some(path) = &args.scans {
+            write_scans(path, &scans, &trajectories.slam, grid.origin)?;
+        }
     }
 
     let Some(relations_text) = relations_text else {

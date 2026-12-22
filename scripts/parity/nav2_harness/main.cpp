@@ -3,7 +3,7 @@
 // `parity_benchmark export`. No servers, topics or wall-clock control loop:
 // the timings are of createPlan() / computeVelocityCommands() alone.
 //
-//   nav2_harness DIR (planners|RPP|MPPI|navigation) --ros-args --params-file params.yaml
+//   nav2_harness DIR (planners|RPP|MPPI|navigation|replay) --ros-args --params-file params.yaml
 //
 // The simulator must stay identical to `simulate` in
 // crates/rust_robotics/examples/parity_support/control.rs.
@@ -695,19 +695,58 @@ static void run_navigation(
   write(dir + "/nav2_navigation/results_nav2.json", "Nav2 NavFn + MPPI", "stack", results);
 }
 
+// ---- Recorded scans through the rolling costmap; compared by
+// `parity_benchmark replay`.
+
+static void run_replay(const std::string & dir)
+{
+  const json scans = json::parse(std::ifstream(dir + "/nav2_replay/scans.json"))["scans"];
+  auto local = std::make_shared<Costmap>("rolling_costmap", "/", "rolling_costmap", false);
+  local->configure();
+  json maps = json::array();
+  std::vector<double> times;
+  for (size_t k = 0; k < scans.size(); ++k) {
+    const auto & s = scans[k];
+    const Pose pose{s[1], s[2], s[3]};
+    const double angle_min = s[4], step = s[5];
+    Points hits;
+    for (size_t i = 0; i < s[6].size(); ++i) {
+      const double r = s[6][i], angle = pose.yaw + angle_min + i * step;
+      if (r >= 0.1 && r < 25.0) {
+        hits.push_back({pose.x + r * std::cos(angle), pose.y + r * std::sin(angle)});
+      }
+    }
+    const auto t = Clock::now();
+    observe(*local, pose, hits, {});
+    times.push_back(millis(t));
+    if (k % 10 == 0) {
+      auto * map = local->getCostmap();
+      const auto * data = map->getCharMap();
+      maps.push_back(
+        {map->getOriginX(), map->getOriginY(),
+          std::vector<int>(data, data + map->getSizeInCellsX() * map->getSizeInCellsY())});
+    }
+  }
+  std::sort(times.begin(), times.end());
+  std::cout << "Nav2 costmap update: median " << times[times.size() / 2] << " ms" << std::endl;
+  std::ofstream(dir + "/nav2_replay/costmaps_nav2.json") << json{{"maps", maps}};
+}
+
 int main(int argc, char ** argv)
 {
   const auto args = rclcpp::init_and_remove_ros_arguments(argc, argv);
   if (args.size() < 3) {
-    std::cerr << "usage: nav2_harness DIR (planners|RPP|MPPI|navigation) --ros-args --params-file params.yaml\n";
+    std::cerr << "usage: nav2_harness DIR (planners|RPP|MPPI|navigation|replay) --ros-args --params-file params.yaml\n";
     return 2;
   }
   const std::string dir = args[1], mode = args[2];
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("nav2_harness");
   node->declare_parameter("controller_frequency", 20.0);
-  const Map map = read_pgm(dir + "/nav2/map.pgm");
+  const Map map = mode == "replay" ? Map{} : read_pgm(dir + "/nav2/map.pgm");
   if (mode == "planners") {
     run_planners(dir, node, map);
+  } else if (mode == "replay") {
+    run_replay(dir);
   } else if (mode == "navigation") {
     run_navigation(dir, node, map);
   } else {
