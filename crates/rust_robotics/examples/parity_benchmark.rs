@@ -43,6 +43,8 @@ use serde_json::{json, Value};
 
 #[path = "parity_support/control.rs"]
 mod control;
+#[path = "parity_support/navigation.rs"]
+mod navigation;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -906,6 +908,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
 fn export(options: &Options) -> Result<()> {
     export_nav2(&options.dir, options)?;
     control::export(&options.dir, options.runs, options.seed)?;
+    navigation::export(&options.dir, options.runs, options.seed)?;
     export_moveit(&options.dir, options)?;
     write(
         &options.dir.join("README.txt"),
@@ -962,6 +965,7 @@ fn compare(dir: &Path) -> Result<()> {
     }
 
     report.push_str(&control::compare(dir)?);
+    report.push_str(&navigation::compare(dir)?);
 
     let arm = score_moveit(dir)?;
     if let Some(first) = arm.first() {

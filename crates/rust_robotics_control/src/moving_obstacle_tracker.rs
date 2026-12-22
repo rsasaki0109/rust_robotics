@@ -36,6 +36,9 @@ pub struct MovingObstacleTrackerConfig {
     pub min_speed: f64,
     /// Groups wider than this are taken for unmapped structure \[m\].
     pub max_size: f64,
+    /// Obstacle cells this close to a mapped one belong to the map \[m\];
+    /// covers localization error.
+    pub map_margin: f64,
 }
 
 impl Default for MovingObstacleTrackerConfig {
@@ -45,6 +48,7 @@ impl Default for MovingObstacleTrackerConfig {
             window: 0.8,
             min_speed: 0.1,
             max_size: 1.2,
+            map_margin: 0.05,
         }
     }
 }
@@ -80,15 +84,18 @@ impl Track {
 #[derive(Debug, Clone)]
 pub struct MovingObstacleTracker {
     config: MovingObstacleTrackerConfig,
-    /// Static obstacle cells, grown by one cell so that an obstacle seen one
-    /// cell off its mapped place is not taken for a new one.
+    /// Static obstacle cells, grown by `map_margin`.
     known: Vec<bool>,
+    width: usize,
+    resolution: f64,
+    origin: Point2D,
     tracks: Vec<Track>,
 }
 
 impl MovingObstacleTracker {
-    /// `static_map` holds the obstacles that never move; later grids must
-    /// have the same size and origin.
+    /// `static_map` holds the obstacles that never move. Later grids may
+    /// cover another area, such as a window around the robot, but need the
+    /// same resolution.
     pub fn new(
         config: MovingObstacleTrackerConfig,
         static_map: &CostGrid<'_>,
@@ -97,6 +104,7 @@ impl MovingObstacleTracker {
             ("gate", config.gate),
             ("window", config.window),
             ("max_size", config.max_size),
+            ("map_margin", config.map_margin),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(RoboticsError::InvalidParameter(format!(
@@ -106,24 +114,28 @@ impl MovingObstacleTracker {
         }
         let (data, width) = (static_map.data(), static_map.width());
         let mut known = vec![false; data.len()];
+        let reach = (config.map_margin / static_map.resolution()).round() as usize;
         for (i, _) in data.iter().enumerate().filter(|(_, &c)| c == LETHAL_COST) {
-            for j in neighbours(i, width, data.len()) {
+            known[i] = true;
+            for j in neighbours(i, reach, width, data.len()) {
                 known[j] = true;
             }
-            known[i] = true;
         }
         Ok(Self {
             config,
             known,
+            width,
+            resolution: static_map.resolution(),
+            origin: static_map.origin(),
             tracks: Vec::new(),
         })
     }
 
     /// Take in the grid observed at `time` \[s\].
     pub fn update(&mut self, grid: &CostGrid<'_>, time: f64) -> RoboticsResult<()> {
-        if grid.data().len() != self.known.len() {
+        if (grid.resolution() - self.resolution).abs() > 1e-9 {
             return Err(RoboticsError::InvalidParameter(
-                "grid size differs from the static map".into(),
+                "grid resolution differs from the static map".into(),
             ));
         }
         let mut old = std::mem::take(&mut self.tracks);
@@ -174,10 +186,22 @@ impl MovingObstacleTracker {
     /// cells.
     fn groups(&self, grid: &CostGrid<'_>) -> Vec<(Point2D, f64)> {
         let (data, width) = (grid.data(), grid.width());
+        let height = data.len() / width;
+        let offset = |a: f64, b: f64| ((a - b) / self.resolution).round() as i64;
+        let (ox, oy) = (
+            offset(grid.origin().x, self.origin.x),
+            offset(grid.origin().y, self.origin.y),
+        );
+        let mapped = |i: usize| {
+            let (x, y) = ((i % width) as i64 + ox, (i / width) as i64 + oy);
+            (0..self.width as i64).contains(&x)
+                && y >= 0
+                && self.known.get(y as usize * self.width + x as usize) == Some(&true)
+        };
         let mut open: Vec<bool> = data
             .iter()
-            .zip(&self.known)
-            .map(|(&c, &known)| c == LETHAL_COST && !known)
+            .enumerate()
+            .map(|(i, &c)| c == LETHAL_COST && !mapped(i))
             .collect();
         let mut groups = Vec::new();
         let mut stack = Vec::new();
@@ -191,11 +215,16 @@ impl MovingObstacleTracker {
                 let (x, y) = (i % width, i / width);
                 low = (low.0.min(x), low.1.min(y));
                 high = (high.0.max(x + 1), high.1.max(y + 1));
-                for j in neighbours(i, width, open.len()) {
+                for j in neighbours(i, 1, width, open.len()) {
                     if std::mem::take(&mut open[j]) {
                         stack.push(j);
                     }
                 }
+            }
+            // Cut off by the edge of the grid: its centre would seem to move
+            // with the window.
+            if low.0 == 0 || low.1 == 0 || high.0 == width || high.1 == height {
+                continue;
             }
             let r = grid.resolution();
             let centre = Point2D::new(
@@ -209,12 +238,12 @@ impl MovingObstacleTracker {
     }
 }
 
-/// The up to eight cells around cell `i`.
-fn neighbours(i: usize, width: usize, len: usize) -> impl Iterator<Item = usize> {
+/// The cells up to `reach` rows and columns from cell `i`.
+fn neighbours(i: usize, reach: usize, width: usize, len: usize) -> impl Iterator<Item = usize> {
     let (x, y) = (i % width, i / width);
     let height = len / width;
-    (y.saturating_sub(1)..(y + 2).min(height)).flat_map(move |ny| {
-        (x.saturating_sub(1)..(x + 2).min(width))
+    (y.saturating_sub(reach)..(y + reach + 1).min(height)).flat_map(move |ny| {
+        (x.saturating_sub(reach)..(x + reach + 1).min(width))
             .map(move |nx| ny * width + nx)
             .filter(move |&j| j != i)
     })
@@ -276,9 +305,32 @@ mod tests {
         assert!(tracker.obstacles(1.4).is_empty());
         assert!(tracker
             .update(
-                &CostGrid::new(&[0], 1, 1, 0.05, Point2D::new(0.0, 0.0)).unwrap(),
+                &CostGrid::new(&[0], 1, 1, 0.1, Point2D::new(0.0, 0.0)).unwrap(),
                 2.0
             )
             .is_err());
+    }
+
+    #[test]
+    fn works_through_a_window_that_moves_with_the_robot() {
+        let mut wall = vec![0u8; N * N];
+        wall[..N].fill(254);
+        let mut tracker =
+            MovingObstacleTracker::new(MovingObstacleTrackerConfig::default(), &grid(&wall))
+                .unwrap();
+        for k in 0..8usize {
+            let time = 0.2 * k as f64;
+            let data = with_box(1.0 + 0.25 * time, 0.5);
+            // A 2 m window over the same world, one cell further each time.
+            let window: Vec<u8> = (0..40)
+                .flat_map(|y| data[y * N + k..y * N + k + 40].to_vec())
+                .collect();
+            let origin = Point2D::new(0.05 * k as f64, 0.0);
+            let view = CostGrid::new(&window, 40, 40, 0.05, origin).unwrap();
+            tracker.update(&view, time).unwrap();
+        }
+        let found = tracker.obstacles(1.4);
+        assert_eq!(found.len(), 1);
+        assert!((found[0].velocity.0 - 0.25).abs() < 0.03);
     }
 }

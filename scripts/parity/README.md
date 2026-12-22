@@ -26,7 +26,7 @@ with a simulator that matches the one in
 source /opt/ros/jazzy/setup.bash
 cmake -S scripts/parity/nav2_harness -B target/nav2_harness   # add -DPython3_EXECUTABLE=/usr/bin/python3.12 if needed
 cmake --build target/nav2_harness
-for mode in planners RPP MPPI; do
+for mode in planners RPP MPPI navigation; do
   target/nav2_harness/nav2_harness target/parity $mode \
     --ros-args --params-file scripts/parity/nav2_harness/params.yaml
 done
@@ -34,7 +34,11 @@ done
 
 MPPI takes five to ten minutes per problem set. `--runs N` in step 1 sets the runs
 per situation (default 12); `compare` also writes `nav2_control/scores.json`
-with one entry per run, for paired statistics.
+and `nav2_navigation/scores.json` with one entry per run, for paired
+statistics. `navigation` runs Nav2's costmap layers, NavFn and MPPI as one
+stack on simulated laser scans; its counterpart is
+`parity_support/navigation.rs`. Give parallel runs different
+`ROS_DOMAIN_ID`s.
 
 ## What is exported
 

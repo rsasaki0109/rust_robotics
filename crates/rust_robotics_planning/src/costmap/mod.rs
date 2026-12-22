@@ -65,6 +65,7 @@ mod footprint;
 mod inflation;
 mod layers;
 mod planner;
+mod route_keeper;
 
 pub use costmap_2d::{
     CellBounds, Costmap2D, FREE_SPACE, INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE,
@@ -76,3 +77,4 @@ pub use layers::{
     Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, StaticLayer, StaticLayerConfig,
 };
 pub use planner::{CostmapPlanner, CostmapPlannerConfig, CostmapPlannerStats};
+pub use route_keeper::{RouteKeeper, RouteKeeperConfig};

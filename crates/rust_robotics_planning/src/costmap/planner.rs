@@ -20,6 +20,10 @@ pub struct CostmapPlannerConfig {
     /// When the goal cell is blocked, accept the closest traversable cell
     /// within this distance of it \[m\]. Zero disables the fallback.
     pub tolerance: f64,
+    /// When the start cell is blocked, as after a jump in localization,
+    /// start from the closest traversable cell within this distance \[m\].
+    /// Zero disables the fallback.
+    pub start_tolerance: f64,
     /// Replace the 8-connected staircase with any-angle shortcuts that
     /// never raise the path's cost or its highest cell cost (so never bring
     /// it closer to an obstacle), then resample it every cell. Off returns
@@ -35,6 +39,7 @@ impl Default for CostmapPlannerConfig {
             unknown_cost: MAX_NON_OBSTACLE,
             max_iterations: 1_000_000,
             tolerance: 0.125,
+            start_tolerance: 0.25,
             smooth_path: true,
         }
     }
@@ -48,10 +53,15 @@ impl CostmapPlannerConfig {
                 "cost_penalty must be finite and non-negative".to_string(),
             ));
         }
-        if !(self.tolerance.is_finite() && self.tolerance >= 0.0) {
-            return Err(RoboticsError::InvalidParameter(
-                "tolerance must be finite and non-negative".to_string(),
-            ));
+        for (name, value) in [
+            ("tolerance", self.tolerance),
+            ("start_tolerance", self.start_tolerance),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(RoboticsError::InvalidParameter(format!(
+                    "{name} must be finite and non-negative"
+                )));
+            }
         }
         if self.max_iterations == 0 {
             return Err(RoboticsError::InvalidParameter(
@@ -224,11 +234,9 @@ impl CostmapPlanner {
         let goal_cell = costmap.world_to_map(goal.x, goal.y).ok_or_else(|| {
             RoboticsError::PlanningError("goal is outside the costmap".to_string())
         })?;
-        if !factors[usize::from(costmap.cost(start_cell.0, start_cell.1))].is_finite() {
-            return Err(RoboticsError::PlanningError(
-                "start is in collision".to_string(),
-            ));
-        }
+        let start_cell =
+            Self::nearest_traversable(costmap, &factors, start_cell, self.config.start_tolerance)
+                .ok_or_else(|| RoboticsError::PlanningError("start is in collision".to_string()))?;
         let goal_cell =
             Self::nearest_traversable(costmap, &factors, goal_cell, self.config.tolerance)
                 .ok_or_else(|| RoboticsError::PlanningError("goal is in collision".to_string()))?;
@@ -536,9 +544,17 @@ mod tests {
         assert!(planner
             .plan(&map, Point2D::new(0.55, 0.55), Point2D::new(3.55, 0.55))
             .is_err());
-        assert!(planner
-            .plan(&map, Point2D::new(2.05, 0.55), Point2D::new(0.55, 0.55))
-            .is_err());
+        // The wall is one cell thick, so a start in it is moved out of it
+        // unless that is turned off.
+        let start = Point2D::new(2.05, 0.55);
+        let path = planner.plan(&map, start, Point2D::new(0.55, 0.55)).unwrap();
+        assert!(path_is_traversable(&map, &path));
+        let mut strict = CostmapPlanner::new(CostmapPlannerConfig {
+            start_tolerance: 0.0,
+            ..CostmapPlannerConfig::default()
+        })
+        .unwrap();
+        assert!(strict.plan(&map, start, Point2D::new(0.55, 0.55)).is_err());
         assert!(planner
             .plan(&map, Point2D::new(-1.0, 0.55), Point2D::new(0.55, 0.55))
             .is_err());

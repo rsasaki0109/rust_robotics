@@ -27,17 +27,17 @@ use serde_json::{json, Value};
 
 use super::{mean, median, nav2_costmap_with, read_pgm, write, Result, RES, ROBOT_RADIUS, SIZE};
 
-const DT: f64 = 0.05;
-const GOAL_TOLERANCE: f64 = 0.25;
+pub(super) const DT: f64 = 0.05;
+pub(super) const GOAL_TOLERANCE: f64 = 0.25;
 /// Acceleration limits of the simulated base (nav2_bringup's
 /// velocity_smoother values).
-const MAX_LINEAR_ACCEL: f64 = 2.5;
-const MAX_ANGULAR_ACCEL: f64 = 3.2;
+pub(super) const MAX_LINEAR_ACCEL: f64 = 2.5;
+pub(super) const MAX_ANGULAR_ACCEL: f64 = 3.2;
 /// Consecutive seconds without a command before a run is given up
 /// (nav2_bringup's `failure_tolerance`).
 const BLOCKED_PATIENCE: f64 = 0.3;
 /// Period of costmap updates, in steps (nav2_bringup's local costmap: 5 Hz).
-const COSTMAP_PERIOD: usize = 4;
+pub(super) const COSTMAP_PERIOD: usize = 4;
 /// Inflation of nav2_bringup's local costmap.
 const INFLATION: InflationLayerConfig = InflationLayerConfig {
     inflation_radius: 0.7,
@@ -47,12 +47,12 @@ const INFLATION: InflationLayerConfig = InflationLayerConfig {
 };
 
 /// Occupied cells `[x0, x1) x [y0, y1)`.
-type CellBox = [usize; 4];
+pub(super) type CellBox = [usize; 4];
 
 /// A 0.3 m square that shuttles across the path, like a person who does not
 /// give way.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-struct Mover {
+pub(super) struct Mover {
     centre: [f64; 2],
     /// Unit direction of travel.
     along: [f64; 2],
@@ -62,10 +62,10 @@ struct Mover {
 }
 
 impl Mover {
-    const HALF_SIDE: f64 = 0.15;
+    pub(super) const HALF_SIDE: f64 = 0.15;
     const REACH: f64 = 1.2;
 
-    fn position(&self, time: f64) -> Point2D {
+    pub(super) fn position(&self, time: f64) -> Point2D {
         let s = (self.phase + self.speed * time).rem_euclid(4.0 * Self::REACH);
         let offset = (s - 2.0 * Self::REACH).abs() - Self::REACH;
         Point2D::new(
@@ -83,7 +83,7 @@ impl Mover {
     }
 
     /// Distance from `p` to the square at `time`.
-    fn distance(&self, time: f64, p: Point2D) -> f64 {
+    pub(super) fn distance(&self, time: f64, p: Point2D) -> f64 {
         let c = self.position(time);
         let gap = |a: f64, b: f64| ((a - b).abs() - Self::HALF_SIDE).max(0.0);
         gap(p.x, c.x).hypot(gap(p.y, c.y))
@@ -98,7 +98,7 @@ fn normal(rng: &mut StdRng) -> f64 {
 /// Localization error (3 cm and 0.02 rad, drifting over about a second),
 /// speed measurement noise, 0.1 s of command delay and a base that drives up
 /// to 10 % too fast or slow.
-fn disturbances(steps: usize, rng: &mut StdRng) -> Value {
+pub(super) fn disturbances(steps: usize, rng: &mut StdRng) -> Value {
     let mut drift = [0.0; 3];
     let sigma = [0.03, 0.03, 0.02];
     let rows: Vec<[f64; 5]> = (0..steps)
@@ -121,7 +121,7 @@ fn disturbances(steps: usize, rng: &mut StdRng) -> Value {
     })
 }
 
-fn movers(path: &[Point2D], rng: &mut StdRng) -> Vec<Mover> {
+pub(super) fn movers(path: &[Point2D], rng: &mut StdRng) -> Vec<Mover> {
     [0.25, 0.5, 0.75]
         .iter()
         .map(|share| {
@@ -138,7 +138,7 @@ fn movers(path: &[Point2D], rng: &mut StdRng) -> Vec<Mover> {
         .collect()
 }
 
-fn with_boxes(occ: &[bool], boxes: &[CellBox]) -> Vec<bool> {
+pub(super) fn with_boxes(occ: &[bool], boxes: &[CellBox]) -> Vec<bool> {
     let mut occ = occ.to_vec();
     for &[x0, y0, x1, y1] in boxes {
         for y in y0..y1 {
@@ -148,13 +148,13 @@ fn with_boxes(occ: &[bool], boxes: &[CellBox]) -> Vec<bool> {
     occ
 }
 
-fn local_costmap(occ: &[bool]) -> Result<Costmap2D> {
+pub(super) fn local_costmap(occ: &[bool]) -> Result<Costmap2D> {
     Ok(nav2_costmap_with(occ, INFLATION)?.costmap().clone())
 }
 
 /// Two 0.2-0.3 m boxes on the path, off centre by up to 0.1 m, that leave a
 /// way round near the path. `None` if this path offers no such place.
-fn place_boxes(
+pub(super) fn place_boxes(
     occ: &[bool],
     path: &[Point2D],
     planner: &mut CostmapPlanner,
@@ -286,7 +286,7 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     Ok(())
 }
 
-fn points(value: &Value) -> Vec<Point2D> {
+pub(super) fn points(value: &Value) -> Vec<Point2D> {
     value
         .as_array()
         .into_iter()
@@ -295,13 +295,13 @@ fn points(value: &Value) -> Vec<Point2D> {
         .collect()
 }
 
-fn path_length(path: &[Point2D]) -> f64 {
+pub(super) fn path_length(path: &[Point2D]) -> f64 {
     path.windows(2)
         .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
         .sum()
 }
 
-fn boxes(scenario: &Value) -> Vec<CellBox> {
+pub(super) fn boxes(scenario: &Value) -> Vec<CellBox> {
     serde_json::from_value(scenario["boxes"].clone()).unwrap_or_default()
 }
 
@@ -445,7 +445,7 @@ struct Run {
 }
 
 /// Distance from `p` to the nearest occupied cell's square, up to 1 m.
-fn clearance(occ: &[bool], p: Point2D) -> f64 {
+pub(super) fn clearance(occ: &[bool], p: Point2D) -> f64 {
     let (cx, cy) = ((p.x / RES) as i64, (p.y / RES) as i64);
     let mut best: f64 = 1.0;
     for y in (cy - 20).max(0)..(cy + 21).min(SIZE as i64) {
@@ -471,7 +471,7 @@ fn distance_to_path(path: &[Point2D], p: Point2D) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-fn rms(values: impl Iterator<Item = f64>) -> f64 {
+pub(super) fn rms(values: impl Iterator<Item = f64>) -> f64 {
     let (sum, n) = values.fold((0.0, 0), |(s, n), v| (s + v * v, n + 1));
     (sum / f64::from(n.max(1))).sqrt()
 }

@@ -3,7 +3,7 @@
 // `parity_benchmark export`. No servers, topics or wall-clock control loop:
 // the timings are of createPlan() / computeVelocityCommands() alone.
 //
-//   nav2_harness DIR (planners|RPP|MPPI) --ros-args --params-file params.yaml
+//   nav2_harness DIR (planners|RPP|MPPI|navigation) --ros-args --params-file params.yaml
 //
 // The simulator must stay identical to `simulate` in
 // crates/rust_robotics/examples/parity_support/control.rs.
@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -25,9 +26,12 @@
 #include "nav2_core/global_planner.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
+#include "nav2_costmap_2d/obstacle_layer.hpp"
+#include "nav_msgs/msg/occupancy_grid.hpp"
 #include "pluginlib/class_loader.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
+#include "sensor_msgs/point_cloud2_iterator.hpp"
 
 using json = nlohmann::json;
 using Costmap = nav2_costmap_2d::Costmap2DROS;
@@ -184,6 +188,24 @@ static void run_planners(
   }
 }
 
+// The simulated base: limited acceleration, then an exact arc.
+static void drive(
+  Pose & pose, double & v, double & w, double cv, double cw, double max_ax, double max_aw,
+  double dt)
+{
+  v += std::clamp(cv - v, -max_ax * dt, max_ax * dt);
+  w += std::clamp(cw - w, -max_aw * dt, max_aw * dt);
+  if (std::abs(w) < 1e-9) {
+    pose.x += v * std::cos(pose.yaw) * dt;
+    pose.y += v * std::sin(pose.yaw) * dt;
+  } else {
+    const double yaw = pose.yaw + w * dt, r = v / w;
+    pose.x += r * (std::sin(yaw) - std::sin(pose.yaw));
+    pose.y -= r * (std::cos(yaw) - std::cos(pose.yaw));
+    pose.yaw = yaw;
+  }
+}
+
 static void run_controller(
   const std::string & dir, const std::string & id,
   rclcpp_lifecycle::LifecycleNode::SharedPtr node, const Map & map)
@@ -285,17 +307,7 @@ static void run_controller(
       cv = pending.front().first * gain[0].get<double>();
       cw = pending.front().second * gain[1].get<double>();
       pending.pop_front();
-      v += std::clamp(cv - v, -max_ax * dt, max_ax * dt);
-      w += std::clamp(cw - w, -max_aw * dt, max_aw * dt);
-      if (std::abs(w) < 1e-9) {
-        pose.x += v * std::cos(pose.yaw) * dt;
-        pose.y += v * std::sin(pose.yaw) * dt;
-      } else {
-        const double yaw = pose.yaw + w * dt, r = v / w;
-        pose.x += r * (std::sin(yaw) - std::sin(pose.yaw));
-        pose.y -= r * (std::cos(yaw) - std::cos(pose.yaw));
-        pose.yaw = yaw;
-      }
+      drive(pose, v, w, cv, cw, max_ax, max_aw, dt);
       states.push_back({pose.x, pose.y, pose.yaw, v, w});
     }
     std::cout << id << " #" << s["id"] << " " << status << " " << error << std::endl;
@@ -308,11 +320,386 @@ static void run_controller(
   controller->cleanup();
 }
 
+// ---- Whole stack: must stay identical to `run` in
+// crates/rust_robotics/examples/parity_support/navigation.rs outside the
+// stack itself.
+
+using Points = std::vector<std::array<double, 2>>;
+
+static double beam_noise(uint64_t k, uint64_t i)
+{
+  auto uniform = [](uint64_t n) {
+      uint64_t z = (n + 1) * 0x9E3779B97F4A7C15ull;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+      return static_cast<double>((z ^ (z >> 31)) >> 11) / static_cast<double>(1ull << 53);
+    };
+  const uint64_t n = 2 * (k * 360 + i);
+  return std::sqrt(-2.0 * std::log(1.0 - uniform(n))) * std::cos(2 * M_PI * uniform(n + 1));
+}
+
+static std::array<double, 2> mover_position(const json & m, double time)
+{
+  const double reach = 1.2, phase = m["phase"], speed = m["speed"];
+  const double s = std::fmod(phase + speed * time, 4 * reach);
+  const double offset = std::abs(s - 2 * reach) - reach;
+  return {m["centre"][0].get<double>() + offset * m["along"][0].get<double>(),
+    m["centre"][1].get<double>() + offset * m["along"][1].get<double>()};
+}
+
+// Hit points and far ends of empty beams, in the robot frame.
+static void scan(
+  const Map & world, const json & movers, const Pose & pose, int k, double time,
+  Points & hits, Points & misses)
+{
+  const double range = 3.5, res = 0.05, half = 0.15;
+  Points near;
+  for (const auto & m : movers) {near.push_back(mover_position(m, time));}
+  hits.clear();
+  misses.clear();
+  for (int i = 0; i < 360; ++i) {
+    const double angle = 2 * M_PI * i / 360;
+    const double c = std::cos(pose.yaw + angle), s = std::sin(pose.yaw + angle);
+    double hit = 0;
+    for (int n = 1; n < 350 && hit == 0; ++n) {
+      const double x = pose.x + 0.01 * n * c, y = pose.y + 0.01 * n * s;
+      const double mx = std::floor(x / res), my = std::floor(y / res);
+      bool blocked = mx < 0 || my < 0 || mx >= world.w || my >= world.h;
+      if (!blocked) {
+        blocked = world.occupied[static_cast<size_t>(my) * world.w + static_cast<size_t>(mx)];
+      }
+      for (const auto & m : near) {
+        blocked = blocked || (std::abs(x - m[0]) <= half && std::abs(y - m[1]) <= half);
+      }
+      if (blocked) {hit = 0.01 * n;}
+    }
+    if (hit > 0) {
+      const double r = hit + 0.01 * beam_noise(k, i);
+      hits.push_back({r * std::cos(angle), r * std::sin(angle)});
+    } else {
+      misses.push_back({range * std::cos(angle), range * std::sin(angle)});
+    }
+  }
+}
+
+static Points to_world(const Pose & pose, Points points)
+{
+  const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+  for (auto & p : points) {
+    p = {pose.x + c * p[0] - s * p[1], pose.y + s * p[0] + c * p[1]};
+  }
+  return points;
+}
+
+// nav2_collision_monitor's "approach" action with a circular robot.
+static void limit(double & v, double & w, const Pose & seen, const Points & world)
+{
+  const double radius = 0.22, horizon = 1.2, dt = 0.1;
+  const double c = std::cos(seen.yaw), s = std::sin(seen.yaw);
+  Points points = world;
+  for (auto & p : points) {
+    const double dx = p[0] - seen.x, dy = p[1] - seen.y;
+    p = {c * dx + s * dy, c * dy - s * dx};
+  }
+  double x = 0, y = 0, yaw = 0;
+  for (int k = 0; k <= 12; ++k) {
+    int inside = 0;
+    for (const auto & p : points) {
+      inside += (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y) <= radius * radius;
+    }
+    if (inside >= 6) {
+      v *= k * dt / horizon;
+      w *= k * dt / horizon;
+      return;
+    }
+    if (std::abs(w) < 1e-9) {
+      x += v * std::cos(yaw) * dt;
+      y += v * std::sin(yaw) * dt;
+    } else {
+      const double next = yaw + w * dt, r = v / w;
+      x += r * (std::sin(next) - std::sin(yaw));
+      y -= r * (std::cos(next) - std::cos(yaw));
+      yaw = next;
+    }
+  }
+}
+
+// Hand the scan to the real obstacle layer and run a costmap update.
+static void observe(Costmap & ros, const Pose & seen, const Points & hits, const Points & misses)
+{
+  sensor_msgs::msg::PointCloud2 cloud;
+  cloud.header.frame_id = "map";
+  sensor_msgs::PointCloud2Modifier modifier(cloud);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  modifier.resize(hits.size() + misses.size());
+  sensor_msgs::PointCloud2Iterator<float> it(cloud, "x");
+  for (const auto * part : {&hits, &misses}) {
+    // Misses lie beyond obstacle_max_range, so they only clear.
+    for (const auto & p : *part) {
+      it[0] = p[0];
+      it[1] = p[1];
+      it[2] = 0.2;
+      ++it;
+    }
+  }
+  geometry_msgs::msg::Point origin;
+  origin.x = seen.x;
+  origin.y = seen.y;
+  origin.z = 0.2;
+  nav2_costmap_2d::Observation observation(origin, cloud, 2.5, 0.0, 3.0, 0.0);
+  for (auto & layer : *ros.getLayeredCostmap()->getPlugins()) {
+    if (auto obstacles = std::dynamic_pointer_cast<nav2_costmap_2d::ObstacleLayer>(layer)) {
+      obstacles->clearStaticObservations(true, true);
+      obstacles->addStaticObservation(observation, true, true);
+    }
+  }
+  ros.getLayeredCostmap()->updateMap(seen.x, seen.y, seen.yaw);
+}
+
+static void run_navigation(
+  const std::string & dir, rclcpp_lifecycle::LifecycleNode::SharedPtr node, const Map & map)
+{
+  json spec = json::parse(std::ifstream(dir + "/nav2_navigation/scenarios.json"));
+  const double dt = spec["dt"], tolerance = spec["goal_tolerance"];
+  const double max_ax = spec["max_linear_accel"], max_aw = spec["max_angular_accel"];
+  const int costmap_period = spec["costmap_period"], plan_period = spec["plan_period"];
+
+  nav_msgs::msg::OccupancyGrid grid;
+  grid.header.frame_id = "map";
+  grid.info.resolution = 0.05;
+  grid.info.width = map.w;
+  grid.info.height = map.h;
+  grid.info.origin.orientation.w = 1;
+  for (bool o : map.occupied) {grid.data.push_back(o ? 100 : 0);}
+  auto publisher = rclcpp::create_publisher<nav_msgs::msg::OccupancyGrid>(
+    node, "/map", rclcpp::QoS(1).transient_local().reliable());
+  publisher->publish(grid);
+
+  auto global = std::make_shared<Costmap>("mapped_costmap", "/", "mapped_costmap", false);
+  auto local = std::make_shared<Costmap>("rolling_costmap", "/", "rolling_costmap", false);
+  global->configure();
+  local->configure();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(global->get_node_base_interface());
+  for (int i = 0; global->getCostmap()->getSizeInCellsX() != map.w; ++i) {
+    if (i > 100) {throw std::runtime_error("the static layer never got the map");}
+    executor.spin_some(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  auto tf = local->getTfBuffer();
+  auto set_tf = [&](const Pose & p) {
+      geometry_msgs::msg::TransformStamped t;
+      t.header.frame_id = "map";
+      t.header.stamp = node->now();
+      t.child_frame_id = "base_link";
+      t.transform.translation.x = p.x;
+      t.transform.translation.y = p.y;
+      t.transform.rotation.z = std::sin(p.yaw / 2);
+      t.transform.rotation.w = std::cos(p.yaw / 2);
+      tf->setTransform(t, "harness", true);
+    };
+  set_tf({0, 0, 0});
+
+  pluginlib::ClassLoader<nav2_core::GlobalPlanner> planners(
+    "nav2_core", "nav2_core::GlobalPlanner");
+  auto planner = planners.createSharedInstance("nav2_navfn_planner::NavfnPlanner");
+  planner->configure(node, "GridBased", global->getTfBuffer(), global);
+  planner->activate();
+  pluginlib::ClassLoader<nav2_core::Controller> controllers("nav2_core", "nav2_core::Controller");
+  auto controller = controllers.createSharedInstance("nav2_mppi_controller::MPPIController");
+  controller->configure(node, "MPPI", tf, local);
+  controller->activate();
+  PositionGoalChecker checker(tolerance);
+
+  json results = json::array();
+  for (const auto & s : spec["scenarios"]) {
+    Map world = map;
+    for (const auto & b : s["boxes"]) {
+      for (unsigned y = b[1]; y < b[3].get<unsigned>(); ++y) {
+        for (unsigned x = b[0]; x < b[2].get<unsigned>(); ++x) {world.occupied[y * map.w + x] = true;}
+      }
+    }
+    global->resetLayers();
+    local->resetLayers();
+    controller->reset();
+    const json & measurement = s["disturbances"]["measurement"];
+    const json & gain = s["disturbances"]["gain"];
+    std::deque<std::pair<double, double>> pending(
+      s["disturbances"]["delay"].get<size_t>(), {0.0, 0.0});
+    Pose pose{s["start"][0], s["start"][1], s["start"][2]};
+    const Pose goal{s["goal"][0], s["goal"][1], 0};
+    double v = 0, w = 0;
+    json states = json::array(), control_ms = json::array(), plan_ms = json::array();
+    states.push_back({pose.x, pose.y, pose.yaw, v, w});
+    std::string status = "timeout", error;
+    enum { FOLLOW, WAIT, SPIN, BACK_UP } mode = FOLLOW;
+    double left = 0, last_yaw = 0;
+    Pose last{0, 0, 0};
+    bool has_path = false, replan = true, cleared = false;
+    double failing = 0, anchor_time = 0;
+    int recoveries = 0;
+    Pose anchor = pose;
+    Points hits, misses;
+    const int steps = static_cast<int>(s["time_limit"].get<double>() / dt);
+    for (int k = 0; k < steps; ++k) {
+      const double time = k * dt;
+      double m[5] = {0, 0, 0, 0, 0};
+      if (static_cast<size_t>(k) < measurement.size()) {
+        for (int i = 0; i < 5; ++i) {m[i] = measurement[k][i];}
+      }
+      const Pose seen{pose.x + m[0], pose.y + m[1], pose.yaw + m[2]};
+      set_tf(seen);
+      if (std::hypot(seen.x - goal.x, seen.y - goal.y) <= tolerance) {
+        status = "reached";
+        break;
+      }
+      if (k % costmap_period == 0) {
+        scan(world, s["movers"], pose, k, time, hits, misses);
+        hits = to_world(seen, hits);
+        misses = to_world(seen, misses);
+        observe(*local, seen, hits, misses);
+      }
+      bool failed = false;
+      if (k % plan_period == 0) {
+        observe(*global, seen, hits, misses);
+        replan = true;
+      }
+      if (replan && mode == FOLLOW) {
+        replan = false;
+        nav_msgs::msg::Path path;
+        const auto t = Clock::now();
+        try {
+          path = planner->createPlan(
+            stamped(seen, node->now()), stamped(goal, node->now()), [] {return false;});
+        } catch (const std::exception & e) {
+          error = e.what();
+        }
+        plan_ms.push_back(millis(t));
+        if (path.poses.size() >= 2) {
+          // The scenarios ask for no final heading: arrive along the path.
+          const size_t n = path.poses.size(), back = n - std::min<size_t>(n, 6);
+          const auto & a = path.poses[back].pose.position;
+          auto & end = path.poses.back().pose;
+          const double yaw = std::atan2(end.position.y - a.y, end.position.x - a.x);
+          end.orientation.z = std::sin(yaw / 2);
+          end.orientation.w = std::cos(yaw / 2);
+          controller->setPlan(path);
+          has_path = true;
+        } else {
+          failed = true;
+        }
+      }
+
+      double cv = 0, cw = 0;
+      if (mode == FOLLOW) {
+        bool ok = false;
+        if (has_path) {
+          geometry_msgs::msg::Twist twist;
+          twist.linear.x = v + m[3];
+          twist.angular.z = w + m[4];
+          const auto t = Clock::now();
+          try {
+            const auto cmd =
+              controller->computeVelocityCommands(stamped(seen, node->now()), twist, &checker);
+            control_ms.push_back(millis(t));
+            cv = cmd.twist.linear.x;
+            cw = cmd.twist.angular.z;
+            ok = true;
+          } catch (const std::exception & e) {
+            error = e.what();
+          }
+        }
+        if (ok) {
+          failing = 0;
+        } else {
+          failing += dt;
+          failed = failed || failing > 0.3;
+        }
+        if (std::hypot(seen.x - anchor.x, seen.y - anchor.y) >= 0.5) {
+          anchor = seen;
+          anchor_time = time;
+          cleared = false;
+        }
+        failed = failed || time - anchor_time > 10.0;
+      } else if (mode == WAIT) {
+        left -= dt;
+        if (left <= 0) {mode = FOLLOW;}
+      } else if (mode == SPIN) {
+        left -= seen.yaw - last_yaw;
+        last_yaw = seen.yaw;
+        if (left <= 0) {mode = FOLLOW;} else {cw = 1.0;}
+      } else {
+        left -= std::hypot(seen.x - last.x, seen.y - last.y);
+        last = seen;
+        bool blocked = false;
+        for (int i = 1; i <= 6; ++i) {
+          const double d = 0.05 * i;
+          unsigned mx, my;
+          if (d > std::max(left, 0.05)) {continue;}
+          blocked = blocked || !local->getCostmap()->worldToMap(
+            seen.x - d * std::cos(seen.yaw), seen.y - d * std::sin(seen.yaw), mx, my) ||
+            local->getCostmap()->getCost(mx, my) >= nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+        }
+        if (left <= 0 || blocked) {mode = FOLLOW;} else {cv = -0.15;}
+      }
+
+      if (failed) {
+        cv = cw = failing = 0;
+        anchor = seen;
+        anchor_time = time;
+        replan = true;
+        auto clear = [&] {
+            global->resetLayers();
+            local->resetLayers();
+          };
+        if (!cleared) {
+          cleared = true;
+          clear();
+        } else {
+          if (recoveries == 6) {
+            status = "gave up";
+            break;
+          }
+          switch (recoveries % 4) {
+            case 0: clear(); break;
+            case 1: mode = SPIN; left = 1.57; last_yaw = seen.yaw; break;
+            case 2: mode = WAIT; left = 5.0; break;
+            default: mode = BACK_UP; left = 0.3; last = seen;
+          }
+          ++recoveries;
+          has_path = false;
+          controller->reset();
+        }
+        observe(*local, seen, hits, misses);
+        observe(*global, seen, hits, misses);
+      } else if (mode != FOLLOW) {
+        anchor = seen;
+        anchor_time = time;
+        replan = true;
+      }
+
+      limit(cv, cw, seen, hits);
+      pending.emplace_back(cv, cw);
+      cv = pending.front().first * gain[0].get<double>();
+      cw = pending.front().second * gain[1].get<double>();
+      pending.pop_front();
+      drive(pose, v, w, cv, cw, max_ax, max_aw, dt);
+      states.push_back({pose.x, pose.y, pose.yaw, v, w});
+    }
+    std::cout << "#" << s["id"] << " " << s["kind"] << " " << status << " recoveries " <<
+      recoveries << " " << error << std::endl;
+    results.push_back(
+      {{"id", s["id"]}, {"status", status}, {"states", states}, {"recoveries", recoveries},
+        {"compute_ms", control_ms}, {"plan_ms", plan_ms}});
+  }
+  write(dir + "/nav2_navigation/results_nav2.json", "Nav2 NavFn + MPPI", "stack", results);
+}
+
 int main(int argc, char ** argv)
 {
   const auto args = rclcpp::init_and_remove_ros_arguments(argc, argv);
   if (args.size() < 3) {
-    std::cerr << "usage: nav2_harness DIR (planners|RPP|MPPI) --ros-args --params-file params.yaml\n";
+    std::cerr << "usage: nav2_harness DIR (planners|RPP|MPPI|navigation) --ros-args --params-file params.yaml\n";
     return 2;
   }
   const std::string dir = args[1], mode = args[2];
@@ -321,6 +708,8 @@ int main(int argc, char ** argv)
   const Map map = read_pgm(dir + "/nav2/map.pgm");
   if (mode == "planners") {
     run_planners(dir, node, map);
+  } else if (mode == "navigation") {
+    run_navigation(dir, node, map);
   } else {
     run_controller(dir, mode, node, map);
   }

@@ -42,8 +42,10 @@ or if the robot body comes closer to an obstacle than its radius.
 | RPP collision look-ahead | `first_collision_along_arc` | done |
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
-| Behaviors (spin, backup, wait, clear costmap) | — | todo |
-| `nav2_collision_monitor`, `nav2_velocity_smoother` | — | todo |
+| Behaviors (spin, backup, wait, clear costmap) | — (only inside the benchmark) | todo |
+| Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
+| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std` |
+| `nav2_velocity_smoother` | — | todo |
 | `nav2_bt_navigator` | `control::behavior_tree` (generic) | integrate |
 | `nav2_waypoint_follower` | `ros2_nodes/waypoint_navigator_node` | partial |
 
@@ -171,7 +173,7 @@ Averages over the runs both finished, with the paired 95 % interval:
 - **Ours still turns harder around boxes**, replanned or not.
 - **Ours grazed a corner in 2 of 36 noisy runs**, by 5–8 mm. Over seven sets
   it is 3 of 84, always where the path passes 22–24 cm from an obstacle (the
-  robot's radius is 20 cm) and the pose is off by a few centimetres. A
+  contact test trips at about 20 cm) and the pose is off by a few centimetres. A
   steeper cost beside walls and tighter tracking did not reliably help. Plan
   with more clearance than your localization error.
 - **Moving boxes are where prediction pays.** `MovingObstacleTracker` finds
@@ -197,11 +199,78 @@ here ran on recorded sensor data or a real robot. Nav2's MPPI also draws its
 noise on a second thread, which its time does not show; ours is
 single-threaded.
 
+## Whole stacks against each other
+
+The runs above hand every controller a finished costmap and path. Here each
+stack has to build its own costmaps from a simulated laser, replan while
+driving and recover when stuck. `parity_benchmark` runs ours and
+`nav2_harness DIR navigation` runs Nav2's, in the same simulator:
+
+- **Known:** the map. **Not known:** two boxes on the way, and in the last
+  situation three moving ones that never give way.
+- **Sensing:** 360 beams, 3.5 m, 1 cm noise, 5 Hz. Pose error, delay and
+  drive error as in the noisy runs above, in every run.
+- **Nav2:** its own static, obstacle and inflation layers, NavFn at 1 Hz and
+  MPPI in a 3 m rolling window, with nav2_bringup 1.3.14's parameters.
+- **Ours:** the same layers and sizes, `CostmapPlanner` in a `RouteKeeper`,
+  `DiffDriveMppi` with `MovingObstacleTracker`.
+- **Around both:** one supervisor modelled on Nav2's default behavior tree
+  (clear costmaps, spin, wait, back up, at most six recoveries) and a
+  collision monitor like Nav2's "approach" action. These are
+  reimplementations; the BT navigator and its servers are not running.
+
+Development used seeds 0–300. These are seeds 700, 800 and 900, run once the
+code was fixed: 36 runs per situation. A contact is anything within 0.20 m of
+the robot's centre (the stacks plan with a radius of 0.22 m).
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map: reached without contact | 35/36 | **36/36** |
+| Two unknown boxes: reached without contact | 29/36 | 27/36 |
+| Boxes and moving obstacles: reached without contact | **21/36** | 3/36 |
+| – reached at all | 31/36 | 24/36 |
+| – runs with a contact | 10 | 30 |
+| – runs with a contact while driving at the obstacle | 3 | 17 |
+| Recoveries, boxes / moving | 16 / 17 | 41 / 54 |
+| Control step, median / p99 | 1.8 / 2.7 ms | 4.6 / 6.1 ms |
+| Plan, median / p99 | 1.6 / 9.5 ms | 2.8 / 8.5 ms |
+
+Averages over the runs both finished, with the paired 95 % interval:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Time, nothing off the map | 36.0 s | 40.7 s | −4.7 ± 1.7 s |
+| Time, boxes | 40.7 s | 55.6 s | −14.9 ± 7.4 s |
+| Path length, boxes | 15.9 m | 17.2 m | −1.3 ± 0.8 m |
+| Min clearance, boxes | 0.311 m | **0.341 m** | −0.030 ± 0.014 m |
+| RMS yaw acceleration, map only | 0.38 rad/s² | 0.37 rad/s² | +0.01 ± 0.02 |
+| RMS yaw acceleration, boxes | 0.53 rad/s² | **0.39 rad/s²** | +0.14 ± 0.03 |
+
+- **With unknown boxes the success rates are level** (two runs apart). Ours
+  gets there sooner, but passes closer and turns harder.
+- **Moving obstacles are the clear difference**, and a contact is not always
+  the robot's fault: the boxes ram whatever stands in their way. Nav2's
+  default stack has no prediction to answer them with.
+- **`RouteKeeper` matters.** With pose error, a narrow passage opens and
+  closes from scan to scan, and plain replanning sends the robot back and
+  forth. It raised our box runs from 39, 37 and 40 to 43, 43 and 45 of 48
+  over three controller seeds, and cut recoveries from 86 to 35.
+- **Our failure without boxes** is what it does not solve: a goal in a
+  doorway with two ways to it, between which the robot commuted for 100 s.
+  Doubling the patience at each change did not help.
+- Both stacks lose about a quarter of the box runs, mostly at gaps that are
+  barely wider than the robot once the pose error is added.
+
+Limits: Nav2 ran with stock parameters, ours was developed on maps of the
+same style. The world is 2-D, there are no ROS message delays, and nothing
+ran on recorded data or a real robot. Recovery and collision monitoring are
+the same code for both, so this says nothing about Nav2's own.
+
 ## Next steps
 
-1. Closed-loop runs with simulated laser scans and replanning while driving,
-   on recorded real maps; keep clear of corners under localization error.
+1. Recorded real maps and scans; gaps close to the robot's width under
+   localization error.
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. Behaviors, collision monitor, velocity smoother, then a BT navigator that
+3. Behaviors, velocity smoother, then a BT navigator that
    drives them; swap the stack into the TurtleBot3 Gazebo demo in
    [ROS2 integration](ros2_integration.md).
