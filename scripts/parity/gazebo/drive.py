@@ -2,6 +2,7 @@
 with Nav2, and scores the drives from the simulator's true poses.
 
     python3 drive.py (rust|nav2) OUT.json [--goals N] [--seed N] [--boxes N]
+        [--movers N] [--wedged]
 
 Both use the same world, map, AMCL and goals; only what sits between AMCL and
 /cmd_vel differs. Needs ROS 2 Jazzy with nav2_bringup and
@@ -43,6 +44,11 @@ START = (-2.0, -0.5, 0.0)
 # centre (x from, x to, half width).
 BODY = (-0.1965, 0.0685, 0.155)
 BOX = 0.25  # side of an unmapped box
+MOVER = 0.125  # radius of a moving post
+# A post stands still while the robot is this close in its way. That counts
+# as having been hit, without shoving the robot about. It turns back in the end.
+MOVER_STOP = 0.03
+MOVER_PATIENCE = 3.0
 GOAL_TOLERANCE = 0.25
 TIME_LIMIT = 120.0
 
@@ -111,6 +117,34 @@ def scenario(world, count, boxes, seed):
     return goals, placed
 
 
+def lanes(world, goals, count, seed):
+    """Straight lines for posts to go up and down, as (from, to, speed). Each
+    cuts at least a third of the straight ways between goals."""
+    rng = random.Random(1000 + seed)
+    def along(a, b):
+        n = max(1, int(math.dist(a, b) / 0.05))
+        return [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
+    stops = [START, *goals]
+    side = lambda a, b, p: (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    cuts = lambda a, b: sum(side(a, b, p) * side(a, b, q) < 0 and side(p, q, a) * side(p, q, b) < 0
+                            for p, q in zip(stops, stops[1:]))
+    found = []
+    for _ in range(200000):
+        if len(found) == count:
+            return [f[:3] for f in found]
+        a, b = rng.choice(world.free), rng.choice(world.free)
+        if not 1.5 < math.dist(a, b) < 3.5 or math.hypot(*a) > 2.0 or math.hypot(*b) > 2.0:
+            continue
+        if 3 * cuts(a, b) < len(goals):
+            continue
+        line = along(a, b)
+        # Clear of the map, of where the robot stands still, and of the others.
+        if (all(math.dist(p, q) > 0.55 for p in line[::4] for q in [START, *goals] for q in [q[:2]])
+                and all(math.dist(p, q) > 0.35 for f in found for p in line[::2] for q in f[3][::2])
+                and all(world.clearance(p) > MOVER + 0.1 for p in line[::2])):
+            found.append((a, b, rng.uniform(0.2, 0.4), line))
+    raise RuntimeError("no room for the posts")
+
 def wedge(world, goals, seed):
     """A start with a pillar on one side and a box on the other, 1 cm from
     the body each, and that box."""
@@ -126,7 +160,7 @@ def wedge(world, goals, seed):
             return (*robot, side + rng.choice((-1, 1)) * math.pi / 2), [box]
     raise RuntimeError("no place for this")
 
-def world_file(folder, boxes):
+def world_file(folder, boxes, movers=()):
     """nav2's sandbox with our boxes in it."""
     path = os.path.join(folder, "world.sdf")
     subprocess.run([sys.executable, subprocess.check_output(["which", "xacro"], text=True).strip(),
@@ -143,6 +177,16 @@ def world_file(folder, boxes):
             f'<model name="box{i}"><static>true</static><pose>{x} {y} 0.25 0 0 0</pose>'
             f'<link name="link"><collision name="c">{size}</collision>'
             f'<visual name="v">{size}</visual></link></model>'))
+    for i, (start, _, _) in enumerate(movers):
+        # The height of the model's origin tells which one it is.
+        high = 5.0 + i
+        shape = f"<geometry><cylinder><radius>{MOVER}</radius><length>0.5</length></cylinder></geometry>"
+        world.append(ET.fromstring(
+            f'<model name="mover{i}"><pose>{start[0]} {start[1]} {high} 0 0 0</pose>'
+            f'<link name="link"><pose>0 0 {0.27 - high} 0 0 0</pose><gravity>false</gravity>'
+            f'<inertial><mass>30</mass><inertia><ixx>1</ixx><iyy>1</iyy><izz>1</izz></inertia></inertial>'
+            f'<collision name="c">{shape}</collision><visual name="v">{shape}</visual></link>'
+            '<plugin filename="gz-sim-velocity-control-system" name="gz::sim::systems::VelocityControl"/></model>'))
     tree.write(path)
     return path
 
@@ -172,10 +216,13 @@ class Processes:
 
 
 class Driver(Node):
-    def __init__(self, stack):
+    def __init__(self, stack, movers=()):
         super().__init__("parity_driver", parameter_overrides=[Parameter("use_sim_time", value=True)])
         self.stack, self.truth, self.odom, self.commands = stack, [], [], []
         self.status, self.localized = "", False
+        self.movers = [{"ends": (a, b), "speed": v, "to": 1, "held": False, "since": None, "seen": []} for a, b, v in movers]
+        self.push = [self.create_publisher(Twist, f"/mover{i}/cmd_vel", 1) for i in range(len(movers))]
+        self.mover_gaps, self.hits = [], []
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(TFMessage, "/world/default/dynamic_pose/info", self.on_truth, 50)
@@ -193,12 +240,49 @@ class Driver(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def on_truth(self, msg):
-        # The bridge drops the names. The robot is the only model that is not
-        # static, so it comes first, followed by its links.
-        if msg.transforms:
-            t = msg.transforms[0].transform
+        # The bridge drops the names. Posts are high up, links of posts deep
+        # down; of the rest the robot comes first, followed by its links.
+        posts = {round(t.transform.translation.z) - 5: t.transform.translation
+                 for t in msg.transforms if t.transform.translation.z > 4}
+        rest = [t.transform for t in msg.transforms if abs(t.transform.translation.z) < 4]
+        if rest:
+            t = rest[0]
             yaw = 2 * math.atan2(t.rotation.z, t.rotation.w)
             self.truth.append((self.now(), t.translation.x, t.translation.y, yaw))
+            self.move(posts)
+
+    def move(self, posts):
+        """Send each post on, up and down its line."""
+        robot = self.truth[-1]
+        for i, m in enumerate(self.movers):
+            if i not in posts:
+                continue
+            here = (posts[i].x, posts[i].y)
+            if math.dist(here, m["ends"][m["to"]]) < 0.05:
+                m["to"] = 1 - m["to"]
+            end = m["ends"][m["to"]]
+            away = math.dist(here, end)
+            v = [m["speed"] * (e - h) / away for e, h in zip(end, here)]
+            gap = post_gap(robot, here)
+            closer = post_gap(robot, (here[0] + 0.1 * v[0], here[1] + 0.1 * v[1])) < gap
+            self.mover_gaps.append((robot[0], gap))
+            if gap < MOVER_STOP:
+                if not m["held"]:
+                    speed = self.odom[-1][1] if self.odom else 0.0
+                    self.hits.append([robot[0], speed, i])
+                m["held"] = True
+            elif gap > 5 * MOVER_STOP:
+                m["held"] = False
+            command = Twist()
+            if not (closer and gap < MOVER_STOP):
+                command.linear.x, command.linear.y = v
+                m["since"] = None
+            elif m["since"] is None:
+                m["since"] = robot[0]
+            elif robot[0] - m["since"] > MOVER_PATIENCE:
+                m["to"], m["since"] = 1 - m["to"], None
+            m["seen"].append((robot[0], *here))
+            self.push[i].publish(command)
 
     def on_odom(self, msg):
         s = msg.header.stamp
@@ -285,6 +369,10 @@ def surfaces(boxes):
     return points
 
 
+def post_gap(pose, post):
+    """Between the robot's body and a post."""
+    return body_gap(pose, [post]) - MOVER
+
 def score(driver, begin, end, goal, outcome, points):
     truth = [p for p in driver.truth if begin <= p[0] <= end]
     odom = [o for o in driver.odom if begin <= o[0] <= end]
@@ -299,6 +387,9 @@ def score(driver, begin, end, goal, outcome, points):
         "gap": min(body_gap(p, points) for p in truth[::3]),
         "goal_error": math.dist(last[1:3], goal[:2]), "yaw_error": turn,
         "yaw_accel": rms(rates(odom, 2)), "accel": rms(rates(odom, 1)),
+        # Gaps to the posts, and [time, robot's speed, post] for each hit.
+        "mover_gap": min([g for t, g in driver.mover_gaps if begin <= t <= end], default=None),
+        "hits": [h for h in driver.hits if begin <= h[0] <= end],
         "commands": len(commands), "path": [[round(v, 3) for v in p] for p in truth[::10]],
     }
 
@@ -310,6 +401,7 @@ def main():
     args.add_argument("--goals", type=int, default=5)
     args.add_argument("--boxes", type=int, default=0)
     args.add_argument("--seed", type=int, default=0)
+    args.add_argument("--movers", type=int, default=0, help="posts that move and are not on the map")
     args.add_argument("--wedged", action="store_true", help="start squeezed in between a pillar and a box")
     args.add_argument("--node", default=os.path.join(REPO, "ros2_nodes/navigator_node/target/release/navigator_node"))
     args = args.parse_args()
@@ -321,6 +413,7 @@ def main():
         global START
         START, boxes = wedge(Map(MAP), goals, args.seed)
         print("start", [round(v, 2) for v in START], "box", [round(v, 2) for v in boxes[0]], "goals", goals)
+    movers = lanes(Map(MAP), goals, args.movers, args.seed) if args.movers else []
     folder = tempfile.mkdtemp(prefix=f"drive_{args.stack}_")
     print("logs in", folder)
     os.environ["GZ_SIM_RESOURCE_PATH"] = ":".join((os.path.join(SIM, "models"), os.path.dirname(SIM)))
@@ -330,7 +423,7 @@ def main():
     pro = Processes(folder)
     driver = None
     try:
-        pro.start("gz", ["gz", "sim", "-r", "-s", "--headless-rendering", world_file(folder, boxes)])
+        pro.start("gz", ["gz", "sim", "-r", "-s", "--headless-rendering", world_file(folder, boxes, movers)])
         sdf = os.path.join(folder, "robot.sdf")
         subprocess.run([sys.executable, subprocess.check_output(["which", "xacro"], text=True).strip(),
                         "namespace:=", os.path.join(SIM, "urdf", "gz_waffle.sdf.xacro"), "-o", sdf], check=True)
@@ -340,6 +433,9 @@ def main():
             topics = yaml.safe_load(f)
         topics.append({"topic_name": "/world/default/dynamic_pose/info", "direction": "GZ_TO_ROS",
                        "ros_type_name": "tf2_msgs/msg/TFMessage", "gz_type_name": "gz.msgs.Pose_V"})
+        topics += [{"ros_topic_name": f"/mover{i}/cmd_vel", "gz_topic_name": f"/model/mover{i}/cmd_vel",
+                    "ros_type_name": "geometry_msgs/msg/Twist", "gz_type_name": "gz.msgs.Twist",
+                    "direction": "ROS_TO_GZ"} for i in range(len(movers))]
         bridge = os.path.join(folder, "bridge.yaml")
         with open(bridge, "w") as f:
             yaml.safe_dump(topics, f)
@@ -357,7 +453,7 @@ def main():
         pro.start("localization", [*launch, "nav2_bringup", "localization_launch.py",
                   "use_sim_time:=true", "map:=" + MAP])
         rclpy.init()
-        driver = Driver(args.stack)
+        driver = Driver(args.stack, movers)
         # One after the other: with everything starting at once a lifecycle
         # reply is lost now and then, and AMCL never becomes active.
         if not driver.localize():
@@ -393,8 +489,14 @@ def main():
             run = score(driver, begin, end, goal, outcome, points)
             runs.append(run)
             print({k: round(v, 3) if isinstance(v, float) else v for k, v in run.items() if k != "path"}, flush=True)
+        for (a, b, speed), m in zip(movers, driver.movers):
+            # They must have kept to their lines.
+            side = lambda p: abs((b[0] - a[0]) * (p[2] - a[1]) - (b[1] - a[1]) * (p[1] - a[0])) / math.dist(a, b)
+            way = sum(math.dist(p[1:], q[1:]) for p, q in zip(m["seen"], m["seen"][1:]))
+            print(f"post: {way:.1f} m at {speed:.2f} m/s, up to {max(map(side, m['seen'])):.3f} m off its line")
         with open(args.out, "w") as f:
-            json.dump({"stack": args.stack, "seed": args.seed, "goals": goals, "boxes": boxes, "runs": runs}, f)
+            json.dump({"stack": args.stack, "seed": args.seed, "goals": goals, "boxes": boxes, "movers": movers,
+                       "posts": [m["seen"][::6] for m in driver.movers], "runs": runs}, f)
     finally:
         pro.stop()
         if driver:
