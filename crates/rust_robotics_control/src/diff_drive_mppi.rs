@@ -122,8 +122,8 @@ pub struct DiffDriveMppiConfig {
     pub ax_max: f64,
     /// Angular acceleration limit \[rad/s^2\].
     pub az_max: f64,
-    /// Turn no more abruptly than this unless a moving obstacle is within
-    /// reach \[rad/s^2\]. Only matters below `az_max`.
+    /// Turn no more abruptly than this unless a moving obstacle comes
+    /// near, see `moving_alert` \[rad/s^2\]. Only matters below `az_max`.
     pub calm_az_max: f64,
     /// Standard deviation of the forward speed noise \[m/s\].
     pub vx_std: f64,
@@ -135,7 +135,7 @@ pub struct DiffDriveMppiConfig {
     pub noise_correlation: f64,
     /// Softmax temperature: lower follows the best rollouts more closely.
     pub temperature: f64,
-    /// The same while a moving obstacle is within reach.
+    /// The same while a moving obstacle comes near.
     pub moving_temperature: f64,
     /// Weight of the mean cell cost, scaled so the highest free cost is 1.
     pub obstacle_weight: f64,
@@ -147,6 +147,10 @@ pub struct DiffDriveMppiConfig {
     pub moving_weight: f64,
     /// Distance kept from moving obstacles \[m\].
     pub moving_margin: f64,
+    /// The limits and weights for moving obstacles apply in full when the
+    /// present plan would come inside `moving_margin`, not at all when it
+    /// stays this much further away, and in part in between \[m\].
+    pub moving_alert: f64,
     /// Weight of the mean squared distance from the path \[1/m^2\].
     pub path_weight: f64,
     /// Weight of path length not covered, as a fraction of what top speed
@@ -158,8 +162,8 @@ pub struct DiffDriveMppiConfig {
     pub reverse_weight: f64,
     /// Weight of the mean squared angular acceleration \[s^4/rad^2\].
     pub smoothness_weight: f64,
-    /// The same while a moving obstacle is within reach and reacting fast
-    /// matters more than driving smoothly.
+    /// The same while a moving obstacle comes near and reacting fast matters
+    /// more than driving smoothly.
     pub moving_smoothness_weight: f64,
     /// Path points within this distance of a blocked one do not attract
     /// rollouts \[m\].
@@ -191,6 +195,7 @@ impl Default for DiffDriveMppiConfig {
             robot_radius: 0.22,
             moving_weight: 500.0,
             moving_margin: 0.3,
+            moving_alert: 0.3,
             path_weight: 600.0,
             progress_weight: 50.0,
             heading_weight: 10.0,
@@ -233,6 +238,7 @@ impl DiffDriveMppiConfig {
             ("robot_radius", self.robot_radius),
             ("moving_weight", self.moving_weight),
             ("moving_margin", self.moving_margin),
+            ("moving_alert", self.moving_alert),
             ("path_weight", self.path_weight),
             ("progress_weight", self.progress_weight),
             ("heading_weight", self.heading_weight),
@@ -461,11 +467,12 @@ impl DiffDriveMppi {
         let (linear, angular) = speeds;
         self.advance_closest(pose);
         let near = self.moving_in_reach(pose);
-        self.az_now = if near.is_empty() {
-            self.config.az_max.min(self.config.calm_az_max)
-        } else {
-            self.config.az_max
-        };
+        let alert = self.alert(pose, linear as f32, angular as f32, grid, &near);
+        let c = &self.config;
+        let blend = |calm: f64, alarmed: f64| calm + alert * (alarmed - calm);
+        self.az_now = blend(c.az_max.min(c.calm_az_max), c.az_max);
+        let smoothness = blend(c.smoothness_weight, c.moving_smoothness_weight);
+        let temperature = blend(c.temperature, c.moving_temperature);
         self.rollout(pose, linear as f32, angular as f32, grid);
         // An obstacle or a jump in localization may have put the robot inside
         // the inscribed margin. Let it drive out rather than wait for a hit.
@@ -474,12 +481,6 @@ impl DiffDriveMppi {
             ((pose.y - grid.origin.y) / grid.resolution) as f32,
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
-        let c = &self.config;
-        let (smoothness, temperature) = if near.is_empty() {
-            (c.smoothness_weight, c.temperature)
-        } else {
-            (c.moving_smoothness_weight, c.moving_temperature)
-        };
         self.score(grid, escaping, smoothness);
         self.score_moving(grid, &near);
 
@@ -632,8 +633,8 @@ impl DiffDriveMppi {
         }
     }
 
-    /// Whether driving the blended plan crosses a blocked cell.
-    fn plan_collides(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> bool {
+    /// Where the present plan takes the robot, step by step, in grid cells.
+    fn planned(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> Vec<(f32, f32)> {
         let c = &self.config;
         let dt = c.model_dt as f32;
         let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
@@ -641,16 +642,53 @@ impl DiffDriveMppi {
         let mut y = ((pose.y - grid.origin.y) / grid.resolution) as f32;
         let mut yaw = pose.yaw as f32;
         let (mut v, mut w) = (v0, w0);
-        self.v_plan.iter().zip(&self.w_plan).any(|(&pv, &pw)| {
+        let plan = self.v_plan.iter().zip(&self.w_plan);
+        plan.map(|(&pv, &pw)| {
             v = pv.clamp(v - step_v, v + step_v);
             w = pw.clamp(w - step_w, w + step_w);
             let (sin, cos) = (yaw + 0.5 * w * dt).sin_cos();
             x += v * dt / grid.resolution as f32 * cos;
             y += v * dt / grid.resolution as f32 * sin;
             yaw += w * dt;
-            let cost = grid.cost(x, y);
-            cost >= BLOCKED_COST && !(cost == UNKNOWN_COST && c.allow_unknown)
+            (x, y)
         })
+        .collect()
+    }
+
+    /// Whether the blended plan runs into an obstacle.
+    fn plan_collides(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> bool {
+        self.planned(pose, v0, w0, grid).iter().any(|&(x, y)| {
+            let cost = grid.cost(x, y);
+            cost >= BLOCKED_COST && !(cost == UNKNOWN_COST && self.config.allow_unknown)
+        })
+    }
+
+    /// How much the moving obstacles matter to the present plan, 0 to 1.
+    fn alert(
+        &self,
+        pose: Pose2D,
+        v0: f32,
+        w0: f32,
+        grid: &CostGrid<'_>,
+        moving: &[MovingObstacle],
+    ) -> f64 {
+        if moving.is_empty() {
+            return 0.0;
+        }
+        let c = &self.config;
+        let planned = self.planned(pose, v0, w0, grid);
+        let spare = moving.iter().flat_map(|o| {
+            let keep = o.radius + c.robot_radius + c.moving_margin;
+            let start = (o.position.x - grid.origin.x, o.position.y - grid.origin.y);
+            planned.iter().enumerate().map(move |(t, &(x, y))| {
+                let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
+                let dx = f64::from(x) * grid.resolution - start.0 - o.velocity.0 * ahead;
+                let dy = f64::from(y) * grid.resolution - start.1 - o.velocity.1 * ahead;
+                dx.hypot(dy) - keep
+            })
+        });
+        let spare = spare.fold(f64::INFINITY, f64::min);
+        (1.0 - spare / c.moving_alert.max(1e-6)).clamp(0.0, 1.0)
     }
 
     /// Moving obstacles the robot could come near within the horizon.
