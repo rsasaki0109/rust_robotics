@@ -832,6 +832,32 @@ place and finished: 29 with posts, 25 with boxes.
   it was made for and lengthened others as much: on seeds 1–4, −2.8 s with
   boxes (−11.8 to +3.7) and +0.8 s with posts (−14.8 to +19.8). It is off.
 
+#### Again, after the wait was added
+
+`Navigator` now waits after it could not go back. Same task with posts, on
+seeds 40–47, none used before, both stacks:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Reached | 32/32 | 32/32 | |
+| Reached without a hit | **30/32** | 9/32 | +21 (over sessions, +16 to +26) |
+| Hits | **3** | 51 | −48 (over sessions, −76 to −25) |
+| – while the robot was moving | 3 | 32 | |
+| Time | 62.2 s | 66.2 s | −4.0 s (−15.3 to +5.8) |
+| – median | 51.5 s | 53.4 s | |
+| Mean smallest gap to a wall or furniture | 0.185 m | 0.207 m | −0.022 m (−0.055 to +0.010) |
+| – smallest of all | 0.035 m | 0.029 m | |
+
+- **The hits are ours to fix too:** all three are one post on seed 40.
+- **The failure is gone where it was seen:** seed 22 now reaches all four
+  goals, with three hits by the post in that doorway instead of one. Whether
+  the wait was needed on seeds 40–47 was not recorded.
+- **Room to walls is unsolved.** Planning for a radius of 0.28 m instead of
+  0.25 m kept 0.096 m at least on seeds 20–27 (0.045 m without), but drives
+  became 4 m longer (0.3 to 9.3) and 12 s slower (−2 to +29) against the
+  version in the table above. It was left at 0.25 m; where there is room to
+  spare, `robot_radius` can be set larger.
+
 ### Memory
 
 `scripts/parity/gazebo/memory.py` runs `navigator_node` or Nav2 on square
