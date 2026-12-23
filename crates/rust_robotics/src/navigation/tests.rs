@@ -18,6 +18,8 @@ struct World {
     scanning: bool,
     /// Something the laser misses, which the base cannot drive onto.
     snag: Option<Block>,
+    /// The centre of a post of 0.1 m radius, by time.
+    post: Option<fn(f64) -> Point2D>,
 }
 
 type Block = [f64; 4];
@@ -61,11 +63,17 @@ impl World {
             step: 0,
             scanning: true,
             snag: None,
+            post: None,
         }
     }
 
     fn occupied(&self, x: f64, y: f64) -> bool {
-        self.cells[(y / RES) as usize * W + (x / RES) as usize]
+        self.cells[(y / RES) as usize * W + (x / RES) as usize] || self.to_post(x, y) < 0.0
+    }
+
+    fn to_post(&self, x: f64, y: f64) -> f64 {
+        let post = self.post.map(|at| at(self.step as f64 * 0.05));
+        post.map_or(f64::INFINITY, |p| (p.x - x).hypot(p.y - y) - 0.1)
     }
 
     fn scan(&self) -> Scan {
@@ -113,6 +121,8 @@ impl World {
             self.cells[i] && (x * RES - self.pose.x).hypot(y * RES - self.pose.y) < RADIUS - 0.02
         });
         assert!(!touching, "collision at {:?}", self.pose);
+        let room = self.to_post(self.pose.x, self.pose.y) - RADIUS;
+        assert!(room > 0.0, "hit the post at {:?}", self.pose);
         update
     }
 
@@ -474,4 +484,23 @@ fn waits_for_what_holds_it_to_move_on() {
     );
     world.cells = cells(&known);
     assert_eq!(world.run(40.0), NavigationStatus::Reached);
+}
+
+#[test]
+fn goes_through_a_doorway_behind_what_goes_up_and_down_in_it() {
+    // The only way is a doorway of 1.1 m, and a post goes through it.
+    let mut world = World::new(&[[3.0, 0.0, 3.1, 1.4], [3.0, 2.5, 3.1, 4.0]], &[], 2);
+    world.pose = Pose2D::new(1.0, 1.0, 0.0);
+    world.post = Some(|time| {
+        let way = (0.4 * time).rem_euclid(4.0);
+        let along = way.min(4.0 - way);
+        Point2D::new(2.1 + 0.9 * along, 1.6 + 0.4 * along)
+    });
+    // Long enough to see it turn a few times.
+    for _ in 0..500 {
+        world.tick();
+    }
+    world.navigator.set_goal(Goal::position(5.0, 3.0)).unwrap();
+    assert_eq!(world.run(60.0), NavigationStatus::Reached);
+    assert_eq!(world.navigator.recoveries(), 0);
 }
