@@ -4,6 +4,7 @@ use std::collections::BinaryHeap;
 use rust_robotics_core::{Path2D, Point2D, RoboticsError, RoboticsResult};
 
 use super::costmap_2d::{Costmap2D, INSCRIBED_INFLATED_OBSTACLE, MAX_NON_OBSTACLE, NO_INFORMATION};
+use super::route_graph::RouteExit;
 
 /// Parameters of [`CostmapPlanner`], named after Nav2's Smac 2D planner.
 #[derive(Debug, Clone, PartialEq)]
@@ -118,13 +119,15 @@ pub struct CostmapPlanner {
 const SEEN: u8 = 0x10;
 /// The cell was expanded.
 const CLOSED: u8 = 0x20;
+/// A route may leave the costmap here.
+const EXIT: u8 = 0x40;
 /// Bits of the cell state that hold the index of a move.
 const MOVE: u8 = 0x07;
 /// Cost factor of a blocked cell.
-const BLOCKED: f32 = f32::INFINITY;
+pub(super) const BLOCKED: f32 = f32::INFINITY;
 
 #[inline]
-fn heap_key(f: f32, index: u32) -> u64 {
+pub(super) fn heap_key(f: f32, index: u32) -> u64 {
     // Non-negative floats order like their bit patterns.
     (u64::from(f.to_bits()) << 32) | u64::from(index)
 }
@@ -157,67 +160,6 @@ impl CostmapPlanner {
             .map(|(path, _)| path)
     }
 
-    /// Step-cost factor of every cost value, [`BLOCKED`] if not traversable.
-    fn factor_table(&self) -> [f32; 256] {
-        let mut table = [BLOCKED; 256];
-        for (cost, factor) in table.iter_mut().enumerate() {
-            let mut cost = cost as u8;
-            if cost == NO_INFORMATION {
-                if !self.config.allow_unknown {
-                    continue;
-                }
-                cost = self.config.unknown_cost;
-            }
-            if cost < INSCRIBED_INFLATED_OBSTACLE {
-                let band = f64::from(
-                    MAX_NON_OBSTACLE
-                        .saturating_sub(self.config.tight_cost)
-                        .max(1),
-                );
-                let over = f64::from(cost.saturating_sub(self.config.tight_cost));
-                let tight = self.config.tight_penalty * (over / band).min(1.0);
-                *factor = (1.0
-                    + tight
-                    + self.config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
-                    as f32;
-            }
-        }
-        table
-    }
-
-    fn nearest_traversable(
-        costmap: &Costmap2D,
-        factors: &[f32; 256],
-        cell: (usize, usize),
-        tolerance: f64,
-    ) -> Option<(usize, usize)> {
-        if factors[usize::from(costmap.cost(cell.0, cell.1))].is_finite() {
-            return Some(cell);
-        }
-        let radius = (tolerance / costmap.resolution()).floor() as i64;
-        let mut best: Option<((usize, usize), i64)> = None;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let d2 = dx * dx + dy * dy;
-                if d2 > radius * radius {
-                    continue;
-                }
-                let x = cell.0 as i64 + dx;
-                let y = cell.1 as i64 + dy;
-                if x < 0 || y < 0 || x >= costmap.width() as i64 || y >= costmap.height() as i64 {
-                    continue;
-                }
-                let candidate = (x as usize, y as usize);
-                if factors[usize::from(costmap.cost(candidate.0, candidate.1))].is_finite()
-                    && best.map_or(true, |(_, bd)| d2 < bd)
-                {
-                    best = Some((candidate, d2));
-                }
-            }
-        }
-        best.map(|(c, _)| c)
-    }
-
     fn reset_buffers(&mut self, cells: usize) {
         if self.g.len() == cells {
             self.state.fill(0);
@@ -239,24 +181,47 @@ impl CostmapPlanner {
         start: Point2D,
         goal: Point2D,
     ) -> RoboticsResult<(Path2D, CostmapPlannerStats)> {
-        let factors = self.factor_table();
+        self.plan_beyond(costmap, start, goal, &[])
+            .map(|(path, stats, _)| (path, stats))
+    }
+
+    /// Plan to `goal`, which may lie beyond the costmap, either directly or
+    /// to the best of `exits` as found by
+    /// [`RouteGraph::exits`](super::RouteGraph::exits). Also returns the
+    /// index of the exit at the end of the path, if it is not the goal; the
+    /// counters are about the path as far as there.
+    pub fn plan_beyond(
+        &mut self,
+        costmap: &Costmap2D,
+        start: Point2D,
+        goal: Point2D,
+        exits: &[RouteExit],
+    ) -> RoboticsResult<(Path2D, CostmapPlannerStats, Option<usize>)> {
+        let factors = factor_table(&self.config);
         let start_cell = costmap.world_to_map(start.x, start.y).ok_or_else(|| {
             RoboticsError::PlanningError("start is outside the costmap".to_string())
         })?;
-        let goal_cell = costmap.world_to_map(goal.x, goal.y).ok_or_else(|| {
-            RoboticsError::PlanningError("goal is outside the costmap".to_string())
-        })?;
         let start_cell =
-            Self::nearest_traversable(costmap, &factors, start_cell, self.config.start_tolerance)
+            nearest_traversable(costmap, &factors, start_cell, self.config.start_tolerance)
                 .ok_or_else(|| RoboticsError::PlanningError("start is in collision".to_string()))?;
-        let goal_cell =
-            Self::nearest_traversable(costmap, &factors, goal_cell, self.config.tolerance)
-                .ok_or_else(|| RoboticsError::PlanningError("goal is in collision".to_string()))?;
+        let goal_cell = match costmap.world_to_map(goal.x, goal.y) {
+            Some(cell) => Some(
+                nearest_traversable(costmap, &factors, cell, self.config.tolerance).ok_or_else(
+                    || RoboticsError::PlanningError("goal is in collision".to_string()),
+                )?,
+            ),
+            None if exits.is_empty() => {
+                return Err(RoboticsError::PlanningError(
+                    "goal is outside the costmap".to_string(),
+                ))
+            }
+            None => None,
+        };
 
         let width = costmap.width();
         let height = costmap.height();
         let cells = width * height;
-        if cells >= u32::MAX as usize {
+        if cells + exits.len() >= u32::MAX as usize {
             return Err(RoboticsError::PlanningError(
                 "costmap too large for the planner".to_string(),
             ));
@@ -264,7 +229,15 @@ impl CostmapPlanner {
         self.reset_buffers(cells);
 
         let data = costmap.data();
-        let (gx, gy) = (goal_cell.0 as i32, goal_cell.1 as i32);
+        let (gx, gy) = match goal_cell {
+            Some(cell) => (cell.0 as i32, cell.1 as i32),
+            None => {
+                let (x, y) = costmap.world_to_map_unbounded(goal.x, goal.y);
+                // Farther away than any costmap reaches it makes no odds.
+                let limit = i64::from(i32::MAX / 4);
+                (x.clamp(-limit, limit) as i32, y.clamp(-limit, limit) as i32)
+            }
+        };
         const DIAGONAL_EXTRA: f32 = std::f32::consts::SQRT_2 - 1.0;
         let heuristic = |x: i32, y: i32| {
             let dx = (x - gx).unsigned_abs() as f32;
@@ -273,9 +246,20 @@ impl CostmapPlanner {
         };
 
         let start_index = start_cell.1 * width + start_cell.0;
-        let goal_index = goal_cell.1 * width + goal_cell.0;
+        let mut end_index = goal_cell.map(|cell| cell.1 * width + cell.0);
         self.g[start_index] = 0.0;
-        self.state[start_index] = SEEN;
+        // Going on from an exit is a step to a place of its own, numbered
+        // after the cells.
+        let exit_cells: Vec<Option<usize>> = exits
+            .iter()
+            .map(|e| costmap.world_to_map(e.position.x, e.position.y))
+            .map(|cell| cell.map(|(x, y)| y * width + x))
+            .collect();
+        for &cell in exit_cells.iter().flatten() {
+            self.state[cell] = EXIT;
+        }
+        let mut exit = None;
+        self.state[start_index] |= SEEN;
         self.heap.push(Reverse(heap_key(
             heuristic(start_cell.0 as i32, start_cell.1 as i32),
             start_index as u32,
@@ -298,12 +282,18 @@ impl CostmapPlanner {
         let mut found = false;
         while let Some(Reverse(key)) = self.heap.pop() {
             let index = (key & 0xffff_ffff) as usize;
+            if index >= cells {
+                exit = Some(index - cells);
+                end_index = exit_cells[index - cells];
+                found = true;
+                break;
+            }
             if self.state[index] & CLOSED != 0 {
                 continue;
             }
             self.state[index] |= CLOSED;
             expanded += 1;
-            if index == goal_index {
+            if Some(index) == end_index {
                 found = true;
                 break;
             }
@@ -313,6 +303,14 @@ impl CostmapPlanner {
             let x = (index % width) as i32;
             let y = (index / width) as i32;
             let g_here = self.g[index];
+            if self.state[index] & EXIT != 0 {
+                for (i, e) in exits.iter().enumerate() {
+                    if exit_cells[i] == Some(index) {
+                        let key = heap_key(g_here + e.cost, (cells + i) as u32);
+                        self.heap.push(Reverse(key));
+                    }
+                }
+            }
             // Straight neighbours first: their passability gates diagonals.
             let mut open_side = [false; 4];
             for (k, &(dx, dy, offset, length)) in moves.iter().enumerate() {
@@ -342,7 +340,7 @@ impl CostmapPlanner {
                 }
                 let tentative = g_here + length * factor;
                 if self.state[next] & SEEN == 0 || tentative < self.g[next] {
-                    self.state[next] = SEEN | k as u8;
+                    self.state[next] = (self.state[next] & EXIT) | SEEN | k as u8;
                     self.g[next] = tentative;
                     self.heap.push(Reverse(heap_key(
                         tentative + heuristic(nx, ny),
@@ -352,14 +350,14 @@ impl CostmapPlanner {
             }
         }
 
-        if !found {
+        let (true, Some(end_index)) = (found, end_index) else {
             return Err(RoboticsError::PlanningError(format!(
                 "no path found after {expanded} expansions"
             )));
-        }
+        };
 
-        let mut cells_on_path = vec![goal_index];
-        let mut cursor = goal_index;
+        let mut cells_on_path = vec![end_index];
+        let mut cursor = end_index;
         while cursor != start_index {
             let (_, _, offset, _) = moves[usize::from(self.state[cursor] & MOVE)];
             cursor = (cursor as isize - offset) as usize;
@@ -368,7 +366,7 @@ impl CostmapPlanner {
         cells_on_path.reverse();
         let stats = CostmapPlannerStats {
             expanded,
-            path_cost: f64::from(self.g[goal_index]) * costmap.resolution(),
+            path_cost: f64::from(self.g[end_index]) * costmap.resolution(),
         };
         // Cell-centre coordinates in cells.
         let grid: Vec<(f64, f64)> = cells_on_path
@@ -390,8 +388,64 @@ impl CostmapPlanner {
                 )
             })
             .collect();
-        Ok((Path2D::from_points(points), stats))
+        Ok((Path2D::from_points(points), stats, exit))
     }
+}
+
+/// Step-cost factor of every cost value, [`BLOCKED`] if not traversable.
+pub(super) fn factor_table(config: &CostmapPlannerConfig) -> [f32; 256] {
+    let mut table = [BLOCKED; 256];
+    for (cost, factor) in table.iter_mut().enumerate() {
+        let mut cost = cost as u8;
+        if cost == NO_INFORMATION {
+            if !config.allow_unknown {
+                continue;
+            }
+            cost = config.unknown_cost;
+        }
+        if cost < INSCRIBED_INFLATED_OBSTACLE {
+            let band = f64::from(MAX_NON_OBSTACLE.saturating_sub(config.tight_cost).max(1));
+            let over = f64::from(cost.saturating_sub(config.tight_cost));
+            let tight = config.tight_penalty * (over / band).min(1.0);
+            *factor =
+                (1.0 + tight + config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
+                    as f32;
+        }
+    }
+    table
+}
+
+pub(super) fn nearest_traversable(
+    costmap: &Costmap2D,
+    factors: &[f32; 256],
+    cell: (usize, usize),
+    tolerance: f64,
+) -> Option<(usize, usize)> {
+    if factors[usize::from(costmap.cost(cell.0, cell.1))].is_finite() {
+        return Some(cell);
+    }
+    let radius = (tolerance / costmap.resolution()).floor() as i64;
+    let mut best: Option<((usize, usize), i64)> = None;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let d2 = dx * dx + dy * dy;
+            if d2 > radius * radius {
+                continue;
+            }
+            let x = cell.0 as i64 + dx;
+            let y = cell.1 as i64 + dy;
+            if x < 0 || y < 0 || x >= costmap.width() as i64 || y >= costmap.height() as i64 {
+                continue;
+            }
+            let candidate = (x as usize, y as usize);
+            if factors[usize::from(costmap.cost(candidate.0, candidate.1))].is_finite()
+                && best.map_or(true, |(_, bd)| d2 < bd)
+            {
+                best = Some((candidate, d2));
+            }
+        }
+    }
+    best.map(|(c, _)| c)
 }
 
 /// Samples per cell when integrating cost along a segment.

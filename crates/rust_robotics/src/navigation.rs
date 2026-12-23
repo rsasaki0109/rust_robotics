@@ -35,12 +35,22 @@
 //! # }
 //! ```
 //!
+//! Of a map larger than [`NavigatorConfig::map_window`] only the surroundings
+//! of the robot are held cell by cell. The rest stays packed in memory, or on
+//! disk if the navigator is made [`with_tiles`](Navigator::with_tiles).
+//!
 //! The robot is taken to be round. Commands are kept away from what the last
 //! scan shows, so an obstacle the sensor cannot see is not avoided unless it
 //! is on the map; this does not replace a safety-rated stop.
 
+/// Maps cut into tiles, for [`Navigator::with_tiles`].
+pub mod tiles {
+    pub use rust_robotics_planning::costmap::{PackedMap, TileFiles, TileLayout, TileSource};
+}
+
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use rust_robotics_control::collision_monitor::CollisionMonitorConfig;
 use rust_robotics_control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
@@ -56,10 +66,10 @@ use rust_robotics_control::recovery::{
 };
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
 use rust_robotics_planning::costmap::{
-    CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer,
-    InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, RouteKeeper,
-    RouteKeeperConfig, StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
-    LETHAL_OBSTACLE,
+    CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, GoalRoutes, InflationLayer,
+    InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, PackedMap,
+    RouteGraph, RouteKeeper, RouteKeeperConfig, StaticLayer, StaticLayerConfig, TileLayout,
+    TileSource, TiledLayer, INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE, NO_INFORMATION,
 };
 
 /// While approaching a goal: progress that counts \[m\], and how long to wait
@@ -91,6 +101,13 @@ const TRAIL_LENGTH: usize = 50;
 const SAME_PLACE: f64 = 0.7;
 /// Scan points this close to a moving obstacle belong to it \[m\].
 const MOVING_MARGIN: f64 = 0.1;
+/// Side of the tiles a large map is cut into \[m\].
+const TILE: f64 = 10.0;
+/// The window on a large map follows once the robot is this part of its side
+/// away from the middle.
+const WINDOW_SLACK: f64 = 0.15;
+/// Smallest window on a large map \[m\].
+const LEAST_WINDOW: f64 = 30.0;
 
 /// A ROS-style occupancy grid, row by row from the origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,6 +146,10 @@ pub struct NavigatorConfig {
     pub plan_period: f64,
     /// Side of the local costmap \[m\].
     pub local_size: f64,
+    /// Of a map that is longer or wider than this, only a square of this side
+    /// around the robot is kept at full detail \[m\]. Routes beyond it are
+    /// planned from tile to tile. At least 30 m.
+    pub map_window: f64,
     /// How to read the map.
     pub map: StaticLayerConfig,
     /// How scans enter both costmaps.
@@ -173,6 +194,7 @@ impl Default for NavigatorConfig {
             scan_timeout: 1.0,
             plan_period: 1.0,
             local_size: 3.0,
+            map_window: 50.0,
             map: StaticLayerConfig::default(),
             obstacles: ObstacleLayerConfig::default(),
             inflation: InflationLayerConfig {
@@ -335,11 +357,21 @@ struct Seen {
     fixed: Vec<Point2D>,
 }
 
+/// A map of which the global costmap shows only a part.
+#[derive(Debug)]
+struct LargeMap {
+    source: Arc<dyn TileSource>,
+    graph: RouteGraph,
+    /// To the present goal.
+    routes: Option<GoalRoutes>,
+}
+
 /// Takes a robot to its goals.
 #[derive(Debug)]
 pub struct Navigator {
     config: NavigatorConfig,
     global: LayeredCostmap,
+    large: Option<LargeMap>,
     local: LayeredCostmap,
     planner: RouteKeeper,
     controller: DiffDriveMppi,
@@ -376,7 +408,82 @@ pub struct Navigator {
 impl Navigator {
     /// Fails if a parameter is out of range or the map's size does not
     /// match its cells.
-    pub fn new(mut config: NavigatorConfig, map: &OccupancyMap<'_>) -> RoboticsResult<Self> {
+    pub fn new(config: NavigatorConfig, map: &OccupancyMap<'_>) -> RoboticsResult<Self> {
+        let (width, height, origin) = (map.width, map.height, map.origin);
+        if map.resolution * width.max(height) as f64 > config.map_window {
+            let layout = TileLayout {
+                width,
+                height,
+                resolution: map.resolution,
+                origin_x: origin.x,
+                origin_y: origin.y,
+                tile: (TILE / map.resolution).round().clamp(1.0, 4096.0) as usize,
+            };
+            return Self::with_tiles(config, Arc::new(PackedMap::new(layout, map.cells)?));
+        }
+        let blank = Costmap2D::new(width, height, map.resolution, origin.x, origin.y, 0)?;
+        let layer = || {
+            StaticLayer::from_occupancy_with_config(width, height, map.cells, config.map.clone())
+        };
+        let mut known = LayeredCostmap::new(blank.clone());
+        known.add_layer(layer()?)?;
+        known.update_map(Pose2D::origin());
+        let known = known.into_costmap();
+        let mut global = LayeredCostmap::new(blank);
+        global.add_layer(layer()?)?;
+        Self::assemble(config, global, None, &known)
+    }
+
+    /// Drive on a map cut into tiles, of which only those near the robot are
+    /// read while driving. [`TileFiles`](tiles::TileFiles)
+    /// leaves them on disk. All of them are gone through once here, to learn
+    /// the ways through the map.
+    pub fn with_tiles(
+        mut config: NavigatorConfig,
+        source: Arc<dyn TileSource>,
+    ) -> RoboticsResult<Self> {
+        if !(config.map_window.is_finite() && config.map_window >= LEAST_WINDOW) {
+            return Err(invalid("map_window must be finite and at least 30 m"));
+        }
+        // The graph must keep the same distance from obstacles.
+        config.inflation.inscribed_radius = config.robot_radius;
+        let layout = *source.layout();
+        let side = (config.map_window / layout.resolution).round() as usize;
+        let window = Costmap2D::new(
+            side,
+            side,
+            layout.resolution,
+            layout.origin_x,
+            layout.origin_y,
+            NO_INFORMATION,
+        )?;
+        let graph = RouteGraph::new(
+            source.clone(),
+            config.map.clone(),
+            config.inflation.clone(),
+            config.planner.clone(),
+        )?;
+        let known = known_part(&source, &config.map, &window)?;
+        let mut global = LayeredCostmap::new(window)
+            .with_rolling_window(true)
+            .with_rolling_slack(WINDOW_SLACK * config.map_window);
+        global.add_layer(TiledLayer::new(source.clone(), config.map.clone()))?;
+        let large = LargeMap {
+            source,
+            graph,
+            routes: None,
+        };
+        Self::assemble(config, global, Some(large), &known)
+    }
+
+    /// `global` has the map as its only layer yet, and `known` shows the same
+    /// part of it without inflation.
+    fn assemble(
+        mut config: NavigatorConfig,
+        mut global: LayeredCostmap,
+        large: Option<LargeMap>,
+        known: &Costmap2D,
+    ) -> RoboticsResult<Self> {
         let period = config.controller.model_dt;
         for (name, value) in [
             ("robot_radius", config.robot_radius),
@@ -423,36 +530,27 @@ impl Navigator {
             Pose2D::origin(),
         )?;
 
-        let blank = |width, height, origin: Point2D| {
-            Costmap2D::new(width, height, map.resolution, origin.x, origin.y, 0)
-        };
-        let layer = || {
-            StaticLayer::from_occupancy_with_config(
-                map.width,
-                map.height,
-                map.cells,
-                config.map.clone(),
-            )
-        };
-        let mut known = LayeredCostmap::new(blank(map.width, map.height, map.origin)?);
-        known.add_layer(layer()?)?;
-        known.update_map(Pose2D::origin());
-        let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known.costmap())?)?;
-
-        let mut global = LayeredCostmap::new(blank(map.width, map.height, map.origin)?);
-        global.add_layer(layer()?)?;
+        let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known)?)?;
         global.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         global.add_layer(StuckPlaces::new(config.robot_radius))?;
         global.add_layer(InflationLayer::new(config.inflation.clone())?)?;
-        let side = (config.local_size / map.resolution).round().max(1.0) as usize;
-        let mut local =
-            LayeredCostmap::new(blank(side, side, map.origin)?).with_rolling_window(true);
+        let side = (config.local_size / known.resolution()).round().max(1.0) as usize;
+        let mut local = LayeredCostmap::new(Costmap2D::new(
+            side,
+            side,
+            known.resolution(),
+            known.origin_x(),
+            known.origin_y(),
+            0,
+        )?)
+        .with_rolling_window(true);
         local.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         local.add_layer(InflationLayer::new(config.inflation.clone())?)?;
 
         let delay = (config.command_delay / period).round() as usize;
         Ok(Self {
             global,
+            large,
             local,
             planner: RouteKeeper::new(CostmapPlanner::new(config.planner.clone())?, config.route)?,
             controller: DiffDriveMppi::new(config.controller.clone())?,
@@ -490,9 +588,18 @@ impl Navigator {
     pub fn set_goals(&mut self, goals: impl IntoIterator<Item = Goal>) -> RoboticsResult<()> {
         let goals: VecDeque<Goal> = goals.into_iter().collect();
         let on_map = |g: &Goal| {
-            let map = self.global.costmap();
-            map.cost_at_world(g.position.x, g.position.y).is_some()
-                && g.yaw.map_or(true, f64::is_finite)
+            let (x, y) = (g.position.x, g.position.y);
+            let inside = match &self.large {
+                Some(large) => {
+                    let l = large.source.layout();
+                    let within = |v: f64, from: f64, cells: usize| {
+                        v >= from && v < from + cells as f64 * l.resolution
+                    };
+                    within(x, l.origin_x, l.width) && within(y, l.origin_y, l.height)
+                }
+                None => self.global.costmap().cost_at_world(x, y).is_some(),
+            };
+            inside && g.yaw.map_or(true, f64::is_finite)
         };
         if goals.is_empty() || !goals.iter().all(on_map) {
             return Err(invalid("every goal must be a finite pose on the map"));
@@ -606,7 +713,8 @@ impl Navigator {
         self.tracker.obstacles(time)
     }
 
-    /// Map and observed obstacles, used for planning.
+    /// Map and observed obstacles, used for planning. Of a large map only the
+    /// part around the robot.
     pub fn global_costmap(&self) -> &Costmap2D {
         self.global.costmap()
     }
@@ -766,9 +874,7 @@ impl Navigator {
         let due = self.config.plan_period - 0.5 * self.period();
         if self.last_plan.map_or(true, |t| time - t >= due) {
             self.last_plan = Some(time);
-            if let Some(seen) = &self.scan {
-                mark(&mut self.global, seen, pose);
-            }
+            self.mark_global(pose);
             self.replan = true;
         }
         if self.replan && self.motion.is_none() {
@@ -844,10 +950,43 @@ impl Navigator {
         command
     }
 
+    /// Enter the last scan into the global costmap.
+    fn mark_global(&mut self, pose: Pose2D) {
+        let Some(seen) = &self.scan else {
+            return;
+        };
+        let corner = |map: &Costmap2D| (map.origin_x(), map.origin_y());
+        let before = corner(self.global.costmap());
+        mark(&mut self.global, seen, pose);
+        if let Some(large) = &self.large {
+            if corner(self.global.costmap()) != before {
+                let map = known_part(&large.source, &self.config.map, self.global.costmap());
+                if let Some(grid) = map.as_ref().ok().and_then(|m| grid(m).ok()) {
+                    self.tracker.set_static_map(&grid);
+                }
+            }
+        }
+    }
+
     /// Find a path; false if there is none.
     fn plan(&mut self, goal: Point2D, pose: Pose2D, time: f64) -> bool {
         let here = Point2D::new(pose.x, pose.y);
-        let plan = self.planner.plan(self.global.costmap(), here, goal, time);
+        let map = self.global.costmap();
+        let plan = match &mut self.large {
+            None => self.planner.plan(map, here, goal, time),
+            Some(large) => {
+                if large.routes.as_ref().map_or(true, |r| r.goal() != goal) {
+                    large.routes = large.graph.routes_to(goal).ok();
+                }
+                let Some(routes) = &large.routes else {
+                    return false;
+                };
+                // Farther in than obstacles beyond the edge would reach.
+                let margin = self.config.inflation.inflation_radius + 2.0 * map.resolution();
+                self.planner
+                    .plan_beyond(map, here, &large.graph, routes, margin, time)
+            }
+        };
         if let Some(p) = self.planner.given_up() {
             // A narrow gap may look closed from near and open from afar. Do
             // not go to and fro for it.
@@ -958,8 +1097,8 @@ impl Navigator {
         }
         if let Some(seen) = &self.scan {
             mark(&mut self.local, seen, state.pose);
-            mark(&mut self.global, seen, state.pose);
         }
+        self.mark_global(state.pose);
         true
     }
 
@@ -1066,6 +1205,18 @@ fn mark(map: &mut LayeredCostmap, seen: &Seen, robot: Pose2D) {
         layer.add_scan_with_misses(sensor, &seen.hits, &seen.misses);
     }
     map.update_map(robot);
+}
+
+/// What the map shows where `window` is, without inflation.
+fn known_part(
+    source: &Arc<dyn TileSource>,
+    config: &StaticLayerConfig,
+    window: &Costmap2D,
+) -> RoboticsResult<Costmap2D> {
+    let mut known = LayeredCostmap::new(window.same_geometry());
+    known.add_layer(TiledLayer::new(source.clone(), config.clone()))?;
+    known.update_map(Pose2D::origin());
+    Ok(known.into_costmap())
 }
 
 fn grid(map: &Costmap2D) -> RoboticsResult<CostGrid<'_>> {

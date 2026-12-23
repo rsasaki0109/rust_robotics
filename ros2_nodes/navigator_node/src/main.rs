@@ -4,13 +4,14 @@
 
 mod localizer;
 
-use std::{cell::RefCell, env, rc::Rc, time::Duration, time::SystemTime};
+use std::{cell::RefCell, env, rc::Rc, sync::Arc, time::Duration, time::SystemTime};
 
 use localizer::{compose, yaw_of, Localizer, Odometry};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
-    Goal, NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState, Scan,
+    tiles::TileFiles, Goal, NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState,
+    Scan,
 };
 use safe_drive::{
     context::Context,
@@ -55,6 +56,7 @@ fn configuration() -> Result<NavigatorConfig, DynError> {
         goal_tolerance: number("NAVIGATOR_GOAL_TOLERANCE", d.goal_tolerance)?,
         yaw_tolerance: number("NAVIGATOR_YAW_TOLERANCE", d.yaw_tolerance)?,
         command_delay: number("NAVIGATOR_COMMAND_DELAY", d.command_delay)?,
+        map_window: number("NAVIGATOR_MAP_WINDOW", d.map_window)?,
         controller: DiffDriveMppiConfig {
             vx_max: number("NAVIGATOR_MAX_SPEED", c.vx_max)?,
             vx_min: -number("NAVIGATOR_MAX_REVERSE_SPEED", -c.vx_min)?,
@@ -260,6 +262,17 @@ fn main() -> Result<(), DynError> {
     let use_sim_time = text("NAVIGATOR_USE_SIM_TIME", "false") == "true";
     let pose_topic = text("NAVIGATOR_POSE_TOPIC", "/amcl_pose");
 
+    // A map cut into tiles, read from disk as the robot goes, instead of one
+    // from a map server.
+    let tiles = text("NAVIGATOR_MAP_TILES", "");
+    let navigator = match tiles.is_empty() {
+        true => None,
+        false => {
+            let files = Arc::new(TileFiles::open(&tiles)?);
+            Some(Navigator::with_tiles(config.clone(), files)?)
+        }
+    };
+
     let ctx = Context::new()?;
     let node = ctx.create_node("navigator_node", None, Default::default())?;
     let latched = || Profile {
@@ -283,8 +296,8 @@ fn main() -> Result<(), DynError> {
             true => Localizer::with_odometry_on_map(),
             false => Localizer::default(),
         },
-        navigator: None,
-        map_frame: String::new(),
+        navigator,
+        map_frame: text("NAVIGATOR_MAP_FRAME", "map"),
         clock: None,
         status: NavigationStatus::Idle,
         stops_left: 0,
@@ -307,12 +320,14 @@ fn main() -> Result<(), DynError> {
             );
         }};
     }
-    subscribe!(
-        nav_msgs::msg::OccupancyGrid,
-        &text("NAVIGATOR_MAP_TOPIC", "/map"),
-        Some(latched()),
-        |node, msg| node.on_map(&msg)
-    );
+    if tiles.is_empty() {
+        subscribe!(
+            nav_msgs::msg::OccupancyGrid,
+            &text("NAVIGATOR_MAP_TOPIC", "/map"),
+            Some(latched()),
+            |node, msg| node.on_map(&msg)
+        );
+    }
     subscribe!(
         nav_msgs::msg::Odometry,
         &text("NAVIGATOR_ODOM_TOPIC", "/odom"),

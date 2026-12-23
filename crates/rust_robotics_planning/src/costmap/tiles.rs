@@ -15,6 +15,7 @@ use rust_robotics_core::{Pose2D, RoboticsError, RoboticsResult};
 use std::any::Any;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Occupancy value of a cell nothing is known about.
 const UNKNOWN: i8 = -1;
@@ -72,14 +73,14 @@ impl TileLayout {
 }
 
 /// Where the tiles of a map come from.
-pub trait TileSource: std::fmt::Debug + Send {
+pub trait TileSource: std::fmt::Debug + Send + Sync {
     /// Size and place of the map.
     fn layout(&self) -> &TileLayout;
 
     /// Put the occupancy values of a tile into `cells`, row by row and
     /// `tile * tile` in number. Returns `false`, with `cells` in any state,
     /// for a tile of which nothing is known.
-    fn read(&mut self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool>;
+    fn read(&self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool>;
 }
 
 /// Runs of equal values: a value and the length of its run in base 128,
@@ -208,7 +209,7 @@ impl TileSource for PackedMap {
         &self.layout
     }
 
-    fn read(&mut self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool> {
+    fn read(&self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool> {
         let Some(packed) = self.tiles.get(row * self.layout.columns() + column) else {
             return Ok(false);
         };
@@ -270,7 +271,7 @@ impl TileSource for TileFiles {
         &self.layout
     }
 
-    fn read(&mut self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool> {
+    fn read(&self, column: usize, row: usize, cells: &mut Vec<i8>) -> RoboticsResult<bool> {
         let packed = match fs::read(tile_file(&self.folder, column, row)) {
             Ok(packed) => packed,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -293,7 +294,7 @@ impl TileSource for TileFiles {
 pub struct TiledLayer {
     name: String,
     config: StaticLayerConfig,
-    source: Box<dyn TileSource>,
+    source: Arc<dyn TileSource>,
     cells: Vec<i8>,
     dirty: bool,
     failed: usize,
@@ -301,11 +302,11 @@ pub struct TiledLayer {
 
 impl TiledLayer {
     /// Draw the map of `source`.
-    pub fn new(source: impl TileSource + 'static, config: StaticLayerConfig) -> Self {
+    pub fn new(source: Arc<dyn TileSource>, config: StaticLayerConfig) -> Self {
         Self {
             name: "tiled_layer".to_string(),
             config,
-            source: Box::new(source),
+            source,
             cells: Vec::new(),
             dirty: true,
             failed: 0,
@@ -458,7 +459,10 @@ mod tests {
         )
         .with_rolling_window(true);
         window
-            .add_layer(TiledLayer::new(source, StaticLayerConfig::default()))
+            .add_layer(TiledLayer::new(
+                Arc::new(source),
+                StaticLayerConfig::default(),
+            ))
             .unwrap();
         // Also off the map, in part and altogether.
         for (x, y) in [
@@ -503,7 +507,7 @@ mod tests {
 
         // A damaged tile is unknown, and counted.
         fs::write(tile_file(&folder, 0, 0), [0u8, 0xff]).unwrap();
-        let mut layer = TiledLayer::new(files, StaticLayerConfig::default());
+        let mut layer = TiledLayer::new(Arc::new(files), StaticLayerConfig::default());
         let mut master = Costmap2D::new(20, 5, 0.1, -1.3, 2.0, FREE_SPACE).unwrap();
         layer.on_initialize(&master).unwrap();
         layer.update_costs(&mut master, CellBounds::full(20, 5));
@@ -533,7 +537,7 @@ mod tests {
         assert!(PackedMap::new(layout, &cells[1..]).is_err());
         assert!(PackedMap::new(TileLayout { tile: 0, ..layout }, &cells).is_err());
         let packed = PackedMap::new(layout, &cells).unwrap();
-        let mut layer = TiledLayer::new(packed, StaticLayerConfig::default());
+        let mut layer = TiledLayer::new(Arc::new(packed), StaticLayerConfig::default());
         let other = |resolution, x| Costmap2D::new(9, 9, resolution, x, 2.0, LETHAL_OBSTACLE);
         assert!(layer.on_initialize(&other(0.05, -1.3).unwrap()).is_err());
         assert!(layer.on_initialize(&other(0.1, -1.25).unwrap()).is_err());

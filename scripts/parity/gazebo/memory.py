@@ -63,6 +63,20 @@ def big_map(side):
     return cells
 
 
+def tiles(folder, cells):
+    """The map in a folder of tiles, by way of files for map_server."""
+    with open(os.path.join(folder, "map.pgm"), "wb") as f:
+        f.write(b"P5\n%d %d\n255\n" % cells.shape[::-1])
+        f.write(np.where(cells[::-1] > 0, 0, 254).astype(np.uint8).tobytes())
+    with open(os.path.join(folder, "map.yaml"), "w") as f:
+        f.write(f"image: map.pgm\nmode: trinary\nresolution: {RES}\norigin: [0.0, 0.0, 0.0]\n"
+                "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n")
+    subprocess.run(["cargo", "run", "-q", "--release", "-p", "rust_robotics", "--example", "tile_map", "--",
+                    os.path.join(folder, "map.yaml"), os.path.join(folder, "tiles")], cwd=REPO, check=True,
+                   stdout=subprocess.DEVNULL)
+    return os.path.join(folder, "tiles")
+
+
 class World(Node):
     def __init__(self, cells):
         super().__init__("memory_driver")
@@ -164,6 +178,7 @@ def main():
     args = argparse.ArgumentParser()
     args.add_argument("stack", choices=("rust", "nav2", "nav2-composed"))
     args.add_argument("side", type=int)
+    args.add_argument("--tiles", action="store_true", help="our node reads the map from disk, tile by tile")
     args.add_argument("--seconds", type=float, default=30)
     args.add_argument("--node", default=os.path.join(REPO, "ros2_nodes/navigator_node/target/release/navigator_node"))
     args = args.parse_args()
@@ -175,7 +190,10 @@ def main():
         world = World(big_map(args.side))
         ros2 = subprocess.check_output(["which", "ros2"], text=True).strip()
         if args.stack == "rust":
-            pro.start("navigator", [args.node], {"NAVIGATOR_ROBOT_RADIUS": "0.25"})
+            settings = {"NAVIGATOR_ROBOT_RADIUS": "0.25"}
+            if args.tiles:
+                settings["NAVIGATOR_MAP_TILES"] = tiles(folder, world.cells)
+            pro.start("navigator", [args.node], settings)
             ready = world.spin(60, lambda: world.goal.get_subscription_count() > 0)
         else:
             extra = []
@@ -214,7 +232,7 @@ def main():
         pss = {name: statistics.median(s[p][1] for s in samples) for p, (name, _, _) in first.items()}
         needed = [n for n in pss if n not in EXTRA]
         print(json.dumps({
-            "stack": args.stack, "side": args.side, "processes": len(pss), "metres": round(world.way, 1),
+            "stack": args.stack + " tiles" * args.tiles, "side": args.side, "processes": len(pss), "metres": round(world.way, 1),
             "MB": round(sum(pss.values()), 1), "MB without extras": round(sum(pss[n] for n in needed), 1),
             "MB at most": round(max(sum(v[1] for v in s.values()) for s in samples), 1),
             "CPU %": round(sum(cpu.values()), 1), "CPU % without extras": round(sum(cpu[n] for n in needed), 1)}))

@@ -65,6 +65,7 @@ mod footprint;
 mod inflation;
 mod layers;
 mod planner;
+mod route_graph;
 mod route_keeper;
 mod tiles;
 
@@ -78,5 +79,6 @@ pub use layers::{
     Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, StaticLayer, StaticLayerConfig,
 };
 pub use planner::{CostmapPlanner, CostmapPlannerConfig, CostmapPlannerStats};
+pub use route_graph::{GoalRoutes, RouteExit, RouteGraph};
 pub use route_keeper::{RouteKeeper, RouteKeeperConfig};
 pub use tiles::{PackedMap, TileFiles, TileLayout, TileSource, TiledLayer};

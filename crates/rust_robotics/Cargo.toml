@@ -231,6 +231,11 @@ path = "examples/headless_navigation_loop.rs"
 required-features = ["planning", "localization", "control"]
 
 [[example]]
+name = "tile_map"
+path = "examples/tile_map.rs"
+required-features = ["planning", "control"]
+
+[[example]]
 name = "headless_navigator"
 path = "examples/headless_navigator.rs"
 required-features = ["planning", "control"]

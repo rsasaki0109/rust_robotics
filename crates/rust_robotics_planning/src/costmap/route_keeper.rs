@@ -2,6 +2,7 @@ use rust_robotics_core::{Path2D, Point2D, RoboticsError, RoboticsResult};
 
 use super::costmap_2d::{Costmap2D, INSCRIBED_INFLATED_OBSTACLE};
 use super::planner::CostmapPlanner;
+use super::route_graph::{GoalRoutes, RouteGraph};
 
 /// Parameters of [`RouteKeeper`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,11 +85,48 @@ impl RouteKeeper {
         goal: Point2D,
         time: f64,
     ) -> RoboticsResult<Path2D> {
+        let plan = self.planner.plan(costmap, start, goal);
+        self.keep(costmap, start, goal, time, plan)
+    }
+
+    /// Like [`plan`](Self::plan) for a costmap that shows only a part of the
+    /// map: the goal of `routes` may lie beyond it. The path is worked out as
+    /// far as the edge of the costmap. From there on it only shows where the
+    /// route goes; see [`RouteGraph::beyond`].
+    pub fn plan_beyond(
+        &mut self,
+        costmap: &Costmap2D,
+        start: Point2D,
+        graph: &RouteGraph,
+        routes: &GoalRoutes,
+        margin: f64,
+        time: f64,
+    ) -> RoboticsResult<Path2D> {
+        let exits = graph.exits(routes, costmap, margin);
+        let plan = self
+            .planner
+            .plan_beyond(costmap, start, routes.goal(), &exits)
+            .map(|(mut path, _, exit)| {
+                if let Some(exit) = exit {
+                    path.points.extend(graph.beyond(routes, &exits[exit]));
+                }
+                path
+            });
+        self.keep(costmap, start, routes.goal(), time, plan)
+    }
+
+    fn keep(
+        &mut self,
+        costmap: &Costmap2D,
+        start: Point2D,
+        goal: Point2D,
+        time: f64,
+        plan: RoboticsResult<Path2D>,
+    ) -> RoboticsResult<Path2D> {
         if self.current.as_ref().is_some_and(|(g, _)| *g != goal) {
             self.reset();
         }
         self.given_up = None;
-        let plan = self.planner.plan(costmap, start, goal);
         if let Some((_, current)) = &self.current {
             let left = remaining(current, start);
             let same_route = plan.as_ref().is_ok_and(|p| {

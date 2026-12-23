@@ -46,6 +46,7 @@ pub struct LayeredCostmap {
     needs_full_update: bool,
     last_bounds: CellBounds,
     rolling_window: bool,
+    slack: f64,
 }
 
 impl std::fmt::Debug for LayeredCostmap {
@@ -72,6 +73,7 @@ impl LayeredCostmap {
             needs_full_update: true,
             last_bounds: CellBounds::empty(),
             rolling_window: false,
+            slack: 0.0,
         }
     }
 
@@ -80,6 +82,14 @@ impl LayeredCostmap {
     /// robot stays in the middle, keeping the overlapping cells.
     pub fn with_rolling_window(mut self, rolling: bool) -> Self {
         self.rolling_window = rolling;
+        self
+    }
+
+    /// Let a rolling window rest until the robot is more than `slack` \[m\]
+    /// from its middle along x or y. Every move rewrites the whole map, too
+    /// much to do each time for a large one.
+    pub fn with_rolling_slack(mut self, slack: f64) -> Self {
+        self.slack = slack;
         self
     }
 
@@ -133,6 +143,11 @@ impl LayeredCostmap {
         &self.master
     }
 
+    /// The combined costmap alone, without the layers.
+    pub fn into_costmap(self) -> Costmap2D {
+        self.master
+    }
+
     /// Cells rewritten by the most recent [`update_map`](Self::update_map).
     pub fn last_update_bounds(&self) -> CellBounds {
         self.last_bounds
@@ -150,7 +165,11 @@ impl LayeredCostmap {
             let res = self.master.resolution();
             let new_x = robot.x - width as f64 * res / 2.0;
             let new_y = robot.y - height as f64 * res / 2.0;
-            if self.master.update_origin(new_x, new_y) {
+            let off = (new_x - self.master.origin_x())
+                .abs()
+                .max((new_y - self.master.origin_y()).abs());
+            let far = self.slack <= 0.0 || off > self.slack;
+            if far && self.master.update_origin(new_x, new_y) {
                 for layer in &mut self.layers {
                     layer.on_origin_changed(&self.master);
                 }

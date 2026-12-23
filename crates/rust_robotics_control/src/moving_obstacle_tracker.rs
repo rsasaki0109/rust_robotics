@@ -129,23 +129,36 @@ impl MovingObstacleTracker {
                 )));
             }
         }
+        let mut tracker = Self {
+            config,
+            known: Vec::new(),
+            width: 0,
+            resolution: static_map.resolution(),
+            origin: static_map.origin(),
+            tracks: Vec::new(),
+        };
+        tracker.set_static_map(static_map);
+        Ok(tracker)
+    }
+
+    /// Exchange the static map, for one that shows other surroundings for
+    /// example, and keep following the obstacles.
+    pub fn set_static_map(&mut self, static_map: &CostGrid<'_>) {
         let (data, width) = (static_map.data(), static_map.width());
+        // Before the new one is made, so that there are never two.
+        self.known = Vec::new();
         let mut known = vec![false; data.len()];
-        let reach = (config.map_margin / static_map.resolution()).round() as usize;
+        let reach = (self.config.map_margin / static_map.resolution()).round() as usize;
         for (i, _) in data.iter().enumerate().filter(|(_, &c)| c == LETHAL_COST) {
             known[i] = true;
             for j in neighbours(i, reach, width, data.len()) {
                 known[j] = true;
             }
         }
-        Ok(Self {
-            config,
-            known,
-            width,
-            resolution: static_map.resolution(),
-            origin: static_map.origin(),
-            tracks: Vec::new(),
-        })
+        self.known = known;
+        self.width = width;
+        self.resolution = static_map.resolution();
+        self.origin = static_map.origin();
     }
 
     /// Take in the grid observed at `time` \[s\].

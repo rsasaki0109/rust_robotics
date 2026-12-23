@@ -345,3 +345,116 @@ fn cancels_and_rejects_bad_input() {
     assert!(Navigator::new(config, &map).is_err());
     assert!(Navigator::new(NavigatorConfig::default(), &map).is_ok());
 }
+
+/// 90 m x 12 m at 10 cm: a wall every 15 m with an opening at each end, and
+/// a box, not on the map, in the lower opening of the second wall.
+struct Hall {
+    known: Vec<i8>,
+    pose: Pose2D,
+    step: usize,
+}
+
+impl Hall {
+    const SIZE: (usize, usize) = (900, 120);
+
+    fn new() -> Self {
+        let (w, h) = Self::SIZE;
+        let known = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let rim = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+                let wall = x % 150 < 2 && (15..105).contains(&y);
+                100 * i8::from(rim || wall)
+            })
+            .collect();
+        Self {
+            known,
+            pose: Pose2D::new(2.0, 1.0, 0.0),
+            step: 0,
+        }
+    }
+
+    fn map(&self) -> OccupancyMap<'_> {
+        OccupancyMap {
+            width: Self::SIZE.0,
+            height: Self::SIZE.1,
+            resolution: 0.1,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &self.known,
+        }
+    }
+
+    fn occupied(&self, x: f64, y: f64) -> bool {
+        let boxed = (30.0..30.4).contains(&x) && y < 1.6;
+        boxed || self.known[(y / 0.1) as usize * Self::SIZE.0 + (x / 0.1) as usize] > 0
+    }
+
+    /// Follows the commands exactly until `seconds` have passed.
+    fn drive(&mut self, navigator: &mut Navigator, seconds: f64) -> NavigationStatus {
+        let end = self.step + (seconds / 0.05) as usize;
+        while self.step < end {
+            let time = self.step as f64 * 0.05;
+            if self.step % 4 == 0 {
+                let ranges: Vec<f64> = (0..90)
+                    .map(|i| {
+                        let (s, c) = (self.pose.yaw + f64::from(i) * 0.0698).sin_cos();
+                        (1..70)
+                            .map(|n| 0.05 * f64::from(n))
+                            .find(|r| self.occupied(self.pose.x + r * c, self.pose.y + r * s))
+                            .unwrap_or(f64::INFINITY)
+                    })
+                    .collect();
+                let scan = Scan::from_ranges(self.pose, time, 0.0, 0.0698, &ranges, (0.02, 3.4));
+                navigator.observe_scan(&scan);
+            }
+            let (linear, angular) = navigator.last;
+            let update = navigator.update(&RobotState {
+                pose: self.pose,
+                linear,
+                angular,
+                time,
+            });
+            if matches!(
+                update.status,
+                NavigationStatus::Reached | NavigationStatus::Failed
+            ) {
+                return update.status;
+            }
+            self.pose = unicycle_step(self.pose, update.linear, update.angular, 0.05);
+            assert!(!self.occupied(self.pose.x, self.pose.y), "{:?}", self.pose);
+            self.step += 1;
+        }
+        navigator.status()
+    }
+}
+
+#[test]
+fn crosses_a_map_larger_than_its_window() {
+    let mut hall = Hall::new();
+    let config = NavigatorConfig {
+        map_window: 30.0,
+        controller: DiffDriveMppiConfig {
+            batch_size: 200,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut navigator = Navigator::new(config, &hall.map()).unwrap();
+    assert_eq!(navigator.global_costmap().width(), 300);
+    assert!(navigator.set_goal(Goal::position(90.5, 1.0)).is_err());
+    navigator.set_goal(Goal::position(55.0, 1.0)).unwrap();
+    hall.drive(&mut navigator, 1.0);
+    // The path shows the whole way, though only its start is worked out.
+    let end = navigator.path()[navigator.path().len() - 1];
+    assert!((end.x - 55.0).hypot(end.y - 1.0) < 0.2, "{end:?}");
+    // The box in the way shows only from near.
+    assert_eq!(hall.drive(&mut navigator, 300.0), NavigationStatus::Reached);
+    assert!((hall.pose.x - 55.0).hypot(hall.pose.y - 1.0) < 0.3);
+
+    // Too small a window.
+    let small = NavigatorConfig {
+        map_window: 20.0,
+        ..Default::default()
+    };
+    assert!(Navigator::new(small, &hall.map()).is_err());
+}
