@@ -31,6 +31,9 @@ const BEAT_COAST: f64 = 8.0;
 /// `coast`, an obstacle is not to be relied on until it has turned where
 /// expected so many times.
 const DOUBT: (f64, u32) = (0.25, 3);
+/// One that rests this close to the robot waits for it to get out of the way
+/// \[m\].
+const AWAITED: f64 = 0.2;
 /// Lines of obstacles out of sight are remembered this long \[s\].
 const REMEMBER: f64 = 600.0;
 
@@ -317,6 +320,8 @@ pub struct MovingObstacleTracker {
     tracks: Vec<Track>,
     /// Lines of obstacles that are out of sight, and since when.
     beats: Vec<(Beat, f64)>,
+    /// Where the robot is, and its radius.
+    robot: Option<(Point2D, f64)>,
 }
 
 impl MovingObstacleTracker {
@@ -349,6 +354,7 @@ impl MovingObstacleTracker {
             origin: static_map.origin(),
             tracks: Vec::new(),
             beats: Vec::new(),
+            robot: None,
         };
         tracker.set_static_map(static_map);
         Ok(tracker)
@@ -372,6 +378,12 @@ impl MovingObstacleTracker {
         self.width = width;
         self.resolution = static_map.resolution();
         self.origin = static_map.origin();
+    }
+
+    /// Say where the robot is, so that what stops in front of it is not taken
+    /// for irregular.
+    pub fn set_robot(&mut self, position: Point2D, radius: f64) {
+        self.robot = Some((position, radius));
     }
 
     /// Take in the grid observed at `time` \[s\].
@@ -517,7 +529,11 @@ impl MovingObstacleTracker {
             track.fast = time;
         } else if track.travelled && time - track.fast > self.config.coast {
             (track.start, track.travelled) = (at, false);
-            if let Some(beat) = &mut track.beat {
+            let waits = self.robot.is_some_and(|(p, radius)| {
+                let size = track.history[track.history.len() - 1].2;
+                (p.x - at.x).hypot(p.y - at.y) - radius - size < AWAITED
+            });
+            if let Some(beat) = track.beat.as_mut().filter(|_| !waits) {
                 beat.doubt = DOUBT.1;
             }
         }
@@ -532,7 +548,7 @@ impl MovingObstacleTracker {
         }
         let (position, velocity) = track.state(time)?;
         let fast = velocity.0.hypot(velocity.1) >= self.config.min_speed;
-        (fast && track.travelled).then(|| MovingObstacle {
+        (fast && track.travelled).then_some(MovingObstacle {
             position,
             velocity,
             // The side in view may be the narrow one.
@@ -798,7 +814,7 @@ mod tests {
         let mut tracker = MovingObstacleTracker::new(config, &grid(&empty)).unwrap();
         for k in 0..steps {
             let time = 0.2 * f64::from(k);
-            tracker.update_scan(&scan(Some(shuttle(time)).filter(|_| seen(time))), time);
+            tracker.update_scan(&scan(seen(time).then(|| shuttle(time))), time);
         }
         tracker
     }

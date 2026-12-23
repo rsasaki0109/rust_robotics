@@ -664,6 +664,8 @@ impl Navigator {
                 .collect()
         };
         let (hits, misses) = (to_map(&scan.hits), to_map(&scan.misses));
+        self.tracker
+            .set_robot(Point2D::new(s.x, s.y), self.config.robot_radius);
         self.tracker.update_scan(&hits, scan.time);
         let moving = self.tracker.obstacles(scan.time);
         // What goes up and down will be elsewhere when the robot gets there.
@@ -928,6 +930,14 @@ impl Navigator {
             }
         }
 
+        // Something goes up and down here: not a place to rest, but one where
+        // the way will be open in a moment.
+        let in_its_way = self.is_in_the_way(pose, time);
+        if in_its_way && matches!(self.motion, Some((Movement::Wait(_), _))) {
+            self.motion = None;
+            self.progress.restart(pose, time);
+        }
+
         let mut command = (0.0, 0.0);
         let mut hemmed_in = false;
         if let Some((movement, motion)) = &mut self.motion {
@@ -985,7 +995,7 @@ impl Navigator {
             } else {
                 self.standing = 0.0;
             }
-            hemmed_in = self.standing > HEMMED_IN.0 && self.is_hemmed_in(pose);
+            hemmed_in = !in_its_way && self.standing > HEMMED_IN.0 && self.is_hemmed_in(pose);
         }
 
         if failed || hemmed_in {
@@ -1114,6 +1124,14 @@ impl Navigator {
         }
     }
 
+    /// Whether the robot is where something goes up and down just now.
+    fn is_in_the_way(&self, pose: Pose2D, time: f64) -> bool {
+        let here = Point2D::new(pose.x, pose.y);
+        let moving = self.tracker.obstacles(time);
+        let room = self.config.robot_radius + BUSY_COST.1;
+        moving.iter().any(|o| passes_by(o, here, room))
+    }
+
     /// Stop and turn to `heading`.
     fn face(&self, heading: f64, state: &RobotState) -> (f64, f64) {
         let error = self.yaw_error(heading, state);
@@ -1155,14 +1173,7 @@ impl Navigator {
             if k > 0 {
                 gone += away(&ahead[k - 1], p);
             }
-            let in_way = |o: &MovingObstacle| {
-                // Its line, from the times of its turns.
-                o.turns.is_some_and(|(left, between)| {
-                    let (a, b) = (o.at(left), o.at(left + between));
-                    distance_to_segment(*p, a, b) < o.radius + room
-                })
-            };
-            if gone < CROSSING.1 && moving.iter().any(in_way) {
+            if gone < CROSSING.1 && moving.iter().any(|o| passes_by(o, *p, room)) {
                 last_in = Some(gone);
             } else if last_in.map_or(gone > CROSSING.1, |g| gone > g + CROSSING.2) {
                 target = k;
@@ -1397,6 +1408,15 @@ impl Layer for StuckPlaces {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Whether an obstacle that goes up and down leaves less than `room` to `p`.
+fn passes_by(o: &MovingObstacle, p: Point2D, room: f64) -> bool {
+    // Its line, from the times of its turns.
+    o.turns.is_some_and(|(left, between)| {
+        let (a, b) = (o.at(left), o.at(left + between));
+        distance_to_segment(p, a, b) < o.radius + room
+    })
 }
 
 fn distance_to_segment(p: Point2D, a: Point2D, b: Point2D) -> f64 {
