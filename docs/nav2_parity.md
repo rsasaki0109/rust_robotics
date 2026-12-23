@@ -873,8 +873,9 @@ shared libraries count once; median over the first 15 s of the drive:
 | 200 m x 200 m | 43 MB | **26 MB** | 829 MB | 706 MB | 800–818 MB |
 | CPU time, 200 m (one core = 100 %) | **8 %** | 9 % | 146 % | 134 % | 122–125 % |
 
-In the Gazebo office, before the CPU savings below, ours took 21 MB and 11 % of a core, Nav2 281 MB and
-114 %, or 218 MB and 92 % without the three servers ours has no part for.
+In the Gazebo office, before the CPU savings below, ours took 21 MB and 11 %
+of a core, Nav2 281 MB and 114 %, or 218 MB and 92 % without the three servers
+ours has no part for.
 
 - **How:** of a map larger than 50 m only that much around the robot is held
   cell by cell. The rest is run-length encoded in tiles of 10 m, 0.7 MB for
@@ -917,8 +918,8 @@ In the Gazebo office, before the CPU savings below, ours took 21 MB and 11 % of 
 
 ## Next steps
 
-1. Keep out of the way of what goes back and forth in a doorway or by the goal
-   until it is clear, instead of giving up. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
+1. Do not turn on the spot for long when scans and commands are late (seen in
+   the fast simulation only). Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
