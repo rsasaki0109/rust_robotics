@@ -11,9 +11,9 @@ pub struct CostmapPlannerConfig {
     /// Weight of the cell cost relative to distance. A step through a cell
     /// of cost `c` costs `length * (1 + cost_penalty * c / 252)`.
     pub cost_penalty: f64,
-    /// Added to the factor of cells from `tight_cost` on: where the robot
-    /// barely fits, a little error in its position or in what it sees closes
-    /// the way. Zero disables it.
+    /// Added to the factor of cells dearer than `tight_cost`, in full at 252
+    /// and in proportion below: where the robot barely fits, a little error
+    /// in its position or in what it sees closes the way. Zero disables it.
     pub tight_penalty: f64,
     /// See `tight_penalty`.
     pub tight_cost: u8,
@@ -171,11 +171,13 @@ impl CostmapPlanner {
                 cost = self.config.unknown_cost;
             }
             if cost < INSCRIBED_INFLATED_OBSTACLE {
-                let tight = if cost >= self.config.tight_cost {
-                    self.config.tight_penalty
-                } else {
-                    0.0
-                };
+                let band = f64::from(
+                    MAX_NON_OBSTACLE
+                        .saturating_sub(self.config.tight_cost)
+                        .max(1),
+                );
+                let over = f64::from(cost.saturating_sub(self.config.tight_cost));
+                let tight = self.config.tight_penalty * (over / band).min(1.0);
                 *factor = (1.0
                     + tight
                     + self.config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
