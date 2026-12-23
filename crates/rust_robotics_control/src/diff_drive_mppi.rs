@@ -309,9 +309,6 @@ pub struct DiffDriveMppiCommand {
 
 /// Spacing the path is resampled to \[m\].
 const PATH_SPACING: f64 = 0.05;
-/// Steps between collision checks; at 0.5 m/s and 0.05 s they are 2.5 cm
-/// apart, half a usual cell.
-const OBSTACLE_STRIDE: usize = 1;
 /// Cost of an inscribed cell while the robot is getting out of one, relative
 /// to the most expensive free cell.
 const ESCAPE_FACTOR: f32 = 20.0;
@@ -687,9 +684,8 @@ impl DiffDriveMppi {
                 v[k] = vk;
                 w[k] = wk;
             }
-            if (t + 1) % OBSTACLE_STRIDE == 0 {
-                grid.add_costs(x, y, &cell_cost, &mut self.cell, &mut self.cost);
-            }
+            // At 0.5 m/s and 0.05 s the steps are 2.5 cm apart, half a usual cell.
+            grid.add_costs(x, y, &cell_cost, &mut self.cell, &mut self.cost);
             let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
             for o in moving {
                 add_moving_cost(c, o, ahead, grid, (&*x, &*y), &mut self.cost);
@@ -707,7 +703,7 @@ impl DiffDriveMppi {
     /// What crossing a cell of each cost adds to a rollout.
     fn cell_costs(&self, escaping: bool) -> [f32; 256] {
         let c = &self.config;
-        let gain = c.obstacle_weight as f32 / (c.time_steps / OBSTACLE_STRIDE) as f32;
+        let gain = c.obstacle_weight as f32 / c.time_steps as f32;
         let mut costs = [0.0; 256];
         for (value, cost) in costs.iter_mut().enumerate() {
             *cost = match value as u8 {
