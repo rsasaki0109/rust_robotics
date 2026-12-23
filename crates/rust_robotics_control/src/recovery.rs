@@ -420,15 +420,25 @@ impl RecoverySequence {
     /// for a robot with no room to do anything else; the next action if
     /// there is none. `None` when it is time to give up.
     pub fn next_retrace(&mut self) -> Option<RecoveryAction> {
-        let back = |a: &RecoveryAction| matches!(a, RecoveryAction::Move(Movement::Retrace(_)));
-        if self.recoveries >= self.max_recoveries || !self.actions.iter().any(back) {
+        self.skip_to(|m| matches!(m, Movement::Retrace(_)))
+    }
+
+    /// The next [`Movement::Wait`] in the same way, for a robot that could
+    /// not even go back: what holds it may move on.
+    pub fn next_wait(&mut self) -> Option<RecoveryAction> {
+        self.skip_to(|m| matches!(m, Movement::Wait(_)))
+    }
+
+    fn skip_to(&mut self, wanted: impl Fn(&Movement) -> bool) -> Option<RecoveryAction> {
+        let fits = |a: &RecoveryAction| matches!(a, RecoveryAction::Move(m) if wanted(m));
+        if self.recoveries >= self.max_recoveries || !self.actions.iter().any(fits) {
             return self.next_action();
         }
         self.cleared = true;
         // Passed over, they do not count.
         let n = self.actions.len();
         let start = self.next % n;
-        let skip = (0..n).find(|i| back(&self.actions[(start + i) % n]))?;
+        let skip = (0..n).find(|i| fits(&self.actions[(start + i) % n]))?;
         self.next = start + skip;
         self.next_action()
     }

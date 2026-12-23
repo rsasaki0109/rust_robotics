@@ -458,3 +458,20 @@ fn crosses_a_map_larger_than_its_window() {
     };
     assert!(Navigator::new(small, &hall.map()).is_err());
 }
+
+#[test]
+fn waits_for_what_holds_it_to_move_on() {
+    // Hemmed in from both ends until something moves away after 12 s.
+    let known: [Block; 2] = [[0.3, 1.4, 1.8, 1.7], [0.3, 2.3, 1.8, 2.6]];
+    let ends: [Block; 2] = [[0.5, 1.7, 0.75, 2.3], [1.22, 1.7, 1.5, 2.3]];
+    let mut world = World::new(&known, &ends, 0);
+    world.navigator.set_goal(Goal::position(4.0, 2.0)).unwrap();
+    let status = world.run(12.0);
+    assert!(
+        !matches!(status, NavigationStatus::Failed),
+        "gave up after {} s",
+        world.step as f64 * 0.05
+    );
+    world.cells = cells(&known);
+    assert_eq!(world.run(40.0), NavigationStatus::Reached);
+}

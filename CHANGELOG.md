@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (about 12x faster).
 
 ### Fixed
+- `Navigator` no longer gives up within seconds when something holds it from
+  both sides: after an attempt to go back that got nowhere it waits
+  (`RecoverySequence::next_wait`) before the next one.
 - `Costmap2D::world_to_map` and `cost_at_world` take NaN for outside the map;
   it used to land in cell (0, 0).
 

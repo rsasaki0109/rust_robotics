@@ -85,6 +85,8 @@ const APPROACH_TURN: f64 = 0.3;
 /// Standing still for this long \[s\] with something within this distance of
 /// the robot's radius \[m\], it is hemmed in and goes back at once.
 const HEMMED_IN: (f64, f64) = (1.0, 0.03);
+/// Having come less far than this \[m\] on the way back, it was held there.
+const HELD: f64 = 0.1;
 /// Commands below these count as standing still \[m/s\], \[rad/s\].
 const STILL: (f64, f64) = (0.02, 0.05);
 /// Deceleration into the turn to a goal's heading \[m/s^2\].
@@ -389,6 +391,8 @@ pub struct Navigator {
     last: (f64, f64),
     /// Recovery movement under way.
     motion: Option<(Movement, RecoveryMotion)>,
+    /// Where the last attempt to go back began.
+    went_back: Option<Point2D>,
     /// Where routes to the present goal were given up.
     given_up: Vec<Point2D>,
     /// Places the robot came through lately, oldest first, without loops.
@@ -565,6 +569,7 @@ impl Navigator {
             pending: VecDeque::from(vec![(0.0, 0.0); delay]),
             last: (0.0, 0.0),
             motion: None,
+            went_back: None,
             given_up: Vec::new(),
             trail: VecDeque::new(),
             replan: false,
@@ -767,6 +772,7 @@ impl Navigator {
         self.forget_stuck_places();
         self.given_up.clear();
         self.motion = None;
+        self.went_back = None;
         self.turning_since = None;
         self.closest = None;
         self.failing = 0.0;
@@ -1060,7 +1066,14 @@ impl Navigator {
         self.progress.restart(state.pose, state.time);
         self.replan = true;
         let before = self.recovery.recoveries();
-        let action = if go_back {
+        // Still where it was when it last tried to go back.
+        let held = self
+            .went_back
+            .take()
+            .is_some_and(|p| (p.x - state.pose.x).hypot(p.y - state.pose.y) < HELD);
+        let action = if held {
+            self.recovery.next_wait()
+        } else if go_back {
             self.recovery.next_retrace()
         } else {
             self.recovery.next_action()
@@ -1078,6 +1091,7 @@ impl Navigator {
                 // A movement of invalid size is skipped.
                 let motion = if let Movement::Retrace(length) = movement {
                     self.avoid_place(state.pose);
+                    self.went_back = Some(Point2D::new(state.pose.x, state.pose.y));
                     let trail = self.trail.make_contiguous();
                     RecoveryMotion::retrace(config, length, trail, state.pose)
                 } else {

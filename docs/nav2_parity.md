@@ -814,9 +814,11 @@ place and finished: 29 with posts, 25 with boxes.
 
 - **Clear:** far fewer hits. The times favour ours, but the intervals include
   zero.
-- **Our failure:** on seed 22 ours went to and fro between two ways, each of
-  which looked closed when it came near, until it gave up after 226 s. Nav2
-  reached that goal, with three hits. Nav2's three failures with boxes are
+- **Our failure:** on seed 22 ours dodged posts for minutes, was then held
+  between a post and furniture, and gave up within three seconds, having
+  tried three times over to go back where there was no way. Nav2 reached that
+  goal, with three hits. Since then `Navigator` waits after it could not go
+  back; the table is from before. Nav2's three failures with boxes are
   successive goals of one session, so perhaps one cause.
 - **Close calls are ours:** 0.015 m once and 0.037 m once, against 0.071 m.
   The robot is planned for as a circle of 0.25 m, about its reach at the rear
@@ -876,5 +878,4 @@ In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
 3. In Gazebo: more room to spare when passing and turning, less waiting at
-   doorways, and no going to and fro between two tight ways; then a real
-   robot.
+   doorways and dodging of posts; then a real robot.
