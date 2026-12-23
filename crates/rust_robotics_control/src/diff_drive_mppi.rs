@@ -15,8 +15,9 @@
 //! - driving backwards and changes of yaw rate.
 //!
 //! The map is a borrowed [`CostGrid`], so any costmap with Nav2 cost
-//! semantics works. Rollouts are stored step by step across the whole batch
-//! and use no trigonometric calls, so the compiler can vectorize them.
+//! semantics works. The whole batch advances one step at a time and is scored
+//! on the way, so only its velocities are stored, not its positions. It uses
+//! no trigonometric calls, so the compiler can vectorize it.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -50,9 +51,13 @@ impl<'a> CostGrid<'a> {
         resolution: f64,
         origin: Point2D,
     ) -> RoboticsResult<Self> {
-        if width == 0 || height == 0 || data.len() != width * height {
+        if width == 0
+            || height == 0
+            || data.len() != width * height
+            || i32::try_from(data.len()).is_err()
+        {
             return Err(RoboticsError::InvalidParameter(
-                "cost grid size does not match its data".into(),
+                "cost grid size does not match its data, or is too large".into(),
             ));
         }
         if !(resolution.is_finite() && resolution > 0.0) {
@@ -98,6 +103,33 @@ impl<'a> CostGrid<'a> {
             self.data.get(index).copied().unwrap_or(BLOCKED_COST)
         } else {
             BLOCKED_COST
+        }
+    }
+
+    /// Add to each of `costs` what `cell_cost` says of the cell its rollout
+    /// is in. `cells` is scratch space of the same length.
+    fn add_costs(
+        &self,
+        x: &[f32],
+        y: &[f32],
+        cell_cost: &[f32; 256],
+        cells: &mut [i32],
+        costs: &mut [f32],
+    ) {
+        let (width, height) = (self.width as f32, self.height as f32);
+        // Whole part of a number from 0 to 2^22: adding 2^23 leaves it in the
+        // lowest bits. A checked cast would keep this loop from being
+        // vectorized.
+        let whole = |v: f32| ((v + (8_388_608.0 - 0.5)).to_bits() & 0x7f_ffff) as i32;
+        let columns = self.width as i32;
+        for ((cell, &x), &y) in cells.iter_mut().zip(x).zip(y) {
+            let inside = (x >= 0.0) & (y >= 0.0) & (x < width) & (y < height);
+            let index = whole(y).wrapping_mul(columns).wrapping_add(whole(x));
+            *cell = if inside { index } else { -1 };
+        }
+        for (cost, &cell) in costs.iter_mut().zip(&*cells) {
+            let value = self.data.get(cell as usize).copied();
+            *cost += cell_cost[usize::from(value.unwrap_or(BLOCKED_COST))];
         }
     }
 }
@@ -290,6 +322,8 @@ const PATH_STRIDE: usize = 4;
 const SMOOTHNESS_SPAN: f64 = 0.5;
 /// Past commands the smoothing filter looks at.
 const HISTORY: usize = 4;
+/// Starting points in the table of noise.
+const NOISE_STARTS: usize = 1 << 15;
 
 /// One resampled path point, in grid-independent world coordinates.
 #[derive(Debug, Clone, Copy)]
@@ -317,15 +351,19 @@ pub struct DiffDriveMppi {
     v_plan: Vec<f32>,
     w_plan: Vec<f32>,
     history: [[f32; HISTORY]; 2],
-    /// Standard normal samples, read at a random offset every cycle.
+    /// Standard normal samples, read from a random start at every step.
     noise: Vec<f32>,
     rng: StdRng,
     // Rollouts, `[step * batch + rollout]`.
     v: Vec<f32>,
     w: Vec<f32>,
+    // Per rollout, at the step reached; positions in grid cells.
     x: Vec<f32>,
     y: Vec<f32>,
-    // Per rollout.
+    drift_v: Vec<f32>,
+    drift_w: Vec<f32>,
+    /// Index of the cell it is in.
+    cell: Vec<i32>,
     cos: Vec<f32>,
     sin: Vec<f32>,
     cost: Vec<f32>,
@@ -338,8 +376,7 @@ impl DiffDriveMppi {
         config.validate()?;
         let (steps, batch) = (config.time_steps, config.batch_size);
         let mut rng = StdRng::seed_from_u64(config.seed);
-        // Room for both controls plus as much again to offset into.
-        let noise = (0..2 * steps * batch)
+        let noise = (0..(NOISE_STARTS + batch).div_ceil(2))
             .flat_map(|_| {
                 let radius = (-2.0 * (1.0 - rng.random::<f64>()).ln()).sqrt();
                 let (s, c) = (std::f64::consts::TAU * rng.random::<f64>()).sin_cos();
@@ -360,8 +397,11 @@ impl DiffDriveMppi {
             rng,
             v: vec![0.0; steps * batch],
             w: vec![0.0; steps * batch],
-            x: vec![0.0; steps * batch],
-            y: vec![0.0; steps * batch],
+            x: vec![0.0; batch],
+            y: vec![0.0; batch],
+            drift_v: vec![0.0; batch],
+            drift_w: vec![0.0; batch],
+            cell: vec![0; batch],
             cos: vec![0.0; batch],
             sin: vec![0.0; batch],
             cost: vec![0.0; batch],
@@ -473,7 +513,6 @@ impl DiffDriveMppi {
         self.az_now = blend(c.az_max.min(c.calm_az_max), c.az_max);
         let smoothness = blend(c.smoothness_weight, c.moving_smoothness_weight);
         let temperature = blend(c.temperature, c.moving_temperature);
-        self.rollout(pose, linear as f32, angular as f32, grid);
         // An obstacle or a jump in localization may have put the robot inside
         // the inscribed margin. Let it drive out rather than wait for a hit.
         let (gx, gy) = (
@@ -481,8 +520,8 @@ impl DiffDriveMppi {
             ((pose.y - grid.origin.y) / grid.resolution) as f32,
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
-        self.score(grid, escaping, smoothness);
-        self.score_moving(grid, &near);
+        self.rollout(pose, (linear as f32, angular as f32), grid, escaping, &near);
+        self.score_controls(smoothness);
 
         let (best_rollout, best) = self
             .cost
@@ -550,14 +589,18 @@ impl DiffDriveMppi {
             .unwrap_or(self.closest);
     }
 
-    /// Sample controls and integrate them; positions end up in grid cells.
-    fn rollout(&mut self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) {
+    /// Sample controls, integrate them and fill `cost` with what depends on
+    /// where they lead; colliding rollouts get infinity.
+    fn rollout(
+        &mut self,
+        pose: Pose2D,
+        (v0, w0): (f32, f32),
+        grid: &CostGrid<'_>,
+        escaping: bool,
+        moving: &[MovingObstacle],
+    ) {
         let c = &self.config;
         let batch = c.batch_size;
-        let half = self.noise.len() / 2;
-        let offset = self.rng.random_range(0..half);
-        let noise = &self.noise[offset..offset + half];
-        let (noise_v, noise_w) = noise.split_at(half / 2);
         let dt = c.model_dt as f32;
         let (std_v, std_w) = (c.vx_std as f32, c.wz_std as f32);
         let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
@@ -565,49 +608,67 @@ impl DiffDriveMppi {
         let keep = c.noise_correlation as f32;
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
+        let cell_cost = self.cell_costs(escaping);
+        let path = LocalPath::new(c, &self.path[self.closest..], self.spacing, grid);
+        let last_sample = (c.time_steps / PATH_STRIDE).max(1) * PATH_STRIDE - 1;
 
         let (sin, cos) = pose.yaw.sin_cos();
         self.cos.fill(cos as f32);
         self.sin.fill(sin as f32);
-        // Start at full spread.
-        let mut drift_v = noise_v[noise_v.len() - batch..].to_vec();
-        let mut drift_w = noise_w[noise_w.len() - batch..].to_vec();
-        let mut previous_v = vec![v0; batch];
-        let mut previous_w = vec![w0; batch];
-        let mut previous_x = vec![((pose.x - grid.origin.x) / grid.resolution) as f32; batch];
-        let mut previous_y = vec![((pose.y - grid.origin.y) / grid.resolution) as f32; batch];
-        for t in 0..c.time_steps {
-            let row = t * batch..(t + 1) * batch;
-            let v = &mut self.v[row.clone()];
-            let w = &mut self.w[row.clone()];
-            let x = &mut self.x[row.clone()];
-            let y = &mut self.y[row.clone()];
-            let (nv, nw) = (&noise_v[row.clone()], &noise_w[row]);
-            let (plan_v, plan_w) = (self.v_plan[t], self.w_plan[t]);
+        self.x
+            .fill(((pose.x - grid.origin.x) / grid.resolution) as f32);
+        self.y
+            .fill(((pose.y - grid.origin.y) / grid.resolution) as f32);
+        self.cost.fill(0.0);
+        self.reach.fill(0);
+
+        let (table, rng) = (&self.noise, &mut self.rng);
+        // Zero `keep` starts at full spread.
+        let mut blend = |drift: &mut [f32], keep: f32, fresh: f32| {
+            let start = rng.random_range(0..NOISE_STARTS);
+            let noise = &table[start..start + batch];
             // The second half of the batch mirrors the first, so the noise
-            // averages to zero and does not shake the blended command.
-            let pairs = batch / 2;
-            let blend = |drift: &mut [f32], noise: &[f32]| {
-                for (d, n) in drift.iter_mut().zip(noise) {
-                    *d = keep * *d + fresh * n;
-                }
-                let (first, second) = drift.split_at_mut(pairs);
-                for (b, a) in second.iter_mut().zip(first) {
-                    *b = -*a;
-                }
-            };
-            blend(&mut drift_v, nv);
-            blend(&mut drift_w, nw);
+            // averages to zero and does not shake the blended command. An
+            // odd one out has noise of its own.
+            let (first, second) = drift.split_at_mut(batch / 2);
+            for (d, n) in first.iter_mut().zip(noise) {
+                *d = keep * *d + fresh * n;
+            }
+            if let (1, Some(d), Some(n)) = (batch % 2, second.last_mut(), noise.last()) {
+                *d = keep * *d + fresh * n;
+            }
+            for (b, a) in second.iter_mut().zip(first) {
+                *b = -*a;
+            }
+        };
+        blend(&mut self.drift_v, 0.0, 1.0);
+        blend(&mut self.drift_w, 0.0, 1.0);
+        for t in 0..c.time_steps {
+            blend(&mut self.drift_v, keep, fresh);
+            blend(&mut self.drift_w, keep, fresh);
+            let (before_v, now_v) = self.v.split_at_mut(t * batch);
+            let (before_w, now_w) = self.w.split_at_mut(t * batch);
+            let (v, w) = (&mut now_v[..batch], &mut now_w[..batch]);
+            if t == 0 {
+                v.fill(v0);
+                w.fill(w0);
+            } else {
+                v.copy_from_slice(&before_v[(t - 1) * batch..]);
+                w.copy_from_slice(&before_w[(t - 1) * batch..]);
+            }
+            let (drift_v, drift_w) = (&self.drift_v[..batch], &self.drift_w[..batch]);
             let (cos, sin) = (&mut self.cos[..batch], &mut self.sin[..batch]);
+            let (x, y) = (&mut self.x[..batch], &mut self.y[..batch]);
+            let (plan_v, plan_w) = (self.v_plan[t], self.w_plan[t]);
             for k in 0..batch {
                 let vk = (plan_v + std_v * drift_v[k])
-                    .max(previous_v[k] - step_v)
-                    .min(previous_v[k] + step_v)
+                    .max(v[k] - step_v)
+                    .min(v[k] + step_v)
                     .max(v_lo)
                     .min(v_hi);
                 let wk = (plan_w + std_w * drift_w[k])
-                    .max(previous_w[k] - step_w)
-                    .min(previous_w[k] + step_w)
+                    .max(w[k] - step_w)
+                    .min(w[k] + step_w)
                     .max(-w_hi)
                     .min(w_hi);
                 // Rotate the heading by wk * dt and drive along the mean of
@@ -619,18 +680,44 @@ impl DiffDriveMppi {
                 let new_cos = cos[k] * ca - sin[k] * sa;
                 let new_sin = sin[k] * ca + cos[k] * sa;
                 let reach = 0.5 * vk * to_cells;
-                x[k] = previous_x[k] + reach * (cos[k] + new_cos);
-                y[k] = previous_y[k] + reach * (sin[k] + new_sin);
+                x[k] += reach * (cos[k] + new_cos);
+                y[k] += reach * (sin[k] + new_sin);
                 cos[k] = new_cos;
                 sin[k] = new_sin;
                 v[k] = vk;
                 w[k] = wk;
             }
-            previous_v.copy_from_slice(v);
-            previous_w.copy_from_slice(w);
-            previous_x.copy_from_slice(x);
-            previous_y.copy_from_slice(y);
+            if (t + 1) % OBSTACLE_STRIDE == 0 {
+                grid.add_costs(x, y, &cell_cost, &mut self.cell, &mut self.cost);
+            }
+            let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
+            for o in moving {
+                add_moving_cost(c, o, ahead, grid, (&*x, &*y), &mut self.cost);
+            }
+            if (t + 1) % PATH_STRIDE == 0 {
+                path.add_distances(x, y, &mut self.reach, &mut self.cost);
+            }
+            if t == last_sample {
+                path.add_progress(x, y, &self.reach, &mut self.cost);
+            }
         }
+        path.add_headings(&self.cos, &self.sin, &self.reach, &mut self.cost);
+    }
+
+    /// What crossing a cell of each cost adds to a rollout.
+    fn cell_costs(&self, escaping: bool) -> [f32; 256] {
+        let c = &self.config;
+        let gain = c.obstacle_weight as f32 / (c.time_steps / OBSTACLE_STRIDE) as f32;
+        let mut costs = [0.0; 256];
+        for (value, cost) in costs.iter_mut().enumerate() {
+            *cost = match value as u8 {
+                UNKNOWN_COST if c.allow_unknown => gain,
+                BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
+                BLOCKED_COST..=u8::MAX => f32::INFINITY,
+                free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
+            };
+        }
+        costs
     }
 
     /// Where the present plan takes the robot, step by step, in grid cells.
@@ -704,69 +791,10 @@ impl DiffDriveMppi {
         self.moving.iter().filter(in_reach).copied().collect()
     }
 
-    /// Add the cost of coming near moving obstacles. Contact is expensive
-    /// but not ruled out: when it cannot be avoided, less is still better.
-    fn score_moving(&mut self, grid: &CostGrid<'_>, moving: &[MovingObstacle]) {
+    /// Add the cost of driving backwards and of changing the yaw rate.
+    fn score_controls(&mut self, smoothness: f64) {
         let c = &self.config;
         let (steps, batch) = (c.time_steps, c.batch_size);
-        let gain = c.moving_weight as f32 / steps as f32;
-        for o in moving {
-            let keep = o.radius + c.robot_radius + c.moving_margin;
-            let start = (
-                (o.position.x - grid.origin.x) / grid.resolution,
-                (o.position.y - grid.origin.y) / grid.resolution,
-            );
-            let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
-            let keep = (keep / grid.resolution) as f32;
-            for t in 0..steps {
-                let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64 / grid.resolution;
-                let ox = (start.0 + o.velocity.0 * ahead) as f32;
-                let oy = (start.1 + o.velocity.1 * ahead) as f32;
-                let row = t * batch..(t + 1) * batch;
-                for ((cost, &x), &y) in self
-                    .cost
-                    .iter_mut()
-                    .zip(&self.x[row.clone()])
-                    .zip(&self.y[row])
-                {
-                    let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
-                    let depth = ((keep - d) * to_margin).max(0.0);
-                    *cost += gain * depth * depth;
-                }
-            }
-        }
-    }
-
-    /// Fill `cost`; colliding rollouts get infinity.
-    fn score(&mut self, grid: &CostGrid<'_>, escaping: bool, smoothness: f64) {
-        let c = &self.config;
-        let (steps, batch) = (c.time_steps, c.batch_size);
-        self.cost.fill(0.0);
-
-        // Obstacles.
-        let mut cell_cost = [0.0f32; 256];
-        let gain = c.obstacle_weight as f32 / (steps / OBSTACLE_STRIDE) as f32;
-        for (value, cost) in cell_cost.iter_mut().enumerate() {
-            *cost = match value as u8 {
-                UNKNOWN_COST if c.allow_unknown => gain,
-                BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
-                BLOCKED_COST..=u8::MAX => f32::INFINITY,
-                free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
-            };
-        }
-        for t in (OBSTACLE_STRIDE - 1..steps).step_by(OBSTACLE_STRIDE) {
-            let row = t * batch..(t + 1) * batch;
-            for ((cost, &x), &y) in self
-                .cost
-                .iter_mut()
-                .zip(&self.x[row.clone()])
-                .zip(&self.y[row])
-            {
-                *cost += cell_cost[usize::from(grid.cost(x, y))];
-            }
-        }
-
-        // Reverse driving and yaw-rate changes.
         let reverse = c.reverse_weight as f32 / steps as f32;
         let dt = c.model_dt as f32;
         let lag = ((SMOOTHNESS_SPAN / c.model_dt).round() as usize).clamp(1, steps - 1);
@@ -784,93 +812,146 @@ impl DiffDriveMppi {
                 }
             }
         }
+    }
+}
 
-        // The stretch of path one horizon can reach, in grid cells.
-        let horizon = c.vx_max * c.model_dt * steps as f64;
-        let ahead = (horizon / self.spacing).ceil() as usize;
-        let local = &self.path[self.closest..(self.closest + ahead + 1).min(self.path.len())];
-        let cells = |p: &PathPoint| {
-            (
-                ((p.x - grid.origin.x) / grid.resolution) as f32,
-                ((p.y - grid.origin.y) / grid.resolution) as f32,
-            )
-        };
-        let points: Vec<(f32, f32)> = local.iter().map(cells).collect();
+/// Add the cost of being near a moving obstacle `ahead` seconds from now.
+/// Contact is expensive but not ruled out: when it cannot be avoided, less is
+/// still better.
+fn add_moving_cost(
+    c: &DiffDriveMppiConfig,
+    o: &MovingObstacle,
+    ahead: f64,
+    grid: &CostGrid<'_>,
+    (x, y): (&[f32], &[f32]),
+    costs: &mut [f32],
+) {
+    let gain = c.moving_weight as f32 / c.time_steps as f32;
+    let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
+    let keep = ((o.radius + c.robot_radius + c.moving_margin) / grid.resolution) as f32;
+    let ox = ((o.position.x + o.velocity.0 * ahead - grid.origin.x) / grid.resolution) as f32;
+    let oy = ((o.position.y + o.velocity.1 * ahead - grid.origin.y) / grid.resolution) as f32;
+    for ((cost, &x), &y) in costs.iter_mut().zip(x).zip(y) {
+        let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
+        let depth = ((keep - d) * to_margin).max(0.0);
+        *cost += gain * depth * depth;
+    }
+}
+
+/// A point of the path and the direction there, in grid cells.
+struct LocalPoint {
+    x: f32,
+    y: f32,
+    tx: f32,
+    ty: f32,
+    /// 0 near blocked stretches of the path, else 1.
+    attracts: f32,
+}
+
+impl LocalPoint {
+    fn distance2(&self, x: f32, y: f32) -> f32 {
+        (self.x - x) * (self.x - x) + (self.y - y) * (self.y - y)
+    }
+
+    /// Offset from this point along the path.
+    fn along(&self, x: f32, y: f32) -> f32 {
+        (x - self.x) * self.tx + (y - self.y) * self.ty
+    }
+}
+
+/// The stretch of path one horizon can reach, and what being off it costs.
+struct LocalPath {
+    points: Vec<LocalPoint>,
+    /// Look this many points past a local minimum of the distance.
+    look: usize,
+    half_gap: f32,
+    align: f32,
+    /// Points covered at top speed, and the cost of each one missing.
+    covered: f32,
+    progress: f32,
+    heading: f32,
+}
+
+impl LocalPath {
+    fn new(c: &DiffDriveMppiConfig, path: &[PathPoint], spacing: f64, grid: &CostGrid<'_>) -> Self {
+        let horizon = c.vx_max * c.model_dt * c.time_steps as f64;
+        let ahead = (horizon / spacing).ceil() as usize;
+        let mut points: Vec<LocalPoint> = path[..(ahead + 1).min(path.len())]
+            .iter()
+            .map(|p| LocalPoint {
+                x: ((p.x - grid.origin.x) / grid.resolution) as f32,
+                y: ((p.y - grid.origin.y) / grid.resolution) as f32,
+                tx: p.tx as f32,
+                ty: p.ty as f32,
+                attracts: 1.0,
+            })
+            .collect();
         // Blocked stretches, widened by the margin, stop attracting.
-        let margin = (c.detour_margin / self.spacing).round() as usize;
-        let mut attracts = vec![1.0f32; points.len()];
-        for (k, &(x, y)) in points.iter().enumerate() {
-            let cost = grid.cost(x, y);
+        let margin = (c.detour_margin / spacing).round() as usize;
+        for k in 0..points.len() {
+            let cost = grid.cost(points[k].x, points[k].y);
             if cost >= BLOCKED_COST && !(cost == UNKNOWN_COST && c.allow_unknown) {
                 let end = (k + margin + 1).min(points.len());
-                attracts[k.saturating_sub(margin)..end].fill(0.0);
+                for p in &mut points[k.saturating_sub(margin)..end] {
+                    p.attracts = 0.0;
+                }
             }
         }
-
-        // Distance from the path: each rollout keeps the closest point it
-        // has reached and only searches on from there.
-        let samples = steps / PATH_STRIDE;
-        let to_metres2 = (grid.resolution * grid.resolution) as f32;
-        let align = c.path_weight as f32 * to_metres2 / samples as f32;
-        // Look this many points past a local minimum of the distance.
-        let look = (0.3 / self.spacing).ceil() as usize;
-        let half_gap = (0.5 * self.spacing / grid.resolution) as f32;
-        // Offset from point `k` along the path there, in cells.
-        let along_path = |k: usize, x: f32, y: f32| {
-            (x - points[k].0) * local[k].tx as f32 + (y - points[k].1) * local[k].ty as f32
-        };
-        self.reach.fill(0);
-        for t in (PATH_STRIDE - 1..steps).step_by(PATH_STRIDE) {
-            let row = t * batch..(t + 1) * batch;
-            for (((cost, reach), &x), &y) in self
-                .cost
-                .iter_mut()
-                .zip(&mut self.reach)
-                .zip(&self.x[row.clone()])
-                .zip(&self.y[row])
-            {
-                if *cost == f32::INFINITY {
-                    continue;
-                }
-                let d2 = |k: usize| {
-                    let (px, py) = points[k];
-                    (px - x) * (px - x) + (py - y) * (py - y)
-                };
-                let mut best = *reach as usize;
-                let mut best_d2 = d2(best);
-                let mut k = best + 1;
-                while k < points.len() && k <= best + look {
-                    let d = d2(k);
-                    if d < best_d2 {
-                        best = k;
-                        best_d2 = d;
-                    }
-                    k += 1;
-                }
-                *reach = best as u32;
-                // Measure from the path between points, not from the point,
-                // or the 5 cm spacing shows up as noise in the cost.
-                let along = along_path(best, x, y);
-                let beyond = (along.abs() - half_gap).max(0.0);
-                let d2 = (best_d2 - along * along).max(0.0) + beyond * beyond;
-                *cost += align * attracts[best] * d2;
-            }
+        let samples = (c.time_steps / PATH_STRIDE).max(1);
+        Self {
+            look: (0.3 / spacing).ceil() as usize,
+            half_gap: (0.5 * spacing / grid.resolution) as f32,
+            align: (c.path_weight * grid.resolution * grid.resolution) as f32 / samples as f32,
+            covered: (horizon / spacing).min((points.len() - 1) as f64) as f32,
+            progress: (c.progress_weight * spacing / horizon) as f32,
+            heading: c.heading_weight as f32,
+            points,
         }
+    }
 
-        // Progress and final heading.
-        let covered = (horizon / self.spacing).min((points.len() - 1) as f64) as f32;
-        let progress = c.progress_weight as f32 * (self.spacing / horizon) as f32;
-        let heading = c.heading_weight as f32;
-        let last = (steps / PATH_STRIDE * PATH_STRIDE - 1) * batch;
-        for (k, cost) in self.cost.iter_mut().enumerate() {
-            let reach = self.reach[k] as usize;
-            let part = along_path(reach, self.x[last + k], self.y[last + k])
-                .max(-half_gap)
-                .min(half_gap)
-                / (2.0 * half_gap);
-            let along = self.cos[k] * local[reach].tx as f32 + self.sin[k] * local[reach].ty as f32;
-            *cost += progress * (covered - reach as f32 - part).max(0.0)
-                + heading * attracts[reach] * (1.0 - along);
+    /// Distance from the path: each rollout keeps the closest point it has
+    /// reached and only searches on from there.
+    fn add_distances(&self, x: &[f32], y: &[f32], reach: &mut [u32], costs: &mut [f32]) {
+        for (((cost, reach), &x), &y) in costs.iter_mut().zip(reach).zip(x).zip(y) {
+            if *cost == f32::INFINITY {
+                continue;
+            }
+            let mut best = *reach as usize;
+            let mut best_d2 = self.points[best].distance2(x, y);
+            let mut k = best + 1;
+            while k <= best + self.look {
+                let Some(p) = self.points.get(k) else { break };
+                let d2 = p.distance2(x, y);
+                if d2 < best_d2 {
+                    (best, best_d2) = (k, d2);
+                }
+                k += 1;
+            }
+            *reach = best as u32;
+            // Measure from the path between points, not from the point,
+            // or the 5 cm spacing shows up as noise in the cost.
+            let point = &self.points[best];
+            let along = point.along(x, y);
+            let beyond = (along.abs() - self.half_gap).max(0.0);
+            let d2 = (best_d2 - along * along).max(0.0) + beyond * beyond;
+            *cost += self.align * point.attracts * d2;
+        }
+    }
+
+    /// Path not covered at the last look at the distance.
+    fn add_progress(&self, x: &[f32], y: &[f32], reach: &[u32], costs: &mut [f32]) {
+        for (((cost, &reach), &x), &y) in costs.iter_mut().zip(reach).zip(x).zip(y) {
+            let along = self.points[reach as usize].along(x, y);
+            let part = along.max(-self.half_gap).min(self.half_gap) / (2.0 * self.half_gap);
+            *cost += self.progress * (self.covered - reach as f32 - part).max(0.0);
+        }
+    }
+
+    /// Final heading.
+    fn add_headings(&self, cos: &[f32], sin: &[f32], reach: &[u32], costs: &mut [f32]) {
+        for (((cost, &reach), &cos), &sin) in costs.iter_mut().zip(reach).zip(cos).zip(sin) {
+            let point = &self.points[reach as usize];
+            *cost += self.heading * point.attracts * (1.0 - cos * point.tx - sin * point.ty);
         }
     }
 }

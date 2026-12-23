@@ -256,6 +256,11 @@ fn send_command(
     publisher.send(&msg)
 }
 
+fn time_of_day() -> Result<f64, DynError> {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    Ok(since.as_secs_f64())
+}
+
 fn main() -> Result<(), DynError> {
     let config = configuration()?;
     let period = config.controller.model_dt;
@@ -368,8 +373,10 @@ fn main() -> Result<(), DynError> {
     }
 
     let mut last = f64::NEG_INFINITY;
+    let mut wait = Duration::from_secs_f64(period);
     loop {
-        if let Err(e) = selector.wait_timeout(Duration::from_millis(2)) {
+        // Sleep until a message comes or the next step is due.
+        if let Err(e) = selector.wait_timeout(wait) {
             // Shutting down: do not leave the base driving.
             let _ = send_command(&state.borrow().commands, 0.0, 0.0);
             return Err(e);
@@ -377,11 +384,7 @@ fn main() -> Result<(), DynError> {
         let mut node = state.borrow_mut();
         let now = match use_sim_time {
             true => node.clock,
-            false => Some(
-                SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)?
-                    .as_secs_f64(),
-            ),
+            false => Some(time_of_day()?),
         };
         let Some(now) = now else { continue };
         // Keep the rate; start afresh after a pause or a jump back.
@@ -393,5 +396,12 @@ fn main() -> Result<(), DynError> {
             };
             node.step(now)?;
         }
+        // With simulated time /clock wakes it; the step may have taken a
+        // while with the time of day.
+        let left = match use_sim_time {
+            true => period,
+            false => last + period - time_of_day()?,
+        };
+        wait = Duration::from_secs_f64(left.clamp(1e-4, period));
     }
 }
