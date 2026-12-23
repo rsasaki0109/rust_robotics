@@ -117,10 +117,10 @@ impl<'a> CostGrid<'a> {
         costs: &mut [f32],
     ) {
         let (width, height) = (self.width as f32, self.height as f32);
-        // Whole part of a number from 0 to 2^22: adding 2^23 leaves it in the
-        // lowest bits. A checked cast would keep this loop from being
-        // vectorized.
-        let whole = |v: f32| ((v + (8_388_608.0 - 0.5)).to_bits() & 0x7f_ffff) as i32;
+        // Whole part of a number from 0 to 2^22: near 1.5 * 2^23 neighbouring
+        // numbers are 1 apart, and the lowest bits count them. A checked cast
+        // would keep this loop from being vectorized.
+        let whole = |v: f32| ((v - 0.5 + 12_582_912.0).to_bits() & 0x3f_ffff) as i32;
         let columns = self.width as i32;
         for ((cell, &x), &y) in cells.iter_mut().zip(x).zip(y) {
             let inside = (x >= 0.0) & (y >= 0.0) & (x < width) & (y < height);
@@ -1039,6 +1039,31 @@ mod tests {
             poses.push(pose);
         }
         (poses, false)
+    }
+
+    #[test]
+    fn a_whole_batch_reads_the_same_cells() {
+        // Every cell its own cost, looked up at its middle and edges, and
+        // just outside the grid.
+        let (width, height) = (15, 16);
+        let data: Vec<u8> = (0..240).collect();
+        let grid = CostGrid::new(&data, width, height, RES, Point2D::new(0.0, 0.0)).unwrap();
+        let cell_cost = std::array::from_fn(|i| i as f32);
+        let places = |cells: usize| -> Vec<f32> {
+            let inside = (0..cells).flat_map(|i| [0.01, 0.3, 0.5, 0.99].map(|d| i as f32 + d));
+            inside
+                .chain([-3.0, -0.01, cells as f32 + 0.01, 1e9, f32::NAN])
+                .collect()
+        };
+        for y in places(height) {
+            let x = places(width);
+            let y = vec![y; x.len()];
+            let (mut cells, mut costs) = (vec![0; x.len()], vec![0.0; x.len()]);
+            grid.add_costs(&x, &y, &cell_cost, &mut cells, &mut costs);
+            for ((&x, &y), &cost) in x.iter().zip(&y).zip(&costs) {
+                assert_eq!(cost, f32::from(grid.cost(x, y)), "at {x}, {y}");
+            }
+        }
     }
 
     #[test]
