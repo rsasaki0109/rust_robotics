@@ -531,8 +531,9 @@ TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
 heading). Scores come from the simulator's true poses and the robot's
 rectangular body.
 
-The present state is in "Smoother among moving obstacles" below; the tables before it are
-from earlier versions of `Navigator`. Seeds 20–24, six goals each:
+The present state is in "Smoother among moving obstacles", "In a furnished
+office" and "Memory" below; the tables before them are from earlier versions
+of `Navigator`. Seeds 20–24, six goals each:
 
 | | Ours | Nav2 |
 |---|---|---|
@@ -782,12 +783,98 @@ used before (110–120 without 113 and 117 with posts, 110–114 with boxes,
   Nav2 failed to start once on seed 114 and was started again. It has its
   shipped parameters; tuning was done for ours only.
 
+### In a furnished office
+
+The sandbox is one small place. `drive.py --office` builds 20 m x 20 m of
+rooms with 1 m doors and 45 pieces of furniture, laid out anew for each seed,
+with goals at least 5 m apart. Six unknown boxes (seeds 20–26) or six moving
+posts that cross the way (seeds 20–27), four goals each, none of these seeds
+used before:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Six posts:** reached | 31/32 | 31/32 | |
+| Reached without a hit | **31/32** | 14/32 | +17 (over sessions, +11 to +23) |
+| Hits | **1** | 31 | −30 (over sessions, −46 to −16) |
+| – while the robot was moving | 0 | 19 | |
+| Time | 67.1 s | 80.4 s | −13.4 s (−29.6 to +1.9) |
+| – median | 57.8 s | 65.5 s | |
+| Mean smallest gap to a wall or furniture | 0.163 m | 0.187 m | −0.024 m (−0.067 to +0.022) |
+| – smallest of all | 0.015 m | **0.071 m** | |
+| RMS yaw acceleration | 0.383 rad/s² | 0.351 rad/s² | +0.032 (−0.010 to +0.076) |
+| **Six boxes:** reached without contact | 28/28 | 25/28 | |
+| Time | 52.4 s | 57.3 s | −4.9 s (−13.5 to +0.4) |
+| – median | 52.7 s | 59.3 s | |
+| Mean smallest gap | 0.172 m | 0.185 m | −0.013 m (−0.033 to +0.012) |
+| – smallest of all | 0.087 m | 0.086 m | |
+| RMS yaw acceleration | 0.283 rad/s² | 0.292 rad/s² | −0.009 (−0.030 to +0.018) |
+
+Times and gaps are compared only over drives that both began at the same
+place and finished: 29 with posts, 25 with boxes.
+
+- **Clear:** far fewer hits. The times favour ours, but the intervals include
+  zero.
+- **Our failure:** on seed 22 ours went to and fro between two ways, each of
+  which looked closed when it came near, until it gave up after 226 s. Nav2
+  reached that goal, with three hits. Nav2's three failures with boxes are
+  successive goals of one session, so perhaps one cause.
+- **Close calls are ours:** 0.015 m once and 0.037 m once, against 0.071 m.
+  The robot is planned for as a circle of 0.25 m, about its reach at the rear
+  corners, with nothing to spare. The 0.024 m of the sandbox came while it
+  turned on the spot at a goal, 13 cm off towards a pillar.
+- **What costs ours time:** gaps of about 0.5 m that open and close in the
+  costmap as it comes nearer, and doorways in which a post goes back and
+  forth, where it waits for up to two minutes.
+- **Tried and left out:** an extra cost for places that barely fit
+  (`CostmapPlannerConfig::tight_penalty`). It halved the time of the drives
+  it was made for and lengthened others as much: on seeds 1–4, −2.8 s with
+  boxes (−11.8 to +3.7) and +0.8 s with posts (−14.8 to +19.8). It is off.
+
+### Memory
+
+`scripts/parity/gazebo/memory.py` runs `navigator_node` or Nav2 on square
+maps of any size (the offices above, side by side, at 5 cm) with a point robot
+that follows `/cmd_vel`, sent to the opposite corner. Counted is what sits
+between the localizer and `/cmd_vel`, as proportional set size, so that
+shared libraries count once; median over the first 15 s of the drive:
+
+| Map | Ours | Ours, map read from disk | Nav2, one process each | – without route, docking and waypoint servers | Nav2, composed |
+|---|---|---|---|---|---|
+| 20 m x 20 m | **22 MB** | | 272 MB | 209 MB | 171–172 MB |
+| 100 m x 100 m | **32 MB** | | 424 MB | 347 MB | 656–701 MB |
+| 200 m x 200 m | 45 MB | **31 MB** | 829 MB | 706 MB | 800–818 MB |
+| CPU time, 200 m (one core = 100 %) | 13 % | 12 % | 146 % | 134 % | 122–125 % |
+
+In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
+114 %, or 218 MB and 92 % without the three servers ours has no part for.
+
+- **How:** of a map larger than 50 m only that much around the robot is held
+  cell by cell. The rest is run-length encoded in tiles of 10 m, 0.7 MB for
+  the 16 million cells of the largest map, or stays on disk. Autoware loads
+  its point cloud maps in tiles in the same way. Routes to goals further away
+  go over a graph of the places where one can cross from tile to tile, after
+  HPA* (Botea, Müller and Schaeffer, 2004).
+- **What it costs:** routes are no longer the best possible. On 40 pairs of
+  places each, their cost was 1.3 % above that of a search of the whole map
+  at 100 m (5.7 % at worst) and 3.0 % at 200 m (9.1 % at worst). Making the
+  graph took 0.6 and 2.8 s on four cores, once at the start. Planning at
+  200 m came down from 252 to 45 ms on average.
+- **Before this**, ours could not cross such maps at all: at 100 m the search
+  hit its limit of a million cells before it got to the opposite corner.
+- **Not remembered:** obstacles seen earlier are forgotten once they are out
+  of the window, so a blocked passage far away is found blocked again on the
+  next visit.
+- **Limits:** Nav2 has its shipped parameters. A rolling global costmap would
+  save it memory too, but then goals must lie inside it. ROS's own share is
+  in all figures. One run each for ours, one or two for Nav2, and maps with
+  long runs of equal cells; a map from noisy scans packs less well.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: more room and less waiting among moving obstacles, a larger
-   world, and choosing the better way out of a tight place; then a real
+3. In Gazebo: more room to spare when passing and turning, less waiting at
+   doorways, and no going to and fro between two tight ways; then a real
    robot.

@@ -119,22 +119,25 @@ impl RouteGraph {
         let workers = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(count);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    let mut flood = Flood::default();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= count {
-                            return;
-                        }
-                        let tile = settings.explore(&source, i, &mut flood);
-                        if let Ok(mut found) = found.lock() {
-                            found.push((i, tile));
-                        }
-                    }
-                });
+        let work = || {
+            let mut flood = Flood::default();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    return;
+                }
+                let tile = settings.explore(&source, i, &mut flood);
+                if let Ok(mut found) = found.lock() {
+                    found.push((i, tile));
+                }
             }
+        };
+        // This thread is one of them: there may be no others, as in a browser.
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
         });
         let mut found = found
             .into_inner()

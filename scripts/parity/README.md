@@ -82,6 +82,11 @@ for each seed, with goals at least 5 m apart.
 `--movers 2` adds posts that move across the robot's ways, and scores how often
 one comes within 3 cm of it. `--wedged` starts the robot squeezed in between a pillar and a box instead.
 
+`memory.py` measures memory and CPU time instead, on maps of any size and
+without a simulator: `python3 scripts/parity/gazebo/memory.py rust 200` for
+200 m x 200 m. `nav2` starts Nav2 as shipped, `nav2-composed` in one process,
+and `rust 200 --tiles` reads the map from disk.
+
 Run one at a time: on four cores, two at once slow Nav2's control loop down.
 Give the shell its own `ROS_DOMAIN_ID` if other ROS programs are running.
 

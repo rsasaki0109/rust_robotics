@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `CostmapPlanner` keeps 5 bytes per cell instead of 16, and
+  `InflationLayer` works in bands of rows instead of holding 8 bytes for
+  every cell: the same paths and costs, in less time. For 4000 x 4000 cells
+  a costmap and planner take 113 MB instead of 385 MB.
 - `MovingObstacleTracker` reports an obstacle only once it has come
   `min_travel` (0.2 m); the changing view of a standing box used to pass for
   motion. `DiffDriveMppi` turns more smoothly unless a moving obstacle is
@@ -38,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Large maps: `Navigator` holds only the surroundings of the robot at full
+  detail when a map is longer or wider than `NavigatorConfig::map_window`
+  (50 m), and used to fail to plan across them. `costmap::PackedMap` keeps
+  the rest in packed tiles, `TileFiles` leaves them on disk
+  (`Navigator::with_tiles`, `tile_map` example), `TiledLayer` draws those
+  under a costmap, and `RouteGraph` finds the way to goals beyond it.
+  `LayeredCostmap::with_rolling_slack` moves a rolling window only now and
+  then.
+- `CostmapPlannerConfig::tight_penalty` and `tight_cost`: an extra cost for
+  places that barely fit, off by default.
 - `NavigatorConfig::goal_approach` and `turn_accel`: `Navigator` drives on to
   within 0.12 m of the goal and turns to its heading gently. Its defaults
   keep further from obstacles and, with `DiffDriveMppiConfig::calm_az_max`,

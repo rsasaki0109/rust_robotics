@@ -70,6 +70,12 @@ cargo test --workspace --lib --tests
     what the base can really do
   - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command
   - `NAVIGATOR_GOAL_TOLERANCE` (0.25), `NAVIGATOR_YAW_TOLERANCE` (0.25)
+  - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
+    the robot are held at full detail
+  - `NAVIGATOR_MAP_TILES`: folder of a map cut into tiles with
+    `cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER`.
+    They are read from disk as the robot goes, and `/map` is not used.
+    `NAVIGATOR_MAP_FRAME` (`map`) is the frame of that map
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
