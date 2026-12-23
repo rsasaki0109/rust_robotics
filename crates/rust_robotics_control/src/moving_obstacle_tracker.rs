@@ -188,7 +188,8 @@ impl Track {
     }
 
     /// Look for the ends of the line it goes up and down.
-    fn note_turn(&mut self) {
+    /// `held_up`: the robot was in its way where it was furthest.
+    fn note_turn(&mut self, held_up: bool) {
         let here = self.history[self.history.len() - 1].1;
         let apart = |a: Point2D, b: Point2D| (a.x - b.x).hypot(a.y - b.y);
         if let Some((_, (vx, vy))) = self.state(0.0) {
@@ -232,6 +233,11 @@ impl Track {
             self.leg.2 = here;
         } else if furthest - gone > TURNED {
             let long = furthest >= MIN_BEAT;
+            if held_up && self.beat.is_some() {
+                // Not a turn of its own: its line is still the same.
+                self.leg = (far, false, here);
+                return;
+            }
             if long && turned {
                 let doubt = self.beat.map_or(self.doubt, |b| {
                     if apart(far, b.from).min(apart(far, b.to)) > DOUBT.0 {
@@ -479,7 +485,8 @@ impl MovingObstacleTracker {
                 track.history.pop_front();
             }
             self.note_travel(&mut track, time);
-            track.note_turn();
+            let held_up = self.is_held_up(&track, track.leg.2);
+            track.note_turn(held_up);
             if track.travelled && track.beat.is_none() {
                 self.recall(&mut track);
             }
@@ -519,6 +526,14 @@ impl MovingObstacleTracker {
         }
     }
 
+    /// Whether the robot is in the way of an obstacle at `at`.
+    fn is_held_up(&self, track: &Track, at: Point2D) -> bool {
+        self.robot.is_some_and(|(p, radius)| {
+            let size = track.history[track.history.len() - 1].2;
+            (p.x - at.x).hypot(p.y - at.y) - radius - size < AWAITED
+        })
+    }
+
     /// Decides whether the obstacle has really gone somewhere. One that
     /// stops for longer than `coast` has to prove it again.
     fn note_travel(&self, track: &mut Track, time: f64) {
@@ -529,11 +544,8 @@ impl MovingObstacleTracker {
             track.fast = time;
         } else if track.travelled && time - track.fast > self.config.coast {
             (track.start, track.travelled) = (at, false);
-            let waits = self.robot.is_some_and(|(p, radius)| {
-                let size = track.history[track.history.len() - 1].2;
-                (p.x - at.x).hypot(p.y - at.y) - radius - size < AWAITED
-            });
-            if let Some(beat) = track.beat.as_mut().filter(|_| !waits) {
+            let held_up = self.is_held_up(track, at);
+            if let Some(beat) = track.beat.as_mut().filter(|_| !held_up) {
                 beat.doubt = DOUBT.1;
             }
         }
@@ -847,6 +859,29 @@ mod tests {
             let found = tracker.obstacles(29.4);
             assert!(found.len() == 1 && found[0].turns.is_some(), "{found:?}");
             assert!((found[0].at(2.0).x - shuttle(31.4) - 0.15).abs() < 0.12);
+        }
+    }
+
+    #[test]
+    fn still_relies_on_one_that_had_to_wait_for_the_robot() {
+        // Held up at 1.3 m for 3 s on the way down, then it goes back up.
+        let x = |time: f64| match time {
+            t if t < 14.0 => shuttle(t),
+            t if t < 17.0 => 1.3,
+            t => shuttle(t - 15.0),
+        };
+        for (robot, relied_on) in [(1.0, true), (0.2, false)] {
+            let empty = vec![0u8; N * N];
+            let config = MovingObstacleTrackerConfig::default();
+            let mut tracker = MovingObstacleTracker::new(config, &grid(&empty)).unwrap();
+            tracker.set_robot(Point2D::new(robot, 4.0), 0.2);
+            for k in 0..=94 {
+                let time = 0.2 * f64::from(k);
+                tracker.update_scan(&scan(Some(x(time))), time);
+            }
+            let found = tracker.obstacles(18.8);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].turns.is_some(), relied_on, "{robot} {found:?}");
         }
     }
 
