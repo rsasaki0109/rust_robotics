@@ -337,6 +337,22 @@ impl StaticLayer {
     }
 }
 
+/// Cost of every occupancy value, by its bits as `u8`.
+pub(super) fn occupancy_costs(config: &StaticLayerConfig) -> [u8; 256] {
+    let mut costs = [FREE_SPACE; 256];
+    for (bits, cost) in costs.iter_mut().enumerate() {
+        let value = bits as u8 as i8;
+        if value < 0 {
+            if config.track_unknown_space {
+                *cost = NO_INFORMATION;
+            }
+        } else if value >= config.lethal_cost_threshold {
+            *cost = LETHAL_OBSTACLE;
+        }
+    }
+    costs
+}
+
 fn fill_from_occupancy(
     prior: &mut Costmap2D,
     occupancy: &[i8],
@@ -350,20 +366,9 @@ fn fill_from_occupancy(
             prior.height()
         )));
     }
-    let threshold = config.lethal_cost_threshold;
-    let unknown = if config.track_unknown_space {
-        NO_INFORMATION
-    } else {
-        FREE_SPACE
-    };
+    let costs = occupancy_costs(config);
     for (cell, &value) in prior.data_mut().iter_mut().zip(occupancy) {
-        *cell = if value < 0 {
-            unknown
-        } else if value >= threshold {
-            LETHAL_OBSTACLE
-        } else {
-            FREE_SPACE
-        };
+        *cell = costs[usize::from(value as u8)];
     }
     Ok(())
 }
