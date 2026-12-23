@@ -191,9 +191,9 @@ impl EvasiveMonitor {
             (pose, speeds) = drive(pose, speeds, target, (c.ax_max, c.az_max), c.dt);
             let time = (k + 1) as f64 * c.dt;
             for o in moving {
-                let x = o.position.x + o.velocity.0 * time - pose.x;
-                let y = o.position.y + o.velocity.1 * time - pose.y;
-                let gap = x.hypot(y) - o.radius - c.fixed.robot_radius;
+                let there = o.at(time);
+                let gap =
+                    (there.x - pose.x).hypot(there.y - pose.y) - o.radius - c.fixed.robot_radius;
                 closest = closest.min(gap);
                 if gap < 0.0 {
                     first = first.min(time);
@@ -262,6 +262,7 @@ mod tests {
             position: Point2D::new(x, y),
             velocity: (vx, vy),
             radius: 0.2,
+            turns: None,
         }
     }
 

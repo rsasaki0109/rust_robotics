@@ -66,10 +66,11 @@ use rust_robotics_control::recovery::{
 };
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
 use rust_robotics_planning::costmap::{
-    CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, GoalRoutes, InflationLayer,
-    InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, PackedMap,
-    RouteGraph, RouteKeeper, RouteKeeperConfig, StaticLayer, StaticLayerConfig, TileLayout,
-    TileSource, TiledLayer, INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE, NO_INFORMATION,
+    plan_in_time, CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, GoalRoutes,
+    InflationLayer, InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer,
+    ObstacleLayerConfig, PackedMap, RouteGraph, RouteKeeper, RouteKeeperConfig, StaticLayer,
+    StaticLayerConfig, TileLayout, TileSource, TiledLayer, TimedPlannerConfig,
+    INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE, NO_INFORMATION,
 };
 
 /// While approaching a goal: progress that counts \[m\], and how long to wait
@@ -101,6 +102,22 @@ const TRAIL_LENGTH: usize = 50;
 /// Routes given up within this distance of each other were blocked at the
 /// same place \[m\]. The second time, the place is avoided from then on.
 const SAME_PLACE: f64 = 0.7;
+/// Least cost of cells an obstacle comes by when it goes up and down a line,
+/// and how much room to leave there \[m\].
+const BUSY_COST: (u8, f64) = (180, 0.1);
+/// How often the way past what goes up and down is timed \[s\], how far ahead
+/// on the route \[m\], how far beyond the crossing it leads \[m\], and how much
+/// room to either side is searched \[m\].
+const CROSSING: (f64, f64, f64, f64) = (0.5, 5.0, 0.6, 1.5);
+/// Room to moving obstacles that the controller aims for on a timed way \[m\].
+const CROSSING_ROOM: f64 = 0.12;
+/// While waiting, the robot turns towards where it will go: gain \[1/s\],
+/// fastest \[rad/s\], acceleration \[rad/s^2\] and good enough \[rad\].
+const FACING: (f64, f64, f64, f64) = (2.0, 0.8, 1.6, 0.15);
+/// Steps of a pause in the timed way that make the robot stop for it.
+const PAUSE: usize = 3;
+/// Longest wait for a way past that counts as intended \[s\].
+const LONGEST_WAIT: f64 = 60.0;
 /// Scan points this close to a moving obstacle belong to it \[m\].
 const MOVING_MARGIN: f64 = 0.1;
 /// Side of the tiles a large map is cut into \[m\].
@@ -353,6 +370,7 @@ pub struct NavigationUpdate {
 struct Seen {
     sensor: Pose2D,
     time: f64,
+    /// Hits that belong into the costmaps.
     hits: Vec<Point2D>,
     misses: Vec<Point2D>,
     /// Hits that do not belong to a moving obstacle.
@@ -399,6 +417,13 @@ pub struct Navigator {
     trail: VecDeque<Point2D>,
     replan: bool,
     last_plan: Option<f64>,
+    /// When the way past what goes up and down was last timed, and whether
+    /// the controller follows it instead of `path`.
+    timed: (f64, bool),
+    /// Waiting for such a way to open, the heading it starts with, and for
+    /// how long so far \[s\].
+    holding: Option<f64>,
+    held_for: f64,
     /// How long the controller has been failing \[s\].
     failing: f64,
     /// How long the robot has been standing although it has a path \[s\].
@@ -537,6 +562,7 @@ impl Navigator {
         let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known)?)?;
         global.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         global.add_layer(StuckPlaces::new(config.robot_radius))?;
+        global.add_layer(BusyLines::default())?;
         global.add_layer(InflationLayer::new(config.inflation.clone())?)?;
         let side = (config.local_size / known.resolution()).round().max(1.0) as usize;
         let mut local = LayeredCostmap::new(Costmap2D::new(
@@ -574,6 +600,9 @@ impl Navigator {
             trail: VecDeque::new(),
             replan: false,
             last_plan: None,
+            timed: (f64::NEG_INFINITY, false),
+            holding: None,
+            held_for: 0.0,
             failing: 0.0,
             standing: 0.0,
             turning_since: None,
@@ -637,11 +666,14 @@ impl Navigator {
         let (hits, misses) = (to_map(&scan.hits), to_map(&scan.misses));
         self.tracker.update_scan(&hits, scan.time);
         let moving = self.tracker.obstacles(scan.time);
+        // What goes up and down will be elsewhere when the robot gets there.
+        let mut shuttling = moving.clone();
+        shuttling.retain(|o| o.turns.is_some());
         let seen = Seen {
             sensor: s,
             time: scan.time,
             fixed: fixed_points(&hits, &moving, MOVING_MARGIN),
-            hits,
+            hits: fixed_points(&hits, &shuttling, MOVING_MARGIN),
             misses,
         };
         mark(&mut self.local, &seen, s);
@@ -775,6 +807,8 @@ impl Navigator {
         self.went_back = None;
         self.turning_since = None;
         self.closest = None;
+        self.holding = None;
+        self.held_for = 0.0;
         self.failing = 0.0;
         self.standing = 0.0;
         self.path.clear();
@@ -919,7 +953,17 @@ impl Navigator {
                 _ => self.motion = None,
             }
         } else {
-            if let Some(c) = self.control(state) {
+            if *planned || time - self.timed.0 >= CROSSING.0 {
+                self.time_crossing(pose, time);
+            }
+            if let Some(heading) = self.holding {
+                command = self.face(heading, state);
+                self.held_for += self.period();
+                if self.held_for < LONGEST_WAIT {
+                    self.progress.restart(pose, time);
+                }
+                self.failing = 0.0;
+            } else if let Some(c) = self.control(state) {
                 command = self.approach(c, goal.position, state);
                 self.failing = 0.0;
             } else {
@@ -927,12 +971,16 @@ impl Navigator {
                 failed |= self.failing > self.config.failure_tolerance;
             }
             match self.progress.update(pose, time) {
-                Progress::Moved => self.recovery.progressed(),
+                Progress::Moved => {
+                    self.recovery.progressed();
+                    self.held_for = 0.0;
+                }
                 Progress::Waiting => {}
                 Progress::Stuck => failed = true,
             }
             // The last command, since the collision check may have stopped it.
-            if self.last.0.abs() < STILL.0 && self.last.1.abs() < STILL.1 {
+            if self.holding.is_none() && self.last.0.abs() < STILL.0 && self.last.1.abs() < STILL.1
+            {
                 self.standing += self.period();
             } else {
                 self.standing = 0.0;
@@ -961,6 +1009,12 @@ impl Navigator {
         let Some(seen) = &self.scan else {
             return;
         };
+        let room = self.config.robot_radius + BUSY_COST.1;
+        if let Some(layer) = self.global.layer_mut::<BusyLines>() {
+            layer.lines.clear();
+            let lines = self.tracker.lines();
+            layer.lines.extend(lines.map(|(a, b, r)| (a, b, r + room)));
+        }
         let corner = |map: &Costmap2D| (map.origin_x(), map.origin_y());
         let before = corner(self.global.costmap());
         mark(&mut self.global, seen, pose);
@@ -1012,6 +1066,139 @@ impl Navigator {
             }
             _ => false,
         }
+    }
+
+    /// Where the path crosses the line of something that goes up and down,
+    /// find out when to go: the controller gets a path that ends where the
+    /// robot has to wait, or `holding` is set if that is here.
+    fn time_crossing(&mut self, pose: Pose2D, time: f64) {
+        self.holding = None;
+        let _ = self
+            .controller
+            .set_moving_margin(self.config.controller.moving_margin);
+        let followed = std::mem::replace(&mut self.timed, (time, false)).1;
+        if let Some(way) = self.timed_way(pose, time) {
+            let pause = way
+                .windows(PAUSE + 1)
+                .position(|w| w.iter().all(|p| *p == w[0]));
+            // At first the step may be too short to matter.
+            if pause.is_some_and(|k| k <= 1) {
+                let here = way[0];
+                let onward = way
+                    .iter()
+                    .find(|p| (p.x - here.x).hypot(p.y - here.y) > 0.4)
+                    .map(|p| (p.y - here.y).atan2(p.x - here.x));
+                self.holding = Some(onward.unwrap_or(pose.yaw));
+                self.timed.1 = true;
+                return;
+            }
+            let end = pause.map_or(way.len(), |k| k + 1);
+            let mut points = vec![Point2D::new(pose.x, pose.y)];
+            points.extend((1..end).map(|k| {
+                let (a, b, c) = (way[k - 1], way[k], way[(k + 1).min(end - 1)]);
+                Point2D::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0)
+            }));
+            if pause.is_none() {
+                let last = way[way.len() - 1];
+                points.extend(self.path[self.nearest_on_path(last)..].iter().skip(1));
+            }
+            if self.controller.set_path(&points).is_ok() {
+                let _ = self.controller.set_moving_margin(CROSSING_ROOM);
+                self.timed.1 = true;
+                return;
+            }
+        }
+        if followed && self.path.len() >= 2 {
+            // It has been a path before.
+            let _ = self.controller.set_path(&self.path);
+        }
+    }
+
+    /// Stop and turn to `heading`.
+    fn face(&self, heading: f64, state: &RobotState) -> (f64, f64) {
+        let error = self.yaw_error(heading, state);
+        let (gain, fastest, accel, enough) = FACING;
+        let wanted = if error.abs() > enough {
+            (gain * error).clamp(-fastest, fastest)
+        } else {
+            0.0
+        };
+        let (v, w) = self.last;
+        let step = accel * self.period();
+        let slower = STOP_DECEL * self.period();
+        (
+            v - v.clamp(-slower, slower),
+            wanted.clamp(w - step, w + step),
+        )
+    }
+
+    fn nearest_on_path(&self, p: Point2D) -> usize {
+        let away = |q: &Point2D| (q.x - p.x).hypot(q.y - p.y);
+        (0..self.path.len())
+            .min_by(|&i, &j| away(&self.path[i]).total_cmp(&away(&self.path[j])))
+            .unwrap_or(0)
+    }
+
+    /// The way past everything that goes up and down across the next stretch
+    /// of the path, step by step. `None` if there is nothing or no way.
+    fn timed_way(&self, pose: Pose2D, time: f64) -> Option<Vec<Point2D>> {
+        let moving = self.tracker.obstacles(time);
+        if self.path.len() < 2 || moving.iter().all(|o| o.turns.is_none()) {
+            return None;
+        }
+        let here = Point2D::new(pose.x, pose.y);
+        let away = |a: &Point2D, b: &Point2D| (a.x - b.x).hypot(a.y - b.y);
+        let ahead = &self.path[self.nearest_on_path(here)..];
+        let (mut gone, mut last_in, mut target) = (0.0, None, ahead.len() - 1);
+        let room = self.config.robot_radius + BUSY_COST.1;
+        for (k, p) in ahead.iter().enumerate() {
+            if k > 0 {
+                gone += away(&ahead[k - 1], p);
+            }
+            let in_way = |o: &MovingObstacle| {
+                // Its line, from the times of its turns.
+                o.turns.is_some_and(|(left, between)| {
+                    let (a, b) = (o.at(left), o.at(left + between));
+                    distance_to_segment(*p, a, b) < o.radius + room
+                })
+            };
+            if gone < CROSSING.1 && moving.iter().any(in_way) {
+                last_in = Some(gone);
+            } else if last_in.map_or(gone > CROSSING.1, |g| gone > g + CROSSING.2) {
+                target = k;
+                break;
+            }
+        }
+        last_in?;
+        let mut low = here;
+        let mut high = here;
+        for p in &ahead[..=target] {
+            low = Point2D::new(low.x.min(p.x), low.y.min(p.y));
+            high = Point2D::new(high.x.max(p.x), high.y.max(p.y));
+        }
+        let more = CROSSING.3;
+        let bounds = (
+            Point2D::new(low.x - more, low.y - more),
+            Point2D::new(high.x + more, high.y + more),
+        );
+        let config = TimedPlannerConfig {
+            robot_radius: self.config.robot_radius,
+            cost_penalty: self.config.planner.cost_penalty,
+            ..Default::default()
+        };
+        plan_in_time(
+            &config,
+            self.global.costmap(),
+            bounds,
+            here,
+            ahead[target],
+            |t| {
+                // Straight on is no more than a guess.
+                let known = |o: &&MovingObstacle| o.turns.is_some() || t <= 3.0;
+                let there = |o: &MovingObstacle| (o.at(t), o.radius);
+                moving.iter().filter(known).map(there).collect()
+            },
+        )
     }
 
     /// Command along the path, `None` if there is no path or no safe way.
@@ -1198,6 +1385,80 @@ impl Layer for StuckPlaces {
                     // Centres are kept out; it is not an obstacle to inflate.
                     let cell = &mut master.data_mut()[my * width + mx];
                     *cell = (*cell).max(INSCRIBED_INFLATED_OBSTACLE);
+                }
+            }
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn distance_to_segment(p: Point2D, a: Point2D, b: Point2D) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (x, y) = (p.x - a.x, p.y - a.y);
+    let along = (x * dx + y * dy) / (dx * dx + dy * dy).max(1e-9);
+    let t = along.clamp(0.0, 1.0);
+    (x - t * dx).hypot(y - t * dy)
+}
+
+/// Makes it expensive to pass where obstacles go up and down.
+#[derive(Debug, Default)]
+struct BusyLines {
+    /// Ends, and how far from the line it applies \[m\].
+    lines: Vec<(Point2D, Point2D, f64)>,
+    /// The cells that were raised last time.
+    raised: Option<CellBounds>,
+}
+
+impl Layer for BusyLines {
+    fn name(&self) -> &str {
+        "busy_lines"
+    }
+
+    fn update_bounds(&mut self, _: Pose2D, master: &Costmap2D, bounds: &mut CellBounds) {
+        if let Some(before) = self.raised.take() {
+            bounds.union(&before);
+        }
+        let mut raised = CellBounds::empty();
+        let last = (master.width() as i64 - 1, master.height() as i64 - 1);
+        for (a, b, reach) in &self.lines {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, 1.0)] {
+                for p in [a, b] {
+                    let (x, y) = master.world_to_map_unbounded(p.x + sx * reach, p.y + sy * reach);
+                    raised.include_cell(x.clamp(0, last.0) as usize, y.clamp(0, last.1) as usize);
+                }
+            }
+        }
+        if !raised.is_empty() {
+            bounds.union(&raised);
+            self.raised = Some(raised);
+        }
+    }
+
+    fn update_costs(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
+        for (a, b, reach) in &self.lines {
+            let low = master.world_to_map_unbounded(a.x.min(b.x) - reach, a.y.min(b.y) - reach);
+            let high = master.world_to_map_unbounded(a.x.max(b.x) + reach, a.y.max(b.y) + reach);
+            let range = |low: i64, high: i64, min: usize, max: usize| {
+                low.max(min as i64) as usize..(high + 1).clamp(0, max as i64) as usize
+            };
+            for my in range(low.1, high.1, bounds.min_y, bounds.max_y) {
+                for mx in range(low.0, high.0, bounds.min_x, bounds.max_x) {
+                    let p = Point2D::new(
+                        master.origin_x() + (mx as f64 + 0.5) * master.resolution(),
+                        master.origin_y() + (my as f64 + 0.5) * master.resolution(),
+                    );
+                    if distance_to_segment(p, *a, *b) <= *reach {
+                        let width = master.width();
+                        let cell = &mut master.data_mut()[my * width + mx];
+                        *cell = (*cell).max(BUSY_COST.0);
+                    }
                 }
             }
         }

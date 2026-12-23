@@ -15,13 +15,87 @@ use crate::diff_drive_mppi::CostGrid;
 /// Nav2's `LETHAL_OBSTACLE`.
 const LETHAL_COST: u8 = 254;
 
-/// A disc moving at constant velocity.
+/// A turn counts once the obstacle has come back this far \[m\], which is
+/// more than its centre jumps when another side of it comes into view.
+const TURNED: f64 = 0.15;
+/// Shortest line an obstacle goes up and down \[m\].
+const MIN_BEAT: f64 = 0.5;
+/// An obstacle further from its line than this has left it \[m\].
+const OFF_BEAT: f64 = 0.25;
+/// Largest root mean square error of a fit to the way up and down \[m\].
+const BEAT_ERROR: f64 = 0.08;
+/// One that goes up and down is assumed to go on, out of sight, for this
+/// long \[s\].
+const BEAT_COAST: f64 = 8.0;
+/// Lines of obstacles out of sight are remembered this long \[s\].
+const REMEMBER: f64 = 600.0;
+
+/// A disc moving at constant velocity, or up and down a line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovingObstacle {
     pub position: Point2D,
     /// Velocity along x and y \[m/s\].
     pub velocity: (f64, f64),
     pub radius: f64,
+    /// For one that has been seen going up and down a line: the time until
+    /// it turns back, and from then on between turns \[s\].
+    pub turns: Option<(f64, f64)>,
+}
+
+impl MovingObstacle {
+    /// Where it is expected `ahead` seconds from now.
+    pub fn at(&self, ahead: f64) -> Point2D {
+        let along = match self.turns {
+            Some((first, between)) if ahead > first => first - fold(ahead - first, between),
+            _ => ahead,
+        };
+        Point2D::new(
+            self.position.x + self.velocity.0 * along,
+            self.position.y + self.velocity.1 * along,
+        )
+    }
+}
+
+/// Where something is on a line of this `length` that has gone `way` up and
+/// down it.
+fn fold(way: f64, length: f64) -> f64 {
+    let back = way.rem_euclid(2.0 * length.max(1e-6));
+    back.min(2.0 * length - back)
+}
+
+/// The line an obstacle goes up and down.
+#[derive(Debug, Clone, Copy)]
+struct Beat {
+    from: Point2D,
+    to: Point2D,
+    speed: f64,
+    radius: f64,
+}
+
+impl Beat {
+    fn length(&self) -> f64 {
+        (self.to.x - self.from.x).hypot(self.to.y - self.from.y)
+    }
+
+    fn direction(&self) -> (f64, f64) {
+        let length = self.length().max(1e-6);
+        (
+            (self.to.x - self.from.x) / length,
+            (self.to.y - self.from.y) / length,
+        )
+    }
+
+    /// How far along the line and to its left `p` is.
+    fn offset(&self, p: Point2D) -> (f64, f64) {
+        let (ux, uy) = self.direction();
+        let (dx, dy) = (p.x - self.from.x, p.y - self.from.y);
+        (dx * ux + dy * uy, dy * ux - dx * uy)
+    }
+
+    fn is_near(&self, p: Point2D) -> bool {
+        let (along, aside) = self.offset(p);
+        aside.abs() <= OFF_BEAT && (-OFF_BEAT..=self.length() + OFF_BEAT).contains(&along)
+    }
 }
 
 /// Parameters of [`MovingObstacleTracker`].
@@ -72,6 +146,12 @@ struct Track {
     travelled: bool,
     /// Last time it was faster than `min_speed` or not yet on the move.
     fast: f64,
+    /// Where it set out, whether it had turned there, and the furthest it
+    /// has come from there.
+    leg: (Point2D, bool, Point2D),
+    /// Its speed on straight stretches \[m/s\].
+    speed: Option<f64>,
+    beat: Option<Beat>,
 }
 
 impl Track {
@@ -93,6 +173,112 @@ impl Track {
         let at = Point2D::new(x + vx * (time - t), y + vy * (time - t));
         Some((at, (vx, vy)))
     }
+
+    /// Look for the ends of the line it goes up and down.
+    fn note_turn(&mut self) {
+        let here = self.history[self.history.len() - 1].1;
+        let apart = |a: Point2D, b: Point2D| (a.x - b.x).hypot(a.y - b.y);
+        if let Some((_, (vx, vy))) = self.state(0.0) {
+            // Not across a turn, where the fit is off.
+            let (t0, first, _) = self.history[0];
+            let (t1, last, _) = self.history[self.history.len() - 1];
+            let direct = apart(first, last) / (t1 - t0).max(1e-6);
+            let fitted = vx.hypot(vy);
+            if self.travelled && (direct - fitted).abs() < 0.15 * fitted {
+                let old = self.speed.unwrap_or(fitted);
+                // Slower across a turn.
+                let share = if fitted < 0.8 * old { 0.0 } else { 0.2 };
+                self.speed = Some(old + share * (fitted - old));
+            }
+        }
+        if self.beat.is_some_and(|b| !b.is_near(here)) {
+            self.beat = None;
+            self.leg = (here, false, here);
+        }
+        if let Some(beat) = &mut self.beat {
+            // It goes further than was seen before.
+            let along = beat.offset(here).0;
+            if along < 0.0 || along > beat.length() {
+                let (ux, uy) = beat.direction();
+                let end = Point2D::new(beat.from.x + along * ux, beat.from.y + along * uy);
+                if along < 0.0 {
+                    beat.from = end;
+                } else {
+                    beat.to = end;
+                }
+            }
+        }
+        let (start, turned, far) = self.leg;
+        let (gone, furthest) = (apart(start, here), apart(start, far));
+        if gone > furthest {
+            self.leg.2 = here;
+        } else if furthest - gone > TURNED {
+            let long = furthest >= MIN_BEAT;
+            if long && turned {
+                self.beat = Some(Beat {
+                    from: start,
+                    to: far,
+                    speed: 0.0,
+                    radius: 0.0,
+                });
+            }
+            self.leg = (far, long, here);
+        }
+        if let (Some(beat), Some(speed)) = (&mut self.beat, self.speed) {
+            beat.speed = speed;
+            beat.radius = self.history.iter().map(|h| h.2).fold(beat.radius, f64::max);
+        }
+    }
+
+    /// The fit of its way up and down to the history: centre and velocity at
+    /// `time`, how long until it turns back and between turns. `None` if it
+    /// does not move that way, or no longer.
+    fn on_beat(&self, time: f64) -> Option<MovingObstacle> {
+        let beat = self.beat.filter(|b| b.speed > 0.0)?;
+        let (length, n) = (beat.length(), self.history.len() as f64);
+        let (last, _, _) = self.history[self.history.len() - 1];
+        let seen: Vec<(f64, (f64, f64))> = self
+            .history
+            .iter()
+            .map(|h| (last - h.0, beat.offset(h.1)))
+            .collect();
+        let aside = seen.iter().map(|s| s.1 .1).sum::<f64>() / n;
+        let now = seen[seen.len() - 1].1 .0.clamp(0.0, length);
+        // Unfolded: on the way back it is beyond the end.
+        let mut best = (f64::INFINITY, 0.0);
+        for middle in [now, 2.0 * length - now] {
+            for k in -8..=8 {
+                let way = middle + 0.02 * f64::from(k);
+                let error = seen
+                    .iter()
+                    .map(|(ago, (along, _))| (fold(way - beat.speed * ago, length) - along).powi(2))
+                    .sum::<f64>();
+                if error < best.0 {
+                    best = (error, way);
+                }
+            }
+        }
+        if (best.0 / n).sqrt() > BEAT_ERROR {
+            return None;
+        }
+        let way = (best.1 + beat.speed * (time - last)).rem_euclid(2.0 * length);
+        let (ux, uy) = beat.direction();
+        let along = fold(way, length);
+        let (sign, left) = if way < length {
+            (1.0, length - way)
+        } else {
+            (-1.0, 2.0 * length - way)
+        };
+        Some(MovingObstacle {
+            position: Point2D::new(
+                beat.from.x + along * ux - aside * uy,
+                beat.from.y + along * uy + aside * ux,
+            ),
+            velocity: (sign * beat.speed * ux, sign * beat.speed * uy),
+            radius: 0.0,
+            turns: Some((left / beat.speed, length / beat.speed)),
+        })
+    }
 }
 
 /// Tracks obstacles that are not on the static map.
@@ -105,6 +291,8 @@ pub struct MovingObstacleTracker {
     resolution: f64,
     origin: Point2D,
     tracks: Vec<Track>,
+    /// Lines of obstacles that are out of sight, and since when.
+    beats: Vec<(Beat, f64)>,
 }
 
 impl MovingObstacleTracker {
@@ -136,6 +324,7 @@ impl MovingObstacleTracker {
             resolution: static_map.resolution(),
             origin: static_map.origin(),
             tracks: Vec::new(),
+            beats: Vec::new(),
         };
         tracker.set_static_map(static_map);
         Ok(tracker)
@@ -213,7 +402,10 @@ impl MovingObstacleTracker {
         let mut pairs = Vec::new();
         for (i, track) in old.iter().flatten().enumerate() {
             let last = track.history[track.history.len() - 1].1;
-            let expected = track.state(time).map_or(last, |s| s.0);
+            let expected = match track.on_beat(time) {
+                Some(o) => o.position,
+                None => track.state(time).map_or(last, |s| s.0),
+            };
             for (j, (centre, _)) in groups.iter().enumerate() {
                 let distance = (expected.x - centre.x).hypot(expected.y - centre.y);
                 if distance <= self.config.gate {
@@ -234,20 +426,58 @@ impl MovingObstacleTracker {
                 start: centre,
                 travelled: false,
                 fast: time,
+                leg: (centre, false, centre),
+                speed: None,
+                beat: None,
             });
+            let hidden = track.history.back().map_or(0.0, |h| time - h.0);
+            if hidden > self.config.window {
+                // It may have turned in the meantime.
+                track.leg = (centre, false, centre);
+            }
             track.history.push_back((time, centre, size / 2.0));
             // Keep enough to know the velocity when it was hidden for a while.
             while track.history.len() > 3 && time - track.history[0].0 > self.config.window + 1e-9 {
                 track.history.pop_front();
             }
             self.note_travel(&mut track, time);
+            track.note_turn();
+            if track.travelled && track.beat.is_none() {
+                self.recall(&mut track);
+            }
             self.tracks.push(track);
         }
         for track in old.into_iter().flatten() {
             let age = time - track.history[track.history.len() - 1].0;
-            if age <= self.config.coast + 1e-9 && self.moving(&track, time).is_some() {
+            let coast = match track.on_beat(time) {
+                Some(_) => self.config.coast.max(BEAT_COAST),
+                None => self.config.coast,
+            };
+            if age <= coast + 1e-9 && self.moving(&track, time).is_some() {
                 self.tracks.push(track);
+            } else if let Some(beat) = track.beat {
+                self.beats.push((beat, time));
             }
+        }
+        self.beats.retain(|b| time - b.1 <= REMEMBER);
+    }
+
+    /// It may be one that was out of sight, back on its line.
+    fn recall(&mut self, track: &mut Track) {
+        let Some(speed) = track.speed else {
+            return;
+        };
+        let same = |b: &Beat| {
+            let (first, last) = (track.history[0].1, track.history[track.history.len() - 1].1);
+            let (a, b1) = (b.offset(first).0, b.offset(last).0);
+            let way = (last.x - first.x).hypot(last.y - first.y);
+            b.is_near(first)
+                && b.is_near(last)
+                && (a - b1).abs() > 0.9 * way
+                && (0.7 * b.speed..1.4 * b.speed).contains(&speed)
+        };
+        if let Some(k) = self.beats.iter().position(|b| same(&b.0)) {
+            track.beat = Some(self.beats.swap_remove(k).0);
         }
     }
 
@@ -267,13 +497,18 @@ impl MovingObstacleTracker {
     }
 
     fn moving(&self, track: &Track, time: f64) -> Option<MovingObstacle> {
+        let radius = track.history.iter().map(|h| h.2).fold(0.0, f64::max);
+        if let Some(obstacle) = track.on_beat(time).filter(|_| track.travelled) {
+            return Some(MovingObstacle { radius, ..obstacle });
+        }
         let (position, velocity) = track.state(time)?;
         let fast = velocity.0.hypot(velocity.1) >= self.config.min_speed;
         (fast && track.travelled).then(|| MovingObstacle {
             position,
             velocity,
             // The side in view may be the narrow one.
-            radius: track.history.iter().map(|h| h.2).fold(0.0, f64::max),
+            radius,
+            turns: None,
         })
     }
 
@@ -283,6 +518,14 @@ impl MovingObstacleTracker {
             .iter()
             .filter_map(|track| self.moving(track, time))
             .collect()
+    }
+
+    /// The lines that obstacles go up and down, as ends and the obstacle's
+    /// radius, also of those that have been out of sight for up to ten minutes.
+    pub fn lines(&self) -> impl Iterator<Item = (Point2D, Point2D, f64)> + '_ {
+        let seen = self.tracks.iter().filter_map(|t| t.beat);
+        seen.chain(self.beats.iter().map(|b| b.0))
+            .map(|b| (b.from, b.to, b.radius))
     }
 
     /// Centre and bounding-box diagonal of each group of unknown obstacle
@@ -513,5 +756,51 @@ mod tests {
         assert!(moving[4..7].iter().all(|m| *m), "{moving:?}");
         assert!(moving[14..27].iter().all(|m| !m), "{moving:?}");
         assert!(moving[33..].iter().all(|m| *m), "{moving:?}");
+    }
+
+    /// Up and down between x = 0.5 and 2.1 at 0.4 m/s.
+    fn shuttle(time: f64) -> f64 {
+        0.5 + fold(0.4 * time, 1.6)
+    }
+
+    fn after_shuttling(steps: u32, seen: impl Fn(f64) -> bool) -> MovingObstacleTracker {
+        let empty = vec![0u8; N * N];
+        let config = MovingObstacleTrackerConfig::default();
+        let mut tracker = MovingObstacleTracker::new(config, &grid(&empty)).unwrap();
+        for k in 0..steps {
+            let time = 0.2 * f64::from(k);
+            tracker.update_scan(&scan(Some(shuttle(time)).filter(|_| seen(time))), time);
+        }
+        tracker
+    }
+
+    #[test]
+    fn knows_where_one_that_goes_up_and_down_turns_back() {
+        // Turns at 4 s, 8 s, 12 s and 16 s.
+        let tracker = after_shuttling(51, |_| true);
+        let found = tracker.obstacles(10.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].turns.is_some());
+        for ahead in [0.0, 1.0, 2.0, 3.0, 4.0, 6.5] {
+            let there = found[0].at(ahead);
+            // The scan shows the side that is 0.3 m long.
+            let error = there.x - (shuttle(10.0 + ahead) + 0.15);
+            assert!(error.abs() < 0.12, "{ahead} s: {error}");
+        }
+        // Just after a turn it is not mistaken for one that stands.
+        let found = after_shuttling(62, |_| true).obstacles(12.2);
+        assert!(found.len() == 1 && found[0].velocity.0 < -0.3, "{found:?}");
+        // One turn does not tell where the next will be.
+        assert!(after_shuttling(31, |_| true).obstacles(6.0)[0]
+            .turns
+            .is_none());
+    }
+
+    #[test]
+    fn remembers_the_line_of_one_that_was_out_of_sight() {
+        let tracker = after_shuttling(98, |t| !(10.0..17.0).contains(&t));
+        let found = tracker.obstacles(19.4);
+        assert!(found.len() == 1 && found[0].turns.is_some(), "{found:?}");
+        assert!((found[0].at(2.0).x - shuttle(21.4) - 0.15).abs() < 0.12);
     }
 }

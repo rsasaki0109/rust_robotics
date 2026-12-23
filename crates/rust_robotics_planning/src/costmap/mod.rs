@@ -68,6 +68,7 @@ mod planner;
 mod route_graph;
 mod route_keeper;
 mod tiles;
+mod timed;
 
 pub use costmap_2d::{
     CellBounds, Costmap2D, FREE_SPACE, INSCRIBED_INFLATED_OBSTACLE, LETHAL_OBSTACLE,
@@ -82,3 +83,4 @@ pub use planner::{CostmapPlanner, CostmapPlannerConfig, CostmapPlannerStats};
 pub use route_graph::{GoalRoutes, RouteExit, RouteGraph};
 pub use route_keeper::{RouteKeeper, RouteKeeperConfig};
 pub use tiles::{PackedMap, TileFiles, TileLayout, TileSource, TiledLayer};
+pub use timed::{plan_in_time, TimedPlannerConfig};

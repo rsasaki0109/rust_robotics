@@ -467,6 +467,18 @@ impl DiffDriveMppi {
         self.moving = obstacles.to_vec();
     }
 
+    /// Change [`moving_margin`](DiffDriveMppiConfig::moving_margin), for a
+    /// path that was timed to pass closer by. Fails unless it is positive.
+    pub fn set_moving_margin(&mut self, margin: f64) -> RoboticsResult<()> {
+        if !(margin.is_finite() && margin > 0.0) {
+            return Err(RoboticsError::InvalidParameter(
+                "moving_margin must be positive and finite".into(),
+            ));
+        }
+        self.config.moving_margin = margin;
+        Ok(())
+    }
+
     /// Commands sent to the base but not yet carried out, oldest first, one
     /// per `model_dt`. With a base that reacts late, the controller then
     /// plans from where the robot will be when its command takes effect.
@@ -762,11 +774,11 @@ impl DiffDriveMppi {
         let planned = self.planned(pose, v0, w0, grid);
         let spare = moving.iter().flat_map(|o| {
             let keep = o.radius + c.robot_radius + c.moving_margin;
-            let start = (o.position.x - grid.origin.x, o.position.y - grid.origin.y);
             planned.iter().enumerate().map(move |(t, &(x, y))| {
                 let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
-                let dx = f64::from(x) * grid.resolution - start.0 - o.velocity.0 * ahead;
-                let dy = f64::from(y) * grid.resolution - start.1 - o.velocity.1 * ahead;
+                let there = o.at(ahead);
+                let dx = f64::from(x) * grid.resolution + grid.origin.x - there.x;
+                let dy = f64::from(y) * grid.resolution + grid.origin.y - there.y;
                 dx.hypot(dy) - keep
             })
         });
@@ -825,8 +837,9 @@ fn add_moving_cost(
     let gain = c.moving_weight as f32 / c.time_steps as f32;
     let to_margin = (grid.resolution / c.moving_margin.max(1e-3)) as f32;
     let keep = ((o.radius + c.robot_radius + c.moving_margin) / grid.resolution) as f32;
-    let ox = ((o.position.x + o.velocity.0 * ahead - grid.origin.x) / grid.resolution) as f32;
-    let oy = ((o.position.y + o.velocity.1 * ahead - grid.origin.y) / grid.resolution) as f32;
+    let there = o.at(ahead);
+    let ox = ((there.x - grid.origin.x) / grid.resolution) as f32;
+    let oy = ((there.y - grid.origin.y) / grid.resolution) as f32;
     for ((cost, &x), &y) in costs.iter_mut().zip(x).zip(y) {
         let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
         let depth = ((keep - d) * to_margin).max(0.0);
@@ -1149,6 +1162,7 @@ mod tests {
                 position: Point2D::new(-1.0, y),
                 velocity: (0.0, vy),
                 radius: 0.15,
+                turns: None,
             }]);
             mppi.compute_velocity_commands(Pose2D::new(-2.0, 0.0, 0.0), 0.0, 0.0, &grid)
                 .unwrap();
@@ -1178,6 +1192,7 @@ mod tests {
                     position: Point2D::new(2.0, 0.2 + 0.4 * 0.05 * f64::from(k)),
                     velocity: (0.0, 0.4),
                     radius: 0.2,
+                    turns: None,
                 };
                 gap = gap
                     .min((obstacle.position.x - pose.x).hypot(obstacle.position.y - pose.y) - 0.42);
