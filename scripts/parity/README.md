@@ -76,6 +76,9 @@ python3 scripts/parity/gazebo/drive.py rust rust.json --goals 6 --boxes 3 --seed
 python3 scripts/parity/gazebo/drive.py nav2 nav2.json --goals 6 --boxes 3 --seed 10
 ```
 
+`--office` drives through 20 m x 20 m of furnished rooms instead, laid out anew
+for each seed, with goals at least 5 m apart.
+
 `--movers 2` adds posts that move across the robot's ways, and scores how often
 one comes within 3 cm of it. `--wedged` starts the robot squeezed in between a pillar and a box instead.
 
