@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `DiffDriveMppi` takes about 28 % less time per cycle and stores no paths:
+  rollouts are scored step by step, and noise comes from a table made once.
+  Same behaviour within the spread of random seeds, but not the same commands
+  for a given seed. `navigator_node` sleeps until its next step instead of
+  polling every 2 ms.
 - `CostmapPlanner` keeps 5 bytes per cell instead of 16, and
   `InflationLayer` works in bands of rows instead of holding 8 bytes for
   every cell: the same paths and costs, in less time. For 4000 x 4000 cells

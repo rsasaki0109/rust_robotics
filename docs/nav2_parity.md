@@ -868,10 +868,10 @@ shared libraries count once; median over the first 15 s of the drive:
 
 | Map | Ours | Ours, map read from disk | Nav2, one process each | – without route, docking and waypoint servers | Nav2, composed |
 |---|---|---|---|---|---|
-| 20 m x 20 m | **22 MB** | | 272 MB | 209 MB | 171–172 MB |
-| 100 m x 100 m | **32 MB** | | 424 MB | 347 MB | 656–701 MB |
-| 200 m x 200 m | 45 MB | **31 MB** | 829 MB | 706 MB | 800–818 MB |
-| CPU time, 200 m (one core = 100 %) | 13 % | 12 % | 146 % | 134 % | 122–125 % |
+| 20 m x 20 m | **20 MB** | | 272 MB | 209 MB | 171–172 MB |
+| 100 m x 100 m | **30 MB** | | 424 MB | 347 MB | 656–701 MB |
+| 200 m x 200 m | 43 MB | **26 MB** | 829 MB | 706 MB | 800–818 MB |
+| CPU time, 200 m (one core = 100 %) | **8 %** | 9 % | 146 % | 134 % | 122–125 % |
 
 In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
 114 %, or 218 MB and 92 % without the three servers ours has no part for.
@@ -882,6 +882,18 @@ In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
   its point cloud maps in tiles in the same way. Routes to goals further away
   go over a graph of the places where one can cross from tile to tile, after
   HPA* (Botea, Müller and Schaeffer, 2004).
+- **CPU time:** the controller still tries 2000 motions of 56 steps, 20 times
+  a second, but scores them step by step, several at once (SIMD), without storing their
+  paths, and reads its random numbers from a
+  table made once. One cycle takes 1.17 instead of 1.63 ms. Between steps
+  the node sleeps until the next one is due instead of looking every 2 ms.
+  On the 20 m map that is 6.9 % instead of 9.6 % of a core while driving and
+  0.9 % instead of 2.2 % at rest.
+- **Not fewer motions:** 1000 would halve the cycle again, but among moving
+  boxes (279 drives over 71 layouts in the fast simulation) the robot then
+  ran into something by its own fault in 39 and 40 drives. With 2000 it was
+  30 and 33, and before these savings 22, 32 and 33, each figure with other
+  random numbers.
 - **What it costs:** routes are no longer the best possible. On 40 pairs of
   places each, their cost was 1.3 % above that of a search of the whole map
   at 100 m (5.7 % at worst) and 3.0 % at 200 m (9.1 % at worst). Making the
