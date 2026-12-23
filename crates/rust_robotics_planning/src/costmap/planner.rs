@@ -101,24 +101,25 @@ pub struct CostmapPlannerStats {
 /// [`CostmapPlannerConfig::smooth_path`] it is then shortened without
 /// raising that cost.
 ///
-/// The search keeps its buffers between calls and invalidates them with a
-/// generation counter, so repeated planning on the same map size allocates
-/// and clears nothing.
+/// The search keeps its buffers between calls: five bytes per cell, of which
+/// only one is cleared for every plan.
 #[derive(Debug, Clone)]
 pub struct CostmapPlanner {
     config: CostmapPlannerConfig,
+    /// Cost from the start; stale unless the cell was [`SEEN`] this call.
     g: Vec<f32>,
-    parent: Vec<u32>,
-    /// `generation` when the cell was first reached this call; `g` and
-    /// `parent` are stale otherwise.
-    seen: Vec<u32>,
-    /// `generation` once the cell is expanded this call.
-    closed: Vec<u32>,
-    generation: u32,
+    /// [`SEEN`] and [`CLOSED`] flags, and in the low bits the move that led
+    /// to the cell.
+    state: Vec<u8>,
     heap: BinaryHeap<Reverse<u64>>,
 }
 
-const NO_PARENT: u32 = u32::MAX;
+/// The cell was reached.
+const SEEN: u8 = 0x10;
+/// The cell was expanded.
+const CLOSED: u8 = 0x20;
+/// Bits of the cell state that hold the index of a move.
+const MOVE: u8 = 0x07;
 /// Cost factor of a blocked cell.
 const BLOCKED: f32 = f32::INFINITY;
 
@@ -135,10 +136,7 @@ impl CostmapPlanner {
         Ok(Self {
             config,
             g: Vec::new(),
-            parent: Vec::new(),
-            seen: Vec::new(),
-            closed: Vec::new(),
-            generation: 0,
+            state: Vec::new(),
             heap: BinaryHeap::new(),
         })
     }
@@ -221,18 +219,15 @@ impl CostmapPlanner {
     }
 
     fn reset_buffers(&mut self, cells: usize) {
-        if self.g.len() != cells {
-            self.g = vec![f32::INFINITY; cells];
-            self.parent = vec![NO_PARENT; cells];
-            self.seen = vec![0; cells];
-            self.closed = vec![0; cells];
-            self.generation = 0;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.seen.fill(0);
-            self.closed.fill(0);
-            self.generation = 1;
+        if self.g.len() == cells {
+            self.state.fill(0);
+        } else {
+            // Free the old buffers before asking for new ones. Zeroed memory
+            // is not backed by pages until a cell is written.
+            self.g = Vec::new();
+            self.g = vec![0.0; cells];
+            self.state = Vec::new();
+            self.state = vec![0; cells];
         }
         self.heap.clear();
     }
@@ -261,13 +256,12 @@ impl CostmapPlanner {
         let width = costmap.width();
         let height = costmap.height();
         let cells = width * height;
-        if cells >= NO_PARENT as usize {
+        if cells >= u32::MAX as usize {
             return Err(RoboticsError::PlanningError(
                 "costmap too large for the planner".to_string(),
             ));
         }
         self.reset_buffers(cells);
-        let generation = self.generation;
 
         let data = costmap.data();
         let (gx, gy) = (goal_cell.0 as i32, goal_cell.1 as i32);
@@ -281,8 +275,7 @@ impl CostmapPlanner {
         let start_index = start_cell.1 * width + start_cell.0;
         let goal_index = goal_cell.1 * width + goal_cell.0;
         self.g[start_index] = 0.0;
-        self.parent[start_index] = NO_PARENT;
-        self.seen[start_index] = generation;
+        self.state[start_index] = SEEN;
         self.heap.push(Reverse(heap_key(
             heuristic(start_cell.0 as i32, start_cell.1 as i32),
             start_index as u32,
@@ -305,10 +298,10 @@ impl CostmapPlanner {
         let mut found = false;
         while let Some(Reverse(key)) = self.heap.pop() {
             let index = (key & 0xffff_ffff) as usize;
-            if self.closed[index] == generation {
+            if self.state[index] & CLOSED != 0 {
                 continue;
             }
-            self.closed[index] = generation;
+            self.state[index] |= CLOSED;
             expanded += 1;
             if index == goal_index {
                 found = true;
@@ -344,14 +337,13 @@ impl CostmapPlanner {
                 if k < 4 {
                     open_side[k] = true;
                 }
-                if self.closed[next] == generation {
+                if self.state[next] & CLOSED != 0 {
                     continue;
                 }
                 let tentative = g_here + length * factor;
-                if self.seen[next] != generation || tentative < self.g[next] {
-                    self.seen[next] = generation;
+                if self.state[next] & SEEN == 0 || tentative < self.g[next] {
+                    self.state[next] = SEEN | k as u8;
                     self.g[next] = tentative;
-                    self.parent[next] = index as u32;
                     self.heap.push(Reverse(heap_key(
                         tentative + heuristic(nx, ny),
                         next as u32,
@@ -368,8 +360,9 @@ impl CostmapPlanner {
 
         let mut cells_on_path = vec![goal_index];
         let mut cursor = goal_index;
-        while self.parent[cursor] != NO_PARENT {
-            cursor = self.parent[cursor] as usize;
+        while cursor != start_index {
+            let (_, _, offset, _) = moves[usize::from(self.state[cursor] & MOVE)];
+            cursor = (cursor as isize - offset) as usize;
             cells_on_path.push(cursor);
         }
         cells_on_path.reverse();

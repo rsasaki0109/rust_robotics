@@ -169,6 +169,34 @@ impl Layer for InflationLayer {
         if self.resolution != master.resolution() {
             self.build_lut(master.resolution());
         }
+        // Large areas are done in bands of rows, so that the distances of the
+        // whole map are never held at once. Inflating neither adds nor
+        // removes a lethal cell, so the bands do not depend on each other.
+        let rows = (8 * self.cell_radius).max(MIN_BAND_ROWS);
+        for min_y in (bounds.min_y..bounds.max_y).step_by(rows) {
+            let max_y = (min_y + rows).min(bounds.max_y);
+            self.inflate(
+                master,
+                CellBounds {
+                    min_y,
+                    max_y,
+                    ..bounds
+                },
+            );
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl InflationLayer {
+    fn inflate(&mut self, master: &mut Costmap2D, bounds: CellBounds) {
         // Obstacles up to one radius outside the bounds still inflate into them.
         let window = bounds.dilated(self.cell_radius, master.width(), master.height());
         let max_sq = (self.cell_radius * self.cell_radius) as u64;
@@ -203,15 +231,10 @@ impl Layer for InflationLayer {
             }
         }
     }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
+
+/// Rows inflated at a time, at least.
+const MIN_BAND_ROWS: usize = 64;
 
 /// Reusable buffers for the separable distance transform.
 #[derive(Debug, Clone, Default)]
@@ -523,5 +546,25 @@ mod tests {
         full.update_map(Pose2D::origin());
 
         assert_eq!(incremental.costmap().data(), full.costmap().data());
+    }
+
+    #[test]
+    fn a_tall_map_is_inflated_without_seams() {
+        let config = InflationLayerConfig::default();
+        let (width, height, resolution) = (40, 300, 0.05);
+        // One obstacle around every border between bands of rows, and others.
+        let lethal: Vec<_> = (0..60).map(|k| (k * 17 % width, k * 5)).collect();
+        let costmap = inflated(width, height, resolution, &lethal, config.clone());
+        for y in 0..height {
+            for x in 0..width {
+                let nearest = lethal
+                    .iter()
+                    .map(|&(lx, ly)| x.abs_diff(lx).pow(2) + y.abs_diff(ly).pow(2))
+                    .min()
+                    .unwrap();
+                let expected = config.cost_at_distance((nearest as f64).sqrt() * resolution);
+                assert_eq!(costmap.costmap().cost(x, y), expected, "cell ({x}, {y})");
+            }
+        }
     }
 }
