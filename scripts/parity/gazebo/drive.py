@@ -438,6 +438,7 @@ class Driver(Node):
     def drive(self, goal):
         """Send one goal and wait for the end; the outcome as a word."""
         m = PoseStamped()
+        self.sent = self.now()
         m.header.frame_id = "map"
         m.pose.position.x, m.pose.position.y = goal[:2]
         m.pose.orientation.z, m.pose.orientation.w = math.sin(goal[2] / 2), math.cos(goal[2] / 2)
@@ -446,8 +447,14 @@ class Driver(Node):
             self.goal.publish(m)
             done = lambda: self.status in ("Reached", "Failed")
             return self.status if self.spin_until(done, TIME_LIMIT) else "timeout"
-        request = self.action.send_goal_async(NavigateToPose.Goal(pose=m))
-        if not self.spin_until(request.done, 10) or not request.result().accepted:
+        for _ in range(10):
+            self.sent = self.now()
+            request = self.action.send_goal_async(NavigateToPose.Goal(pose=m))
+            if self.spin_until(request.done, 10) and request.result().accepted:
+                break
+            # Now and then Nav2 is not active yet when the first goal comes.
+            self.spin_until(lambda: False, 2)
+        else:
             return "rejected"
         handle = request.result()
         result = handle.get_result_async()
@@ -615,8 +622,8 @@ def main():
             raise RuntimeError("no true pose of the robot")
         points, runs = surfaces(boxes, rects), []
         for goal in goals:
-            begin = driver.now()
             outcome = driver.drive(goal)
+            begin = driver.sent
             end = driver.now()
             driver.spin_until(lambda: False, 1.0)
             run = score(driver, begin, end, goal, outcome, points)
