@@ -11,6 +11,12 @@ pub struct CostmapPlannerConfig {
     /// Weight of the cell cost relative to distance. A step through a cell
     /// of cost `c` costs `length * (1 + cost_penalty * c / 252)`.
     pub cost_penalty: f64,
+    /// Added to the factor of cells from `tight_cost` on: where the robot
+    /// barely fits, a little error in its position or in what it sees closes
+    /// the way. Zero disables it.
+    pub tight_penalty: f64,
+    /// See `tight_penalty`.
+    pub tight_cost: u8,
     /// Plan through [`NO_INFORMATION`] cells.
     pub allow_unknown: bool,
     /// Cost assigned to unknown cells when `allow_unknown` is set.
@@ -35,6 +41,8 @@ impl Default for CostmapPlannerConfig {
     fn default() -> Self {
         Self {
             cost_penalty: 2.0,
+            tight_penalty: 0.0,
+            tight_cost: MAX_NON_OBSTACLE,
             allow_unknown: true,
             unknown_cost: MAX_NON_OBSTACLE,
             max_iterations: 1_000_000,
@@ -54,6 +62,7 @@ impl CostmapPlannerConfig {
             ));
         }
         for (name, value) in [
+            ("tight_penalty", self.tight_penalty),
             ("tolerance", self.tolerance),
             ("start_tolerance", self.start_tolerance),
         ] {
@@ -162,7 +171,13 @@ impl CostmapPlanner {
                 cost = self.config.unknown_cost;
             }
             if cost < INSCRIBED_INFLATED_OBSTACLE {
+                let tight = if cost >= self.config.tight_cost {
+                    self.config.tight_penalty
+                } else {
+                    0.0
+                };
                 *factor = (1.0
+                    + tight
                     + self.config.cost_penalty * f64::from(cost) / f64::from(MAX_NON_OBSTACLE))
                     as f32;
             }
@@ -643,6 +658,32 @@ mod tests {
         assert!(path_is_traversable(map, &aware_path));
         assert!(max_cost(&aware_path) < max_cost(&short_path));
         assert!(aware_path.total_length() >= short_path.total_length());
+    }
+
+    #[test]
+    fn tight_penalty_prefers_a_longer_way_with_room() {
+        // A wall with a gap that barely fits on the straight way and a wide
+        // one further up.
+        let mut map = Costmap2D::new(40, 60, 0.05, 0.0, 0.0, FREE_SPACE).unwrap();
+        for y in 0..60 {
+            if !(40..50).contains(&y) {
+                map.set_cost(20, y, LETHAL_OBSTACLE);
+            }
+        }
+        map.set_cost(20, 10, 230);
+        let highest = |tight_penalty: f64| {
+            let mut planner = CostmapPlanner::new(CostmapPlannerConfig {
+                tight_penalty,
+                tight_cost: 200,
+                ..CostmapPlannerConfig::default()
+            })
+            .unwrap();
+            let (start, goal) = (Point2D::new(0.5, 0.525), Point2D::new(1.5, 0.525));
+            let path = planner.plan(&map, start, goal).unwrap();
+            path.points.iter().map(|p| p.y).fold(0.0, f64::max)
+        };
+        assert!(highest(0.0) < 1.0);
+        assert!(highest(100.0) > 2.0);
     }
 
     #[test]
