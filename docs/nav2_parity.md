@@ -873,7 +873,7 @@ shared libraries count once; median over the first 15 s of the drive:
 | 200 m x 200 m | 43 MB | **26 MB** | 829 MB | 706 MB | 800–818 MB |
 | CPU time, 200 m (one core = 100 %) | **8 %** | 9 % | 146 % | 134 % | 122–125 % |
 
-In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
+In the Gazebo office, before the CPU savings below, ours took 21 MB and 11 % of a core, Nav2 281 MB and
 114 %, or 218 MB and 92 % without the three servers ours has no part for.
 
 - **How:** of a map larger than 50 m only that much around the robot is held
@@ -894,6 +894,12 @@ In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
   ran into something by its own fault in 39 and 40 drives. With 2000 it was
   30 and 33, and before these savings 22, 32 and 33, each figure with other
   random numbers.
+- **The drives after these savings:** in the Gazebo office with posts, layouts
+  40–47, 31 of 32 goals were reached instead of 32, 30 without a hit as
+  before, with 1 hit instead of 3 and in the same time. The one failure, on
+  layout 40, was in front of a post that goes back and forth right by the
+  goal. Three drives through that layout with each version failed at 1 of 12
+  goals before and 3 of 12 after: too few to tell chance from a loss.
 - **What it costs:** routes are no longer the best possible. On 40 pairs of
   places each, their cost was 1.3 % above that of a search of the whole map
   at 100 m (5.7 % at worst) and 3.0 % at 200 m (9.1 % at worst). Making the
@@ -911,7 +917,8 @@ In the Gazebo office ours took 21 MB and 11 % of a core, Nav2 281 MB and
 
 ## Next steps
 
-1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
+1. Keep out of the way of what goes back and forth in a doorway or by the goal
+   until it is clear, instead of giving up. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
