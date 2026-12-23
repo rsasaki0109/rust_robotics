@@ -531,7 +531,7 @@ TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
 heading). Scores come from the simulator's true poses and the robot's
 rectangular body.
 
-The present state is in "Winning back time" below; the tables before it are
+The present state is in "Smoother among moving obstacles" below; the tables before it are
 from earlier versions of `Navigator`. Seeds 20–24, six goals each:
 
 | | Ours | Nav2 |
@@ -719,12 +719,75 @@ is near. Again on seeds not used before (90–94 with boxes, 90–92 map only,
   few hits, the difference among posts is not certain. Nav2 has its shipped
   parameters; tuning was done for ours only.
 
+### Smoother among moving obstacles
+
+Among posts ours turned far less smoothly than Nav2. The cause: `Navigator`
+allowed abrupt turns as soon as any moving obstacle was within its planning
+reach of about 4 m, so nearly always. On seeds 80–88 over 60 % of the turning
+effort came more than 1 m from any post. Now the leave to turn abruptly grows
+with how near the present plan comes to a moving obstacle's predicted way
+(`moving_alert`, 0.6 m), and even then turns are kept smoother. Seeds not
+used before (110–120 without 113 and 117 with posts, 110–114 with boxes,
+110–112 map only), six goals each:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Two posts:** reached | 54/54 | 54/54 | |
+| Reached without a hit | **51/54** | 42/54 | +9 (over sessions, +3 to +16) |
+| Hits | **3** | 35 | −32 (over sessions, −54 to −13) |
+| – while the robot was moving | 2 | 17 | |
+| Time | **19.1 s** | 24.2 s | −5.2 s (−10.7 to −0.8) |
+| – median | 17.6 s | 16.6 s | |
+| – longest | 38 s | 116 s | |
+| Path length | 4.19 m | 4.19 m | 0.00 m (−0.22 to +0.22) |
+| Mean smallest gap to a pillar | 0.207 m | 0.202 m | +0.005 m (−0.007 to +0.018) |
+| RMS yaw acceleration | 0.385 rad/s² | **0.351 rad/s²** | +0.034 (+0.008 to +0.059) |
+| Distance from the goal | 0.130 m | 0.118 m | +0.012 m (−0.014 to +0.038) |
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 15.5 s | 18.6 s | −3.2 s (−10.2 to +1.2) |
+| – median | 15.0 s | 14.4 s | |
+| Mean smallest gap | 0.184 m | 0.196 m | −0.013 m (−0.034 to +0.007) |
+| RMS yaw acceleration | 0.311 rad/s² | 0.303 rad/s² | +0.007 (−0.019 to +0.036) |
+| Distance from the goal | 0.130 m | **0.098 m** | +0.032 m (+0.002 to +0.062) |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 16.0 s | 18.9 s | −3.0 s (−13.5 to +3.2) |
+| – median | 15.2 s | 13.8 s | |
+| Mean smallest gap | 0.211 m | **0.228 m** | −0.017 m (−0.034 to −0.002) |
+| RMS yaw acceleration | 0.316 rad/s² | 0.314 rad/s² | +0.002 (−0.019 to +0.025) |
+| Distance from the goal | 0.109 m | 0.103 m | +0.006 m (−0.038 to +0.047) |
+
+- **Better:** the disadvantage in smoothness among posts fell from 0.13 to
+  0.03 rad/s², though these are different seeds, and the longer way and the
+  smaller mean gap seen there before were not seen again.
+- **Still behind:** turning among posts, the gap map only and the distance
+  from the goal with boxes. The typical drive is also slower in all three
+  conditions: the mean favours ours because Nav2 now and then takes very
+  long (six drives over 40 s among posts, one of 107 s each with boxes and
+  map only), and ours never did here.
+- **A close call:** with boxes ours once came within 0.024 m of an obstacle;
+  Nav2's smallest was 0.096 m. Map only it was 0.152 against 0.177 m, and to
+  the pillars among posts 0.068 against 0.083 m.
+- **How much the hits vary:** 25 of Nav2's 35 came in three of the nine
+  sessions, often several in one drive. On seeds 90–97 it had only five,
+  against three of ours.
+- **Fast simulation of posts**, 288 runs, used for tuning: without a hit
+  281 → 286, hits 8 → 2, yaw acceleration 0.386 → 0.307 rad/s², time 19.3 →
+  19.5 s. Asking for more room there only cost time and gave none.
+- **Office benchmark**, moving obstacles: on the 13 tuning seeds it looked
+  worse (without contact 42 → 36 of 52, contacts 7 → 18, own 0 → 11), on 30
+  new seeds level (73 → 79 of 116, 49 → 46, own 21 → 17). Together 115 of 168
+  before and after. Yaw acceleration fell from 0.74 to 0.57 rad/s² on the new
+  seeds, for 0.9 s more.
+- **Limits:** seeds 113, 117 and 121 had no room for the posts, for either.
+  Nav2 failed to start once on seed 114 and was started again. It has its
+  shipped parameters; tuning was done for ours only.
+
 ## Next steps
 
 1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: smoother driving with more room among moving obstacles, a
-   larger world, and choosing the better way out of a tight place; then a
-   real robot.
+3. In Gazebo: more room and less waiting among moving obstacles, a larger
+   world, and choosing the better way out of a tight place; then a real
+   robot.
