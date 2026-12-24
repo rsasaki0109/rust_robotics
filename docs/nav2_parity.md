@@ -942,6 +942,8 @@ In Gazebo, layouts 70–73, none used before, 16 goals each:
   through a doorway every ten seconds. The robot stood in front of it for
   minutes without a way, and did not turn. In 24 drives through that layout in
   the fast simulation, 96 of 96 goals were reached, and 93 before.
+  Two more drives each through it in Gazebo reached 8 of 8 both before and now,
+  in 88 and 77 s per goal. Standing before such a doorway can still happen.
 - **Without late commands** the longer time is within chance, and the delay it
   used was nearly always the same 0 s as before. The fast simulation, 16
   drives through each of these layouts, gives 52.9 and 53.0 s.
