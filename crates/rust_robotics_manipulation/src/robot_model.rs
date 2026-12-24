@@ -1,12 +1,16 @@
 //! Robot description from URDF and kinematic chains over it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nalgebra::{
     Isometry3, Matrix3, Matrix6xX, Rotation3, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
 };
 use rand::Rng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
+
+use crate::mesh::Mesh;
 
 /// Collision or visual shape, in the frame given by its origin.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,9 +32,12 @@ pub enum Geometry {
         radius: f64,
         length: f64,
     },
-    /// Meshes are kept for reference but not used for collision checking.
+    /// Not used for collision checks before the file has been read, see
+    /// [`RobotModel::load_meshes`].
     Mesh {
         filename: String,
+        scale: Vector3<f64>,
+        mesh: Option<Arc<Mesh>>,
     },
 }
 
@@ -94,6 +101,16 @@ pub struct Joint {
     pub origin: Isometry3<f64>,
     pub axis: Unit<Vector3<f64>>,
     pub limits: Option<JointLimits>,
+    /// The joint that this one follows.
+    pub mimic: Option<Mimic>,
+}
+
+/// `<mimic>` element: multiplier times the position of a joint, plus offset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mimic {
+    pub joint: String,
+    pub multiplier: f64,
+    pub offset: f64,
 }
 
 /// Links and joints of a robot, as a tree.
@@ -166,6 +183,8 @@ fn parse_geometry(node: roxmltree::Node) -> RoboticsResult<Option<Geometry>> {
         },
         "mesh" => Geometry::Mesh {
             filename: shape.attribute("filename").unwrap_or_default().to_string(),
+            scale: parse_floats(shape.attribute("scale"), [1.0; 3])?.into(),
+            mesh: None,
         },
         other => {
             return Err(RoboticsError::InvalidParameter(format!(
@@ -229,9 +248,16 @@ impl RobotModel {
             let axis_node = joint.children().find(|n| n.has_tag_name("axis"));
             let [ax, ay, az] =
                 parse_floats(axis_node.and_then(|n| n.attribute("xyz")), [1.0, 0.0, 0.0])?;
-            let axis = Unit::try_new(Vector3::new(ax, ay, az), 1e-12).ok_or_else(|| {
-                RoboticsError::InvalidParameter(format!("joint '{joint_name}' has a zero axis"))
-            })?;
+            let axis = match Unit::try_new(Vector3::new(ax, ay, az), 1e-12) {
+                Some(axis) => axis,
+                // It has no meaning there, and some files say zero.
+                None if joint_type == JointType::Fixed => Vector3::x_axis(),
+                None => {
+                    return Err(RoboticsError::InvalidParameter(format!(
+                        "joint '{joint_name}' has a zero axis"
+                    )))
+                }
+            };
             let limits = match joint.children().find(|n| n.has_tag_name("limit")) {
                 Some(limit) => Some(JointLimits {
                     lower: limit
@@ -251,6 +277,20 @@ impl RobotModel {
                     "joint '{joint_name}' needs a <limit>"
                 )));
             }
+            let mimic = match joint.children().find(|n| n.has_tag_name("mimic")) {
+                Some(node) => {
+                    let number = |name, default| match node.attribute(name) {
+                        Some(_) => parse_attr(node, name),
+                        None => Ok(default),
+                    };
+                    Some(Mimic {
+                        joint: node.attribute("joint").unwrap_or_default().to_string(),
+                        multiplier: number("multiplier", 1.0)?,
+                        offset: number("offset", 0.0)?,
+                    })
+                }
+                None => None,
+            };
             joints.push(Joint {
                 name: joint_name.to_string(),
                 joint_type,
@@ -259,6 +299,7 @@ impl RobotModel {
                 origin: parse_origin(joint)?,
                 axis,
                 limits,
+                mimic,
             });
         }
 
@@ -269,6 +310,91 @@ impl RobotModel {
         };
         model.validate_tree()?;
         Ok(model)
+    }
+
+    /// Parse a URDF file and read the meshes it refers to. Those named
+    /// `package://NAME/...` are looked for in the folder `NAME` within each of
+    /// `package_dirs`, such as `/opt/ros/jazzy/share`, other relative names
+    /// next to the file.
+    pub fn from_urdf_file(
+        path: impl AsRef<Path>,
+        package_dirs: &[impl AsRef<Path>],
+    ) -> RoboticsResult<Self> {
+        let path = path.as_ref();
+        let failed = |path: &Path, e: std::io::Error| {
+            RoboticsError::InvalidParameter(format!("cannot read '{}': {e}", path.display()))
+        };
+        let urdf = std::fs::read_to_string(path).map_err(|e| failed(path, e))?;
+        let mut model = Self::from_urdf_str(&urdf)?;
+        model.load_meshes(|name| {
+            let file: PathBuf = if let Some(inner) = name.strip_prefix("package://") {
+                let found = package_dirs.iter().map(|dir| dir.as_ref().join(inner));
+                found.into_iter().find(|f| f.exists()).ok_or_else(|| {
+                    RoboticsError::InvalidParameter(format!("'{name}' is in no package folder"))
+                })?
+            } else {
+                let name = name.strip_prefix("file://").unwrap_or(name);
+                path.parent().unwrap_or(Path::new("")).join(name)
+            };
+            std::fs::read(&file).map_err(|e| failed(&file, e))
+        })?;
+        Ok(model)
+    }
+
+    /// Names of the collision meshes that have not been read. A scene knows
+    /// nothing of the shapes they stand for.
+    pub fn unread_meshes(&self) -> Vec<&str> {
+        let collisions = self.links.iter().flat_map(|l| &l.collisions);
+        let mut names: Vec<&str> = collisions
+            .filter_map(|c| match &c.geometry {
+                Geometry::Mesh {
+                    filename,
+                    mesh: None,
+                    ..
+                } => Some(&filename[..]),
+                _ => None,
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Read the collision meshes, STL or OBJ, given a function that returns
+    /// the contents of a file named as in the URDF.
+    pub fn load_meshes(
+        &mut self,
+        mut read: impl FnMut(&str) -> RoboticsResult<Vec<u8>>,
+    ) -> RoboticsResult<()> {
+        let mut loaded: Vec<(String, Vector3<f64>, Arc<Mesh>)> = Vec::new();
+        let collisions = self.links.iter_mut().flat_map(|l| &mut l.collisions);
+        for collision in collisions {
+            let Geometry::Mesh {
+                filename,
+                scale,
+                mesh,
+            } = &mut collision.geometry
+            else {
+                continue;
+            };
+            let same = |(name, by, _): &&(String, Vector3<f64>, _)| name == filename && by == scale;
+            let known = loaded.iter().find(same).map(|(_, _, mesh)| mesh.clone());
+            let made = match known {
+                Some(made) => made,
+                None => {
+                    let raw = Mesh::from_named(filename, &read(filename)?)?;
+                    let made = match *scale == Vector3::repeat(1.0) {
+                        true => raw,
+                        false => raw.scaled(scale)?,
+                    };
+                    let made = Arc::new(made);
+                    loaded.push((filename.clone(), *scale, made.clone()));
+                    made
+                }
+            };
+            *mesh = Some(made);
+        }
+        Ok(())
     }
 
     fn validate_tree(&self) -> RoboticsResult<()> {
@@ -333,8 +459,48 @@ impl RobotModel {
     }
 
     /// The serial chain from `base` to `tip` (a planning group in MoveIt).
+    /// The rest of the robot, such as fingers or a body below the arm, is
+    /// carried along with its joints at zero.
     pub fn chain(&self, base: &str, tip: &str) -> RoboticsResult<KinematicChain> {
-        KinematicChain::new(self, base, tip)
+        KinematicChain::new(self, base, tip, &[])
+    }
+
+    /// The same with some of the other joints at the given positions, e.g.
+    /// with the fingers open.
+    pub fn chain_with(
+        &self,
+        base: &str,
+        tip: &str,
+        others: &[(&str, f64)],
+    ) -> RoboticsResult<KinematicChain> {
+        KinematicChain::new(self, base, tip, others)
+    }
+
+    /// Transform over a joint that is not on the chain.
+    fn fixed_transform(&self, joint: &Joint, others: &[(&str, f64)]) -> Isometry3<f64> {
+        let given = |name: &str| others.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        let clamped = |joint: &Joint| match (joint.joint_type, joint.limits) {
+            (JointType::Revolute | JointType::Prismatic, Some(limits)) => {
+                0.0f64.max(limits.lower).min(limits.upper)
+            }
+            _ => 0.0,
+        };
+        let position = given(&joint.name).unwrap_or_else(|| match &joint.mimic {
+            Some(mimic) => {
+                let leader = self.joint(&mimic.joint).map_or(0.0, clamped);
+                mimic.multiplier * given(&mimic.joint).unwrap_or(leader) + mimic.offset
+            }
+            None => clamped(joint),
+        });
+        let moved = joint.axis.into_inner() * position;
+        joint.origin
+            * match joint.joint_type {
+                JointType::Prismatic => Isometry3::new(moved, Vector3::zeros()),
+                JointType::Revolute | JointType::Continuous => {
+                    Isometry3::new(Vector3::zeros(), moved)
+                }
+                _ => Isometry3::identity(),
+            }
     }
 }
 
@@ -428,6 +594,12 @@ impl Frame {
         turned
     }
 
+    /// Matrix that takes the half extents of a box in this frame to those of
+    /// the box around it in the outer one.
+    pub(crate) fn spread(&self) -> Matrix3<f64> {
+        Matrix3::from_columns(&self.axes).abs()
+    }
+
     /// Turn about coordinate `k`.
     #[inline]
     fn turn(&mut self, k: usize, angle: f64) {
@@ -458,13 +630,27 @@ pub struct KinematicChain {
     segments: Vec<Segment>,
     joints: Vec<ChainJoint>,
     /// Collision geometry per chain link (index into `link_names`), in that
-    /// link's frame, including links attached to it by fixed joints.
+    /// link's frame, including the links that it carries.
     link_geometry: Vec<Vec<CollisionGeometry>>,
+    /// Links that are not on the chain, with the chain link that carries them.
+    carried: Vec<(String, usize)>,
+    /// Per chain link, the names of those that `link_geometry` is from.
+    shaped: Vec<Vec<String>>,
     tool_offset: Isometry3<f64>,
 }
 
 impl KinematicChain {
-    fn new(model: &RobotModel, base: &str, tip: &str) -> RoboticsResult<Self> {
+    fn new(
+        model: &RobotModel,
+        base: &str,
+        tip: &str,
+        others: &[(&str, f64)],
+    ) -> RoboticsResult<Self> {
+        if let Some((name, _)) = others.iter().find(|(name, _)| model.joint(name).is_none()) {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "unknown joint '{name}'"
+            )));
+        }
         if model.link(base).is_none() || model.link(tip).is_none() {
             return Err(RoboticsError::InvalidParameter(format!(
                 "unknown link '{base}' or '{tip}'"
@@ -548,22 +734,39 @@ impl KinematicChain {
             link_names.push(joint.child.clone());
         }
 
-        // Geometry of each chain link plus everything fixed to it that is not
-        // itself on the chain.
+        // Geometry of each chain link plus that of everything between it and
+        // the other chain links.
         let mut link_geometry = Vec::with_capacity(link_names.len());
-        for name in &link_names {
+        let mut carried = Vec::new();
+        let mut shaped = vec![Vec::new(); link_names.len()];
+        for (index, name) in link_names.iter().enumerate() {
             let mut geometry = Vec::new();
-            let mut stack = vec![(name.clone(), Isometry3::identity())];
-            while let Some((link, offset)) = stack.pop() {
-                if let Some(l) = model.link(&link) {
-                    geometry.extend(l.collisions.iter().map(|c| CollisionGeometry {
-                        origin: offset * c.origin,
-                        geometry: c.geometry.clone(),
-                    }));
+            let mut stack = vec![(name.as_str(), name.as_str(), Isometry3::identity())];
+            while let Some((link, from, offset)) = stack.pop() {
+                let collisions = model.link(link).map_or(&[][..], |l| &l.collisions);
+                geometry.extend(collisions.iter().map(|c| CollisionGeometry {
+                    origin: offset * c.origin,
+                    geometry: c.geometry.clone(),
+                }));
+                if link != name {
+                    carried.push((link.to_string(), index));
                 }
-                for child in model.joints.iter().filter(|j| j.parent == link) {
-                    if child.joint_type == JointType::Fixed && !link_names.contains(&child.child) {
-                        stack.push((child.child.clone(), offset * child.origin));
+                if !collisions.is_empty() {
+                    shaped[index].push(link.to_string());
+                }
+                for joint in &model.joints {
+                    let (next, step) = if joint.parent == link {
+                        (&joint.child, model.fixed_transform(joint, others))
+                    } else if joint.child == link {
+                        (
+                            &joint.parent,
+                            model.fixed_transform(joint, others).inverse(),
+                        )
+                    } else {
+                        continue;
+                    };
+                    if next != from && !link_names.contains(next) {
+                        stack.push((next, link, offset * step));
                     }
                 }
             }
@@ -575,6 +778,8 @@ impl KinematicChain {
             segments,
             joints,
             link_geometry,
+            carried,
+            shaped,
             tool_offset: Isometry3::identity(),
         })
     }
@@ -624,7 +829,21 @@ impl KinematicChain {
         &self.link_names
     }
 
-    /// Collision geometry of chain link `index`, in that link's frame.
+    /// Index of the chain link of this name, or of the one that carries it.
+    pub fn link_index(&self, name: &str) -> Option<usize> {
+        let carried = || self.carried.iter().find(|(n, _)| n == name);
+        let on_chain = self.link_names.iter().position(|n| n == name);
+        on_chain.or_else(|| carried().map(|&(_, index)| index))
+    }
+
+    /// Names of the links whose shapes move with a chain link, its own first
+    /// if it has one.
+    pub fn shaped_links(&self, index: usize) -> &[String] {
+        &self.shaped[index]
+    }
+
+    /// Collision geometry of chain link `index`, in that link's frame, with
+    /// that of the links it carries.
     pub fn link_geometry(&self, index: usize) -> &[CollisionGeometry] {
         &self.link_geometry[index]
     }
@@ -682,7 +901,7 @@ impl KinematicChain {
     }
 
     /// A state drawn evenly from within the joint limits.
-    pub(crate) fn random_state(&self, rng: &mut impl Rng) -> Vec<f64> {
+    pub fn random_state(&self, rng: &mut impl Rng) -> Vec<f64> {
         let draw = |j: &ChainJoint| {
             if j.lower < j.upper {
                 rng.random_range(j.lower..=j.upper)
@@ -948,5 +1167,80 @@ pub(crate) mod tests {
             }
             assert!((jacobian[(5, i)] - 1.0).abs() < 1e-12);
         }
+    }
+
+    /// An arm on a column, with a hand of two fingers and a camera mast.
+    pub(crate) const WITH_HAND: &str = r#"
+<robot name="with_hand">
+  <link name="column"><collision><geometry><box size="0.1 0.1 0.6"/></geometry></collision></link>
+  <link name="base"/>
+  <link name="mast"><collision><geometry><mesh filename="package://parts/angle.stl" scale="1 1 2"/></geometry></collision></link>
+  <link name="arm"><collision><origin xyz="0.3 0 0"/><geometry><box size="0.4 0.05 0.05"/></geometry></collision></link>
+  <link name="hand"/>
+  <link name="left"><collision><geometry><box size="0.1 0.01 0.02"/></geometry></collision></link>
+  <link name="right"><collision><geometry><box size="0.1 0.01 0.02"/></geometry></collision></link>
+  <joint name="mount" type="fixed"><parent link="column"/><child link="base"/><origin xyz="0 0 0.4"/><axis xyz="0 0 0"/></joint>
+  <joint name="mast_joint" type="revolute"><parent link="base"/><child link="mast"/>
+    <origin xyz="-0.5 0 0"/><axis xyz="0 0 1"/><limit lower="1" upper="3" velocity="1" effort="1"/></joint>
+  <joint name="turn" type="revolute"><parent link="base"/><child link="arm"/>
+    <axis xyz="0 1 0"/><limit lower="-3" upper="3" velocity="2" effort="10"/></joint>
+  <joint name="wrist" type="fixed"><parent link="arm"/><child link="hand"/><origin xyz="0.6 0 0"/></joint>
+  <joint name="open" type="prismatic"><parent link="hand"/><child link="left"/>
+    <axis xyz="0 1 0"/><limit lower="0" upper="0.04" velocity="1" effort="1"/></joint>
+  <joint name="open_too" type="prismatic"><parent link="hand"/><child link="right"/>
+    <axis xyz="0 -1 0"/><limit lower="0" upper="0.04" velocity="1" effort="1"/><mimic joint="open"/></joint>
+</robot>"#;
+
+    #[test]
+    fn a_chain_carries_the_rest_of_the_robot() {
+        let model = RobotModel::from_urdf_str(WITH_HAND).unwrap();
+        let chain = model.chain_with("base", "hand", &[("open", 0.03)]).unwrap();
+        assert_eq!(chain.link_names(), ["base", "arm", "hand"]);
+        assert_eq!(chain.link_index("column"), Some(0));
+        assert_eq!(chain.link_index("left"), Some(2));
+        assert_eq!(chain.link_index("nobody"), None);
+        let names = chain.shaped_links(2);
+        assert!(names.len() == 2 && names.contains(&"right".to_string()));
+        let fingers: Vec<f64> = chain
+            .link_geometry(2)
+            .iter()
+            .map(|g| g.origin.translation.y)
+            .collect();
+        assert!(fingers.contains(&0.03) && fingers.contains(&-0.03));
+        let column = chain.link_geometry(0);
+        assert!(column.iter().any(|g| g.origin.translation.z == -0.4));
+        // As near to zero as the limits of the joint allow.
+        let turned = column.iter().map(|g| g.origin.rotation.angle());
+        assert!((turned.fold(0.0, f64::max) - 1.0).abs() < 1e-12);
+        assert!(model.chain_with("base", "hand", &[("shut", 0.0)]).is_err());
+    }
+
+    #[test]
+    fn reads_the_meshes_of_a_file() {
+        let folder = std::env::temp_dir().join(format!("rr_mesh_{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("share/parts")).unwrap();
+        let mut text = String::from("solid angle\n");
+        for corner in crate::mesh::tests::angle().triangles().iter().flatten() {
+            text += &format!("vertex {} {} {}\n", corner.x, corner.y, corner.z);
+        }
+        std::fs::write(folder.join("robot.urdf"), WITH_HAND).unwrap();
+        let nothing = RobotModel::from_urdf_file(folder.join("robot.urdf"), &[&folder]);
+        std::fs::write(folder.join("share/parts/angle.stl"), text).unwrap();
+        let packages = [folder.join("other"), folder.join("share")];
+        let model = RobotModel::from_urdf_file(folder.join("robot.urdf"), &packages);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(nothing.unwrap_err().to_string().contains("angle.stl"));
+        let model = model.unwrap();
+        assert!(model.unread_meshes().is_empty());
+        let Geometry::Mesh {
+            mesh: Some(mesh), ..
+        } = &model.link("mast").unwrap().collisions[0].geometry
+        else {
+            panic!("no mesh");
+        };
+        let top = mesh.triangles().iter().flatten().map(|p| p.z);
+        assert!((top.fold(0.0, f64::max) - 0.8).abs() < 1e-6);
+        let unread = RobotModel::from_urdf_str(WITH_HAND).unwrap();
+        assert_eq!(unread.unread_meshes(), ["package://parts/angle.stl"]);
     }
 }

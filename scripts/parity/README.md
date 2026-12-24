@@ -14,6 +14,11 @@ every result with the same code.
 
 Run step 1 on the machine that will report timings; copy the directory if
 ROS runs elsewhere (timings are then not comparable, quality metrics are).
+Another arm for the MoveIt queries, meshes included: `--robot URDF --chain
+BASE,TIP`, with `--packages FOLDER` if its `package://` files are not under
+`/opt/ros/jazzy/share` and `--scale S` for a larger table scene. Step 2b then also
+checks 5000 random states, and `compare` counts where the two disagree.
+
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
 `--seed S` (a different map and query set), `--upright DEG` (arm queries that
 keep the tool pointing down the whole way; `moveit_bench.py` then sets a path

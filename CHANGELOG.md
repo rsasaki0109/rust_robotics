@@ -50,6 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Arms and objects made of triangle meshes: `RobotModel::from_urdf_file` reads
+  the STL and OBJ files of a URDF, `Shape::Mesh` is for objects, and hollows
+  stay hollow. Links off the planned chain, such as fingers, are carried along
+  (`chain_with` sets their joints), and `PlanningScene::allow_from_srdf` takes
+  over disabled collisions. Example `headless_arm_meshes`, compared with MoveIt
+  on four arms in [docs/moveit_parity.md](docs/moveit_parity.md).
+- `RrtConnect::plan_to_pose` searches towards all inverse kinematics solutions
+  at once if none can be reached directly, and turns joints the shorter way.
 - `PlanningScene` checks the boxes and cylinders of a robot as they are, not as
   capsules around them, so arms get closer to things and solve more tasks.
   Shortcuts of `RrtConnect` keep 1 mm on top of the padding.

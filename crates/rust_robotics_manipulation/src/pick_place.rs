@@ -18,6 +18,8 @@
 //! from the grasp and the place outwards. The gripper closes before the lift
 //! and opens before the retreat, while the arm stands still.
 
+use std::sync::Arc;
+
 use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
@@ -343,8 +345,8 @@ impl Task<'_> {
     }
 
     /// `scene`, with the object allowed to touch what it stands on at `pose`.
-    /// A straight motion away from there only gets further out of it, because
-    /// all shapes are convex.
+    /// A straight motion away from there only gets further out of it if both
+    /// are convex; see [`Self::raise_off`] for the others.
     fn resting(&self, scene: &PlanningScene, pose: &Isometry3<f64>) -> PlanningScene {
         let item = self.item_at(pose);
         let mut resting = scene.clone();
@@ -352,6 +354,37 @@ impl Task<'_> {
             resting.allow_objects_touching(&item.name, &other);
         }
         resting
+    }
+
+    /// The object held at `q` raised from `pose` with the scene that
+    /// [`Self::resting`] gives for that. If it or what it stands on has a
+    /// hollow, such as a bin with the object in it, the object made a little
+    /// smaller also has to stay clear of that on the way.
+    fn raise_off(
+        &self,
+        holding: &PlanningScene,
+        resting: &PlanningScene,
+        pose: &Isometry3<f64>,
+        q: &[f64],
+    ) -> Option<Path> {
+        let path = self.raise(resting, q)?;
+        let item = self.item_at(pose);
+        let below = holding.objects_near(&item, holding.padding() + REST);
+        let around = holding.objects().iter();
+        let mut around = around.filter(|o| below.contains(&o.name));
+        if item.shape.is_convex() && around.all(|o| o.shape.is_convex()) {
+            return Some(path);
+        }
+        let mut strict = holding.clone();
+        strict.detach_object(&item.name, q).ok()?;
+        strict.add_object(WorldObject {
+            shape: smaller(&item.shape),
+            ..item.clone()
+        });
+        let hand = strict.chain().link_names().last()?.clone();
+        strict.attach_object(&item.name, &hand, q).ok()?;
+        strict.set_padding(strict.padding().min(REST / 2.0));
+        strict.is_path_valid(&path).then_some(path)
     }
 
     fn item_at(&self, pose: &Isometry3<f64>) -> WorldObject {
@@ -378,7 +411,7 @@ impl Task<'_> {
                 let mut holding = near.clone();
                 holding.attach_object(&item.name, &hand, &q)?;
                 let lifting = self.resting(&holding, &item.pose);
-                let Some(lift) = self.raise(&lifting, &q) else {
+                let Some(lift) = self.raise_off(&holding, &lifting, &item.pose, &q) else {
                     continue;
                 };
                 if holding.is_state_valid(&lift[lift.len() - 1]) {
@@ -410,7 +443,7 @@ impl Task<'_> {
             }
             let lowering = self.resting(&pick.holding, pose);
             for q in self.postures(&lowering, lifted, &(pose * self.grasps[pick.grasp])) {
-                let Some(mut lower) = self.raise(&lowering, &q) else {
+                let Some(mut lower) = self.raise_off(&pick.holding, &lowering, pose, &q) else {
                     continue;
                 };
                 lower.reverse();
@@ -523,6 +556,10 @@ fn smaller(shape: &Shape) -> Shape {
         Shape::Box { half_extents } => Shape::Box {
             half_extents: half_extents.map(less),
         },
+        Shape::Mesh(mesh) => {
+            let smaller = mesh.shrunk(REST);
+            smaller.map_or_else(|_| shape.clone(), |mesh| Shape::Mesh(Arc::new(mesh)))
+        }
     }
 }
 
@@ -659,6 +696,33 @@ mod tests {
             let plan = planner.plan(&HOME, "part", &grasps, &[place]).unwrap();
             check(&scene, &plan, &place, keep_upright.unwrap_or(4.0));
         }
+    }
+
+    #[test]
+    fn a_part_does_not_go_through_the_lip_of_its_holder() {
+        use crate::mesh::{tests::boxed as sides, Mesh};
+        let part = [0.09, 0.03, 0.01];
+        let place = Isometry3::translation(0.5, 0.3, 0.21);
+        // A plate with a post next to the part, which bends over it or not.
+        let planned = |lip: bool| {
+            let mut holder = sides([-0.1, -0.05, 0.0], [0.13, 0.05, 0.01]);
+            holder.extend(sides([0.11, -0.05, 0.01], [0.13, 0.05, 0.04]));
+            if lip {
+                holder.extend(sides([0.07, -0.05, 0.035], [0.11, 0.05, 0.04]));
+            }
+            let mut scene = scene();
+            scene.add_object(WorldObject::new(
+                "holder",
+                Shape::Mesh(Arc::new(Mesh::new(holder).unwrap())),
+                Isometry3::translation(0.5, -0.3, 0.2),
+            ));
+            scene.add_object(boxed("part", part, [0.5, -0.3, 0.22]));
+            let planner = PickPlace::new(&scene, config()).unwrap();
+            let grasps = box_grasps(&part.into(), 0.08, 0.02);
+            planner.plan(&HOME, "part", &grasps, &[place])
+        };
+        planned(false).unwrap();
+        assert!(planned(true).is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! | `JointModelGroup` (chain) | [`robot_model::KinematicChain`] |
 //! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
+//! | Mesh collision (FCL) | [`mesh::Mesh`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
 //! | Path constraints (orientation, position) | [`constrained::ConstrainedRrtConnect`] |
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
@@ -20,6 +21,7 @@ pub mod collision;
 pub mod constrained;
 mod convex;
 pub mod ik;
+pub mod mesh;
 pub mod pick_place;
 pub mod planner;
 pub mod robot_model;
@@ -29,6 +31,7 @@ pub mod time_parameterization;
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 pub use ik::{solve_ik, IkConfig, IkSolution};
+pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
 pub use robot_model::{KinematicChain, RobotModel};

@@ -98,7 +98,7 @@ cargo run --release -p rust_robotics --example headless_costmap_navigation \
 
 URDF, planning scene with a sampled collision matrix, IK pose goals,
 RRT-Connect, TOPP-RA time parameterization, Cartesian moves and pick and
-place for a 6-DOF arm:
+place, for arms described by boxes and cylinders or by meshes:
 
 ```bash
 cargo run --release -p rust_robotics --example headless_arm_motion_planning \

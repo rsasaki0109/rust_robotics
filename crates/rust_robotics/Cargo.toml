@@ -256,6 +256,11 @@ path = "examples/headless_arm_motion_planning.rs"
 required-features = ["manipulation"]
 
 [[example]]
+name = "headless_arm_meshes"
+path = "examples/headless_arm_meshes.rs"
+required-features = ["manipulation"]
+
+[[example]]
 name = "headless_pick_and_place"
 path = "examples/headless_pick_and_place.rs"
 required-features = ["manipulation"]

@@ -3,7 +3,8 @@
 Manipulator motion planning for the RustRobotics workspace, covering the core
 of what MoveIt provides for a single arm:
 
-- URDF parsing (links, joints, limits, collision geometry)
+- URDF parsing (links, joints, limits, collision geometry with STL and OBJ
+  meshes)
 - kinematic chains: forward kinematics and the geometric Jacobian
 - inverse kinematics: damped least squares with random restarts
 - planning scene: self and world collision checking with an allowed

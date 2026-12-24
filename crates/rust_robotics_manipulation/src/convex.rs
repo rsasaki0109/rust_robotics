@@ -6,6 +6,41 @@ use nalgebra::Vector3;
 const TOLERANCE: f64 = 1e-6;
 const ITERATIONS: usize = 64;
 
+/// What a distance is wanted for, which saves working it out in full.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Need {
+    /// Up to here it does not matter by how much two things are too close.
+    pub padding: f64,
+    /// From here on it does not matter how far apart they are.
+    pub enough: f64,
+}
+
+impl Need {
+    /// The distance itself.
+    pub const EXACT: Self = Self {
+        padding: f64::INFINITY,
+        enough: f64::INFINITY,
+    };
+
+    /// The same for a distance that is larger by `by`.
+    pub fn plus(self, by: f64) -> Self {
+        Self {
+            padding: self.padding + by,
+            enough: self.enough + by,
+        }
+    }
+
+    /// Whether this distance settles it that two things are too close.
+    pub fn touching(&self, distance: f64) -> bool {
+        distance
+            <= if self.padding.is_finite() {
+                self.padding
+            } else {
+                0.0
+            }
+    }
+}
+
 /// Point of the convex hull of `points` closest to the origin, where the last
 /// of them has brought it closer. Drops those that it does not depend on.
 fn closest_to_origin(points: &mut Vec<Vector3<f64>>) -> Vector3<f64> {
@@ -63,12 +98,12 @@ fn closest_to_origin(points: &mut Vec<Vector3<f64>>) -> Vector3<f64> {
 
 /// Distance between two convex shapes, given the point of each that is
 /// furthest in a direction, and a vector from the second to the first. Of what
-/// is beyond `padding`, a tenth may be missing.
+/// is beyond the padding, a tenth may be missing.
 pub(crate) fn distance(
     first: impl Fn(&Vector3<f64>) -> Vector3<f64>,
     second: impl Fn(&Vector3<f64>) -> Vector3<f64>,
     between: Vector3<f64>,
-    padding: f64,
+    need: Need,
 ) -> f64 {
     let furthest = |way: &Vector3<f64>| first(way) - second(&-way);
     let mut nearest = furthest(&-between);
@@ -80,11 +115,18 @@ pub(crate) fn distance(
         if length < TOLERANCE {
             return 0.0;
         }
+        if need.touching(length) {
+            return length;
+        }
         let point = furthest(&-nearest);
         // Nothing of the difference is nearer than the plane through here.
         proven = proven.max(point.dot(&nearest) / length);
-        let enough = TOLERANCE.max(0.1 * (length - padding));
-        if length - proven < enough || points.contains(&point) || points.len() == 4 {
+        let enough = TOLERANCE.max(0.1 * (length - need.padding));
+        if length - proven < enough
+            || proven >= need.enough
+            || points.contains(&point)
+            || points.len() == 4
+        {
             break;
         }
         points.push(point);

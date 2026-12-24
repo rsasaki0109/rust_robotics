@@ -158,6 +158,21 @@ pub fn path_length(path: &[Vec<f64>]) -> f64 {
         .sum()
 }
 
+/// The same tool pose with each joint that can turn by more than a full turn
+/// at the one of its equal positions nearest to `start`.
+fn nearest_turns(chain: &KinematicChain, start: &[f64], mut q: Vec<f64>) -> Vec<f64> {
+    use std::f64::consts::TAU;
+    for ((v, from), joint) in q.iter_mut().zip(start).zip(chain.joints()) {
+        if !joint.prismatic {
+            let turned = *v + ((from - *v) / TAU).round() * TAU;
+            if joint.lower <= turned && turned <= joint.upper {
+                *v = turned;
+            }
+        }
+    }
+    q
+}
+
 /// Joint goals for a tool pose from the IK seeds numbered `candidates`,
 /// nearest to `start` first.
 pub(crate) fn ik_goals(
@@ -180,13 +195,18 @@ pub(crate) fn ik_goals(
                 vec![0.0; chain.dof()]
             };
             let solution = solve_ik_filtered(chain, target, &seed, &config, &valid);
-            solution.ok().map(|s| s.q)
+            solution.ok().map(|s| nearest_turns(chain, start, s.q))
         })
         .collect();
     let away = |q: &[f64]| path_length(&[start.to_vec(), q.to_vec()]);
     goals.sort_by(|a, b| away(a).total_cmp(&away(b)));
+    goals.dedup_by(|a, b| max_norm(a, b) < 1e-3);
     goals
 }
+
+/// IK seeds tried on top if there is no straight way to a tool pose: some of
+/// the solutions may be cut off from the start.
+const MORE_CANDIDATES: usize = 12;
 
 /// Clearance that shortcuts of a path have to keep on top of the padding, if
 /// its ends do \[m\]. Otherwise they are drawn to the obstacles until they all
@@ -250,27 +270,41 @@ impl<'a> RrtConnect<'a> {
     /// Plan from `start` to `goal`; returns smoothed waypoints including
     /// both ends.
     pub fn plan(&self, start: &[f64], goal: &[f64]) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
-        let dof = self.scene.chain().dof();
-        if start.len() != dof || goal.len() != dof {
+        self.check_start(start)?;
+        if goal.len() != start.len() {
             return Err(RoboticsError::InvalidParameter(format!(
-                "start and goal need {dof} values"
+                "start and goal need {} values",
+                start.len()
             )));
-        }
-        if !self.scene.is_state_valid(start) {
-            return Err(RoboticsError::PlanningError(
-                "start state is invalid".to_string(),
-            ));
         }
         if !self.scene.is_state_valid(goal) {
             return Err(RoboticsError::PlanningError(
                 "goal state is invalid".to_string(),
             ));
         }
+        self.plan_to_any(start, vec![goal.to_vec()], Vec::new)
+    }
+
+    /// Plan to one of several valid goals, the first that a straight motion
+    /// leads to if there is one. If not, `more` of them are asked for.
+    fn plan_to_any(
+        &self,
+        start: &[f64],
+        mut goals: Vec<Vec<f64>>,
+        more: impl FnOnce() -> Vec<Vec<f64>>,
+    ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let mut stats = PlanStats::default();
-        let raw = if self.scene.is_motion_valid(start, goal) {
-            vec![start.to_vec(), goal.to_vec()]
-        } else {
-            self.grow(start, goal, &mut stats)?
+        let direct = |goal: &&Vec<f64>| self.scene.is_motion_valid(start, goal);
+        let raw = match goals.iter().find(direct) {
+            Some(goal) => vec![start.to_vec(), goal.clone()],
+            None => {
+                for goal in more() {
+                    if goals.iter().all(|known| max_norm(known, &goal) > 1e-3) {
+                        goals.push(goal);
+                    }
+                }
+                self.grow(start, goals, &mut stats)?
+            }
         };
         stats.raw_waypoints = raw.len();
         stats.raw_length = path_length(&raw);
@@ -282,12 +316,12 @@ impl<'a> RrtConnect<'a> {
     fn grow(
         &self,
         start: &[f64],
-        goal: &[f64],
+        goals: Vec<Vec<f64>>,
         stats: &mut PlanStats,
     ) -> RoboticsResult<Vec<Vec<f64>>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed);
         let mut a = Tree::new(start.to_vec());
-        let mut b = Tree::new(goal.to_vec());
+        let mut b = Tree::with_roots(goals);
         let mut a_is_start = true;
         for iteration in 0..self.config.max_iterations {
             stats.iterations = iteration + 1;
@@ -374,7 +408,8 @@ impl<'a> RrtConnect<'a> {
     }
 
     /// Plan to a tool pose: solve IK for collision-free goal configurations
-    /// (several IK seeds, nearest solution to `start` kept), then plan.
+    /// from several seeds, then plan to whichever of them is reached first,
+    /// trying those near `start` first.
     pub fn plan_to_pose(
         &self,
         start: &[f64],
@@ -382,19 +417,35 @@ impl<'a> RrtConnect<'a> {
         ik: &IkConfig,
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
-        let valid = |q: &[f64]| self.scene.is_state_valid(q);
-        let goals = ik_goals(
-            self.scene.chain(),
-            start,
-            target,
-            ik,
-            0..goal_candidates.max(1),
-            valid,
-        );
-        let goal = goals.first().ok_or_else(|| {
-            RoboticsError::PlanningError("no collision-free IK solution for the target".to_string())
-        })?;
-        self.plan(start, goal)
+        let chain = self.scene.chain();
+        self.check_start(start)?;
+        let some = goal_candidates.max(1);
+        let goals = |candidates| {
+            let valid = |q: &[f64]| self.scene.is_state_valid(q);
+            ik_goals(chain, start, target, ik, candidates, valid)
+        };
+        let first = goals(0..some);
+        if first.is_empty() {
+            return Err(RoboticsError::PlanningError(
+                "no collision-free IK solution for the target".to_string(),
+            ));
+        }
+        self.plan_to_any(start, first, || goals(some..some + MORE_CANDIDATES))
+    }
+
+    fn check_start(&self, start: &[f64]) -> RoboticsResult<()> {
+        let dof = self.scene.chain().dof();
+        if start.len() != dof {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "start and goal need {dof} values"
+            )));
+        }
+        if !self.scene.is_state_valid(start) {
+            return Err(RoboticsError::PlanningError(
+                "start state is invalid".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

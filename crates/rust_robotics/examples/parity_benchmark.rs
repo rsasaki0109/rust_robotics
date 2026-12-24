@@ -16,6 +16,8 @@
 //! Options (after the directory): `--problems N` (Nav2 problems, default
 //! 50), `--queries N` (MoveIt queries and pick and place tasks, default 30), `--repeats N` (timing
 //! repeats, default 5), `--seed S` (another map and query set, default 0),
+//! `--robot URDF`, `--packages FOLDER`, `--chain BASE,TIP` (another arm for the
+//! MoveIt queries, with its meshes) and `--scale S` (size of the table scene),
 //! `--runs N` (closed-loop runs per kind, default 12), `--map FILE` (use a
 //! 20 m piece of this PGM map, chosen by the seed, instead of a generated
 //! office). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
@@ -67,6 +69,8 @@ struct Options {
     seed: u64,
     runs: usize,
     map: Option<PathBuf>,
+    /// Arm to plan for.
+    robot: Robot,
     /// Keep the tool pointing down on the whole way, give or take \[rad\].
     upright: Option<f64>,
 }
@@ -81,6 +85,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         runs: 12,
         map: None,
         upright: None,
+        robot: Robot::default(),
     };
     let mut i = 0;
     while i < args.len() {
@@ -110,6 +115,27 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--upright" => {
                 let degrees = args.get(i + 1).ok_or("--upright needs degrees")?;
                 options.upright = Some(degrees.parse::<f64>()?.to_radians());
+                i += 1;
+            }
+            "--robot" => {
+                let file = args.get(i + 1).ok_or("--robot needs a URDF file")?;
+                options.robot.urdf = Some(fs::canonicalize(file)?);
+                i += 1;
+            }
+            "--packages" => {
+                let folder = args.get(i + 1).ok_or("--packages needs a folder")?;
+                options.robot.packages.clone_from(folder);
+                i += 1;
+            }
+            "--chain" => {
+                let ends = args.get(i + 1).and_then(|ends| ends.split_once(','));
+                let (base, tip) = ends.ok_or("--chain needs BASE,TIP")?;
+                (options.robot.base, options.robot.tip) = (base.into(), tip.into());
+                i += 1;
+            }
+            "--scale" => {
+                let scale = args.get(i + 1).ok_or("--scale needs a number")?;
+                options.robot.scale = scale.parse()?;
                 i += 1;
             }
             "--map" => {
@@ -661,23 +687,102 @@ fn table_objects() -> Vec<(&'static str, [f64; 3], [f64; 3])> {
     ]
 }
 
-/// The arm scene shared with MoveIt: no padding, base bolted to the floor,
-/// collision matrix sampled with a fixed seed (exported as the SRDF).
-fn arm_scene() -> Result<PlanningScene> {
-    let chain = RobotModel::from_urdf_str(ARM6_URDF)?.chain("base_link", "tool0")?;
-    let mut scene = PlanningScene::new(chain);
-    for (name, half, at) in table_objects() {
-        scene.add_object(WorldObject::new(
-            name,
-            Shape::Box {
-                half_extents: Vector3::new(half[0], half[1], half[2]),
-            },
-            Isometry3::translation(at[0], at[1], at[2]),
-        ));
+/// An arm to plan for: the sample arm, or one from a file.
+#[derive(Clone)]
+struct Robot {
+    urdf: Option<PathBuf>,
+    /// Folder of the ROS packages that its meshes are in.
+    packages: String,
+    base: String,
+    tip: String,
+    /// Size of the scene.
+    scale: f64,
+}
+
+impl Default for Robot {
+    fn default() -> Self {
+        Self {
+            urdf: None,
+            packages: "/opt/ros/jazzy/share".into(),
+            base: "base_link".into(),
+            tip: "tool0".into(),
+            scale: 1.0,
+        }
     }
-    scene.allow_object_collision("base_link", "floor")?;
-    scene.generate_collision_matrix(10_000, 0.95, 1);
-    Ok(scene)
+}
+
+impl Robot {
+    fn to_json(&self) -> Value {
+        json!({"urdf": self.urdf, "packages": self.packages, "base": self.base,
+               "tip": self.tip, "scale": self.scale})
+    }
+
+    fn from_json(value: &Value) -> Self {
+        let text = |key: &str| value[key].as_str().unwrap_or_default().to_string();
+        Self {
+            urdf: value["urdf"].as_str().map(PathBuf::from),
+            packages: text("packages"),
+            base: text("base"),
+            tip: text("tip"),
+            scale: value["scale"].as_f64().unwrap_or(1.0),
+        }
+    }
+
+    fn objects(&self) -> Vec<(&'static str, [f64; 3], [f64; 3])> {
+        let sized = |v: [f64; 3]| v.map(|v| v * self.scale);
+        let objects = table_objects().into_iter();
+        objects
+            .map(|(name, half, at)| (name, sized(half), sized(at)))
+            .collect()
+    }
+
+    /// The arm scene shared with MoveIt: no padding, base bolted to the floor,
+    /// collision matrix sampled with a fixed seed (exported as the SRDF).
+    fn scene(&self) -> Result<PlanningScene> {
+        let model = match &self.urdf {
+            Some(file) => RobotModel::from_urdf_file(file, &[&self.packages])?,
+            None => RobotModel::from_urdf_str(ARM6_URDF)?,
+        };
+        let mut scene = PlanningScene::new(model.chain(&self.base, &self.tip)?);
+        for (name, half, at) in self.objects() {
+            scene.add_object(WorldObject::new(
+                name,
+                Shape::Box {
+                    half_extents: Vector3::from(half),
+                },
+                Isometry3::translation(at[0], at[1], at[2]),
+            ));
+        }
+        for link in bolted(&scene) {
+            scene.allow_object_collision(&link, "floor")?;
+        }
+        scene.generate_collision_matrix(10_000, 0.95, 1);
+        Ok(scene)
+    }
+}
+
+/// The links that no joint moves.
+fn bolted(scene: &PlanningScene) -> Vec<String> {
+    let chain = scene.chain();
+    let at = |q: f64| chain.link_poses(&vec![q; chain.dof()]);
+    let poses = at(0.0).into_iter().zip(at(0.1));
+    let still = poses.zip(chain.link_names()).filter(|((a, b), _)| a == b);
+    still.map(|(_, name)| name.clone()).collect()
+}
+
+fn arm_scene() -> Result<PlanningScene> {
+    Robot::default().scene()
+}
+
+/// States to compare the collision checks on.
+fn random_states(scene: &PlanningScene, count: usize) -> Vec<Vec<f64>> {
+    let mut rng = StdRng::seed_from_u64(5);
+    let joints = scene.chain().joints();
+    let mut draw = || {
+        let one = joints.iter();
+        one.map(|j| rng.random_range(j.lower..=j.upper)).collect()
+    };
+    (0..count).map(|_| draw()).collect()
 }
 
 struct Query {
@@ -693,6 +798,7 @@ struct Query {
 /// With `upright` the tool points down in all of them.
 fn arm_queries(
     scene: &PlanningScene,
+    robot: &Robot,
     count: usize,
     seed: u64,
     upright: bool,
@@ -701,8 +807,16 @@ fn arm_queries(
     let down = ConstrainedRrtConnect::new(scene, vec![tool_down(1e-3)], config)?;
     let chain = scene.chain();
     let mut rng = StdRng::seed_from_u64(seed);
+    // Neighbouring links of some arms are never 3 cm apart.
+    let clear = if robot.urdf.is_some() { 0.01 } else { 0.03 };
     let mut queries = Vec::new();
     let mut start = HOME.to_vec();
+    if chain.dof() != HOME.len() || !scene.is_state_valid(&start) {
+        start = random_states(scene, 1000)
+            .into_iter()
+            .find(|q| scene.is_state_valid(q))
+            .ok_or("no valid state")?;
+    }
     if upright {
         start = down.project(&start).ok_or("no upright home")?;
     }
@@ -720,7 +834,10 @@ fn arm_queries(
             false => q,
         };
         let pose = chain.forward_kinematics(&q);
-        if !scene.is_state_valid(&q) || pose.translation.z < 0.3 || scene.min_distance(&q) < 0.03 {
+        if !scene.is_state_valid(&q)
+            || pose.translation.z < 0.3 * robot.scale
+            || scene.min_distance(&q) < clear
+        {
             continue;
         }
         queries.push(Query {
@@ -744,29 +861,55 @@ fn tool_down(tolerance: f64) -> ToolConstraint {
     }
 }
 
-fn srdf(scene: &PlanningScene) -> String {
+fn srdf(scene: &PlanningScene, robot: &Robot, name: &str) -> String {
     let mut out = String::from(
-        "<?xml version=\"1.0\"?>\n<robot name=\"arm6\">\n  <group name=\"arm\">\n    <chain base_link=\"base_link\" tip_link=\"tool0\"/>\n  </group>\n",
-    );
-    for (a, b, reason) in scene.disabled_pairs() {
+        "<?xml version=\"1.0\"?>\n<robot name=\"NAME\">\n  <group name=\"arm\">\n    <chain base_link=\"BASE\" tip_link=\"TIP\"/>\n  </group>\n",
+    )
+    .replace("NAME", name)
+    .replace("BASE", &robot.base)
+    .replace("TIP", &robot.tip);
+    // Links that move together are one here; MoveIt sees each of them.
+    let chain = scene.chain();
+    let together = |name: &str| {
+        let index = chain.link_index(name).unwrap_or(0);
+        chain.shaped_links(index).to_vec()
+    };
+    let mut disable = |a: &str, b: &str, reason: &str| {
         out.push_str(&format!(
-            "  <disable_collisions link1=\"{a}\" link2=\"{b}\" reason=\"{reason:?}\"/>\n"
+            "  <disable_collisions link1=\"{a}\" link2=\"{b}\" reason=\"{reason}\"/>\n"
         ));
+    };
+    for (a, b, reason) in scene.disabled_pairs() {
+        for a in together(&a) {
+            for b in together(&b) {
+                disable(&a, &b, &format!("{reason:?}"));
+            }
+        }
     }
-    // Links fixed to a chain link (gripper, tool0) are merged into it here;
-    // MoveIt sees them separately, so disable them against their parents.
-    out.push_str("  <disable_collisions link1=\"link6\" link2=\"gripper\" reason=\"Adjacent\"/>\n");
-    out.push_str("  <disable_collisions link1=\"gripper\" link2=\"tool0\" reason=\"Adjacent\"/>\n");
+    for name in chain.link_names() {
+        let links = together(name);
+        for (k, a) in links.iter().enumerate() {
+            for b in &links[k + 1..] {
+                disable(a, b, "Adjacent");
+            }
+        }
+    }
     out.push_str("</robot>\n");
     out
 }
 
 fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
     let dir = dir.join("moveit");
-    let scene = arm_scene()?;
+    let robot = &options.robot;
+    let scene = robot.scene()?;
     let chain = scene.chain();
-    write(&dir.join("arm6.urdf"), ARM6_URDF)?;
-    write(&dir.join("arm6.srdf"), srdf(&scene))?;
+    let urdf = match &robot.urdf {
+        Some(file) => fs::read_to_string(file)?,
+        None => ARM6_URDF.to_string(),
+    };
+    let name = RobotModel::from_urdf_str(&urdf)?.name;
+    write(&dir.join("arm6.srdf"), srdf(&scene, robot, &name))?;
+    write(&dir.join("arm6.urdf"), urdf)?;
     write(
         &dir.join("kinematics.yaml"),
         "arm:\n  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin\n  kinematics_solver_search_resolution: 0.005\n  kinematics_solver_timeout: 0.05\n",
@@ -780,7 +923,11 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
     }
     write(&dir.join("joint_limits.yaml"), limits)?;
 
-    let objects: Vec<Value> = table_objects()
+    let bolted = bolted(&scene);
+    let bolted = bolted.iter().filter_map(|name| chain.link_index(name));
+    let bolted = bolted.flat_map(|index| chain.shaped_links(index));
+    let allowed: Vec<_> = bolted.map(|link| [link, "floor"]).collect();
+    let objects: Vec<Value> = robot.objects()
         .iter()
         .map(|(name, half, at)| {
             json!({"name": name, "type": "box", "size": [2.0 * half[0], 2.0 * half[1], 2.0 * half[2]],
@@ -790,15 +937,26 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
     write(
         &dir.join("scene.json"),
         serde_json::to_string_pretty(&json!({
-            "frame": "base_link",
+            "frame": robot.base,
+            "robot": robot.to_json(),
             "objects": objects,
-            "allowed_collisions": [["base_link", "floor"]],
+            "allowed_collisions": allowed,
             "padding": 0.0,
         }))?,
     )?;
 
+    let states = random_states(&scene, 5000);
+    let t = Instant::now();
+    let valid: Vec<bool> = states.iter().map(|q| scene.is_state_valid(q)).collect();
+    let each_us = t.elapsed().as_secs_f64() * 1e6 / states.len() as f64;
+    write(
+        &dir.join("states.json"),
+        serde_json::to_string(&json!({"states": states, "valid": valid, "each_us": each_us}))?,
+    )?;
+
     let queries = arm_queries(
         &scene,
+        robot,
         options.queries,
         11 + options.seed,
         options.upright.is_some(),
@@ -809,7 +967,7 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
         .map(|(id, q)| {
             let t = q.goal.translation.vector;
             let r = q.goal.rotation.coords; // (i, j, k, w)
-            json!({"id": id, "start": q.start, "goal_link": "tool0",
+            json!({"id": id, "start": q.start, "goal_link": robot.tip,
                    "goal_position": [t.x, t.y, t.z], "goal_orientation_xyzw": [r.x, r.y, r.z, r.w],
                    "reference_goal_joints": q.reference})
         })
@@ -908,6 +1066,36 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
     Ok(())
 }
 
+/// Do both find the same states free?
+fn compare_states(dir: &Path) -> Result<String> {
+    let Ok(theirs) = fs::read_to_string(dir.join("states_moveit.json")) else {
+        return Ok(String::new());
+    };
+    let theirs: Value = serde_json::from_str(&theirs)?;
+    let ours: Value = serde_json::from_str(&fs::read_to_string(dir.join("states.json"))?)?;
+    let flags = |v: &Value| -> Vec<bool> {
+        let flags = v["valid"].as_array().into_iter().flatten();
+        flags.filter_map(Value::as_bool).collect()
+    };
+    let (a, b) = (flags(&ours), flags(&theirs));
+    let count = |x: bool, y: bool| {
+        a.iter()
+            .zip(&b)
+            .filter(|&(&a, &b)| (a, b) == (x, y))
+            .count()
+    };
+    Ok(format!(
+        "\nCollision checks of {} random states: {} free and {} touching for both, {} only free here, {} only free for MoveIt; {:.1} us each here, {:.1} us for MoveIt\n",
+        a.len(),
+        count(true, true),
+        count(false, false),
+        count(true, false),
+        count(false, true),
+        ours["each_us"].as_f64().unwrap_or(f64::NAN),
+        theirs["each_us"].as_f64().unwrap_or(f64::NAN),
+    ))
+}
+
 struct ArmScore {
     planner: String,
     solved: Vec<bool>,
@@ -923,7 +1111,8 @@ struct ArmScore {
 
 fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
     let dir = dir.join("moveit");
-    let scene = arm_scene()?;
+    let spec: Value = serde_json::from_str(&fs::read_to_string(dir.join("scene.json"))?)?;
+    let scene = Robot::from_json(&spec["robot"]).scene()?;
     let chain = scene.chain();
     let queries: Value = serde_json::from_str(&fs::read_to_string(dir.join("queries.json"))?)?;
     let query_list = queries["queries"].as_array().cloned().unwrap_or_default();
@@ -1129,6 +1318,7 @@ fn compare(dir: &Path) -> Result<()> {
                 s.worst_a_ratio,
             ));
         }
+        report.push_str(&compare_states(&dir.join("moveit"))?);
         let queries = fs::read_to_string(dir.join("moveit/queries.json"))?;
         let queries: Value = serde_json::from_str(&queries)?;
         if let Some(tolerance) = queries["upright_tolerance"].as_f64() {

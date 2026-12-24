@@ -34,6 +34,8 @@ def read(path):
 
 
 def config_dict(moveit_dir, planner, constrained_space=False):
+    with open(os.path.join(moveit_dir, "queries.json")) as f:
+        joints = json.load(f)["joint_names"]
     joint_limits = yaml.safe_load(read(os.path.join(moveit_dir, "joint_limits.yaml")))
     kinematics = yaml.safe_load(read(os.path.join(moveit_dir, "kinematics.yaml")))
     # ROS parameters are strictly typed: "2" in YAML is an integer.
@@ -77,7 +79,7 @@ def config_dict(moveit_dir, planner, constrained_space=False):
             "arm": {
                 "default_planner_config": planner,
                 "planner_configs": ["RRTConnectkConfigDefault", "RRTstarkConfigDefault", "BiTRRTkConfigDefault"],
-                "projection_evaluator": "joints(shoulder_pan,shoulder_lift)",
+                "projection_evaluator": f"joints({joints[0]},{joints[1]})",
                 "longest_valid_segment_fraction": 0.005,
                 "enforce_constrained_state_space": constrained_space,
             },
@@ -93,7 +95,7 @@ def config_dict(moveit_dir, planner, constrained_space=False):
         "moveit_manage_controllers": False,
         "trajectory_execution": {"allowed_execution_duration_scaling": 1.2},
         "moveit_controller_manager": "moveit_simple_controller_manager/MoveItSimpleControllerManager",
-        "moveit_simple_controller_manager": {"controller_names": ["unused_controller"], "unused_controller": {"type": "FollowJointTrajectory", "action_ns": "follow_joint_trajectory", "default": True, "joints": ["shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3"]}},
+        "moveit_simple_controller_manager": {"controller_names": ["unused_controller"], "unused_controller": {"type": "FollowJointTrajectory", "action_ns": "follow_joint_trajectory", "default": True, "joints": joints}},
     }
 
 
@@ -113,6 +115,24 @@ def collision_objects(scene_spec):
         co.primitive_poses.append(p)
         co.operation = CollisionObject.ADD
         yield co
+
+
+def check_states(moveit_dir, robot_model, monitor, group):
+    """Check the exported random states for collisions."""
+    with open(os.path.join(moveit_dir, "states.json")) as f:
+        positions = json.load(f)["states"]
+    states = []
+    for q in positions:
+        state = RobotState(robot_model)
+        state.set_joint_group_positions(group, q)
+        state.update()
+        states.append(state)
+    with monitor.read_only() as scene:
+        t0 = time.perf_counter()
+        valid = [not scene.is_state_colliding(state, group) for state in states]
+        each_us = (time.perf_counter() - t0) * 1e6 / len(states)
+    with open(os.path.join(moveit_dir, "states_moveit.json"), "w") as f:
+        json.dump({"valid": valid, "each_us": each_us}, f)
 
 
 def main():
@@ -140,6 +160,7 @@ def main():
             scene.allowed_collision_matrix.set_entry(a, b, True)
         scene.current_state.update()
 
+    check_states(moveit_dir, robot_model, monitor, spec["group"])
     arm = moveit.get_planning_component(spec["group"])
     params = PlanRequestParameters(moveit, "parity")
     params.planning_pipeline = "ompl"

@@ -18,6 +18,9 @@ cargo run --release -p rust_robotics --example headless_arm_constraints --featur
 # Grasp a part, lift it over a divider and put it down
 cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation
 
+# Reach into a bin made of triangles; with arguments, try another URDF
+cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -31,21 +34,22 @@ the target.
 
 | MoveIt | `rust_robotics_manipulation` | Status |
 |---|---|---|
-| `RobotModel` from URDF (links, joints, limits, collision geometry) | `robot_model::RobotModel::from_urdf_str` | done; meshes parsed but not used for collision |
-| `JointModelGroup` (serial chain), tool frame | `KinematicChain`, `with_tool_offset` | done; chains only, no trees or mimic joints |
+| `RobotModel` from URDF (links, joints, limits, collision geometry) | `RobotModel::from_urdf_file`, `from_urdf_str` + `load_meshes` | done; STL and OBJ meshes, no DAE |
+| `JointModelGroup` (serial chain), tool frame | `KinematicChain`, `with_tool_offset` | done; one chain is planned for, other joints (fingers, mimic joints included) stay where `chain_with` puts them |
 | `joint_limits.yaml` (velocity / acceleration overrides) | `set_velocity_limits`, `set_acceleration_limits` | done |
 | FK, Jacobian | `forward_kinematics`, `link_poses`, `jacobian` | done |
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
-| `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes |
-| Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`) | `generate_collision_matrix` | done |
+| `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes |
+| Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
-| Pose goals via IK | `RrtConnect::plan_to_pose` | done; keeps the closest collision-free IK solution |
+| Pose goals via IK | `RrtConnect::plan_to_pose` | done; tries the closest solutions first, then all found at once |
 | Time-optimal trajectory generation | `time_parameterization::parameterize` | done: corner blends (as in TOTG) + **TOPP-RA** |
 | `computeCartesianPath` (eef_step, jump threshold) | `cartesian::compute_cartesian_path` | done |
 | Attached collision objects | `PlanningScene::attach_object`, `detach_object` | done |
 | Pick and place of the MoveIt Task Constructor | `pick_place::PickPlace`, `box_grasps` | done for a fixed order of stages; no freely composed tasks, no finger motions |
-| Mesh collision (FCL), octomap | — | todo |
+| Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
+| Octomap | — | todo |
 | Ruckig jerk-limited smoothing, servoing (MoveIt Servo) | — | todo |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
@@ -160,12 +164,53 @@ Limits of the comparison:
   something. That was due to our capsules, which were fatter than the URDF
   shapes. With the shapes as they are, none does.
 - MoveIt's goal error is its goal tolerance (1 mm), not a failure to reach.
-- MoveIt's time includes its Python call and planning pipeline. Ours does not
-  support meshes.
-- One 6-DOF arm and one table scene, single-shot RRTConnect with default
+- MoveIt's time includes its Python call and planning pipeline.
+- One table scene, other arms [below](#arms-made-of-meshes), single-shot RRTConnect with default
   settings. MoveIt's other planners, perception, servoing and hardware support
   are not compared.
 
+## Arms made of meshes
+
+Real URDFs describe their links by triangle meshes. `RobotModel::from_urdf_file`
+reads them, and `Shape::Mesh` does the same for objects. A mesh is checked in
+three stages, each only if the one before leaves the question open: the capsule
+around it, its convex hull (GJK), and, if it is not convex, the triangles
+themselves in a tree of boxes. Hollows therefore stay hollow, without splitting
+the mesh into convex pieces first. `headless_arm_meshes` reaches into a bin.
+
+**Do both see the same collisions?** Panda, UR5e, UR10 and Fanuc M-10iA from the
+ROS packages, 5000 random states each, self-collisions and the table scene:
+MoveIt (FCL) and we agree on all 20 000.
+
+**Planning**, 30 queries per arm that were not used to develop this
+(`--seed 300`), scene 1.5 and 1.6 times as large for the UR10 and the Fanuc:
+
+| | Solved, ours | MoveIt 2 | Plan time, ours | MoveIt 2 | Motion, ours | MoveIt 2 | State check, ours | MoveIt 2 |
+|---|---|---|---|---|---|---|---|---|
+| Panda (7 joints) | 30/30 | 28/30 | **0.6 ms** | 27.5 ms | 1.40 s | 1.72 s | 4.3 µs | 10.5 µs |
+| UR5e | 30/30 | 30/30 | **1.2 ms** | 48.9 ms | 1.24 s | 2.47 s | 10.1 µs | 11.8 µs |
+| UR10 | 30/30 | 30/30 | **1.0 ms** | 37.5 ms | 1.54 s | 2.54 s | 15.2 µs | 13.1 µs |
+| Fanuc | 30/30 | 30/30 | **0.3 ms** | 27.2 ms | 1.03 s | 1.25 s | 36.4 µs | 22.4 µs |
+
+Plan times are medians, motions the mean over the queries that both solved.
+
+- **Per query** ours is 45 times faster (median) and faster in 111 of the 118 that
+  both solved.
+- **The slowest are slow:** 3.6 s for one query of the UR10 and 0.7 s for one of the
+  UR5e, most of it spent on shortening the path. MoveIt's slowest took 5 s, its
+  limit.
+- **A single check** is no faster than FCL for the UR10 and the Fanuc, whose hollow
+  links are close to each other all the time. Plans are quick because most of them
+  need few checks.
+- **UR motions are shorter**, probably because their joints can turn by two full
+  turns and ours takes the nearest of several equal positions.
+- **Touching:** none of our trajectories, one of MoveIt's (UR5e).
+- **During development** (seed 0) 13 of the first 94 queries failed: ours had
+  picked one arm posture as goal, which was sometimes cut off from the start. Now
+  it searches towards all of them at once and solves 119 of 120. It gives up on
+  the last one only after 17 s; lower `max_iterations` where that matters.
+- **Limits:** no DAE files, and something wholly inside a mesh whose surface has
+  gaps may not be noticed.
 ## Constraints along the way
 
 `ConstrainedRrtConnect` plans motions during which the tool keeps to
@@ -250,9 +295,8 @@ grasps, distances and symmetric final poses. 120 tasks not used to develop this
 
 ## Next steps
 
-1. Extend the parity benchmark to more robots and scenes and to MoveIt's
-   other planners.
+1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Pick and place with finger motions, handing over, and stages in any order.
-3. Mesh collision via convex decomposition, and an octomap world.
+3. An octomap or point cloud as world.
 4. Jerk-limited smoothing and a servo loop that reuses the IK and
    collision checker.
