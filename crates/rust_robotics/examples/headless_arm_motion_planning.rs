@@ -84,8 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let planner = RrtConnect::new(
         &scene,
         RrtConnectConfig {
-            // Edges are checked at discrete states; keep them ~5 mm apart at
-            // the tool so the 4 cm divider cannot slip between two checks.
             seed: 3,
             ..RrtConnectConfig::default()
         },

@@ -9,6 +9,8 @@
 //! straight joint-space motions are checked too, as continuously as for
 //! collisions.
 
+use std::time::Duration;
+
 use nalgebra::{DMatrix, DVector, Isometry3, UnitQuaternion, Vector3, Vector6};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -16,7 +18,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
 use crate::ik::IkConfig;
-use crate::planner::{ik_goals, lerp, max_norm, path_length, PlanStats, Tree};
+use crate::planner::{ik_goals, lerp, max_norm, path_length, Deadline, Gain, PlanStats, Tree};
 use crate::robot_model::Frame;
 use crate::time_parameterization::{
     parameterize_checked, JointTrajectory, TimeParameterizationConfig,
@@ -187,8 +189,12 @@ pub struct ConstrainedRrtConnectConfig {
     pub max_nodes: usize,
     /// Newton steps to get back to the constraints.
     pub projection_iterations: usize,
-    /// Random shortcut attempts on the solution.
+    /// Random shortcut attempts on the solution, at most: they end when they
+    /// no longer make it notably shorter.
     pub shortcut_iterations: usize,
+    /// Time for one plan, as in
+    /// [`RrtConnectConfig`](crate::RrtConnectConfig::max_time).
+    pub max_time: Option<Duration>,
     pub seed: u64,
 }
 
@@ -200,6 +206,7 @@ impl Default for ConstrainedRrtConnectConfig {
             max_nodes: 50_000,
             projection_iterations: 20,
             shortcut_iterations: 100,
+            max_time: None,
             seed: 0,
         }
     }
@@ -408,6 +415,15 @@ impl<'a> ConstrainedRrtConnect<'a> {
         start: &[f64],
         goals: &[Vec<f64>],
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        self.plan_until(start, goals, Deadline::after(self.config.max_time))
+    }
+
+    fn plan_until(
+        &self,
+        start: &[f64],
+        goals: &[Vec<f64>],
+        deadline: Deadline,
+    ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let dof = self.scene.chain().dof();
         if goals.is_empty() || start.len() != dof || goals.iter().any(|g| g.len() != dof) {
             return Err(RoboticsError::InvalidParameter(format!(
@@ -430,15 +446,20 @@ impl<'a> ConstrainedRrtConnect<'a> {
         let mut stats = PlanStats::default();
         let raw = match goals.iter().find_map(|goal| self.follow(start, goal)) {
             Some(path) => path,
-            None => self.grow(start, goals, &mut stats)?,
+            None => self.grow(start, goals, &mut stats, deadline)?,
         };
-        Ok(self.finish(raw, stats))
+        Ok(self.finish(raw, stats, deadline))
     }
 
-    fn finish(&self, raw: Vec<Vec<f64>>, mut stats: PlanStats) -> (Vec<Vec<f64>>, PlanStats) {
+    fn finish(
+        &self,
+        raw: Vec<Vec<f64>>,
+        mut stats: PlanStats,
+        deadline: Deadline,
+    ) -> (Vec<Vec<f64>>, PlanStats) {
         stats.raw_waypoints = raw.len();
         stats.raw_length = path_length(&raw);
-        let smoothed = self.shortcut(raw);
+        let smoothed = self.shortcut(raw, deadline);
         stats.smoothed_length = path_length(&smoothed);
         (smoothed, stats)
     }
@@ -463,11 +484,15 @@ impl<'a> ConstrainedRrtConnect<'a> {
         start: &[f64],
         goals: &[Vec<f64>],
         stats: &mut PlanStats,
+        deadline: Deadline,
     ) -> RoboticsResult<Vec<Vec<f64>>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed);
         let mut trees = [Tree::new(start.to_vec()), Tree::with_roots(goals.to_vec())];
         let mut from_start = true;
         for iteration in 0..self.config.max_iterations {
+            if deadline.is_over() {
+                break;
+            }
             stats.iterations = iteration + 1;
             let sample = self.scene.chain().random_state(&mut rng);
             let [a, b] = &mut trees;
@@ -499,10 +524,11 @@ impl<'a> ConstrainedRrtConnect<'a> {
 
     /// Replace stretches between random waypoints by the direct way along the
     /// constraints where that is shorter, then drop waypoints not needed.
-    fn shortcut(&self, mut path: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    fn shortcut(&self, mut path: Vec<Vec<f64>>, deadline: Deadline) -> Vec<Vec<f64>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed ^ 0x5eed);
+        let mut gain = Gain::new(&path);
         for _ in 0..self.config.shortcut_iterations {
-            if path.len() < 3 {
+            if path.len() < 3 || deadline.is_over() || !gain.goes_on(&path) {
                 break;
             }
             let (i, j) = (
@@ -521,7 +547,7 @@ impl<'a> ConstrainedRrtConnect<'a> {
             }
         }
         let mut k = 0;
-        while k + 2 < path.len() {
+        while k + 2 < path.len() && !deadline.is_over() {
             if self.is_motion_valid(&path[k], &path[k + 2]) {
                 path.remove(k + 1);
             } else {
@@ -542,6 +568,7 @@ impl<'a> ConstrainedRrtConnect<'a> {
         ik: &IkConfig,
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        let deadline = Deadline::after(self.config.max_time);
         let chain = self.scene.chain();
         let valid = |q: &[f64]| self.is_state_valid(q);
         if !self.is_state_valid(start) {
@@ -551,7 +578,7 @@ impl<'a> ConstrainedRrtConnect<'a> {
         let some = FIRST_GOALS.min(goal_candidates.max(1));
         let mut goals = ik_goals(chain, start, target, ik, 0..some, valid);
         if let Some(path) = goals.iter().find_map(|goal| self.follow(start, goal)) {
-            return Ok(self.finish(path, PlanStats::default()));
+            return Ok(self.finish(path, PlanStats::default(), deadline));
         }
         goals.extend(ik_goals(
             chain,
@@ -572,7 +599,7 @@ impl<'a> ConstrainedRrtConnect<'a> {
                 "no valid IK solution for the target keeps the constraints".to_string(),
             ));
         }
-        self.plan_to_any(start, &different)
+        self.plan_until(start, &different, deadline)
     }
 
     /// Time the waypoints of [`plan`](Self::plan). Rounded corners leave its

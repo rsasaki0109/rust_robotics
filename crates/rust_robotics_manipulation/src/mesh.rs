@@ -473,12 +473,20 @@ impl Nearest {
     }
 
     fn proven(&self) -> f64 {
-        let Need { padding, enough } = self.need;
-        let proven = match padding.is_finite() {
-            true => padding + PROVEN * (self.distance - padding),
-            false => self.distance,
-        };
-        proven.min(enough)
+        let Need {
+            padding,
+            least,
+            enough,
+        } = self.need;
+        if self.distance >= enough {
+            enough
+        } else if self.distance >= least {
+            least
+        } else if padding.is_finite() {
+            padding + PROVEN * (self.distance - padding)
+        } else {
+            self.distance
+        }
     }
 
     fn could_be(&self, bound: f64) -> bool {
@@ -636,6 +644,7 @@ pub(crate) mod tests {
 
     const ROUGH: Need = Need {
         padding: 0.0,
+        least: f64::INFINITY,
         enough: f64::INFINITY,
     };
 

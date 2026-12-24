@@ -98,6 +98,15 @@ impl Need {
     fn far(&self) -> f64 {
         self.enough.min(self.padding + CLOSE)
     }
+
+    /// What the distance of the hulls of hollow shapes is needed for: up to
+    /// [`NEAR`], that of the shapes themselves is worked out.
+    fn of_hulls(self) -> Self {
+        Self {
+            least: self.least.max(self.padding + NEAR),
+            ..self
+        }
+    }
 }
 
 /// A shape that its capsule only encloses.
@@ -183,11 +192,12 @@ impl Solid {
         if let (Form::Box(a), Form::Box(b)) = (&self.form, &other.form) {
             return box_box_distance(&(self.pose, *a), &(other.pose, *b));
         }
+        let hollow = self.concave().is_some() || other.concave().is_some();
         let hulls = convex::distance(
             |way| self.furthest(way),
             |way| other.furthest(way),
             self.pose.origin - other.pose.origin,
-            need,
+            if hollow { need.of_hulls() } else { need },
         );
         if hulls >= need.enough.min(need.padding + NEAR) {
             return hulls;
@@ -226,7 +236,11 @@ impl Solid {
             false => c.a.coords,
         };
         let between = self.pose.origin - c.centre().coords;
-        let mut apart = convex::distance(|way| self.furthest(way), end, between, need);
+        let hulls = match self.concave() {
+            Some(_) => need.of_hulls(),
+            None => need,
+        };
+        let mut apart = convex::distance(|way| self.furthest(way), end, between, hulls);
         if let (Some(mesh), true) = (self.concave(), apart < need.enough.min(need.padding + NEAR)) {
             apart = apart.max(mesh.distance_to_convex(
                 |way| match way.dot(&(b - a)) > 0.0 {
@@ -263,10 +277,6 @@ struct Held {
     /// Pose in the coordinates of the link.
     grip: Isometry3<f64>,
 }
-
-/// Bodies further apart than this \[m\] by a cheap lower bound need no exact
-/// distance in the check of a path.
-const FAR: f64 = 0.3;
 
 /// Clearance beyond the padding below which a motion counts as touching.
 /// It bounds the number of steps of the continuous motion check \[m\].
@@ -962,10 +972,7 @@ impl PlanningScene {
 
     /// Whether `q` is within joint limits and free of collisions.
     pub fn is_state_valid(&self, q: &[f64]) -> bool {
-        self.chain.within_limits(q)
-            && self.all_pairs(q, &mut Workspace::default(), |_, lower_bound, exact| {
-                lower_bound > self.padding || exact(self.padding + MOTION_MARGIN) > self.padding
-            })
+        self.chain.within_limits(q) && self.is_clear(q, 0.0, &mut Workspace::default())
     }
 
     /// All pairs closer than the padding at `q`.
@@ -988,13 +995,16 @@ impl PlanningScene {
     /// Smallest distance between any checked pair at `q` (clearance).
     pub fn min_distance(&self, q: &[f64]) -> f64 {
         let mut best = f64::INFINITY;
-        let space = &mut Workspace::default();
-        self.pairs_within(f64::INFINITY, q, space, |_, lower_bound, exact| {
-            if lower_bound < best {
-                best = best.min(exact(best));
+        let bodies = self.world_bodies(q);
+        for pair in 0..self.pairs() {
+            if self.pair_gap(&bodies, pair) < best {
+                let need = Need {
+                    enough: best,
+                    ..Need::EXACT
+                };
+                best = best.min(self.pair_distance(&bodies, pair, need));
             }
-            best > 0.0
-        });
+        }
         best
     }
 
@@ -1013,95 +1023,65 @@ impl PlanningScene {
         }
     }
 
-    /// Visit every checked pair at `q` until `visit` returns `false`: the
-    /// index of the body whose motion bounds how much nearer the two come, a
-    /// cheap lower bound on their distance and the distance itself, given from
-    /// where on it does not matter.
-    fn all_pairs(
-        &self,
-        q: &[f64],
-        space: &mut Workspace,
-        visit: impl FnMut(usize, f64, &dyn Fn(f64) -> f64) -> bool,
-    ) -> bool {
-        self.pairs_within(self.padding, q, space, visit)
+    /// Number of pairs that are checked: first those of links, then those of
+    /// a link and an object.
+    fn pairs(&self) -> usize {
+        self.link_pairs.len() + self.object_pairs.len()
     }
 
-    /// The same with distances that are exact up to `padding`.
-    fn pairs_within(
-        &self,
-        padding: f64,
-        q: &[f64],
-        space: &mut Workspace,
-        mut visit: impl FnMut(usize, f64, &dyn Fn(f64) -> f64) -> bool,
-    ) -> bool {
-        self.place_bodies(q, space);
-        let bodies = &space.bodies;
-        let need = |enough| Need { padding, enough };
-        self.link_pairs.iter().enumerate().all(|(k, &(i, j))| {
-            let (first, second) = (&bodies[i], &bodies[j]);
-            let other = &second.capsule;
-            let bound = first
-                .capsule
-                .sphere_gap(&other.centre(), other.outer_radius());
-            visit(bodies.len() + k, bound, &|enough| {
-                first.distance(second, need(enough))
-            })
-        }) && self.object_pairs.iter().all(|&(i, k)| {
-            let bound = self.object_gap(&bodies[i].capsule, k);
-            visit(i, bound, &|enough| {
-                bodies[i].distance(&self.placed_objects[k], need(enough))
-            })
-        })
+    /// Cheap lower bound on the distance between the two of a pair.
+    fn pair_gap(&self, bodies: &[Placed], pair: usize) -> f64 {
+        if let Some(&(i, j)) = self.link_pairs.get(pair) {
+            let other = &bodies[j].capsule;
+            let first = &bodies[i].capsule;
+            return first.sphere_gap(&other.centre(), other.outer_radius());
+        }
+        let (i, k) = self.object_pairs[pair - self.link_pairs.len()];
+        self.object_gap(&bodies[i].capsule, k)
     }
 
-    /// Fraction of a motion that can be travelled from `q` with no pair
-    /// coming within the padding, given how far each body can move over the
-    /// whole motion; `None` if a pair is already within the padding plus
+    fn pair_distance(&self, bodies: &[Placed], pair: usize, need: Need) -> f64 {
+        if let Some(&(i, j)) = self.link_pairs.get(pair) {
+            return bodies[i].distance(&bodies[j], need);
+        }
+        let (i, k) = self.object_pairs[pair - self.link_pairs.len()];
+        bodies[i].distance(&self.placed_objects[k], need)
+    }
+
+    /// Upper bound on how far the two of a pair move relative to each other
+    /// while the joints turn by this much.
+    fn pair_travel(&self, pair: usize, turned: impl Iterator<Item = f64>) -> f64 {
+        let levers = match self.pair_levers.get(pair) {
+            Some(levers) => levers,
+            None => &self.levers[self.object_pairs[pair - self.link_pairs.len()].0],
+        };
+        levers
+            .iter()
+            .zip(turned)
+            .map(|(lever, by)| lever * by)
+            .sum()
+    }
+
+    /// Whether every pair at `q` is further apart than the padding and
     /// `margin`.
-    fn safe_advance(
-        &self,
-        q: &[f64],
-        travel: &[f64],
-        margin: f64,
-        space: &mut Workspace,
-    ) -> Option<f64> {
-        let mut advance = f64::INFINITY;
-        self.all_pairs(q, space, |body, lower_bound, exact| {
-            let travel = travel[body];
-            // A pair whose cheap lower bound cannot shorten the step is skipped.
-            let slack = lower_bound - self.padding;
-            if slack > margin && slack >= advance * travel {
-                return true;
-            }
-            // More would not lengthen the step, nor the motion.
-            let useful = (advance.min(1.0) * travel).max(2.0 * margin);
-            let slack = exact(self.padding + useful) - self.padding;
-            if slack <= margin {
-                return false;
-            }
-            if travel > 0.0 {
-                advance = advance.min(slack / travel);
-            }
-            true
+    fn is_clear(&self, q: &[f64], margin: f64, space: &mut Workspace) -> bool {
+        self.place_bodies(q, space);
+        let far = self.padding + margin;
+        let need = Need {
+            padding: far,
+            least: f64::INFINITY,
+            enough: far + MOTION_MARGIN,
+        };
+        (0..self.pairs()).all(|pair| {
+            self.pair_gap(&space.bodies, pair) > far
+                || self.pair_distance(&space.bodies, pair, need) > far
         })
-        .then_some(advance)
-    }
-
-    /// Upper bound on how far each body moves from `a` to `b`, and then on how
-    /// far those of each link pair move relative to each other.
-    fn travel(&self, a: &[f64], b: &[f64], travel: &mut Vec<f64>) {
-        travel.clear();
-        travel.extend(self.levers.iter().chain(&self.pair_levers).map(|levers| {
-            let each = levers.iter().zip(a.iter().zip(b));
-            each.map(|(lever, (x, y))| lever * (x - y).abs())
-                .sum::<f64>()
-        }));
     }
 
     /// Whether the whole straight joint-space motion from `a` to `b` is
-    /// valid. The check is continuous, not sampled: from each checked state
-    /// it advances only as far as no body can cover its measured clearance,
-    /// so thin obstacles cannot be stepped over. Motions that come within
+    /// valid. The check is continuous, not sampled: the motion is halved
+    /// until no body can cover its clearance in the middle of a part before
+    /// the ends of it, so thin obstacles cannot be stepped over. Motions that come within
     /// 0.1 mm of the padding are rejected.
     pub fn is_motion_valid(&self, a: &[f64], b: &[f64]) -> bool {
         self.is_motion_clear(a, b, MOTION_MARGIN)
@@ -1110,88 +1090,100 @@ impl PlanningScene {
     /// The same with another margin at the states that are checked. The larger
     /// it is, the fewer they can be.
     pub(crate) fn is_motion_clear(&self, a: &[f64], b: &[f64], margin: f64) -> bool {
-        // The limits are a box, so checking both ends covers the motion.
-        if !self.chain.within_limits(a) || !self.chain.within_limits(b) {
-            return false;
-        }
-        let mut space = Workspace::default();
-        let mut travel = Vec::new();
-        self.travel(a, b, &mut travel);
-        // The far end first: it is the likeliest to be invalid.
-        let Some(before_end) = self.safe_advance(b, &travel, margin, &mut space) else {
-            return false;
-        };
-        let mut t = 0.0;
-        let mut q = a.to_vec();
-        loop {
-            let Some(advance) = self.safe_advance(&q, &travel, margin, &mut space) else {
-                return false;
-            };
-            t += advance;
-            if t + before_end >= 1.0 {
-                return true;
-            }
-            for (v, (x, y)) in q.iter_mut().zip(a.iter().zip(b)) {
-                *v = x + t * (y - x);
-            }
-        }
+        self.is_way_clear(&[a, b], margin)
     }
 
     /// Whether all the straight motions from each state of `path` to the next
     /// are valid, as [`Self::is_motion_valid`] checks each of them. Clearance
-    /// measured on one motion also counts for those after it, so this is much
+    /// measured on one motion also counts for those around it, so this is much
     /// faster where the states are close together, as on a trajectory.
     pub fn is_path_valid(&self, path: &[Vec<f64>]) -> bool {
-        if path.iter().any(|q| !self.chain.within_limits(q)) {
+        self.is_way_clear(path, MOTION_MARGIN)
+    }
+
+    fn is_way_clear<Q: AsRef<[f64]>>(&self, path: &[Q], margin: f64) -> bool {
+        // The limits are a box, so checking the ends of motions covers them.
+        if !path.iter().all(|q| self.chain.within_limits(q.as_ref())) {
             return false;
         }
-        let Some(mut q) = path.first().cloned() else {
+        let Some(last) = path.last() else {
             return true;
         };
-        let mut space = Workspace::default();
-        let mut travel = Vec::new();
-        // For each pair, the body and how far it may still move.
-        let mut slacks: Vec<(usize, f64)> = Vec::new();
-        let (mut next, mut t) = (1, 0.0);
-        loop {
-            slacks.clear();
-            let clear = self.all_pairs(&q, &mut space, |body, lower_bound, exact| {
-                let slack = if lower_bound > self.padding + FAR {
-                    lower_bound
-                } else {
-                    exact(self.padding + FAR)
-                } - self.padding;
-                slacks.push((body, slack));
-                slack > MOTION_MARGIN
-            });
-            if !clear {
-                return false;
-            }
-            loop {
-                if next >= path.len() {
-                    return true;
-                }
-                let (from, to) = (&path[next - 1], &path[next]);
-                self.travel(from, to, &mut travel);
-                let mut advance = f64::INFINITY;
-                for &(body, slack) in &slacks {
-                    if travel[body] > 0.0 {
-                        advance = advance.min(slack / travel[body]);
-                    }
-                }
-                if t + advance < 1.0 {
-                    t += advance;
-                    for (v, (x, y)) in q.iter_mut().zip(from.iter().zip(to)) {
-                        *v = x + t * (y - x);
-                    }
-                    break;
-                }
-                for (body, slack) in &mut slacks {
-                    *slack -= (1.0 - t) * travel[*body];
-                }
-                (next, t) = (next + 1, 0.0);
+        let space = &mut Workspace::default();
+        // The far end first: it is the likeliest to be invalid.
+        if !self.is_clear(last.as_ref(), margin, space) {
+            return false;
+        }
+        if path.len() < 2 {
+            return true;
+        }
+        // How far each joint has turned at each state, to and fro.
+        let dof = self.chain.dof();
+        let mut turned = vec![0.0; dof];
+        for (k, step) in path.windows(2).enumerate() {
+            for (i, (x, y)) in step[0].as_ref().iter().zip(step[1].as_ref()).enumerate() {
+                turned.push(turned[k * dof + i] + (y - x).abs());
             }
         }
+        // Places are counted in states, with fractions between them.
+        let place = |at: f64| {
+            let k = (at as usize).min(path.len() - 2);
+            (k, at - k as f64)
+        };
+        let turned_at = |at: f64, joint: usize| {
+            let (k, t) = place(at);
+            let (x, y) = (turned[k * dof + joint], turned[(k + 1) * dof + joint]);
+            x + t * (y - x)
+        };
+
+        // Parts of the way, each with the pairs that may still meet there.
+        let mut parts = vec![(0.0, (path.len() - 1) as f64, 0..self.pairs())];
+        let mut open: Vec<usize> = (0..self.pairs()).collect();
+        let mut q = vec![0.0; dof];
+        let mut to_ends = vec![0.0; dof];
+        while !parts.is_empty() {
+            let mut halves = Vec::with_capacity(2 * parts.len());
+            let mut still_open = Vec::new();
+            for (low, high, pairs) in parts {
+                let middle = (low + high) / 2.0;
+                let (k, t) = place(middle);
+                let (from, to) = (path[k].as_ref(), path[k + 1].as_ref());
+                for joint in 0..dof {
+                    q[joint] = from[joint] + t * (to[joint] - from[joint]);
+                    let here = turned_at(middle, joint);
+                    let before = here - turned_at(low, joint);
+                    to_ends[joint] = before.max(turned_at(high, joint) - here);
+                }
+                self.place_bodies(&q, space);
+                let first = still_open.len();
+                for &pair in &open[pairs] {
+                    let travel = self.pair_travel(pair, to_ends.iter().copied());
+                    let gap = self.pair_gap(&space.bodies, pair) - self.padding;
+                    if gap > margin && gap >= travel {
+                        continue;
+                    }
+                    let need = Need {
+                        padding: self.padding + margin,
+                        least: self.padding + margin + MOTION_MARGIN / 10.0,
+                        enough: self.padding + travel.max(margin + MOTION_MARGIN),
+                    };
+                    let slack = self.pair_distance(&space.bodies, pair, need) - self.padding;
+                    if slack <= margin {
+                        return false;
+                    }
+                    if slack < travel {
+                        still_open.push(pair);
+                    }
+                }
+                let left = first..still_open.len();
+                if !left.is_empty() {
+                    halves.push((low, middle, left.clone()));
+                    halves.push((middle, high, left));
+                }
+            }
+            (parts, open) = (halves, still_open);
+        }
+        true
     }
 
     /// Fill the allowed collision matrix by sampling, as the MoveIt Setup
@@ -1220,6 +1212,7 @@ impl PlanningScene {
             let bodies = scene.world_bodies(q);
             let need = Need {
                 padding: scene.padding,
+                least: f64::INFINITY,
                 enough: scene.padding + MOTION_MARGIN,
             };
             let mut collided = HashSet::new();
@@ -1632,6 +1625,7 @@ mod tests {
             }
             let need = Need {
                 padding: 0.0,
+                least: f64::INFINITY,
                 enough: f64::INFINITY,
             };
             let rough = cylinder.distance(&other, need);
@@ -1708,12 +1702,11 @@ mod tests {
                     .max((first[k].capsule.b - second[k].capsule.b).norm());
                 assert!(moved <= bound + 1e-12);
             }
-            let mut travel = Vec::new();
-            scene.travel(&a, &b, &mut travel);
             for (k, &(i, j)) in scene.link_pairs.iter().enumerate() {
                 let gap = |bodies: &[Placed]| bodies[i].distance(&bodies[j], Need::EXACT);
                 let change = (gap(&first) - gap(&second)).abs();
-                assert!(change <= travel[scene.bodies.len() + k] + 2e-6);
+                let turned = a.iter().zip(&b).map(|(x, y)| (x - y).abs());
+                assert!(change <= scene.pair_travel(k, turned) + 2e-6);
             }
         }
     }

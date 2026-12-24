@@ -76,14 +76,15 @@ the target.
   capsule around the cylinder does. Tests compare the distances with
   alternating projections. Until December 2026 links were checked as capsules
   up to 1.4 times as thick as they are, which ruled out some tasks.
-- **Continuous motion checks.** Motions are not sampled at a fixed step. From
-  each checked state the check advances only as far as no link can cover its
-  measured clearance, so thin obstacles cannot be stepped over. The parity
+- **Continuous motion checks.** Motions are not sampled at a fixed step. The
+  middle of a motion is checked first; pairs with less clearance there than they
+  can cover until the ends are looked at again in both halves, and so on. Thin
+  obstacles cannot be stepped over, and collisions tend to show early. The parity
   benchmark exposed one such miss in 120 trajectories with the earlier
   0.01 rad sampling; a test sweeps the arm past 1 mm needles.
 - **Deterministic.** IK restarts, RRT-Connect sampling, shortcutting and
   collision-matrix sampling all take explicit seeds, so the same inputs give
-  the same trajectory.
+  the same trajectory, unless `max_time` limits the time for a plan.
 
 ## Numbers so far
 
@@ -183,32 +184,42 @@ ROS packages, 5000 random states each, self-collisions and the table scene:
 MoveIt (FCL) and we agree on all 20 000.
 
 **Planning**, 30 queries per arm that were not used to develop this
-(`--seed 300`), scene 1.5 and 1.6 times as large for the UR10 and the Fanuc:
+(`--seed 400`), five attempts each, scene 1.5 and 1.6 times as large for the UR10
+and the Fanuc:
 
-| | Solved, ours | MoveIt 2 | Plan time, ours | MoveIt 2 | Motion, ours | MoveIt 2 | State check, ours | MoveIt 2 |
-|---|---|---|---|---|---|---|---|---|
-| Panda (7 joints) | 30/30 | 28/30 | **0.6 ms** | 27.5 ms | 1.40 s | 1.72 s | 4.3 µs | 10.5 µs |
-| UR5e | 30/30 | 30/30 | **1.2 ms** | 48.9 ms | 1.24 s | 2.47 s | 10.1 µs | 11.8 µs |
-| UR10 | 30/30 | 30/30 | **1.0 ms** | 37.5 ms | 1.54 s | 2.54 s | 15.2 µs | 13.1 µs |
-| Fanuc | 30/30 | 30/30 | **0.3 ms** | 27.2 ms | 1.03 s | 1.25 s | 36.4 µs | 22.4 µs |
+| | Solved, ours | MoveIt 2 | Plan time, ours | MoveIt 2, if in time | Attempts out of time (5 s), MoveIt 2 | Motion, ours | MoveIt 2 |
+|---|---|---|---|---|---|---|---|
+| Panda (7 joints) | 30/30 | 29/30 | **0.6 ms** | 26.7 ms | 0 % | 1.47 s | 1.90 s |
+| UR5e | 30/30 | 30/30 | **0.6 ms** | 35.3 ms | 39 % | 1.40 s | 3.00 s |
+| UR10 | 30/30 | 29/30 | **0.9 ms** | 36.4 ms | 45 % | 1.43 s | 3.45 s |
+| Fanuc | 28/30 | 28/30 | **0.5 ms** | 28.4 ms | 10 % | 1.28 s | 1.40 s |
 
-Plan times are medians, motions the mean over the queries that both solved.
+Plan times are medians, those of MoveIt without the attempts that ran out of time.
+Motions are means over the queries that both solved. MoveIt counts as having
+solved a query if one of its attempts did, ours only if the first did.
 
-- **Per query** ours is 45 times faster (median) and faster in 111 of the 118 that
-  both solved.
-- **The slowest are slow:** 3.6 s for one query of the UR10 and 0.7 s for one of the
-  UR5e, most of it spent on shortening the path. MoveIt's slowest took 5 s, its
-  limit.
-- **A single check** is no faster than FCL for the UR10 and the Fanuc, whose hollow
-  links are close to each other all the time. Plans are quick because most of them
-  need few checks.
+- **Per query** ours is 54 times faster (median) and faster in 114 of the 116 that
+  both solved, attempts out of time not counted.
+- **The slowest** plan that ours found took 0.6 s. The slowest of an earlier set
+  (`--seed 300`), on the UR10, went from 6.8 to 1.5 s, and the sum over each arm to
+  between a sixth and two thirds, with paths of the same length. Two changes did that: motions
+  are checked from the middle, looking closer only at the pairs that need it, and
+  shortcuts end once 50 of them gain less than 1 %.
+- **Giving up** takes long, up to 9 s on the Fanuc for the two queries it did not
+  solve. `max_time` in `RrtConnectConfig` sets a limit; a path found by then
+  is returned as it is.
+- **A single state check** takes 3, 8, 20 and 45 µs for the four arms, that of MoveIt
+  15, 11, 19 and 22 µs. The hollow links of the last two are close to each other
+  all the time. Plans are quick because most of them need few checks.
+- **Checking the checks:** of 6329 random motions between obstacles that ours
+  accepted, none touched anything at 401 states along the way.
 - **UR motions are shorter**, probably because their joints can turn by two full
   turns and ours takes the nearest of several equal positions.
-- **Touching:** none of our trajectories, one of MoveIt's (UR5e).
+- **Touching:** none of our trajectories, three of MoveIt's (two on the UR5e, one on
+  the Fanuc).
 - **During development** (seed 0) 13 of the first 94 queries failed: ours had
   picked one arm posture as goal, which was sometimes cut off from the start. Now
-  it searches towards all of them at once and solves 119 of 120. It gives up on
-  the last one only after 17 s; lower `max_iterations` where that matters.
+  it searches towards all of them at once and solves 119 of 120.
 - **Limits:** no DAE files, and something wholly inside a mesh whose surface has
   gaps may not be noticed.
 ## Constraints along the way

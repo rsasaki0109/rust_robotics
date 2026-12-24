@@ -2,6 +2,8 @@
 //! shortcut smoothing, MoveIt's default OMPL pipeline. Pose goals are
 //! turned into joint goals with IK, keeping only collision-free solutions.
 
+use std::time::{Duration, Instant};
+
 use nalgebra::Isometry3;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -18,8 +20,14 @@ pub struct RrtConnectConfig {
     pub range: f64,
     /// Samples before giving up.
     pub max_iterations: usize,
-    /// Random shortcut attempts on the solution.
+    /// Random shortcut attempts on the solution, at most: they end when they
+    /// no longer make it notably shorter.
     pub shortcut_iterations: usize,
+    /// Time for one plan. When it is over, a search fails and a path already
+    /// found is no longer made shorter; a motion check under way is finished
+    /// first, which can take some tens of milliseconds. The result then depends on how fast
+    /// the computer is; without a limit it is always the same.
+    pub max_time: Option<Duration>,
     pub seed: u64,
 }
 
@@ -29,6 +37,7 @@ impl Default for RrtConnectConfig {
             range: 0.5,
             max_iterations: 20_000,
             shortcut_iterations: 300,
+            max_time: None,
             seed: 0,
         }
     }
@@ -221,6 +230,53 @@ pub(crate) fn shortcut_margin(scene: &PlanningScene, path: &[Vec<f64>]) -> f64 {
     }
 }
 
+/// The end of the time that a plan may take, if there is one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline(Option<Instant>);
+
+impl Deadline {
+    pub(crate) fn after(time: Option<Duration>) -> Self {
+        Self(time.and_then(|time| Instant::now().checked_add(time)))
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        self.0.is_some_and(|end| Instant::now() >= end)
+    }
+}
+
+/// Watches whether shortcuts still make a path shorter.
+pub(crate) struct Gain {
+    tries: usize,
+    length: f64,
+}
+
+impl Gain {
+    /// Shortcuts end if this many tries in a row ...
+    const TRIES: usize = 50;
+    /// ... take off less than this share of the length.
+    const LEAST: f64 = 0.01;
+
+    pub(crate) fn new(path: &[Vec<f64>]) -> Self {
+        Self {
+            tries: 0,
+            length: path_length(path),
+        }
+    }
+
+    /// To be called once per try. Whether it is worth going on.
+    pub(crate) fn goes_on(&mut self, path: &[Vec<f64>]) -> bool {
+        if self.tries == Self::TRIES {
+            let length = path_length(path);
+            if length > (1.0 - Self::LEAST) * self.length {
+                return false;
+            }
+            *self = Self { tries: 0, length };
+        }
+        self.tries += 1;
+        true
+    }
+}
+
 /// RRT-Connect planner bound to a planning scene.
 pub struct RrtConnect<'a> {
     scene: &'a PlanningScene,
@@ -270,6 +326,7 @@ impl<'a> RrtConnect<'a> {
     /// Plan from `start` to `goal`; returns smoothed waypoints including
     /// both ends.
     pub fn plan(&self, start: &[f64], goal: &[f64]) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        let deadline = Deadline::after(self.config.max_time);
         self.check_start(start)?;
         if goal.len() != start.len() {
             return Err(RoboticsError::InvalidParameter(format!(
@@ -282,7 +339,7 @@ impl<'a> RrtConnect<'a> {
                 "goal state is invalid".to_string(),
             ));
         }
-        self.plan_to_any(start, vec![goal.to_vec()], Vec::new)
+        self.plan_to_any(start, vec![goal.to_vec()], Vec::new, deadline)
     }
 
     /// Plan to one of several valid goals, the first that a straight motion
@@ -292,6 +349,7 @@ impl<'a> RrtConnect<'a> {
         start: &[f64],
         mut goals: Vec<Vec<f64>>,
         more: impl FnOnce() -> Vec<Vec<f64>>,
+        deadline: Deadline,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let mut stats = PlanStats::default();
         let direct = |goal: &&Vec<f64>| self.scene.is_motion_valid(start, goal);
@@ -303,12 +361,12 @@ impl<'a> RrtConnect<'a> {
                         goals.push(goal);
                     }
                 }
-                self.grow(start, goals, &mut stats)?
+                self.grow(start, goals, &mut stats, deadline)?
             }
         };
         stats.raw_waypoints = raw.len();
         stats.raw_length = path_length(&raw);
-        let smoothed = self.shortcut(raw);
+        let smoothed = self.shortcut_until(raw, deadline);
         stats.smoothed_length = path_length(&smoothed);
         Ok((smoothed, stats))
     }
@@ -318,12 +376,16 @@ impl<'a> RrtConnect<'a> {
         start: &[f64],
         goals: Vec<Vec<f64>>,
         stats: &mut PlanStats,
+        deadline: Deadline,
     ) -> RoboticsResult<Vec<Vec<f64>>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed);
         let mut a = Tree::new(start.to_vec());
         let mut b = Tree::with_roots(goals);
         let mut a_is_start = true;
         for iteration in 0..self.config.max_iterations {
+            if deadline.is_over() {
+                break;
+            }
             stats.iterations = iteration + 1;
             let sample = self.scene.chain().random_state(&mut rng);
             let new = match self.extend(&mut a, &sample) {
@@ -351,18 +413,23 @@ impl<'a> RrtConnect<'a> {
         stats.tree_nodes = a.nodes.len() + b.nodes.len();
         Err(RoboticsError::PlanningError(format!(
             "RRT-Connect found no path in {} iterations",
-            self.config.max_iterations
+            stats.iterations
         )))
     }
 
     /// Random shortcutting: replace the stretch between two random points
     /// on the path (not only at waypoints) with a straight segment when it
     /// is valid, then drop waypoints that a direct segment can skip.
-    pub fn shortcut(&self, mut path: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    pub fn shortcut(&self, path: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+        self.shortcut_until(path, Deadline::after(self.config.max_time))
+    }
+
+    fn shortcut_until(&self, mut path: Vec<Vec<f64>>, deadline: Deadline) -> Vec<Vec<f64>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed ^ 0x5eed);
         let margin = shortcut_margin(self.scene, &path);
+        let mut gain = Gain::new(&path);
         for _ in 0..self.config.shortcut_iterations {
-            if path.len() < 3 {
+            if path.len() < 3 || deadline.is_over() || !gain.goes_on(&path) {
                 break;
             }
             let n = path.len() - 1;
@@ -397,7 +464,7 @@ impl<'a> RrtConnect<'a> {
         }
         // Drop redundant waypoints.
         let mut k = 0;
-        while k + 2 < path.len() {
+        while k + 2 < path.len() && !deadline.is_over() {
             if self.scene.is_motion_clear(&path[k], &path[k + 2], margin) {
                 path.remove(k + 1);
             } else {
@@ -417,6 +484,7 @@ impl<'a> RrtConnect<'a> {
         ik: &IkConfig,
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        let deadline = Deadline::after(self.config.max_time);
         let chain = self.scene.chain();
         self.check_start(start)?;
         let some = goal_candidates.max(1);
@@ -430,7 +498,8 @@ impl<'a> RrtConnect<'a> {
                 "no collision-free IK solution for the target".to_string(),
             ));
         }
-        self.plan_to_any(start, first, || goals(some..some + MORE_CANDIDATES))
+        let more = || goals(some..some + MORE_CANDIDATES);
+        self.plan_to_any(start, first, more, deadline)
     }
 
     fn check_start(&self, start: &[f64]) -> RoboticsResult<()> {
@@ -466,6 +535,48 @@ mod tests {
             assert_eq!(tree.push(q, 0), k);
         }
     }
+
+    #[test]
+    fn keeps_to_the_time_it_is_given() {
+        let scene = scene_with_wall();
+        let start = [-0.8, 0.6, 1.2, 0.0, 0.6, 0.0];
+        let goal = [0.8, 0.6, 1.2, 0.0, 0.6, 0.0];
+        let plan = |time: Duration| {
+            let config = RrtConnectConfig {
+                max_time: Some(time),
+                ..RrtConnectConfig::default()
+            };
+            RrtConnect::new(&scene, config).unwrap().plan(&start, &goal)
+        };
+        let error = plan(Duration::ZERO).unwrap_err().to_string();
+        assert!(error.contains("in 0 iterations"), "{error}");
+        let (path, _) = plan(Duration::from_secs(1000)).unwrap();
+        let free = RrtConnect::new(&scene, RrtConnectConfig::default()).unwrap();
+        assert_eq!(path, free.plan(&start, &goal).unwrap().0);
+        // A path that is there already is returned as it is.
+        let config = RrtConnectConfig {
+            max_time: Some(Duration::ZERO),
+            ..RrtConnectConfig::default()
+        };
+        let late = RrtConnect::new(&scene, config).unwrap();
+        let detour = vec![start.to_vec(), vec![0.0; 6], start.to_vec()];
+        assert_eq!(late.shortcut(detour.clone()), detour);
+        assert!(free.shortcut(detour.clone()).len() < 3);
+    }
+
+    #[test]
+    fn shortcuts_go_on_while_they_help() {
+        let path = |length: f64| vec![vec![0.0], vec![length]];
+        let mut gain = Gain::new(&path(1.0));
+        let tries = |gain: &mut Gain, length: f64| {
+            let path = path(length);
+            (0..1000).take_while(|_| gain.goes_on(&path)).count()
+        };
+        // Half as long after the first tries, then no more.
+        assert!((0..50).all(|_| gain.goes_on(&path(1.0))));
+        assert_eq!(tries(&mut gain, 0.5), 50);
+    }
+
     use crate::collision::{Shape, WorldObject};
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;

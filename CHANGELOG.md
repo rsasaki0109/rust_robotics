@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on four arms in [docs/moveit_parity.md](docs/moveit_parity.md).
 - `RrtConnect::plan_to_pose` searches towards all inverse kinematics solutions
   at once if none can be reached directly, and turns joints the shorter way.
+- `max_time` of `RrtConnectConfig` and `ConstrainedRrtConnectConfig` limits the
+  time for a plan. Shortcuts end once they gain little, and motions are checked
+  from the middle outwards: the slowest plans take about a quarter of the time.
 - `PlanningScene` checks the boxes and cylinders of a robot as they are, not as
   capsules around them, so arms get closer to things and solve more tasks.
   Shortcuts of `RrtConnect` keep 1 mm on top of the padding.

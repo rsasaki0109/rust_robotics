@@ -11,6 +11,9 @@ const ITERATIONS: usize = 64;
 pub(crate) struct Need {
     /// Up to here it does not matter by how much two things are too close.
     pub padding: f64,
+    /// Between this and `enough` it does not matter how far apart they are,
+    /// only that they are so far.
+    pub least: f64,
     /// From here on it does not matter how far apart they are.
     pub enough: f64,
 }
@@ -19,6 +22,7 @@ impl Need {
     /// The distance itself.
     pub const EXACT: Self = Self {
         padding: f64::INFINITY,
+        least: f64::INFINITY,
         enough: f64::INFINITY,
     };
 
@@ -26,6 +30,7 @@ impl Need {
     pub fn plus(self, by: f64) -> Self {
         Self {
             padding: self.padding + by,
+            least: self.least + by,
             enough: self.enough + by,
         }
     }
@@ -124,6 +129,7 @@ pub(crate) fn distance(
         let enough = TOLERANCE.max(0.1 * (length - need.padding));
         if length - proven < enough
             || proven >= need.enough
+            || (proven >= need.least && length < need.enough)
             || points.contains(&point)
             || points.len() == 4
         {
