@@ -70,7 +70,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - 確認: `cargo build -p rust_robotics_core -p rust_robotics_localization -p rust_robotics_control --no-default-features --target thumbv7em-none-eabihf`
 - 実行デモ: `crates/rust_robotics_embedded_demo/`(workspace除外)。`./scripts/run_embedded_demo.sh` で QEMU (netduinoplus2, semihosting) 上に EKF + Pure Pursuit/PID を走らせる。詳細は `docs/embedded_demo.md`
 - localization: PF/MCL/EnKF と experiments はエントロピー源が必要なため `std` feature 限定
-- control: Tier 1 コントローラ(PID / Pure Pursuit / Regulated Pure Pursuit / Stanley / LQR Steer)と `collision_monitor` / `velocity_smoother` / `recovery` のみ no_std。MPPI (コストマップ版は `diff_drive_mppi`、動く障害物の追跡は `moving_obstacle_tracker`) / MPC / cgmres / pusher-slider / racing / consensus ADMM は `rand` / `clarabel` が必要なため `std` feature 限定
+- control: Tier 1 コントローラ(PID / Pure Pursuit / Regulated Pure Pursuit / Stanley / LQR Steer)と `collision_monitor` / `velocity_smoother` / `recovery` / `command_delay` のみ no_std。MPPI (コストマップ版は `diff_drive_mppi`、動く障害物の追跡は `moving_obstacle_tracker`) / MPC / cgmres / pusher-slider / racing / consensus ADMM は `rand` / `clarabel` が必要なため `std` feature 限定
 - no_std での f64 数学は `#[cfg(not(feature = "std"))] use num_traits::Float;`(libm経由)。新モジュール追加時も同パターンを使う
 - no_std モジュールで `Vec` / `vec!` を使う場合は `use alloc::vec::Vec;` をモジュール先頭に追加(`#[macro_use] extern crate alloc;` は lib.rs に既にあるので `vec!` は全体で使える)
 - workspace の nalgebra / rust_robotics_core は default-features = false。std が必要なクレートは `features = ["std"]` を明示する

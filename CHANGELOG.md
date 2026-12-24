@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `CommandDelay` learns how late a base acts on its commands, from the commands
+  sent and the speeds reported. `Navigator` uses it unless
+  `NavigatorConfig::learn_command_delay` is off; `command_delay` is now the
+  value it starts from. The robot no longer turns on the spot for long on a
+  base that acts late.
 - Obstacles that go up and down a line: `MovingObstacleTracker` learns where
   they turn back and predicts it (`MovingObstacle::turns`, `at`), and
   `plan_in_time` (`TimedPlannerConfig`) searches a costmap in space and time

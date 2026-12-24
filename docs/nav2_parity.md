@@ -43,7 +43,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
 | RPP collision look-ahead | `first_collision_along_arc` | done |
-| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); can allow for command delay |
+| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
@@ -895,8 +895,56 @@ In Gazebo, against our version before this (Nav2 was not run again):
   are gained, and hits stay the same within chance.
 - **Posts that turn at random places** are not predicted; for them nothing
   measurable changed.
-- **Unsolved:** with those delays the robot at times turns on the spot for
-  minutes, before and after this change. It has not been seen in Gazebo.
+- With those delays the robot at times turned on the spot for minutes, before
+  and after this change. That is solved next.
+
+#### Bases that act late on commands
+
+A controller that does not know its commands take effect late corrects again
+what it has already corrected, and the robot can keep turning on the spot.
+`command_delay` had to be measured and set by hand. `CommandDelay` now learns
+it while driving: it plays the commands sent to a model of the base for every
+delay from 0 to 0.5 s, and believes the one closest to the reported speeds.
+`command_delay` is only where it starts; `learn_command_delay: false` keeps it
+fixed.
+
+Fast simulation, scans and commands 0.1 s late, the delay not told, 76 layouts
+not used to develop this, 304 goals:
+
+| | Before | Now |
+|---|---|---|
+| Goals with more than two turns in one go | 73 | **8** |
+| – more than five | 44 | **0** |
+| Reached | 302 | 304 |
+| Hits | 7 | 4 |
+| Mean time, a failure counted as 300 s | 75.0 s | **51.0 s** |
+
+- **Other bases** (7 layouts, 28 goals each, learning off and on, all
+  reached): commands 0.2 s late 73.9 → 58.7 s, 0.3 s late 77.4 → 55.3 s, half
+  the acceleration 66.2 → 58.2 s, motors with a lag of 0.15 s 74.9 → 62.5 s.
+  Without a delay 58.0 s both times.
+- **Nothing gained or lost** where the delay was already right.
+- **Limits:** the base must report its speeds, and it takes some driving with
+  changing speeds until the delay is known.
+
+In Gazebo, layouts 70–73, none used before, 16 goals each:
+
+| | Before | Now |
+|---|---|---|
+| Commands made 0.15 s late: reached, hits | 16, 0 | 15, 0 |
+| – time, 14 goals comparable | 86.5 s | **55.9 s** (−48.5 to −15.5) |
+| – most turns in one go | 9.8 | 1.1 |
+| As they are: reached, hits | 16, 0 | 16, 0 |
+| – time | 61.4 s | 70.1 s (−3.0 to +23.4) |
+
+- It learned 0.15 to 0.20 s with the late commands, and 0 to 0.05 s without.
+- **The one failure** was on layout 73, where a post goes back and forth
+  through a doorway every ten seconds. The robot stood in front of it for
+  minutes without a way, and did not turn. In 24 drives through that layout in
+  the fast simulation, 96 of 96 goals were reached, and 93 before.
+- **Without late commands** the longer time is within chance, and the delay it
+  used was nearly always the same 0 s as before. The fast simulation, 16
+  drives through each of these layouts, gives 52.9 and 53.0 s.
 
 ### Memory
 
@@ -958,8 +1006,7 @@ ours has no part for.
 
 ## Next steps
 
-1. Do not turn on the spot for long when scans and commands are late (seen in
-   the fast simulation only). Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
+1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
