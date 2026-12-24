@@ -171,6 +171,16 @@ pub struct DiffDriveMppiConfig {
     pub moving_temperature: f64,
     /// Weight of the mean cell cost, scaled so the highest free cost is 1.
     pub obstacle_weight: f64,
+    /// Cells that cost more than this lie in a tight place: `tight_weight`
+    /// and `tight_speed` come in from here up to the highest free cost.
+    pub tight_cost: u8,
+    /// Weight added for the mean square of how far cells are above
+    /// `tight_cost`, from 0 to 1.
+    pub tight_weight: f64,
+    /// Top speed where the way only just fits; between `tight_cost` and there
+    /// it falls off evenly. No effect at `vx_max` or above, and less the
+    /// nearer a moving obstacle comes \[m/s\].
+    pub tight_speed: f64,
     /// Radius of the robot, for its distance to moving obstacles \[m\]. The
     /// cost grid already accounts for it.
     pub robot_radius: f64,
@@ -224,6 +234,9 @@ impl Default for DiffDriveMppiConfig {
             temperature: 5.0,
             moving_temperature: 5.0,
             obstacle_weight: 3.0,
+            tight_cost: 127,
+            tight_weight: 0.0,
+            tight_speed: 0.5,
             robot_radius: 0.22,
             moving_weight: 500.0,
             moving_margin: 0.3,
@@ -258,6 +271,7 @@ impl DiffDriveMppiConfig {
             ("vx_std", self.vx_std),
             ("wz_std", self.wz_std),
             ("temperature", self.temperature),
+            ("tight_speed", self.tight_speed),
             ("moving_temperature", self.moving_temperature),
         ] {
             if !(value.is_finite() && value > 0.0) {
@@ -267,6 +281,7 @@ impl DiffDriveMppiConfig {
         for (name, value) in [
             ("vx_min", -self.vx_min),
             ("obstacle_weight", self.obstacle_weight),
+            ("tight_weight", self.tight_weight),
             ("robot_radius", self.robot_radius),
             ("moving_weight", self.moving_weight),
             ("moving_margin", self.moving_margin),
@@ -317,6 +332,8 @@ const PATH_STRIDE: usize = 4;
 /// Time over which angular acceleration is measured \[s\]. Between single
 /// steps the sampling noise would drown the turns it is meant to soften.
 const SMOOTHNESS_SPAN: f64 = 0.5;
+/// Deceleration before tight places \[m/s^2\].
+const TIGHT_DECEL: f64 = 0.5;
 /// Past commands the smoothing filter looks at.
 const HISTORY: usize = 4;
 /// Starting points in the table of noise.
@@ -343,6 +360,8 @@ pub struct DiffDriveMppi {
     moving: Vec<MovingObstacle>,
     /// Yaw acceleration limit of this cycle.
     az_now: f64,
+    /// Top speed of this cycle.
+    vx_now: f64,
     pending: Vec<(f64, f64)>,
     /// Current solution, one entry per step.
     v_plan: Vec<f32>,
@@ -386,6 +405,7 @@ impl DiffDriveMppi {
             closest: 0,
             moving: Vec::new(),
             az_now: config.az_max,
+            vx_now: config.vx_max,
             pending: Vec::new(),
             v_plan: vec![0.0; steps],
             w_plan: vec![0.0; steps],
@@ -517,9 +537,11 @@ impl DiffDriveMppi {
         self.advance_closest(pose);
         let near = self.moving_in_reach(pose);
         let alert = self.alert(pose, linear as f32, angular as f32, grid, &near);
+        let limit = self.tight_limit(pose, linear, grid);
         let c = &self.config;
         let blend = |calm: f64, alarmed: f64| calm + alert * (alarmed - calm);
         self.az_now = blend(c.az_max.min(c.calm_az_max), c.az_max);
+        self.vx_now = blend(limit, c.vx_max);
         let smoothness = blend(c.smoothness_weight, c.moving_smoothness_weight);
         let temperature = blend(c.temperature, c.moving_temperature);
         // An obstacle or a jump in localization may have put the robot inside
@@ -613,7 +635,7 @@ impl DiffDriveMppi {
         let dt = c.model_dt as f32;
         let (std_v, std_w) = (c.vx_std as f32, c.wz_std as f32);
         let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
-        let (v_lo, v_hi, w_hi) = (c.vx_min as f32, c.vx_max as f32, c.wz_max as f32);
+        let (v_lo, v_hi, w_hi) = (c.vx_min as f32, self.vx_now as f32, c.wz_max as f32);
         let keep = c.noise_correlation as f32;
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
@@ -712,17 +734,58 @@ impl DiffDriveMppi {
         path.add_headings(&self.cos, &self.sin, &self.reach, &mut self.cost);
     }
 
+    /// How far a cost is above `tight_cost`, 1 for the highest free one.
+    fn tightness(&self, cost: u8) -> f64 {
+        let above = f64::from(cost.min(BLOCKED_COST - 1)) - f64::from(self.config.tight_cost);
+        let span = f64::from(BLOCKED_COST - 1) - f64::from(self.config.tight_cost);
+        (above / span.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Top speed at `pose` that leaves room to brake for tight places on the
+    /// way.
+    fn tight_limit(&self, pose: Pose2D, speed: f64, grid: &CostGrid<'_>) -> f64 {
+        let c = &self.config;
+        if c.tight_speed >= c.vx_max {
+            return c.vx_max;
+        }
+        let allowed = |x: f64, y: f64, away: f64| {
+            let (x, y) = (
+                ((x - grid.origin.x) / grid.resolution) as f32,
+                ((y - grid.origin.y) / grid.resolution) as f32,
+            );
+            let cost = grid.cost(x, y);
+            if cost == UNKNOWN_COST {
+                return c.vx_max;
+            }
+            let there = c.vx_max - self.tightness(cost) * (c.vx_max - c.tight_speed);
+            (there * there + 2.0 * TIGHT_DECEL * away).sqrt()
+        };
+        let reach = c.vx_max * c.vx_max / (2.0 * TIGHT_DECEL);
+        let ahead = self.path[self.closest..].iter().enumerate();
+        let limit = ahead
+            .map(|(k, p)| (k as f64 * self.spacing, p))
+            .take_while(|(away, _)| *away <= reach)
+            .map(|(away, p)| allowed(p.x, p.y, away))
+            .fold(allowed(pose.x, pose.y, 0.0), f64::min);
+        // Brake no harder than that when it comes as a surprise.
+        limit.max(speed - TIGHT_DECEL * c.model_dt).min(c.vx_max)
+    }
+
     /// What crossing a cell of each cost adds to a rollout.
     fn cell_costs(&self, escaping: bool) -> [f32; 256] {
         let c = &self.config;
         let gain = c.obstacle_weight as f32 / c.time_steps as f32;
+        let tight = c.tight_weight as f32 / c.time_steps as f32;
         let mut costs = [0.0; 256];
         for (value, cost) in costs.iter_mut().enumerate() {
             *cost = match value as u8 {
                 UNKNOWN_COST if c.allow_unknown => gain,
                 BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
                 BLOCKED_COST..=u8::MAX => f32::INFINITY,
-                free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
+                free => {
+                    let depth = self.tightness(free) as f32;
+                    gain * f32::from(free) / f32::from(BLOCKED_COST - 1) + tight * depth * depth
+                }
             };
         }
         costs
