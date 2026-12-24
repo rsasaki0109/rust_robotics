@@ -8,12 +8,12 @@
 //! within the limits; this restart strategy is what lets TRAC-IK solve far
 //! more targets than plain KDL Newton-Raphson.
 
-use nalgebra::{DMatrix, DVector, Isometry3, Matrix6, Vector3, Vector6};
+use nalgebra::{DMatrix, Isometry3, Matrix6, Vector3, Vector6};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
-use crate::robot_model::KinematicChain;
+use crate::robot_model::{Frame, KinematicChain};
 
 /// Parameters of [`solve_ik`].
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +33,11 @@ pub struct IkConfig {
     /// Seed of the restart sampler, so results are reproducible.
     pub seed: u64,
 }
+
+/// An attempt ends as stuck when this many iterations have not brought the
+/// squared error down to this fraction. Those that succeed take some 20 in
+/// all, while one held up by the joint limits would creep on to the last.
+const STUCK: (usize, f64) = (10, 0.9);
 
 impl Default for IkConfig {
     fn default() -> Self {
@@ -123,17 +128,22 @@ pub fn solve_ik(
     solve_ik_filtered(chain, target, seed, config, |_| true)
 }
 
+/// The error at `q`, and where the tool centre point is. Leaves the frames of
+/// the links in `frames`.
 fn weighted_error(
     chain: &KinematicChain,
     q: &[f64],
     target: &Isometry3<f64>,
     position_only: bool,
-) -> Vector6<f64> {
-    let mut e = pose_error(&chain.forward_kinematics(q), target);
+    frames: &mut Vec<Frame>,
+) -> (Vector6<f64>, Vector3<f64>) {
+    chain.frames(q, frames);
+    let pose = chain.tool_pose(frames);
+    let mut e = pose_error(&pose, target);
     if position_only {
         e.fixed_rows_mut::<3>(3).fill(0.0);
     }
-    e
+    (e, pose.translation.vector)
 }
 
 /// One damped-least-squares descent. Returns the final configuration,
@@ -144,10 +154,16 @@ fn descend(
     mut q: Vec<f64>,
     config: &IkConfig,
 ) -> (Vec<f64>, usize, f64, f64) {
-    let mut e = weighted_error(chain, &q, target, config.position_only);
+    let links = chain.link_names().len();
+    let (mut frames, mut frames_new) = (Vec::with_capacity(links), Vec::with_capacity(links));
+    let mut columns: Vec<Vector6<f64>> = Vec::with_capacity(q.len());
+    let mut candidate = q.clone();
+    let mut dq = q.clone();
+    let (mut e, mut tip) = weighted_error(chain, &q, target, config.position_only, &mut frames);
     let mut cost = e.norm_squared();
     let mut lambda = 1e-2;
     let mut used = 0;
+    let mut before = cost;
     for _ in 0..config.max_iterations {
         used += 1;
         let pos = e.fixed_rows::<3>(0).norm();
@@ -157,11 +173,23 @@ fn descend(
         {
             break;
         }
-        let mut jacobian = chain.jacobian(&q);
-        if config.position_only {
-            jacobian.fixed_rows_mut::<3>(3).fill(0.0);
+        if used % STUCK.0 == 0 {
+            if cost > STUCK.1 * before {
+                break;
+            }
+            before = cost;
         }
-        let jjt: Matrix6<f64> = &jacobian * jacobian.transpose();
+        columns.clear();
+        columns.extend(chain.jacobian_columns(&frames, tip));
+        if config.position_only {
+            for column in &mut columns {
+                column.fixed_rows_mut::<3>(3).fill(0.0);
+            }
+        }
+        let mut jjt = Matrix6::zeros();
+        for column in &columns {
+            jjt.ger(1.0, column, column, 1.0);
+        }
         let mut improved = false;
         for _ in 0..8 {
             let damped = jjt + Matrix6::identity() * (lambda * lambda);
@@ -169,18 +197,31 @@ fn descend(
                 lambda *= 10.0;
                 continue;
             };
-            let mut dq: DVector<f64> = jacobian.transpose() * solved;
-            let norm = dq.norm();
-            if norm > config.max_step {
-                dq *= config.max_step / norm;
+            for (d, column) in dq.iter_mut().zip(&columns) {
+                *d = column.dot(&solved);
             }
-            let mut candidate: Vec<f64> = q.iter().zip(dq.iter()).map(|(a, b)| a + b).collect();
+            let norm = dq.iter().map(|d| d * d).sum::<f64>().sqrt();
+            let shorter = if norm > config.max_step {
+                config.max_step / norm
+            } else {
+                1.0
+            };
+            for ((c, v), d) in candidate.iter_mut().zip(&q).zip(&dq) {
+                *c = v + d * shorter;
+            }
             chain.clamp_to_limits(&mut candidate);
-            let e_new = weighted_error(chain, &candidate, target, config.position_only);
+            let (e_new, tip_new) = weighted_error(
+                chain,
+                &candidate,
+                target,
+                config.position_only,
+                &mut frames_new,
+            );
             let cost_new = e_new.norm_squared();
             if cost_new < cost {
-                q = candidate;
-                e = e_new;
+                std::mem::swap(&mut q, &mut candidate);
+                std::mem::swap(&mut frames, &mut frames_new);
+                (e, tip) = (e_new, tip_new);
                 cost = cost_new;
                 lambda = (lambda * 0.3).max(1e-9);
                 improved = true;

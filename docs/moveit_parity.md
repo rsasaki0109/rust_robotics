@@ -84,21 +84,21 @@ thread:
 | Stage | Result |
 |---|---|
 | URDF parse + chain | 0.2 ms |
-| Collision matrix, 10 000 samples | 12–20 ms (9 never-colliding pairs found) |
-| IK goal (8 candidates) + RRT-Connect + shortcutting | ~0.1 s, 2.27 rad joint-space path |
-| TOPP-RA with collision-checked blends | ~5 ms, 1.68 s trajectory |
-| Cartesian approach, 10 cm at 5 mm steps | 0.3 ms, fraction 1.0 |
+| Collision matrix, 10 000 samples | 23 ms (9 never-colliding pairs found) |
+| IK goal (8 candidates) + RRT-Connect + shortcutting | 18 ms, 2.27 rad joint-space path |
+| TOPP-RA with collision-checked blends | 0.7 ms, 1.68 s trajectory |
+| Cartesian approach, 10 cm at 5 mm steps | 0.1 ms, fraction 1.0 |
 
 Micro-benchmarks (`cargo bench -p rust_robotics_manipulation`):
 
 | Benchmark | Time |
 |---|---|
-| Forward kinematics (6 DOF) | 0.25 µs |
-| Jacobian | 0.33 µs |
-| Full collision check (self + 2 world boxes) | 0.84 µs |
-| IK from the zero configuration | 19 µs |
-| RRT-Connect around a wall, incl. shortcutting | 19 ms |
-| TOPP-RA on that path (2 mm grid, 10 ms samples) | 4.6 ms |
+| Forward kinematics (6 DOF) | 0.21 µs |
+| Jacobian | 0.27 µs |
+| Full collision check (self + 2 world boxes) | 1.1 µs |
+| IK from the zero configuration | 8.5 µs |
+| RRT-Connect around a wall, incl. shortcutting | 15 ms |
+| TOPP-RA on that path (2 mm grid, 10 ms samples) | 0.31 ms |
 
 ## Same-problem comparison with MoveIt
 
@@ -119,17 +119,38 @@ TOTG.
 
 | Planner | Solved | Median plan time per set | Mean duration | Mean joint path | Touching (capsule model) | Max goal error |
 |---|---|---|---|---|---|---|
-| IK + RRT-Connect + TOPP-RA | 120/120 | 2.8–3.9 ms | 1.46 s | 3.36 rad | 0 | 0.01 mm |
-| MoveIt 2 RRTConnect + TOTG | 120/120 | 24–32 ms | 1.64 s | 3.98 rad | 7 | 1.00 mm |
+| IK + RRT-Connect + TOPP-RA | 120/120 | **0.3–0.4 ms** | 1.46 s | 3.36 rad | 0 | 0.01 mm |
+| MoveIt 2 RRTConnect + TOTG | 120/120 | 22–24 ms | 1.66 s | 4.06 rad | 6 | 1.00 mm |
 
-Paired per query, ours plans 8.5x faster (median; faster on 118 of 120) and
-its motions are 0.17 ± 0.08 s shorter on average (95 % interval). That
-average hides a spread: ours is the quicker motion on 68 of 120 queries.
+Paired per query, ours plans 74x faster (median; faster on all 120) and
+its motions are 0.20 ± 0.10 s shorter on average (95 % interval). That
+average hides a spread: ours is the quicker motion on 70 of 120 queries.
+
+### What made it faster
+
+Until December 2026 ours took 2.8–3.9 ms on these queries. A profile showed that
+collision checks were a small part, so batching them would have gained little:
+
+- **Timing** took most of it. The limits are now worked out once per straight
+  stretch instead of every 2 mm, and the highest controllable speed comes from
+  where the limits cross instead of 80 halvings (2.2 → 0.2 ms).
+- **IK** let attempts that were stuck at a joint limit run for all 150
+  iterations. They now end when 10 iterations bring next to nothing. On 2000
+  random poses as many were solved as before (1999), in 66 instead of 281 µs on
+  average.
+- **Collision checks** use the exact distance from a capsule to a box in closed
+  form instead of a search, and a trajectory is checked as a whole
+  (`PlanningScene::is_path_valid`), so clearance measured at one sample also
+  counts for the next ones.
+
+On 240 queries, half of them not used while working on this, the paths have the
+same length and duration as before and the same ones fail. **Problems that take
+a long search gain less**, about 1.5 to 2 times: around a wall 20 → 15 ms.
 
 Limits of the comparison:
 
 - "Touching" uses our capsules, which are fatter than the URDF shapes MoveIt
-  checks. The 7 MoveIt trajectories are **not** shown to be real collisions.
+  checks. The 6 MoveIt trajectories are **not** shown to be real collisions.
 - MoveIt's goal error is its goal tolerance (1 mm), not a failure to reach.
 - MoveIt's time includes its Python call and planning pipeline, and it checks
   exact shapes; ours checks cheaper capsules and does not support meshes.
@@ -154,8 +175,8 @@ goals at once, because a constraint can cut joint space into parts.
 
 | | Solved | Plan time, median | Motion, median | Worst tilt |
 |---|---|---|---|---|
-| No constraint | 50/50 | 16 ms | 1.5 s | 72° |
-| Cup kept upright | 50/50 | 35 ms | 3.2 s | 2.5° |
+| No constraint | 50/50 | 9–15 ms | 1.5 s | 72° |
+| Cup kept upright | 50/50 | 32–53 ms | 3.2 s | 2.5° |
 
 The scene of the comparison above, with the tool pointing down within 3° from
 start to end (`--upright 3`), 60 queries not used to develop this (seeds 200 and
@@ -166,17 +187,18 @@ state space:
 | | Ours | MoveIt 2 | MoveIt 2, projected |
 |---|---|---|---|
 | Solved | **59/60** | 50/60 | 53/60 |
-| Plan time, median of all | **6.1 ms** | 3124 ms | 972 ms |
-| – longest | 0.29 s | 5 s (its limit) | 5 s (its limit) |
+| Plan time, median of all | **1.3 ms** | 3124 ms | 972 ms |
+| – longest | 0.44 s | 5 s (its limit) | 5 s (its limit) |
 | Worst tilt | **2.7°** | 3.7° | 3.5° |
 
-- **Per query** ours is 118 and 111 times faster (median) and faster in every one
-  that both solved.
+- **Per query** ours is 521 and 402 times faster (median) and faster in every one
+  that both solved. Our times are newer than MoveIt's, from the same kind of
+  machine.
 - **Motions take as long:** 1.89 s against 1.99 s (between 0.24 s shorter and
   0.02 s longer), and 1.90 s against 1.90 s in the projected space.
 - **The one that ours did not solve** MoveIt solved, so it was possible.
 - **On the 60 queries used for development** (seeds 0 and 100) it was 58 solved
-  against 53 and 52, in 6.8 ms against 836 and 1201 ms. Four queries failed at
+  against 53 and 52, then in 6.8 ms against 836 and 1201 ms. Four queries failed at
   first there, which led to searching from all goals at once. The two still open
   MoveIt did not solve either, nor did twenty times the search.
 - **Attempts:** MoveIt counts as having solved a query if one of its three

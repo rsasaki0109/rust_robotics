@@ -44,9 +44,15 @@ pub struct PlanStats {
     pub smoothed_length: f64,
 }
 
+/// States of a tree that are compared at once.
+const BLOCK: usize = 16;
+
 pub(crate) struct Tree {
     nodes: Vec<Vec<f64>>,
     parents: Vec<usize>,
+    /// The nodes again for the search of the nearest: for each block of them
+    /// the values of the first joint, then those of the second and so on.
+    blocks: Vec<[f64; BLOCK]>,
 }
 
 impl Tree {
@@ -54,11 +60,16 @@ impl Tree {
         Self::with_roots(vec![root])
     }
 
-    pub(crate) fn with_roots(nodes: Vec<Vec<f64>>) -> Self {
-        Self {
-            parents: vec![usize::MAX; nodes.len()],
-            nodes,
+    pub(crate) fn with_roots(roots: Vec<Vec<f64>>) -> Self {
+        let mut tree = Self {
+            nodes: Vec::new(),
+            parents: Vec::new(),
+            blocks: Vec::new(),
+        };
+        for root in roots {
+            tree.push(root, usize::MAX);
         }
+        tree
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -72,17 +83,36 @@ impl Tree {
     pub(crate) fn nearest(&self, q: &[f64]) -> usize {
         let mut best = 0;
         let mut best_d = f64::INFINITY;
-        for (i, n) in self.nodes.iter().enumerate() {
-            let d: f64 = n.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum();
-            if d < best_d {
-                best_d = d;
-                best = i;
+        for (k, block) in self.blocks.chunks_exact(q.len().max(1)).enumerate() {
+            let mut away = [0.0; BLOCK];
+            for (values, v) in block.iter().zip(q) {
+                for (d, value) in away.iter_mut().zip(values) {
+                    *d += (value - v) * (value - v);
+                }
+            }
+            // Places not taken yet are infinitely far.
+            if away.iter().fold(f64::INFINITY, |a, &d| a.min(d)) < best_d {
+                for (i, &d) in away.iter().enumerate() {
+                    if d < best_d {
+                        best_d = d;
+                        best = k * BLOCK + i;
+                    }
+                }
             }
         }
         best
     }
 
     pub(crate) fn push(&mut self, q: Vec<f64>, parent: usize) -> usize {
+        let place = self.nodes.len() % BLOCK;
+        if place == 0 {
+            let grown = self.blocks.len() + q.len();
+            self.blocks.resize(grown, [f64::INFINITY; BLOCK]);
+        }
+        let last = self.blocks.len() - q.len();
+        for (values, v) in self.blocks[last..].iter_mut().zip(&q) {
+            values[place] = *v;
+        }
         self.nodes.push(q);
         self.parents.push(parent);
         self.nodes.len() - 1
@@ -357,6 +387,20 @@ impl<'a> RrtConnect<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_nearest_node() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut draw = || (0..5).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let mut tree = Tree::new(draw());
+        for k in 1..100 {
+            let q: Vec<f64> = draw();
+            let away = |i: &usize| path_length(&[tree.node(*i).to_vec(), q.clone()]);
+            let nearest = (0..k).min_by(|a, b| away(a).total_cmp(&away(b)));
+            assert_eq!(tree.nearest(&q), nearest.unwrap());
+            assert_eq!(tree.push(q, 0), k);
+        }
+    }
     use crate::collision::{Shape, WorldObject};
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;

@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use nalgebra::{Isometry3, Matrix6xX, Translation3, Unit, UnitQuaternion, Vector3};
+use nalgebra::{
+    Isometry3, Matrix3, Matrix6xX, Rotation3, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
+};
 use rand::Rng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
@@ -353,9 +355,73 @@ pub struct ChainJoint {
 #[derive(Debug, Clone, PartialEq)]
 struct Segment {
     origin: Isometry3<f64>,
-    axis: Unit<Vector3<f64>>,
     /// Index into `joints`, or `None` for a fixed joint.
     joint: Option<usize>,
+    /// Fixed transform from the previous [`Frame`] to the one of this joint.
+    fixed: Frame,
+    /// Whether that does not turn, as is common.
+    straight: bool,
+    /// The axis in the frame of this joint: which coordinate, and its sign.
+    along: (usize, f64),
+    /// Turns that axis onto the one of the joint.
+    align: Matrix3<f64>,
+}
+
+/// Pose of a chain link, if need be turned about its origin so that the axis
+/// of the joint that moves it is along a coordinate: that joint then only
+/// mixes two columns of the rotation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Frame {
+    /// Columns of the rotation.
+    axes: [Vector3<f64>; 3],
+    pub(crate) origin: Vector3<f64>,
+}
+
+impl Frame {
+    pub(crate) fn new(pose: &Isometry3<f64>) -> Self {
+        let rotation = pose.rotation.to_rotation_matrix().into_inner();
+        Self::from_parts(&rotation, pose.translation.vector)
+    }
+
+    fn from_parts(rotation: &Matrix3<f64>, origin: Vector3<f64>) -> Self {
+        Self {
+            axes: [0, 1, 2].map(|k| rotation.column(k).into_owned()),
+            origin,
+        }
+    }
+
+    #[inline]
+    fn rotate(&self, p: &Vector3<f64>) -> Vector3<f64> {
+        let [x, y, z] = &self.axes;
+        Vector3::new(
+            x.x * p.x + y.x * p.y + z.x * p.z,
+            x.y * p.x + y.y * p.y + z.y * p.z,
+            x.z * p.x + y.z * p.y + z.z * p.z,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn transform(&self, p: &Vector3<f64>) -> Vector3<f64> {
+        self.rotate(p) + self.origin
+    }
+
+    /// Turn about coordinate `k`.
+    #[inline]
+    fn turn(&mut self, k: usize, angle: f64) {
+        let (sin, cos) = angle.sin_cos();
+        let (a, b) = [(1, 2), (2, 0), (0, 1)][k];
+        let (x, y) = (self.axes[a], self.axes[b]);
+        self.axes[a] = x * cos + y * sin;
+        self.axes[b] = y * cos - x * sin;
+    }
+
+    fn pose(&self) -> Isometry3<f64> {
+        let rotation = Rotation3::from_matrix_unchecked(Matrix3::from_columns(&self.axes));
+        Isometry3::from_parts(
+            Translation3::from(self.origin),
+            UnitQuaternion::from_rotation_matrix(&rotation),
+        )
+    }
 }
 
 /// Serial chain of links from a base link to a tip link.
@@ -394,7 +460,7 @@ impl KinematicChain {
         path.reverse();
 
         let mut link_names = vec![base.to_string()];
-        let mut segments = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
         let mut joints = Vec::new();
         for joint in &path {
             let index = match joint.joint_type {
@@ -436,10 +502,25 @@ impl KinematicChain {
                     )))
                 }
             };
+            let before = segments
+                .last()
+                .map_or_else(Matrix3::identity, |s| s.align.transpose());
+            // Most axes are along a coordinate already.
+            let k = joint.axis.iamax();
+            let (along, align) = if joint.axis[k].abs() > 1.0 - 1e-15 {
+                ((k, joint.axis[k].signum()), Matrix3::identity())
+            } else {
+                let turn = Rotation3::rotation_between(&Vector3::z(), &joint.axis);
+                ((2, 1.0), turn.unwrap_or_default().into_inner())
+            };
+            let rotation = before * joint.origin.rotation.to_rotation_matrix() * align;
             segments.push(Segment {
                 origin: joint.origin,
-                axis: joint.axis,
                 joint: index,
+                straight: rotation == Matrix3::identity(),
+                fixed: Frame::from_parts(&rotation, before * joint.origin.translation.vector),
+                along,
+                align,
             });
             link_names.push(joint.child.clone());
         }
@@ -554,23 +635,6 @@ impl KinematicChain {
         );
     }
 
-    fn joint_motion(&self, segment: &Segment, q: &[f64]) -> Isometry3<f64> {
-        let Some(i) = segment.joint else {
-            return Isometry3::identity();
-        };
-        if self.joints[i].prismatic {
-            Isometry3::from_parts(
-                Translation3::from(segment.axis.into_inner() * q[i]),
-                UnitQuaternion::identity(),
-            )
-        } else {
-            Isometry3::from_parts(
-                Translation3::identity(),
-                UnitQuaternion::from_axis_angle(&segment.axis, q[i]),
-            )
-        }
-    }
-
     /// For each joint, an upper bound on how far any point within `extent`
     /// of the origin of chain link `link` moves per unit of joint motion,
     /// over all configurations within the limits. Zero for joints after
@@ -606,60 +670,103 @@ impl KinematicChain {
         self.joints.iter().map(draw).collect()
     }
 
+    /// Frame of every chain link, base first.
+    pub(crate) fn frames(&self, q: &[f64], frames: &mut Vec<Frame>) {
+        self.check_dof(q);
+        frames.clear();
+        let mut frame = Frame::new(&Isometry3::identity());
+        frames.push(frame);
+        for segment in &self.segments {
+            frame.origin = frame.transform(&segment.fixed.origin);
+            if !segment.straight {
+                frame.axes = segment.fixed.axes.map(|axis| frame.rotate(&axis));
+            }
+            if let Some(i) = segment.joint {
+                let (k, sign) = segment.along;
+                if self.joints[i].prismatic {
+                    frame.origin += frame.axes[k] * (sign * q[i]);
+                } else {
+                    frame.turn(k, sign * q[i]);
+                }
+            }
+            frames.push(frame);
+        }
+    }
+
+    /// A point given in the coordinates of a chain link, in those of its
+    /// [`Frame`].
+    pub(crate) fn in_frame(&self, link: usize, p: &Vector3<f64>) -> Vector3<f64> {
+        match link.checked_sub(1) {
+            Some(i) => self.segments[i].align.tr_mul(p),
+            None => *p,
+        }
+    }
+
+    /// Pose of the link of a frame.
+    fn link_pose(&self, link: usize, frame: &Frame) -> Isometry3<f64> {
+        match link.checked_sub(1).map(|i| &self.segments[i].align) {
+            Some(align) if *align != Matrix3::identity() => {
+                let back = align.transpose();
+                Frame {
+                    axes: [0, 1, 2].map(|k| frame.rotate(&back.column(k).into_owned())),
+                    ..*frame
+                }
+                .pose()
+            }
+            _ => frame.pose(),
+        }
+    }
+
+    /// Pose of the tool centre point for these frames.
+    pub(crate) fn tool_pose(&self, frames: &[Frame]) -> Isometry3<f64> {
+        let link = frames.len() - 1;
+        self.link_pose(link, &frames[link]) * self.tool_offset
+    }
+
+    /// Columns of the [Jacobian](Self::jacobian) for these frames, with the
+    /// tool centre point at `tip`.
+    pub(crate) fn jacobian_columns<'a>(
+        &'a self,
+        frames: &'a [Frame],
+        tip: Vector3<f64>,
+    ) -> impl Iterator<Item = Vector6<f64>> + 'a {
+        let moved = self.segments.iter().zip(&frames[1..]);
+        moved.filter_map(move |(segment, frame)| {
+            let axis = frame.axes[segment.along.0] * segment.along.1;
+            Some(if self.joints[segment.joint?].prismatic {
+                Vector6::new(axis.x, axis.y, axis.z, 0.0, 0.0, 0.0)
+            } else {
+                let v = axis.cross(&(tip - frame.origin));
+                Vector6::new(v.x, v.y, v.z, axis.x, axis.y, axis.z)
+            })
+        })
+    }
+
     /// Pose of every chain link in the base frame, base first.
     pub fn link_poses(&self, q: &[f64]) -> Vec<Isometry3<f64>> {
-        self.check_dof(q);
-        let mut poses = Vec::with_capacity(self.link_names.len());
-        let mut pose = Isometry3::identity();
-        poses.push(pose);
-        for segment in &self.segments {
-            pose = pose * segment.origin * self.joint_motion(segment, q);
-            poses.push(pose);
-        }
-        poses
+        let mut frames = Vec::with_capacity(self.link_names.len());
+        self.frames(q, &mut frames);
+        let each = frames.iter().enumerate();
+        each.map(|(link, frame)| self.link_pose(link, frame))
+            .collect()
     }
 
     /// Pose of the tool centre point in the base frame.
     pub fn forward_kinematics(&self, q: &[f64]) -> Isometry3<f64> {
-        self.check_dof(q);
-        let mut pose = Isometry3::identity();
-        for segment in &self.segments {
-            pose = pose * segment.origin * self.joint_motion(segment, q);
-        }
-        pose * self.tool_offset
+        let mut frames = Vec::with_capacity(self.link_names.len());
+        self.frames(q, &mut frames);
+        self.tool_pose(&frames)
     }
 
     /// Geometric Jacobian of the tool centre point in the base frame: rows
     /// are linear velocity (x, y, z) then angular velocity (x, y, z).
     pub fn jacobian(&self, q: &[f64]) -> Matrix6xX<f64> {
-        self.check_dof(q);
+        let mut frames = Vec::with_capacity(self.link_names.len());
+        self.frames(q, &mut frames);
+        let tip = self.tool_pose(&frames).translation.vector;
         let mut jacobian = Matrix6xX::zeros(self.dof());
-        let mut frames = Vec::with_capacity(self.dof());
-        let mut pose = Isometry3::identity();
-        for segment in &self.segments {
-            let joint_frame = pose * segment.origin;
-            if let Some(i) = segment.joint {
-                frames.push((i, joint_frame));
-            }
-            pose = joint_frame * self.joint_motion(segment, q);
-        }
-        let tip = (pose * self.tool_offset).translation.vector;
-        for (segment, (i, frame)) in self
-            .segments
-            .iter()
-            .filter(|s| s.joint.is_some())
-            .zip(frames)
-        {
-            let axis = frame.rotation * segment.axis.into_inner();
-            if self.joints[i].prismatic {
-                jacobian.fixed_view_mut::<3, 1>(0, i).copy_from(&axis);
-            } else {
-                let lever = tip - frame.translation.vector;
-                jacobian
-                    .fixed_view_mut::<3, 1>(0, i)
-                    .copy_from(&axis.cross(&lever));
-                jacobian.fixed_view_mut::<3, 1>(3, i).copy_from(&axis);
-            }
+        for (i, column) in self.jacobian_columns(&frames, tip).enumerate() {
+            jacobian.set_column(i, &column);
         }
         jacobian
     }
@@ -734,6 +841,59 @@ pub(crate) mod tests {
         assert_eq!(chain.link_names(), &["base", "l1", "l2"]);
         assert_eq!(chain.link_geometry(0).len(), 1);
         assert_eq!(chain.link_geometry(1).len(), 1);
+    }
+
+    #[test]
+    fn frames_follow_axes_of_any_direction() {
+        let axes = [
+            "0 0 1",
+            "0 -1 0",
+            "0.6 0 0.8",
+            "0 0 -1",
+            "-0.48 0.6 -0.64",
+            "1 0 0",
+        ];
+        let mut urdf = String::from("<robot name='r'><link name='l0'/>");
+        for (k, axis) in axes.iter().enumerate() {
+            let kind = if k == 2 || k == 3 {
+                "prismatic"
+            } else {
+                "revolute"
+            };
+            urdf += &format!(
+                "<link name='l{0}'/><joint name='j{0}' type='{kind}'><parent link='l{k}'/>\
+                 <child link='l{0}'/><origin xyz='0.1 {k} 0.3' rpy='0.{k} -0.2 {k}'/>\
+                 <axis xyz='{axis}'/><limit lower='-2' upper='2' velocity='1' effort='1'/></joint>",
+                k + 1
+            );
+        }
+        let model = RobotModel::from_urdf_str(&(urdf + "</robot>")).unwrap();
+        let chain = model.chain("l0", "l6").unwrap();
+        let offset = Isometry3::new(Vector3::new(0.1, 0.2, 0.3), Vector3::new(0.3, 0.2, 0.1));
+        let chain = chain.with_tool_offset(offset);
+        let q = [0.3, -1.1, 0.7, -0.4, 1.9, 0.8];
+        let mut pose = Isometry3::identity();
+        for (k, found) in chain.link_poses(&q).iter().enumerate() {
+            if k > 0 {
+                let joint = model.joint(&format!("j{k}")).unwrap();
+                let by = joint.axis.into_inner() * q[k - 1];
+                let moved = match joint.joint_type {
+                    JointType::Prismatic => Isometry3::new(by, Vector3::zeros()),
+                    _ => Isometry3::new(Vector3::zeros(), by),
+                };
+                pose = pose * joint.origin * moved;
+            }
+            assert!((found.to_homogeneous() - pose.to_homogeneous()).norm() < 1e-13);
+        }
+        let tool = chain.forward_kinematics(&q);
+        assert!((tool.to_homogeneous() - (pose * offset).to_homogeneous()).norm() < 1e-13);
+        let jacobian = chain.jacobian(&q);
+        for k in 0..6 {
+            let mut moved = q;
+            moved[k] += 1e-6;
+            let change = crate::ik::pose_error(&tool, &chain.forward_kinematics(&moved)) / 1e-6;
+            assert!((change - jacobian.column(k)).norm() < 1e-4, "joint {k}");
+        }
     }
 
     #[test]

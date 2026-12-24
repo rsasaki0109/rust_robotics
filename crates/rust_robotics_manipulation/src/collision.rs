@@ -6,7 +6,7 @@
 //! same radius, boxes become capsules along their longest edge that contain
 //! all corners. The approximation is conservative, so a state reported free
 //! is free for the URDF geometry too. World objects may be spheres, capsules
-//! or boxes; capsule-box distances are exact (to 1e-9 of the capsule length).
+//! or boxes; capsule-box distances are exact.
 
 use std::collections::HashSet;
 
@@ -15,7 +15,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
-use crate::robot_model::{Geometry, KinematicChain};
+use crate::robot_model::{Frame, Geometry, KinematicChain};
 
 /// World object shape, centred on its pose.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,12 +59,17 @@ struct Capsule {
     radius: f64,
 }
 
-/// A body of the robot: a capsule rigidly attached to a chain link.
+/// A body of the robot: a capsule rigidly attached to a chain link, in the
+/// coordinates of the link's [`Frame`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Body {
     link: usize,
     local: Capsule,
 }
+
+/// Bodies further apart than this \[m\] by a cheap lower bound need no exact
+/// distance in the check of a path.
+const FAR: f64 = 0.3;
 
 /// Clearance beyond the padding below which a motion counts as touching.
 /// It bounds the number of steps of the continuous motion check \[m\].
@@ -178,44 +183,51 @@ fn point_box_distance(p: &Point3<f64>, half: &Vector3<f64>) -> f64 {
     d.norm()
 }
 
-/// Distance from segment `ab` (in the box frame) to an axis-aligned box.
-/// The distance to a convex set is convex along the segment, so golden
-/// section search finds the minimum.
+/// Distance from segment `ab` (in the box frame) to an axis-aligned box. Half
+/// the derivative of its square along the segment rises, linearly between the
+/// places where the segment crosses the plane of a face; its zero is the
+/// nearest point.
 fn segment_box_distance(a: &Point3<f64>, b: &Point3<f64>, half: &Vector3<f64>) -> f64 {
-    let f = |t: f64| point_box_distance(&(a + (b - a) * t), half);
-    let length = (b - a).norm();
-    if length < 1e-12 {
-        return f(0.0);
+    let d = b - a;
+    let slope = |t: f64| -> f64 {
+        let along = |i: usize| {
+            let p = a[i] + t * d[i];
+            d[i] * (p - p.clamp(-half[i], half[i]))
+        };
+        along(0) + along(1) + along(2)
+    };
+    let at = |t: f64| point_box_distance(&(a + d * t), half);
+    let (mut lo, mut hi) = ((0.0, slope(0.0)), (1.0, slope(1.0)));
+    if lo.1 >= 0.0 {
+        return at(0.0);
     }
-    let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let (mut lo, mut hi) = (0.0, 1.0);
-    let mut x1 = hi - ratio * (hi - lo);
-    let mut x2 = lo + ratio * (hi - lo);
-    let (mut f1, mut f2) = (f(x1), f(x2));
-    while (hi - lo) * length > 1e-9 {
-        if f1 <= f2 {
-            hi = x2;
-            x2 = x1;
-            f2 = f1;
-            x1 = hi - ratio * (hi - lo);
-            f1 = f(x1);
-        } else {
-            lo = x1;
-            x1 = x2;
-            f1 = f2;
-            x2 = lo + ratio * (hi - lo);
-            f2 = f(x2);
+    if hi.1 <= 0.0 {
+        return at(1.0);
+    }
+    for i in 0..3 {
+        for face in [-half[i], half[i]] {
+            // Never within the range if it is parallel to the face.
+            let t = (face - a[i]) / d[i];
+            if t > lo.0 && t < hi.0 {
+                let there = (t, slope(t));
+                if there.1 < 0.0 {
+                    lo = there;
+                } else {
+                    hi = there;
+                }
+            }
         }
     }
-    f(0.0).min(f(1.0)).min(f1).min(f2)
+    at(lo.0 + (hi.0 - lo.0) * lo.1 / (lo.1 - hi.1))
 }
 
 /// Signed-free distance (clamped at zero for penetration) between a capsule
 /// in the planning frame and a world object.
-fn capsule_object_distance(c: &Capsule, object: &WorldObject) -> f64 {
-    let inv = object.pose.inverse();
-    let a = inv * c.a;
-    let b = inv * c.b;
+///
+/// `to_object` is the inverse of the pose of the object.
+fn capsule_object_distance(c: &Capsule, object: &WorldObject, to_object: &Frame) -> f64 {
+    let a = to_object.transform(&c.a.coords).into();
+    let b = to_object.transform(&c.b.coords).into();
     let raw = match &object.shape {
         Shape::Sphere { radius } => {
             segment_segment_distance(&a, &b, &Point3::origin(), &Point3::origin()) - radius
@@ -269,8 +281,18 @@ pub struct PlanningScene {
     link_pairs: Vec<(usize, usize)>,
     /// (body, object) index pairs to check, derived likewise.
     object_pairs: Vec<(usize, usize)>,
+    /// From the planning frame to that of each object, derived likewise.
+    to_objects: Vec<Frame>,
     /// Per body, the bound on its motion per unit of each joint.
     levers: Vec<Vec<f64>>,
+}
+
+/// Memory for checking one state after the other.
+#[derive(Default)]
+struct Workspace {
+    frames: Vec<Frame>,
+    /// The bodies in the planning frame, with their links.
+    bodies: Vec<(usize, Capsule)>,
 }
 
 impl PlanningScene {
@@ -281,6 +303,12 @@ impl PlanningScene {
         for link in 0..chain.link_names().len() {
             for geometry in chain.link_geometry(link) {
                 if let Some(local) = bounding_capsule(&geometry.geometry, &geometry.origin) {
+                    let turned = |p: Point3<f64>| chain.in_frame(link, &p.coords).into();
+                    let local = Capsule {
+                        a: turned(local.a),
+                        b: turned(local.b),
+                        ..local
+                    };
                     bodies.push(Body { link, local });
                 }
             }
@@ -302,6 +330,7 @@ impl PlanningScene {
             padding: 0.0,
             link_pairs: Vec::new(),
             object_pairs: Vec::new(),
+            to_objects: Vec::new(),
             levers,
         };
         for link in 1..scene.chain.link_names().len() {
@@ -388,6 +417,8 @@ impl PlanningScene {
     fn update_pairs(&mut self) {
         self.link_pairs.clear();
         self.object_pairs.clear();
+        let inverse = |o: &WorldObject| Frame::new(&o.pose.inverse());
+        self.to_objects = self.objects.iter().map(inverse).collect();
         for (i, first) in self.bodies.iter().enumerate() {
             for (j, second) in self.bodies.iter().enumerate().skip(i + 1) {
                 let key = (first.link.min(second.link), first.link.max(second.link));
@@ -404,22 +435,24 @@ impl PlanningScene {
         }
     }
 
+    fn place_bodies(&self, q: &[f64], space: &mut Workspace) {
+        self.chain.frames(q, &mut space.frames);
+        space.bodies.clear();
+        for body in &self.bodies {
+            let frame = &space.frames[body.link];
+            let capsule = Capsule {
+                a: frame.transform(&body.local.a.coords).into(),
+                b: frame.transform(&body.local.b.coords).into(),
+                radius: body.local.radius,
+            };
+            space.bodies.push((body.link, capsule));
+        }
+    }
+
     fn world_bodies(&self, q: &[f64]) -> Vec<(usize, Capsule)> {
-        let poses = self.chain.link_poses(q);
-        self.bodies
-            .iter()
-            .map(|body| {
-                let pose = &poses[body.link];
-                (
-                    body.link,
-                    Capsule {
-                        a: pose * body.local.a,
-                        b: pose * body.local.b,
-                        radius: body.local.radius,
-                    },
-                )
-            })
-            .collect()
+        let mut space = Workspace::default();
+        self.place_bodies(q, &mut space);
+        space.bodies
     }
 
     /// Visit every checked pair with its distance; stop when `visit` returns
@@ -439,7 +472,7 @@ impl PlanningScene {
             if !visit(
                 &names[*li],
                 &object.name,
-                capsule_object_distance(ci, object),
+                capsule_object_distance(ci, object, &self.to_objects[k]),
             ) {
                 return;
             }
@@ -448,18 +481,10 @@ impl PlanningScene {
 
     /// Whether `q` is within joint limits and free of collisions.
     pub fn is_state_valid(&self, q: &[f64]) -> bool {
-        if !self.chain.within_limits(q) {
-            return false;
-        }
-        let padding = self.padding;
-        let mut valid = true;
-        self.for_each_pair(q, |_, _, d| {
-            if d <= padding {
-                valid = false;
-            }
-            valid
-        });
-        valid
+        self.chain.within_limits(q)
+            && self.all_pairs(q, &mut Workspace::default(), |_, lower_bound, exact| {
+                lower_bound > self.padding || exact() > self.padding
+            })
     }
 
     /// All pairs closer than the padding at `q`.
@@ -489,15 +514,54 @@ impl PlanningScene {
         best
     }
 
+    /// Cheap lower bound on the distance between a body and an object.
+    fn object_gap(c: &Capsule, object: &WorldObject, to_object: &Frame) -> f64 {
+        match &object.shape {
+            Shape::Box { half_extents } => {
+                let p = to_object.transform(&c.centre().coords);
+                let outside = (p.abs() - half_extents).sup(&Vector3::zeros());
+                outside.norm() - c.outer_radius()
+            }
+            // Already closed form.
+            Shape::Sphere { .. } | Shape::Capsule { .. } => f64::NEG_INFINITY,
+        }
+    }
+
+    /// Visit every checked pair at `q` until `visit` returns `false`: the
+    /// index of the body whose motion bounds how much nearer the two come, a
+    /// cheap lower bound on their distance and the distance itself.
+    fn all_pairs(
+        &self,
+        q: &[f64],
+        space: &mut Workspace,
+        mut visit: impl FnMut(usize, f64, &dyn Fn() -> f64) -> bool,
+    ) -> bool {
+        self.place_bodies(q, space);
+        let bodies = &space.bodies;
+        self.link_pairs.iter().all(|&(i, j)| {
+            let (ci, cj) = (&bodies[i].1, &bodies[j].1);
+            let bound = ci.sphere_gap(&cj.centre(), cj.outer_radius());
+            // Seen from the inner link, the outer one is moved only by the
+            // joints between them, a subset of those in its own bound.
+            let outer = if bodies[i].0 > bodies[j].0 { i } else { j };
+            visit(outer, bound, &|| capsule_capsule_distance(ci, cj))
+        }) && self.object_pairs.iter().all(|&(i, k)| {
+            let (c, object) = (&bodies[i].1, &self.objects[k]);
+            let to_object = &self.to_objects[k];
+            let bound = Self::object_gap(c, object, to_object);
+            visit(i, bound, &|| capsule_object_distance(c, object, to_object))
+        })
+    }
+
     /// Fraction of a motion that can be travelled from `q` with no pair
     /// coming within the padding, given how far each body can move over the
     /// whole motion; `None` if a pair is already within the padding plus
     /// [`MOTION_MARGIN`].
-    fn safe_advance(&self, q: &[f64], travel: &[f64]) -> Option<f64> {
-        let bodies = self.world_bodies(q);
+    fn safe_advance(&self, q: &[f64], travel: &[f64], space: &mut Workspace) -> Option<f64> {
         let mut advance = f64::INFINITY;
-        // A pair whose cheap lower bound cannot shorten the step is skipped.
-        let mut consider = |lower_bound: f64, travel: f64, exact: &dyn Fn() -> f64| {
+        self.all_pairs(q, space, |body, lower_bound, exact| {
+            let travel = travel[body];
+            // A pair whose cheap lower bound cannot shorten the step is skipped.
             let slack = lower_bound - self.padding;
             if slack > MOTION_MARGIN && slack >= advance * travel {
                 return true;
@@ -510,34 +574,18 @@ impl PlanningScene {
                 advance = advance.min(slack / travel);
             }
             true
-        };
-        for &(i, j) in &self.link_pairs {
-            let (ci, cj) = (&bodies[i].1, &bodies[j].1);
-            let bound = ci.sphere_gap(&cj.centre(), cj.outer_radius());
-            // Seen from the inner link, the outer one is moved only by the
-            // joints between them, a subset of those in its own bound.
-            let outer = if bodies[i].0 > bodies[j].0 { i } else { j };
-            if !consider(bound, travel[outer], &|| capsule_capsule_distance(ci, cj)) {
-                return None;
-            }
-        }
-        for &(i, k) in &self.object_pairs {
-            let c = &bodies[i].1;
-            let object = &self.objects[k];
-            let bound = match &object.shape {
-                Shape::Box { half_extents } => {
-                    let p = object.pose.inverse_transform_point(&c.centre());
-                    let outside = (p.coords.abs() - half_extents).sup(&Vector3::zeros());
-                    outside.norm() - c.outer_radius()
-                }
-                // Already closed form.
-                Shape::Sphere { .. } | Shape::Capsule { .. } => f64::NEG_INFINITY,
-            };
-            if !consider(bound, travel[i], &|| capsule_object_distance(c, object)) {
-                return None;
-            }
-        }
-        Some(advance)
+        })
+        .then_some(advance)
+    }
+
+    /// Upper bound on how far each body moves from `a` to `b`.
+    fn travel(&self, a: &[f64], b: &[f64], travel: &mut Vec<f64>) {
+        travel.clear();
+        travel.extend(self.levers.iter().map(|levers| {
+            let each = levers.iter().zip(a.iter().zip(b));
+            each.map(|(lever, (x, y))| lever * (x - y).abs())
+                .sum::<f64>()
+        }));
     }
 
     /// Whether the whole straight joint-space motion from `a` to `b` is
@@ -550,33 +598,84 @@ impl PlanningScene {
         if !self.chain.within_limits(a) || !self.chain.within_limits(b) {
             return false;
         }
-        let travel: Vec<f64> = self
-            .levers
-            .iter()
-            .map(|levers| {
-                levers
-                    .iter()
-                    .zip(a.iter().zip(b))
-                    .map(|(lever, (x, y))| lever * (x - y).abs())
-                    .sum()
-            })
-            .collect();
+        let mut space = Workspace::default();
+        let mut travel = Vec::new();
+        self.travel(a, b, &mut travel);
         // The far end first: it is the likeliest to be invalid.
-        if self.safe_advance(b, &travel).is_none() {
+        let Some(before_end) = self.safe_advance(b, &travel, &mut space) else {
             return false;
-        }
+        };
         let mut t = 0.0;
         let mut q = a.to_vec();
-        while t < 1.0 {
-            let Some(advance) = self.safe_advance(&q, &travel) else {
+        loop {
+            let Some(advance) = self.safe_advance(&q, &travel, &mut space) else {
                 return false;
             };
             t += advance;
+            if t + before_end >= 1.0 {
+                return true;
+            }
             for (v, (x, y)) in q.iter_mut().zip(a.iter().zip(b)) {
-                *v = x + t.min(1.0) * (y - x);
+                *v = x + t * (y - x);
             }
         }
-        true
+    }
+
+    /// Whether all the straight motions from each state of `path` to the next
+    /// are valid, as [`Self::is_motion_valid`] checks each of them. Clearance
+    /// measured on one motion also counts for those after it, so this is much
+    /// faster where the states are close together, as on a trajectory.
+    pub fn is_path_valid(&self, path: &[Vec<f64>]) -> bool {
+        if path.iter().any(|q| !self.chain.within_limits(q)) {
+            return false;
+        }
+        let Some(mut q) = path.first().cloned() else {
+            return true;
+        };
+        let mut space = Workspace::default();
+        let mut travel = Vec::new();
+        // For each pair, the body and how far it may still move.
+        let mut slacks: Vec<(usize, f64)> = Vec::new();
+        let (mut next, mut t) = (1, 0.0);
+        loop {
+            slacks.clear();
+            let clear = self.all_pairs(&q, &mut space, |body, lower_bound, exact| {
+                let slack = if lower_bound > self.padding + FAR {
+                    lower_bound
+                } else {
+                    exact()
+                } - self.padding;
+                slacks.push((body, slack));
+                slack > MOTION_MARGIN
+            });
+            if !clear {
+                return false;
+            }
+            loop {
+                if next >= path.len() {
+                    return true;
+                }
+                let (from, to) = (&path[next - 1], &path[next]);
+                self.travel(from, to, &mut travel);
+                let mut advance = f64::INFINITY;
+                for &(body, slack) in &slacks {
+                    if travel[body] > 0.0 {
+                        advance = advance.min(slack / travel[body]);
+                    }
+                }
+                if t + advance < 1.0 {
+                    t += advance;
+                    for (v, (x, y)) in q.iter_mut().zip(from.iter().zip(to)) {
+                        *v = x + t * (y - x);
+                    }
+                    break;
+                }
+                for (body, slack) in &mut slacks {
+                    *slack -= (1.0 - t) * travel[*body];
+                }
+                (next, t) = (next + 1, 0.0);
+            }
+        }
     }
 
     /// Fill the allowed collision matrix by sampling, as the MoveIt Setup
@@ -864,6 +963,48 @@ mod tests {
             }
         }
         assert!(touched > 0 && touched < 12);
+    }
+
+    #[test]
+    fn distance_to_a_box_is_the_smallest_along_the_segment() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let half = Vector3::new(0.5, 0.2, 0.05);
+        for k in 0..500 {
+            let mut draw = || Vector3::from_fn(|_, _| rng.random_range(-1.0..1.0));
+            let a = Point3::from(draw());
+            let mut b = Point3::from(draw());
+            // Some parallel to a face.
+            if k % 3 == 0 {
+                b.y = a.y;
+            }
+            let found = segment_box_distance(&a, &b, &half);
+            let at = |i: i32| point_box_distance(&(a + (b - a) * (f64::from(i) / 1e3)), &half);
+            let sampled = (0..=1000).map(at).fold(f64::INFINITY, f64::min);
+            assert!(found <= sampled + 1e-12 && found > sampled - 2e-3);
+        }
+    }
+
+    #[test]
+    fn a_path_is_valid_if_all_its_motions_are() {
+        let scene = scene();
+        let mut rng = StdRng::seed_from_u64(9);
+        let (mut good, mut bad) = (0, 0);
+        for _ in 0..200 {
+            // Small steps in one direction, with a turn halfway.
+            let mut q = vec![-0.6, 0.4, 0.8, 0.0, 0.5, 0.0];
+            let mut path = vec![q.clone()];
+            for _ in 0..2 {
+                let step: Vec<f64> = (0..6).map(|_| rng.random_range(-0.06..0.06)).collect();
+                for _ in 0..25 {
+                    q.iter_mut().zip(&step).for_each(|(v, d)| *v += d);
+                    path.push(q.clone());
+                }
+            }
+            let each = path.windows(2).all(|w| scene.is_motion_valid(&w[0], &w[1]));
+            assert_eq!(scene.is_path_valid(&path), each);
+            *if each { &mut good } else { &mut bad } += 1;
+        }
+        assert!(good > 20 && bad > 20, "{good} {bad}");
     }
 
     #[test]

@@ -94,11 +94,13 @@ impl Piece {
     }
 
     /// Position, first and second derivative w.r.t. arc length at local
-    /// arc length `s`.
-    fn eval(&self, s: f64) -> (DVector<f64>, DVector<f64>, DVector<f64>) {
+    /// arc length `s`, joint by joint.
+    fn eval(&self, s: f64, mut each: impl FnMut(usize, f64, f64, f64)) {
         match self {
             Piece::Line { start, dir, .. } => {
-                (start + dir * s, dir.clone(), DVector::zeros(dir.len()))
+                for (j, (p, d)) in start.iter().zip(dir.iter()).enumerate() {
+                    each(j, p + d * s, *d, 0.0);
+                }
             }
             Piece::Arc {
                 center,
@@ -107,14 +109,11 @@ impl Piece {
                 radius,
                 ..
             } => {
-                let phi = s / radius;
-                let (sn, cs) = phi.sin_cos();
-                let radial = x * cs + y * sn;
-                (
-                    center + &radial * *radius,
-                    y * cs - x * sn,
-                    -radial / *radius,
-                )
+                let (sn, cs) = (s / radius).sin_cos();
+                for (j, ((x, y), c)) in x.iter().zip(y.iter()).zip(center.iter()).enumerate() {
+                    let radial = x * cs + y * sn;
+                    each(j, c + radial * radius, y * cs - x * sn, -radial / radius);
+                }
             }
         }
     }
@@ -124,10 +123,8 @@ impl Piece {
 #[derive(Debug, Clone)]
 struct BlendedPath {
     pieces: Vec<Piece>,
-    starts: Vec<f64>,
-    total: f64,
-    /// Arc lengths where the path has an unblended corner (speed must be 0).
-    stops: Vec<f64>,
+    /// Pieces that begin at an unblended corner (speed must be 0).
+    stops: Vec<usize>,
 }
 
 impl BlendedPath {
@@ -183,135 +180,131 @@ impl BlendedPath {
         }
         push_line(&mut pieces, &current, &waypoints[waypoints.len() - 1]);
 
-        let mut starts = Vec::with_capacity(pieces.len());
-        let mut total = 0.0;
-        for piece in &pieces {
-            starts.push(total);
-            total += piece.length();
-        }
-        let stops = stops_at_piece
-            .into_iter()
-            .map(|p| if p < starts.len() { starts[p] } else { total })
-            .collect();
         Self {
             pieces,
-            starts,
-            total,
-            stops,
+            stops: stops_at_piece,
         }
-    }
-
-    fn piece_at(&self, s: f64) -> usize {
-        match self
-            .starts
-            .binary_search_by(|start| start.partial_cmp(&s).unwrap_or(std::cmp::Ordering::Less))
-        {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        }
-        .min(self.pieces.len() - 1)
-    }
-
-    fn eval(&self, s: f64) -> (DVector<f64>, DVector<f64>, DVector<f64>) {
-        let s = s.clamp(0.0, self.total);
-        let i = self.piece_at(s);
-        self.pieces[i].eval(s - self.starts[i])
-    }
-
-    /// Derivatives on both sides of `s` (one pair when not on a boundary).
-    fn derivatives(&self, s: f64) -> Vec<(DVector<f64>, DVector<f64>)> {
-        let i = self.piece_at(s);
-        let local = s - self.starts[i];
-        let (_, d1, d2) = self.pieces[i].eval(local);
-        let mut out = vec![(d1, d2)];
-        if i > 0 && local < 1e-12 {
-            let prev = &self.pieces[i - 1];
-            let (_, p1, p2) = prev.eval(prev.length());
-            out.push((p1, p2));
-        }
-        out
     }
 }
 
-/// First and second derivative of the path w.r.t. arc length.
-type Derivatives = (DVector<f64>, DVector<f64>);
-
-/// Interval of admissible path accelerations `u` at one grid point, as a
-/// function of the squared path speed `x`: `max_j (c + d x) <= u <= min_j (c + d x)`.
-#[derive(Debug, Clone, Default)]
+/// Admissible path accelerations `u` at one grid point, as a function of the
+/// squared path speed `x` up to `x_max`: `|u| <= flat`, and
+/// `|u - slope x| <= size` for each of a range of bands `(size, slope)`.
+#[derive(Debug, Clone, Copy)]
 struct Admissible {
     x_max: f64,
-    lower: Vec<(f64, f64)>,
-    upper: Vec<(f64, f64)>,
+    flat: f64,
+    /// Indices of the first band and of the one after the last.
+    bands: (usize, usize),
 }
 
 impl Admissible {
-    fn bounds(&self, x: f64) -> (f64, f64) {
-        let lo = self
-            .lower
-            .iter()
-            .map(|(c, d)| c + d * x)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let hi = self
-            .upper
-            .iter()
-            .map(|(c, d)| c + d * x)
-            .fold(f64::INFINITY, f64::min);
-        (lo, hi)
-    }
-}
-
-/// Add `-A <= a u + b x <= A` for every joint.
-fn add_acceleration_constraints(
-    set: &mut Admissible,
-    a_vec: &DVector<f64>,
-    b_vec: &DVector<f64>,
-    a_max: &[f64],
-) {
-    for j in 0..a_vec.len() {
-        let (a, b) = (a_vec[j], b_vec[j]);
-        if a.abs() > 1e-12 {
-            let lo = (-a_max[j] / a, -b / a);
-            let hi = (a_max[j] / a, -b / a);
-            let (lo, hi) = if a > 0.0 { (lo, hi) } else { (hi, lo) };
-            set.lower.push(lo);
-            set.upper.push(hi);
-        } else if b.abs() > 1e-12 {
-            set.x_max = set.x_max.min(a_max[j] / b.abs());
-        }
-    }
-}
-
-/// Admissible set at a grid point with derivatives `here`, using the
-/// interpolation scheme of TOPP-RA: the acceleration limits are also
-/// enforced at the next grid point (`next`, `ds` ahead) with the speed that
-/// `u` leads to there, `x + 2 ds u`.
-fn admissible(
-    here: &[(DVector<f64>, DVector<f64>)],
-    next: Option<(&[Derivatives], f64)>,
-    v_max: &[f64],
-    a_max: &[f64],
-) -> Admissible {
-    let mut set = Admissible {
-        x_max: f64::INFINITY,
-        ..Admissible::default()
-    };
-    for (dq, ddq) in here {
-        for j in 0..dq.len() {
-            if dq[j].abs() > 1e-12 {
-                set.x_max = set.x_max.min((v_max[j] / dq[j]).powi(2));
+    /// Lowest and highest acceleration at `x`, each as the value for `x = 0`
+    /// and the slope of the limit that holds there.
+    fn active(&self, bands: &[(f64, f64)], x: f64) -> [(f64, f64); 2] {
+        let mut lower = (-self.flat, 0.0);
+        let mut upper = (self.flat, 0.0);
+        for &(size, slope) in &bands[self.bands.0..self.bands.1] {
+            if slope * x - size > lower.0 + lower.1 * x {
+                lower = (-size, slope);
+            }
+            if slope * x + size < upper.0 + upper.1 * x {
+                upper = (size, slope);
             }
         }
-        add_acceleration_constraints(&mut set, dq, ddq, a_max);
+        [lower, upper]
     }
-    if let Some((next, ds)) = next {
-        for (dq, ddq) in next {
-            // a(s+ds) = dq u + ddq (x + 2 ds u) = (dq + 2 ds ddq) u + ddq x
-            let a_vec = dq + ddq * (2.0 * ds);
-            add_acceleration_constraints(&mut set, &a_vec, ddq, a_max);
+
+    fn limits(&self, bands: &[(f64, f64)], x: f64) -> (f64, f64) {
+        let [lower, upper] = self.active(bands, x);
+        (lower.0 + lower.1 * x, upper.0 + upper.1 * x)
+    }
+
+    /// Largest squared speed from which some admissible acceleration leads to
+    /// one between zero and `next`, at a distance of `ds`.
+    fn controllable(&self, bands: &[(f64, f64)], ds: f64, next: f64) -> f64 {
+        const EPS: f64 = 1e-12;
+        let mut x = self.x_max.min(1e6);
+        // Each condition is convex in x and holds at zero, so Newton's method
+        // comes down to where it is met from above, line by line.
+        for _ in 0..100 {
+            let [(l, dl), (u, du)] = self.active(bands, x);
+            let mut met = x;
+            if l + dl * x > u + du * x + EPS {
+                met = met.min((u - l) / (dl - du));
+            }
+            if x + 2.0 * ds * (l + dl * x) > next + EPS {
+                met = met.min((next - 2.0 * ds * l) / (1.0 + 2.0 * ds * dl));
+            }
+            if x + 2.0 * ds * (u + du * x) < -EPS {
+                met = met.min(-2.0 * ds * u / (1.0 + 2.0 * ds * du));
+            }
+            if met >= x {
+                break;
+            }
+            x = met.max(0.0);
+        }
+        x
+    }
+}
+
+/// Collects the limits at one grid point.
+struct Limits<'a> {
+    v_max: &'a [f64],
+    a_max: &'a [f64],
+    set: Admissible,
+    bands: &'a mut Vec<(f64, f64)>,
+}
+
+impl<'a> Limits<'a> {
+    fn new(v_max: &'a [f64], a_max: &'a [f64], bands: &'a mut Vec<(f64, f64)>) -> Self {
+        let set = Admissible {
+            x_max: f64::INFINITY,
+            flat: f64::INFINITY,
+            bands: (bands.len(), bands.len()),
+        };
+        Self {
+            v_max,
+            a_max,
+            set,
+            bands,
         }
     }
-    set
+
+    /// `|a u + b x| <= a_max` for joint `j`.
+    fn acceleration(&mut self, j: usize, a: f64, b: f64) {
+        if a.abs() > 1e-12 {
+            let size = self.a_max[j] / a.abs();
+            if b == 0.0 {
+                self.set.flat = self.set.flat.min(size);
+            } else {
+                self.bands.push((size, -b / a));
+                self.set.bands.1 += 1;
+            }
+        } else if b.abs() > 1e-12 {
+            self.set.x_max = self.set.x_max.min(self.a_max[j] / b.abs());
+        }
+    }
+
+    /// Velocity and acceleration limits at a grid point on `piece`.
+    fn here(&mut self, piece: &Piece, s: f64) {
+        piece.eval(s, |j, _, dq, ddq| {
+            if dq.abs() > 1e-12 {
+                self.set.x_max = self.set.x_max.min((self.v_max[j] / dq).powi(2));
+            }
+            self.acceleration(j, dq, ddq);
+        });
+    }
+
+    /// Acceleration limits at the next grid point, `ds` ahead, with the speed
+    /// that `u` leads to there, `x + 2 ds u`, after the interpolation scheme
+    /// of TOPP-RA.
+    fn ahead(&mut self, piece: &Piece, s: f64, ds: f64) {
+        // a(s+ds) = dq u + ddq (x + 2 ds u) = (dq + 2 ds ddq) u + ddq x
+        piece.eval(s, |j, _, dq, ddq| {
+            self.acceleration(j, dq + 2.0 * ds * ddq, ddq)
+        });
+    }
 }
 
 /// Parameterize `waypoints` under per-joint velocity and acceleration
@@ -376,112 +369,104 @@ pub fn parameterize(
     let path = BlendedPath::new(&points, config.max_deviation);
 
     // Grid: piece boundaries are grid points, each piece subdivided evenly.
-    let mut grid = vec![0.0];
-    for (start, piece) in path.starts.iter().zip(&path.pieces) {
-        let n = (piece.length() / config.path_step).ceil().max(1.0) as usize;
-        for k in 1..=n {
-            grid.push(start + piece.length() * k as f64 / n as f64);
-        }
-    }
-    *grid.last_mut().expect("grid has points") = path.total;
-    let n = grid.len() - 1;
-
-    let derivatives: Vec<_> = grid.iter().map(|&s| path.derivatives(s)).collect();
-    let mut sets: Vec<Admissible> = (0..=n)
-        .map(|k| {
-            let next = (k < n).then(|| {
-                // Only the side of the next point that this step reaches.
-                (
-                    &derivatives[k + 1][derivatives[k + 1].len() - 1..],
-                    grid[k + 1] - grid[k],
-                )
-            });
-            admissible(&derivatives[k], next, &v_max, &a_max)
-        })
+    let steps: Vec<usize> = path
+        .pieces
+        .iter()
+        .map(|piece| (piece.length() / config.path_step).ceil().max(1.0) as usize)
         .collect();
-    for &stop in &path.stops {
-        if let Some(k) = grid.iter().position(|&s| (s - stop).abs() < 1e-9) {
-            sets[k].x_max = 0.0;
+    let n: usize = steps.iter().sum();
+    let mut bands = Vec::new();
+    // For each grid point but the last, the length of the step from it.
+    let mut ds = Vec::with_capacity(n);
+    let mut sets: Vec<Admissible> = Vec::with_capacity(n);
+    for (p, (piece, &count)) in path.pieces.iter().zip(&steps).enumerate() {
+        let step = piece.length() / count as f64;
+        for k in 0..count {
+            // Along a line the limits stay the same.
+            if k >= 2 && matches!(piece, Piece::Line { .. }) {
+                sets.push(sets[sets.len() - 1]);
+            } else {
+                let mut limits = Limits::new(&v_max, &a_max, &mut bands);
+                limits.here(piece, k as f64 * step);
+                if k == 0 && p > 0 {
+                    let before = &path.pieces[p - 1];
+                    limits.here(before, before.length());
+                }
+                limits.ahead(piece, (k + 1) as f64 * step, step);
+                let mut set = limits.set;
+                if k == 0 && (p == 0 || path.stops.contains(&p)) {
+                    set.x_max = 0.0;
+                }
+                sets.push(set);
+            }
+            ds.push(step);
         }
     }
-    sets[0].x_max = 0.0;
-    sets[n].x_max = 0.0;
 
     // Backward pass: largest controllable squared speed at each grid point.
     let mut k_max = vec![0.0; n + 1];
     for k in (0..n).rev() {
-        let ds = grid[k + 1] - grid[k];
-        let next = k_max[k + 1];
-        let feasible = |x: f64| {
-            let (lo, hi) = sets[k].bounds(x);
-            lo <= hi + 1e-12 && x + 2.0 * ds * lo <= next + 1e-12 && x + 2.0 * ds * hi >= -1e-12
-        };
-        let cap = sets[k].x_max;
-        k_max[k] = if cap <= 0.0 {
-            0.0
-        } else if cap.is_finite() && feasible(cap) {
-            cap
-        } else {
-            let mut hi = if cap.is_finite() { cap } else { 1e6 };
-            let mut lo = 0.0;
-            for _ in 0..80 {
-                let mid = 0.5 * (lo + hi);
-                if feasible(mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo
-        };
+        k_max[k] = sets[k].controllable(&bands, ds[k], k_max[k + 1]);
     }
 
     // Forward pass: greedily accelerate as hard as the sets allow.
     let mut xs = vec![0.0; n + 1];
     let mut us = vec![0.0; n];
     for k in 0..n {
-        let ds = grid[k + 1] - grid[k];
-        let (lo, hi) = sets[k].bounds(xs[k]);
-        let u = hi.min((k_max[k + 1] - xs[k]) / (2.0 * ds)).max(lo.min(hi));
-        let next = (xs[k] + 2.0 * ds * u).clamp(0.0, k_max[k + 1]);
-        us[k] = (next - xs[k]) / (2.0 * ds);
+        let (lo, hi) = sets[k].limits(&bands, xs[k]);
+        let u = hi
+            .min((k_max[k + 1] - xs[k]) / (2.0 * ds[k]))
+            .max(lo.min(hi));
+        let next = (xs[k] + 2.0 * ds[k] * u).clamp(0.0, k_max[k + 1]);
+        us[k] = (next - xs[k]) / (2.0 * ds[k]);
         xs[k + 1] = next;
     }
 
     let mut times = vec![0.0; n + 1];
+    let mut speed = 0.0;
     for k in 0..n {
-        let ds = grid[k + 1] - grid[k];
-        let denom = xs[k].sqrt() + xs[k + 1].sqrt();
-        if denom <= 0.0 {
+        let after = xs[k + 1].sqrt();
+        if speed + after <= 0.0 {
             return Err(RoboticsError::PlanningError(
                 "time parameterization stalled (zero speed inside the path)".to_string(),
             ));
         }
-        times[k + 1] = times[k] + 2.0 * ds / denom;
+        times[k + 1] = times[k] + 2.0 * ds[k] / (speed + after);
+        speed = after;
     }
 
     // Sample at a fixed period.
     let duration = times[n];
     let samples = (duration / config.sample_period).ceil() as usize;
     let mut trajectory = JointTrajectory::default();
-    let mut k = 0;
+    // The step, its piece and the grid point where that begins.
+    let (mut k, mut p, mut first) = (0, 0, 0);
     for i in 0..=samples {
         let t = (i as f64 * config.sample_period).min(duration);
         while k + 1 < n && times[k + 1] <= t {
             k += 1;
         }
+        while k >= first + steps[p] {
+            first += steps[p];
+            p += 1;
+        }
         let tau = (t - times[k]).max(0.0);
         let sdot0 = xs[k].sqrt();
         let u = us[k];
-        let s = (grid[k] + sdot0 * tau + 0.5 * u * tau * tau).min(grid[k + 1]);
+        let s = (k - first) as f64 * ds[k] + (sdot0 * tau + 0.5 * u * tau * tau).min(ds[k]);
         let sdot = (sdot0 + u * tau).max(0.0);
-        let (q, dq, ddq) = path.eval(s);
-        let qd = &dq * sdot;
-        let qdd = &dq * u + &ddq * (sdot * sdot);
+        let mut position = vec![0.0; dof];
+        let mut velocity = vec![0.0; dof];
+        let mut acceleration = vec![0.0; dof];
+        path.pieces[p].eval(s, |j, q, dq, ddq| {
+            position[j] = q;
+            velocity[j] = dq * sdot;
+            acceleration[j] = dq * u + ddq * (sdot * sdot);
+        });
         trajectory.times.push(t);
-        trajectory.positions.push(q.iter().copied().collect());
-        trajectory.velocities.push(qd.iter().copied().collect());
-        trajectory.accelerations.push(qdd.iter().copied().collect());
+        trajectory.positions.push(position);
+        trajectory.velocities.push(velocity);
+        trajectory.accelerations.push(acceleration);
     }
     // End exactly at the last waypoint, at rest.
     if let Some(last) = trajectory.positions.last_mut() {
@@ -522,18 +507,18 @@ pub fn parameterize_collision_free(
     // checking with the full padding would reject every blend.
     let mut check = scene.clone();
     check.set_padding(scene.padding() / 2.0);
-    parameterize_checked(scene.chain(), waypoints, config, |a, b| {
-        check.is_motion_valid(a, b)
+    parameterize_checked(scene.chain(), waypoints, config, |path| {
+        check.is_path_valid(path)
     })
 }
 
 /// [`parameterize_for_chain`] with ever smaller blends until `valid` holds
-/// for the motions between all samples.
+/// for the positions of the samples, in order.
 pub(crate) fn parameterize_checked(
     chain: &KinematicChain,
     waypoints: &[Vec<f64>],
     config: &TimeParameterizationConfig,
-    valid: impl Fn(&[f64], &[f64]) -> bool,
+    valid: impl Fn(&[Vec<f64>]) -> bool,
 ) -> RoboticsResult<(JointTrajectory, f64)> {
     let mut deviation = config.max_deviation;
     loop {
@@ -548,8 +533,7 @@ pub(crate) fn parameterize_checked(
             // the padding boundary.
             return Ok((trajectory, 0.0));
         }
-        let mut motions = trajectory.positions.windows(2);
-        if motions.all(|w| valid(&w[0], &w[1])) {
+        if valid(&trajectory.positions) {
             return Ok((trajectory, deviation));
         }
         deviation = if deviation < 1e-3 {

@@ -9,7 +9,7 @@
 //! straight joint-space motions are checked too, as continuously as for
 //! collisions.
 
-use nalgebra::{DMatrix, DVector, Isometry3, RowDVector, UnitQuaternion, Vector3, Vector6};
+use nalgebra::{DMatrix, DVector, Isometry3, UnitQuaternion, Vector3, Vector6};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
@@ -17,6 +17,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::collision::PlanningScene;
 use crate::ik::IkConfig;
 use crate::planner::{ik_goals, lerp, max_norm, path_length, PlanStats, Tree};
+use crate::robot_model::Frame;
 use crate::time_parameterization::{
     parameterize_checked, JointTrajectory, TimeParameterizationConfig,
 };
@@ -66,6 +67,13 @@ struct Bound {
     gradient: Vector6<f64>,
 }
 
+/// Memory for looking at one state after the other.
+#[derive(Default)]
+struct Workspace {
+    frames: Vec<Frame>,
+    bounds: Vec<Bound>,
+}
+
 impl ToolConstraint {
     /// Hold the tool as it is at `pose` with respect to gravity: whatever
     /// pointed up stays up within `tolerance` \[rad\].
@@ -98,7 +106,7 @@ impl ToolConstraint {
         }
     }
 
-    fn bounds(&self, pose: &Isometry3<f64>) -> Vec<Bound> {
+    fn add_bounds(&self, pose: &Isometry3<f64>, bounds: &mut Vec<Bound>) {
         let turning = |w: Vector3<f64>| Vector6::new(0.0, 0.0, 0.0, w.x, w.y, w.z);
         match self {
             Self::Axis {
@@ -114,21 +122,21 @@ impl ToolConstraint {
                 let about = cross
                     .try_normalize(1e-9)
                     .unwrap_or_else(|| any_normal(&now));
-                vec![Bound {
+                bounds.push(Bound {
                     value,
                     tolerance: *tolerance,
                     gradient: turning(-about),
-                }]
+                });
             }
             Self::Orientation { target, tolerance } => {
                 let left = (target * pose.rotation.inverse()).scaled_axis();
                 let value = left.norm();
                 let about = left.try_normalize(1e-9).unwrap_or_else(Vector3::zeros);
-                vec![Bound {
+                bounds.push(Bound {
                     value,
                     tolerance: *tolerance,
                     gradient: turning(-about),
-                }]
+                });
             }
             Self::Position {
                 centre,
@@ -136,17 +144,15 @@ impl ToolConstraint {
             } => {
                 let p = centre.rotation.inverse()
                     * (pose.translation.vector - centre.translation.vector);
-                (0..3)
-                    .filter(|&i| half_extents[i].is_finite())
-                    .map(|i| {
-                        let axis = centre.rotation * Vector3::ith(i, p[i].signum());
-                        Bound {
-                            value: p[i].abs(),
-                            tolerance: half_extents[i],
-                            gradient: Vector6::new(axis.x, axis.y, axis.z, 0.0, 0.0, 0.0),
-                        }
-                    })
-                    .collect()
+                let limited = (0..3).filter(|&i| half_extents[i].is_finite());
+                bounds.extend(limited.map(|i| {
+                    let axis = centre.rotation * Vector3::ith(i, p[i].signum());
+                    Bound {
+                        value: p[i].abs(),
+                        tolerance: half_extents[i],
+                        gradient: Vector6::new(axis.x, axis.y, axis.z, 0.0, 0.0, 0.0),
+                    }
+                }));
             }
         }
     }
@@ -154,10 +160,10 @@ impl ToolConstraint {
     /// How much of the tolerance the tool uses at `pose`: up to 1 the
     /// constraint holds.
     pub fn usage(&self, pose: &Isometry3<f64>) -> f64 {
-        self.bounds(pose)
-            .iter()
-            .map(|b| b.value / b.tolerance)
-            .fold(0.0, f64::max)
+        let mut bounds = Vec::new();
+        self.add_bounds(pose, &mut bounds);
+        let used = bounds.iter().map(|b| b.value / b.tolerance);
+        used.fold(0.0, f64::max)
     }
 }
 
@@ -239,10 +245,16 @@ impl<'a> ConstrainedRrtConnect<'a> {
         })
     }
 
-    fn bounds(&self, q: &[f64]) -> Vec<Bound> {
-        let pose = self.scene.chain().forward_kinematics(q);
-        let each = self.constraints.iter();
-        each.flat_map(|c| c.bounds(&pose)).collect()
+    /// The bounds at `q`, in `space`. Returns the pose of the tool.
+    fn bounds(&self, q: &[f64], space: &mut Workspace) -> Isometry3<f64> {
+        let chain = self.scene.chain();
+        chain.frames(q, &mut space.frames);
+        let pose = chain.tool_pose(&space.frames);
+        space.bounds.clear();
+        for constraint in &self.constraints {
+            constraint.add_bounds(&pose, &mut space.bounds);
+        }
+        pose
     }
 
     /// The largest share of any tolerance used at `q`; up to 1 all
@@ -273,11 +285,13 @@ impl<'a> ConstrainedRrtConnect<'a> {
             far += lever.0 * (y - x).abs();
             turn += lever.1 * (y - x).abs();
         }
+        let mut space = Workspace::default();
+        let mut q = a.to_vec();
         let mut t = 0.0;
         loop {
-            let q = lerp(a, b, t);
+            self.bounds(&q, &mut space);
             let mut advance = f64::INFINITY;
-            for bound in self.bounds(&q) {
+            for bound in &space.bounds {
                 let slack = bound.tolerance - bound.value;
                 if slack < 0.0 {
                     return false;
@@ -290,6 +304,9 @@ impl<'a> ConstrainedRrtConnect<'a> {
                 return true;
             }
             t = (t + advance).min(1.0);
+            for (v, (x, y)) in q.iter_mut().zip(a.iter().zip(b)) {
+                *v = x + t * (y - x);
+            }
         }
     }
 
@@ -299,35 +316,44 @@ impl<'a> ConstrainedRrtConnect<'a> {
         let chain = self.scene.chain();
         let mut q = q.to_vec();
         chain.clamp_to_limits(&mut q);
+        let mut space = Workspace::default();
+        let mut dq = vec![0.0; chain.dof()];
         for _ in 0..=self.config.projection_iterations {
-            let mut left = Vec::new();
-            let mut gradients = Vec::new();
-            for bound in self.bounds(&q) {
-                let excess = bound.value - INSIDE * bound.tolerance;
-                if excess > 1e-3 * bound.tolerance {
-                    left.push(excess);
-                    gradients.push(bound.gradient);
-                }
-            }
-            if left.is_empty() {
+            let tip = self.bounds(&q, &mut space).translation.vector;
+            let excess = |b: &Bound| b.value - INSIDE * b.tolerance;
+            space.bounds.retain(|b| excess(b) > 1e-3 * b.tolerance);
+            if space.bounds.is_empty() {
                 return Some(q);
             }
-            let tool = chain.jacobian(&q);
-            let rows: Vec<RowDVector<f64>> = gradients
-                .iter()
-                .map(|g| {
-                    let row = g.transpose() * &tool;
-                    RowDVector::from_iterator(chain.dof(), row.iter().copied())
-                })
-                .collect();
-            let jacobian = DMatrix::from_rows(&rows);
-            let damped =
-                &jacobian * jacobian.transpose() + DMatrix::identity(left.len(), left.len()) * 1e-6;
-            let solved = damped.cholesky()?.solve(&DVector::from_vec(left));
-            let mut dq = -(jacobian.transpose() * solved);
-            let norm = dq.norm();
+            // How each joint changes each bound that is not met.
+            let count = space.bounds.len();
+            let mut jacobian = Vec::with_capacity(count * chain.dof());
+            for column in chain.jacobian_columns(&space.frames, tip) {
+                jacobian.extend(space.bounds.iter().map(|b| b.gradient.dot(&column)));
+            }
+            let left = space.bounds.iter().map(excess);
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            let solved: Vec<f64> = if count == 1 {
+                let damped = dot(&jacobian, &jacobian) + 1e-6;
+                left.map(|e| e / damped).collect()
+            } else {
+                let mut damped = DMatrix::identity(count, count) * 1e-6;
+                for column in jacobian.chunks_exact(count) {
+                    for (i, x) in column.iter().enumerate() {
+                        for (k, y) in column.iter().enumerate() {
+                            damped[(i, k)] += x * y;
+                        }
+                    }
+                }
+                let left = DVector::from_iterator(count, left);
+                damped.cholesky()?.solve(&left).iter().copied().collect()
+            };
+            for (d, column) in dq.iter_mut().zip(jacobian.chunks_exact(count)) {
+                *d = -dot(column, &solved);
+            }
+            let norm = dot(&dq, &dq).sqrt();
             if norm > PROJECTION_STEP {
-                dq *= PROJECTION_STEP / norm;
+                dq.iter_mut().for_each(|d| *d *= PROJECTION_STEP / norm);
             }
             for (v, d) in q.iter_mut().zip(dq.iter()) {
                 *v += d;
@@ -560,8 +586,10 @@ impl<'a> ConstrainedRrtConnect<'a> {
     ) -> RoboticsResult<(JointTrajectory, f64)> {
         let mut scene = self.scene.clone();
         scene.set_padding(self.scene.padding() / 2.0);
-        parameterize_checked(self.scene.chain(), waypoints, config, |a, b| {
-            self.keeps_constraints(a, b) && scene.is_motion_valid(a, b)
+        parameterize_checked(self.scene.chain(), waypoints, config, |path| {
+            path.windows(2)
+                .all(|w| self.keeps_constraints(&w[0], &w[1]))
+                && scene.is_path_valid(path)
         })
     }
 }
@@ -620,11 +648,16 @@ mod tests {
         let q = [0.3, 0.5, 1.0, 0.2, 0.9, -0.4];
         let jacobian = chain.jacobian(&q);
         for constraint in all_kinds() {
-            let here = constraint.bounds(&chain.forward_kinematics(&q));
+            let at = |q: &[f64]| {
+                let mut bounds = Vec::new();
+                constraint.add_bounds(&chain.forward_kinematics(q), &mut bounds);
+                bounds
+            };
+            let here = at(&q);
             for joint in 0..6 {
                 let mut moved = q;
                 moved[joint] += 1e-6;
-                let there = constraint.bounds(&chain.forward_kinematics(&moved));
+                let there = at(&moved);
                 for (a, b) in here.iter().zip(&there) {
                     let expected = (b.value - a.value) / 1e-6;
                     let got = a.gradient.dot(&jacobian.column(joint));
