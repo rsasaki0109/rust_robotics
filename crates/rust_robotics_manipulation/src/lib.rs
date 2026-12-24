@@ -10,11 +10,13 @@
 //! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
+//! | Path constraints (orientation, position) | [`constrained::ConstrainedRrtConnect`] |
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
 
 pub mod cartesian;
 pub mod collision;
+pub mod constrained;
 pub mod ik;
 pub mod planner;
 pub mod robot_model;
@@ -22,6 +24,7 @@ pub mod sample_robots;
 pub mod time_parameterization;
 
 pub use collision::{PlanningScene, Shape, WorldObject};
+pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use planner::{RrtConnect, RrtConnectConfig};
 pub use robot_model::{KinematicChain, RobotModel};

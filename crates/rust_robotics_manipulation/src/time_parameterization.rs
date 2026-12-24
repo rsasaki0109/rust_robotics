@@ -522,24 +522,34 @@ pub fn parameterize_collision_free(
     // checking with the full padding would reject every blend.
     let mut check = scene.clone();
     check.set_padding(scene.padding() / 2.0);
+    parameterize_checked(scene.chain(), waypoints, config, |a, b| {
+        check.is_motion_valid(a, b)
+    })
+}
+
+/// [`parameterize_for_chain`] with ever smaller blends until `valid` holds
+/// for the motions between all samples.
+pub(crate) fn parameterize_checked(
+    chain: &KinematicChain,
+    waypoints: &[Vec<f64>],
+    config: &TimeParameterizationConfig,
+    valid: impl Fn(&[f64], &[f64]) -> bool,
+) -> RoboticsResult<(JointTrajectory, f64)> {
     let mut deviation = config.max_deviation;
     loop {
         let attempt = TimeParameterizationConfig {
             max_deviation: deviation,
             ..config.clone()
         };
-        let trajectory = parameterize_for_chain(scene.chain(), waypoints, &attempt)?;
+        let trajectory = parameterize_for_chain(chain, waypoints, &attempt)?;
         if deviation <= 0.0 {
             // Exactly the waypoint segments, which the caller validated;
             // re-checking at other discrete states could only disagree at
             // the padding boundary.
             return Ok((trajectory, 0.0));
         }
-        let valid = trajectory
-            .positions
-            .windows(2)
-            .all(|w| check.is_motion_valid(&w[0], &w[1]));
-        if valid {
+        let mut motions = trajectory.positions.windows(2);
+        if motions.all(|w| valid(&w[0], &w[1])) {
             return Ok((trajectory, deviation));
         }
         deviation = if deviation < 1e-3 {

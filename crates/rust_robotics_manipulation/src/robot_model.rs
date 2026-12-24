@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use nalgebra::{Isometry3, Matrix6xX, Translation3, Unit, UnitQuaternion, Vector3};
+use rand::Rng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 /// Collision or visual shape, in the frame given by its origin.
@@ -591,6 +592,18 @@ impl KinematicChain {
             reach += segment.origin.translation.vector.norm();
         }
         levers
+    }
+
+    /// A state drawn evenly from within the joint limits.
+    pub(crate) fn random_state(&self, rng: &mut impl Rng) -> Vec<f64> {
+        let draw = |j: &ChainJoint| {
+            if j.lower < j.upper {
+                rng.random_range(j.lower..=j.upper)
+            } else {
+                j.lower
+            }
+        };
+        self.joints.iter().map(draw).collect()
     }
 
     /// Pose of every chain link in the base frame, base first.

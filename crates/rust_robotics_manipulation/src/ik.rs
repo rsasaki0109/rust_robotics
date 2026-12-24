@@ -10,7 +10,7 @@
 
 use nalgebra::{DMatrix, DVector, Isometry3, Matrix6, Vector3, Vector6};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::SeedableRng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::robot_model::KinematicChain;
@@ -91,17 +91,7 @@ pub fn solve_ik_filtered(
     let mut best_error = f64::INFINITY;
     for attempt in 0..=config.max_restarts {
         if attempt > 0 {
-            start = chain
-                .joints()
-                .iter()
-                .map(|j| {
-                    if j.lower < j.upper {
-                        rng.random_range(j.lower..=j.upper)
-                    } else {
-                        j.lower
-                    }
-                })
-                .collect();
+            start = chain.random_state(&mut rng);
         }
         let (q, used, pos_err, rot_err) = descend(chain, target, start.clone(), config);
         iterations += used;
@@ -235,6 +225,7 @@ mod tests {
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF as ARM6;
     use nalgebra::{Translation3, UnitQuaternion};
+    use rand::Rng;
 
     #[test]
     fn planar_position_only() {

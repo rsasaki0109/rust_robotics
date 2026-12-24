@@ -9,6 +9,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
 use crate::ik::{solve_ik_filtered, IkConfig};
+use crate::robot_model::KinematicChain;
 
 /// Parameters of [`RrtConnect`].
 #[derive(Debug, Clone, PartialEq)]
@@ -43,20 +44,28 @@ pub struct PlanStats {
     pub smoothed_length: f64,
 }
 
-struct Tree {
+pub(crate) struct Tree {
     nodes: Vec<Vec<f64>>,
     parents: Vec<usize>,
 }
 
 impl Tree {
-    fn new(root: Vec<f64>) -> Self {
+    pub(crate) fn new(root: Vec<f64>) -> Self {
         Self {
             nodes: vec![root],
             parents: vec![usize::MAX],
         }
     }
 
-    fn nearest(&self, q: &[f64]) -> usize {
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn node(&self, i: usize) -> &[f64] {
+        &self.nodes[i]
+    }
+
+    pub(crate) fn nearest(&self, q: &[f64]) -> usize {
         let mut best = 0;
         let mut best_d = f64::INFINITY;
         for (i, n) in self.nodes.iter().enumerate() {
@@ -69,13 +78,13 @@ impl Tree {
         best
     }
 
-    fn push(&mut self, q: Vec<f64>, parent: usize) -> usize {
+    pub(crate) fn push(&mut self, q: Vec<f64>, parent: usize) -> usize {
         self.nodes.push(q);
         self.parents.push(parent);
         self.nodes.len() - 1
     }
 
-    fn path_to_root(&self, mut i: usize) -> Vec<Vec<f64>> {
+    pub(crate) fn path_to_root(&self, mut i: usize) -> Vec<Vec<f64>> {
         let mut path = vec![self.nodes[i].clone()];
         while self.parents[i] != usize::MAX {
             i = self.parents[i];
@@ -91,7 +100,11 @@ enum Extend {
     Trapped,
 }
 
-fn max_norm(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn lerp(a: &[f64], b: &[f64], t: f64) -> Vec<f64> {
+    a.iter().zip(b).map(|(x, y)| x + t * (y - x)).collect()
+}
+
+pub(crate) fn max_norm(a: &[f64], b: &[f64]) -> f64 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
@@ -109,6 +122,36 @@ pub fn path_length(path: &[Vec<f64>]) -> f64 {
                 .sqrt()
         })
         .sum()
+}
+
+/// Joint goals for a tool pose from several IK seeds, nearest to `start`
+/// first.
+pub(crate) fn ik_goals(
+    chain: &KinematicChain,
+    start: &[f64],
+    target: &Isometry3<f64>,
+    ik: &IkConfig,
+    candidates: usize,
+    valid: impl Fn(&[f64]) -> bool,
+) -> Vec<Vec<f64>> {
+    let mut goals: Vec<Vec<f64>> = (0..candidates.max(1))
+        .filter_map(|k| {
+            let config = IkConfig {
+                seed: ik.seed.wrapping_add(k as u64 * 7919),
+                ..ik.clone()
+            };
+            let seed = if k == 0 {
+                start.to_vec()
+            } else {
+                vec![0.0; chain.dof()]
+            };
+            let solution = solve_ik_filtered(chain, target, &seed, &config, &valid);
+            solution.ok().map(|s| s.q)
+        })
+        .collect();
+    let away = |q: &[f64]| path_length(&[start.to_vec(), q.to_vec()]);
+    goals.sort_by(|a, b| away(a).total_cmp(&away(b)));
+    goals
 }
 
 /// RRT-Connect planner bound to a planning scene.
@@ -135,13 +178,7 @@ impl<'a> RrtConnect<'a> {
             (target.to_vec(), true)
         } else {
             let t = self.config.range / d;
-            (
-                from.iter()
-                    .zip(target)
-                    .map(|(a, b)| a + t * (b - a))
-                    .collect(),
-                false,
-            )
+            (lerp(from, target, t), false)
         };
         if !self.scene.is_motion_valid(from, &q) {
             return Extend::Trapped;
@@ -202,22 +239,12 @@ impl<'a> RrtConnect<'a> {
         stats: &mut PlanStats,
     ) -> RoboticsResult<Vec<Vec<f64>>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed);
-        let joints = self.scene.chain().joints();
         let mut a = Tree::new(start.to_vec());
         let mut b = Tree::new(goal.to_vec());
         let mut a_is_start = true;
         for iteration in 0..self.config.max_iterations {
             stats.iterations = iteration + 1;
-            let sample: Vec<f64> = joints
-                .iter()
-                .map(|j| {
-                    if j.lower < j.upper {
-                        rng.random_range(j.lower..=j.upper)
-                    } else {
-                        j.lower
-                    }
-                })
-                .collect();
+            let sample = self.scene.chain().random_state(&mut rng);
             let new = match self.extend(&mut a, &sample) {
                 Extend::Trapped => None,
                 Extend::Advanced(i) | Extend::Reached(i) => Some(i),
@@ -252,9 +279,6 @@ impl<'a> RrtConnect<'a> {
     /// is valid, then drop waypoints that a direct segment can skip.
     pub fn shortcut(&self, mut path: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed ^ 0x5eed);
-        let lerp = |a: &[f64], b: &[f64], t: f64| -> Vec<f64> {
-            a.iter().zip(b).map(|(x, y)| x + t * (y - x)).collect()
-        };
         for _ in 0..self.config.shortcut_iterations {
             if path.len() < 3 {
                 break;
@@ -310,34 +334,19 @@ impl<'a> RrtConnect<'a> {
         ik: &IkConfig,
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
-        let chain = self.scene.chain();
-        let mut best: Option<Vec<f64>> = None;
-        for k in 0..goal_candidates.max(1) {
-            let config = IkConfig {
-                seed: ik.seed.wrapping_add(k as u64 * 7919),
-                ..ik.clone()
-            };
-            let seed = if k == 0 {
-                start.to_vec()
-            } else {
-                vec![0.0; chain.dof()]
-            };
-            if let Ok(solution) = solve_ik_filtered(chain, target, &seed, &config, |q| {
-                self.scene.is_state_valid(q)
-            }) {
-                let closer = best.as_ref().map_or(true, |b| {
-                    path_length(&[start.to_vec(), solution.q.clone()])
-                        < path_length(&[start.to_vec(), b.clone()])
-                });
-                if closer {
-                    best = Some(solution.q);
-                }
-            }
-        }
-        let goal = best.ok_or_else(|| {
+        let valid = |q: &[f64]| self.scene.is_state_valid(q);
+        let goals = ik_goals(
+            self.scene.chain(),
+            start,
+            target,
+            ik,
+            goal_candidates,
+            valid,
+        );
+        let goal = goals.first().ok_or_else(|| {
             RoboticsError::PlanningError("no collision-free IK solution for the target".to_string())
         })?;
-        self.plan(start, &goal)
+        self.plan(start, goal)
     }
 }
 
