@@ -228,7 +228,7 @@ impl Node {
             let mut msg = std_msgs::msg::String::new().ok_or("cannot allocate a String")?;
             msg.data.assign(&format!("{:?}", update.status));
             self.statuses.send(&msg)?;
-            let at = self.localizer.pose_at(time).unwrap_or(unknown);
+            let at = navigator.pose().unwrap_or(unknown);
             pr_info!(
                 self.logger,
                 "{:?} at ({:.2}, {:.2}, {:.2}), cost {:?} global, {:?} local, path of {} points, commands {:.2} s late",

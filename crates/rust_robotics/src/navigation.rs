@@ -48,10 +48,13 @@ pub mod tiles {
     pub use rust_robotics_planning::costmap::{PackedMap, TileFiles, TileLayout, TileSource};
 }
 
+mod alignment;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use alignment::MapAligner;
 use rust_robotics_control::collision_monitor::CollisionMonitorConfig;
 use rust_robotics_control::command_delay::CommandDelay;
 use rust_robotics_control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
@@ -163,6 +166,10 @@ pub struct NavigatorConfig {
     /// Start from `command_delay` but correct it by how the speeds of the
     /// robot follow the commands.
     pub learn_command_delay: bool,
+    /// Correct the poses given by laying each scan over the map. Localizers
+    /// are often 10 cm off, which makes walls look like obstacles beside them.
+    /// Where a scan does not fit the map, the pose is used as it is.
+    pub align_to_map: bool,
     /// Without a scan for this long the robot stops \[s\].
     pub scan_timeout: f64,
     /// Update the global costmap and plan again this often \[s\].
@@ -215,6 +222,7 @@ impl Default for NavigatorConfig {
             yaw_tolerance: 0.25,
             command_delay: 0.0,
             learn_command_delay: true,
+            align_to_map: true,
             scan_timeout: 1.0,
             plan_period: 1.0,
             local_size: 3.0,
@@ -401,6 +409,7 @@ pub struct Navigator {
     planner: RouteKeeper,
     controller: DiffDriveMppi,
     tracker: MovingObstacleTracker,
+    aligner: Option<MapAligner>,
     monitor: EvasiveMonitor,
     progress: ProgressChecker,
     recovery: RecoverySequence,
@@ -411,6 +420,8 @@ pub struct Navigator {
     /// Commands the base has not acted on yet, oldest first.
     pending: VecDeque<(f64, f64)>,
     delay: CommandDelay,
+    /// Where the robot was in the last update.
+    pose: Option<Pose2D>,
     /// The last command.
     last: (f64, f64),
     /// Recovery movement under way.
@@ -566,6 +577,10 @@ impl Navigator {
         )?;
 
         let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known)?)?;
+        let aligner = match config.align_to_map {
+            true => Some(MapAligner::new(&grid(known)?)),
+            false => None,
+        };
         global.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         global.add_layer(StuckPlaces::new(config.robot_radius))?;
         global.add_layer(BusyLines::default())?;
@@ -592,6 +607,7 @@ impl Navigator {
             planner: RouteKeeper::new(CostmapPlanner::new(config.planner.clone())?, config.route)?,
             controller: DiffDriveMppi::new(config.controller.clone())?,
             tracker,
+            aligner,
             monitor: EvasiveMonitor::new(config.monitor)?,
             progress: ProgressChecker::new(config.progress_radius, config.progress_time)?,
             recovery: config.recovery.clone(),
@@ -601,6 +617,7 @@ impl Navigator {
             scan: None,
             pending: delay.pending().collect(),
             delay,
+            pose: None,
             last: (0.0, 0.0),
             motion: None,
             went_back: None,
@@ -659,9 +676,12 @@ impl Navigator {
     /// Take in a scan. Points that are not finite are ignored, as is a scan
     /// whose sensor pose is not.
     pub fn observe_scan(&mut self, scan: &Scan) {
-        let s = scan.sensor;
+        let mut s = scan.sensor;
         if ![s.x, s.y, s.yaw, scan.time].iter().all(|v| v.is_finite()) {
             return;
+        }
+        if let Some(aligner) = &mut self.aligner {
+            s = aligner.observe(s, &scan.hits);
         }
         let (sin, cos) = s.yaw.sin_cos();
         let to_map = |points: &[Point2D]| -> Vec<Point2D> {
@@ -694,6 +714,12 @@ impl Navigator {
     /// seconds and send what it returns, zeros included.
     pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
         let mut planned = false;
+        let mut state = *state;
+        if let Some(aligner) = &mut self.aligner {
+            state.pose = aligner.update(state.pose, (state.linear, state.angular), state.time);
+        }
+        self.pose = Some(state.pose);
+        let state = &state;
         self.record(state.pose);
         if self.config.learn_command_delay {
             self.delay.observe(state.linear, state.angular, state.time);
@@ -764,6 +790,13 @@ impl Navigator {
     /// learned so far \[s\].
     pub fn command_delay(&self) -> f64 {
         self.delay.delay()
+    }
+
+    /// Where the robot was in the last [`update`](Self::update), corrected if
+    /// [`align_to_map`](NavigatorConfig::align_to_map) is set. `None` before
+    /// the first.
+    pub fn pose(&self) -> Option<Pose2D> {
+        self.pose
     }
 
     /// Obstacles that are on the move at `time`.
@@ -1052,6 +1085,9 @@ impl Navigator {
                 let map = known_part(&large.source, &self.config.map, self.global.costmap());
                 if let Some(grid) = map.as_ref().ok().and_then(|m| grid(m).ok()) {
                     self.tracker.set_static_map(&grid);
+                    if let Some(aligner) = &mut self.aligner {
+                        aligner.set_map(&grid);
+                    }
                 }
             }
         }
