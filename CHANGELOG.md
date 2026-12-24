@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `NavigatorConfig::align_to_map` (on by default): `Navigator` lays each scan
+  over the map and corrects the localizer's pose with it, so walls no longer
+  pass for moving obstacles when that pose is some centimetres off.
+  `Navigator::pose` tells the corrected pose. `MovingObstacleTracker` counts a
+  turn at a known end of an obstacle's line if it was out of sight before.
 - `CommandDelay` learns how late a base acts on its commands, from the commands
   sent and the speeds reported. `Navigator` uses it unless
   `NavigatorConfig::learn_command_delay` is off; `command_delay` is now the

@@ -46,6 +46,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
+| — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
 | `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
@@ -943,10 +944,66 @@ In Gazebo, layouts 70–73, none used before, 16 goals each:
   minutes without a way, and did not turn. In 24 drives through that layout in
   the fast simulation, 96 of 96 goals were reached, and 93 before.
   Two more drives each through it in Gazebo reached 8 of 8 both before and now,
-  in 88 and 77 s per goal. Standing before such a doorway can still happen.
+  in 88 and 77 s per goal. The next section
+  looks into it.
 - **Without late commands** the longer time is within chance, and the delay it
   used was nearly always the same 0 s as before. The fast simulation, 16
   drives through each of these layouts, gives 52.9 and 53.0 s.
+
+#### Laying the scan over the map
+
+The recordings of those waits showed another cause than the posts. AMCL's pose
+was off by 10 cm in the median, 20 to 30 cm at worst, and by 1 to 4°. Walls
+then seemed to stand beside themselves and looked like obstacles that move,
+five to seven of them at all times. Posts seemed to leave their line, so their
+turns were predicted a third of the time only, and a doorway looked closed that
+was not. The robot went to and fro between two routes instead of waiting for
+the post.
+
+`Navigator` now lays each scan over the map (at most 180 points, matched to the
+nearest walls) and corrects the pose with it. Between scans it goes by the
+reported speeds, so the localizer's jumps no longer reach the controller. Where
+the scan does not fit the map, five times in a row, the localizer is believed
+as before. `Navigator::pose` tells the corrected pose;
+`NavigatorConfig::align_to_map: false` turns this off. The tracker also counts
+a turn at a known end of the line if the post was out of sight before.
+
+Scans recorded in six Gazebo drives, played back:
+
+| | Before | Now |
+|---|---|---|
+| Things wrongly taken for moving, at any time | 5.7 | **0.2** |
+| Posts whose turns are predicted, share of the time | 30 % | **67 %** |
+| Error of the position predicted for 5 s later | 1.0 m | **0.42 m** |
+
+With AMCL-like errors made up for the purpose, the corrected pose was off by
+1.1 cm in the median and 2 cm at the 90th percentile.
+
+In Gazebo, layouts 74–79, none used before, one drive of 4 goals each:
+
+| | Before | Now |
+|---|---|---|
+| Reached | 20/24 | **24/24** |
+| Hits | 0 | 0 |
+| Time, the 20 goals both reached | 67.7 s | 59.5 s (−21.2 to +2.6) |
+| Standing within half a metre for over 12 s | 298 of 1709 s | 73 of 1508 s |
+
+- **The four failures** are one event: on layout 77 the robot came to stand
+  2 cm from a wall, on a place its map called blocked, and did not get away
+  for the rest of the drive. Without that layout it stood still for 78 s
+  before and 44 s now. One event does not tell how often this helps.
+- **The time** is within chance. On layouts 73 and 40, where this was
+  developed, it went from 82.2 to 60.9 s per goal, and the goal that had taken
+  217 s took 107 s; there was one hit by a post, and none before.
+- **Not nearer to the goal:** 13 cm off on average both times.
+- **In the fast simulation nothing changed beyond chance:** 26 unused layouts,
+  in five settings with exact poses or AMCL-like errors, 520 goals each, all
+  reached by both; 12 hits before and 13 now, times between 1.8 s shorter and
+  0.5 s longer. That simulation does not show the trouble seen in Gazebo.
+- **Limits:** along a bare corridor the scan does not tell how far along it the
+  robot is, and the localizer's word is kept. A pose more than half a metre or
+  20° off is not corrected. The robot still waits 13 to 18 s at times where
+  posts pass.
 
 ### Memory
 
@@ -1008,7 +1065,7 @@ ours has no part for.
 
 ## Next steps
 
-1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width under localization error;
+1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width;
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.

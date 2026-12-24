@@ -82,7 +82,9 @@ cargo test --workspace --lib --tests
     to be in the map frame already, as `/slam_odom` is.
 - **Not there**: actions, lifecycle, parameters, TF, stamped velocity commands
 
-It needs a map and a localizer, for example Nav2's:
+It needs a map and a localizer, for example Nav2's. It corrects the localizer's
+pose by laying each scan over the map; the corrected pose is only in its log,
+not published:
 
 ```bash
 ros2 launch nav2_bringup localization_launch.py map:=my_map.yaml

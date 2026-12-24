@@ -276,7 +276,7 @@ mod tests {
     fn room() -> Vec<u8> {
         map(|x, y| {
             let cupboard = (100..115).contains(&x) && (70..85).contains(&y);
-            x < 2 || x >= N - 2 || y < 2 || (118..120).contains(&y) || cupboard
+            !(2..N - 2).contains(&x) || y < 2 || (118..120).contains(&y) || cupboard
         })
     }
 
@@ -310,9 +310,13 @@ mod tests {
             let seen = hits(&data, at);
             for (dx, dy, turned) in [(0.12, -0.1, 0.05), (-0.2, 0.1, -0.08), (0.0, 0.0, 0.0)] {
                 let told = Pose2D::new(x + dx, y + dy, yaw + turned);
-                let found = aligner.clone().observe(told, &seen);
-                let (away, turned) = off(found, at);
-                assert!(away < 0.03 && turned < 0.015, "{at:?} {found:?}");
+                let mut aligner = aligner.clone();
+                // One scan brings it most of the way, the next ones the rest.
+                let found = [(); 3].map(|()| aligner.observe(told, &seen));
+                let (away, turned) = off(found[0], at);
+                assert!(away < 0.05 && turned < 0.015, "{at:?} {found:?}");
+                let (away, turned) = off(found[2], at);
+                assert!(away < 0.02 && turned < 0.01, "{at:?} {found:?}");
             }
         }
     }
@@ -333,8 +337,8 @@ mod tests {
         let data = room();
         let mut aligner = MapAligner::new(&grid(&data));
         let at = Pose2D::new(3.0, 3.0, 0.0);
-        aligner.observe(Pose2D::new(3.1, 3.0, 0.0), &hits(&data, at));
-        aligner.update(Pose2D::new(3.1, 3.0, 0.0), (0.4, 0.0), 1.0);
+        let _ = aligner.observe(Pose2D::new(3.1, 3.0, 0.0), &hits(&data, at));
+        let _ = aligner.update(Pose2D::new(3.1, 3.0, 0.0), (0.4, 0.0), 1.0);
         // It has driven 2 cm; the localizer makes it 15 cm to the side.
         let found = aligner.update(Pose2D::new(3.1, 3.15, 0.05), (0.4, 0.0), 1.05);
         let (away, turned) = off(found, Pose2D::new(3.02, 3.0, 0.0));
@@ -354,7 +358,7 @@ mod tests {
             .map(|a| Point2D::new(a.cos(), a.sin()))
             .collect();
         for _ in 0..MISSES {
-            aligner.observe(told, &crowd);
+            let _ = aligner.observe(told, &crowd);
         }
         assert_eq!(aligner.observe(told, &crowd), told);
         assert_eq!(aligner.update(told, (0.0, 0.0), 2.0), told);
