@@ -858,6 +858,46 @@ seeds 40–47, none used before, both stacks:
   version in the table above. It was left at 0.25 m; where there is room to
   spare, `robot_radius` can be set larger.
 
+#### Posts that go back and forth in the way
+
+On layout 40 of the table above, one post goes up and down in a doorway and
+another right by a goal. The robot used to dodge each time they came, and gave
+up in some drives. Now:
+
+- `MovingObstacleTracker` learns the two ends of such a line and predicts the
+  turns. It relies on them from the third turn on, and only while the obstacle
+  keeps turning where expected; a stop or turn forced by the robot does not
+  count against it.
+- `Navigator` makes these lines costly in its map, so it prefers a way around.
+- Where the way does cross one, `plan_in_time` searches in space and time, in
+  the spirit of SIPP (Phillips and Likhachev, 2011), for where to wait and when
+  to go. The robot waits there facing its way, and does not rest on the line.
+
+In Gazebo, against our version before this (Nav2 was not run again):
+
+| | Before | Now |
+|---|---|---|
+| Layout 40, three drives of 4 goals: reached | 9/12 | **12/12** |
+| – hits | 8 | **1** |
+| – second goal, through the doorway | 146 s, 268 s, failed | 77–81 s |
+| – fourth goal, by the post | 180 s, two failed | 62–73 s |
+| Layouts 66–69, none used before: reached | 15/16 | 16/16 |
+| – hits | 1, and once a wall | 0 |
+| – time, 14 goals both reached | 77.0 s | 61.7 s (−53.1 to +0.8) |
+
+- **Layout 40 was used to develop this**, so it shows that the case is solved,
+  not how often it helps. Layouts 66–69 are too few to prove a gain. The
+  version just before the last fix was level with the old one on six other
+  unused layouts (60–65): 24/24 reached without a hit by both.
+- **In the fast simulation, 76 unused layouts**, with late scans and commands
+  as on a real robot: 302 of 304 goals reached instead of 300, hits 7 instead
+  of 19, and 7 to 12 s less per goal. Without the delays only a few seconds
+  are gained, and hits stay the same within chance.
+- **Posts that turn at random places** are not predicted; for them nothing
+  measurable changed.
+- **Unsolved:** with those delays the robot at times turns on the spot for
+  minutes, before and after this change. It has not been seen in Gazebo.
+
 ### Memory
 
 `scripts/parity/gazebo/memory.py` runs `navigator_node` or Nav2 on square
