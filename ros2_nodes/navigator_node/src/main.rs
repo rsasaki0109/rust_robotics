@@ -231,14 +231,15 @@ impl Node {
             let at = self.localizer.pose_at(time).unwrap_or(unknown);
             pr_info!(
                 self.logger,
-                "{:?} at ({:.2}, {:.2}, {:.2}), cost {:?} global, {:?} local, path of {} points",
+                "{:?} at ({:.2}, {:.2}, {:.2}), cost {:?} global, {:?} local, path of {} points, commands {:.2} s late",
                 update.status,
                 at.x,
                 at.y,
                 at.yaw,
                 navigator.global_costmap().cost_at_world(at.x, at.y),
                 navigator.local_costmap().cost_at_world(at.x, at.y),
-                navigator.path().len()
+                navigator.path().len(),
+                navigator.command_delay()
             );
         }
         Ok(())

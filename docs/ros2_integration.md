@@ -68,7 +68,8 @@ cargo test --workspace --lib --tests
     `NAVIGATOR_MAX_REVERSE_SPEED` (0.35), `NAVIGATOR_MAX_YAW_RATE` (1.9),
     `NAVIGATOR_MAX_ACCEL` (2.5), `NAVIGATOR_MAX_YAW_ACCEL` (3.2): set these to
     what the base can really do
-  - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command
+  - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command, to
+    start from; it is then learned from how the odometry follows the commands
   - `NAVIGATOR_GOAL_TOLERANCE` (0.25), `NAVIGATOR_YAW_TOLERANCE` (0.25)
   - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
     the robot are held at full detail

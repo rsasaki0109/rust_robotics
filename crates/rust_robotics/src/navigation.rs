@@ -53,6 +53,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rust_robotics_control::collision_monitor::CollisionMonitorConfig;
+use rust_robotics_control::command_delay::CommandDelay;
 use rust_robotics_control::diff_drive_mppi::{CostGrid, DiffDriveMppi, DiffDriveMppiConfig};
 use rust_robotics_control::evasive_monitor::{
     fixed_points, EvasiveMonitor, EvasiveMonitorConfig, MotionState,
@@ -159,6 +160,9 @@ pub struct NavigatorConfig {
     pub yaw_tolerance: f64,
     /// Time from sending a command to the base acting on it \[s\].
     pub command_delay: f64,
+    /// Start from `command_delay` but correct it by how the speeds of the
+    /// robot follow the commands.
+    pub learn_command_delay: bool,
     /// Without a scan for this long the robot stops \[s\].
     pub scan_timeout: f64,
     /// Update the global costmap and plan again this often \[s\].
@@ -210,6 +214,7 @@ impl Default for NavigatorConfig {
             goal_approach: 0.12,
             yaw_tolerance: 0.25,
             command_delay: 0.0,
+            learn_command_delay: true,
             scan_timeout: 1.0,
             plan_period: 1.0,
             local_size: 3.0,
@@ -405,6 +410,7 @@ pub struct Navigator {
     scan: Option<Seen>,
     /// Commands the base has not acted on yet, oldest first.
     pending: VecDeque<(f64, f64)>,
+    delay: CommandDelay,
     /// The last command.
     last: (f64, f64),
     /// Recovery movement under way.
@@ -577,7 +583,8 @@ impl Navigator {
         local.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         local.add_layer(InflationLayer::new(config.inflation.clone())?)?;
 
-        let delay = (config.command_delay / period).round() as usize;
+        let limits = (config.controller.ax_max, config.controller.az_max);
+        let delay = CommandDelay::new(period, limits, config.command_delay)?;
         Ok(Self {
             global,
             large,
@@ -592,7 +599,8 @@ impl Navigator {
             goals: VecDeque::new(),
             path: Vec::new(),
             scan: None,
-            pending: VecDeque::from(vec![(0.0, 0.0); delay]),
+            pending: delay.pending().collect(),
+            delay,
             last: (0.0, 0.0),
             motion: None,
             went_back: None,
@@ -687,6 +695,10 @@ impl Navigator {
     pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
         let mut planned = false;
         self.record(state.pose);
+        if self.config.learn_command_delay {
+            self.delay.observe(state.linear, state.angular, state.time);
+            self.pending = self.delay.pending().collect();
+        }
         let command = if self.goals.is_empty() {
             (0.0, 0.0)
         } else if !self.sensors_ready(state) {
@@ -708,6 +720,7 @@ impl Navigator {
         self.last = command;
         self.pending.push_back(command);
         self.pending.pop_front();
+        self.delay.sent(command.0, command.1);
         NavigationUpdate {
             linear: command.0,
             angular: command.1,
@@ -745,6 +758,12 @@ impl Navigator {
     /// the first clearing of the costmaps.
     pub fn recoveries(&self) -> usize {
         self.recovery.recoveries()
+    }
+
+    /// Time from sending a command to the base acting on it, as set or as
+    /// learned so far \[s\].
+    pub fn command_delay(&self) -> f64 {
+        self.delay.delay()
     }
 
     /// Obstacles that are on the move at `time`.

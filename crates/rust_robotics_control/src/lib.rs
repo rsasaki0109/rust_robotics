@@ -30,6 +30,7 @@ pub mod cbf_safety_filter;
 #[cfg(feature = "std")]
 pub mod cgmres_nmpc;
 pub mod collision_monitor;
+pub mod command_delay;
 #[cfg(feature = "std")]
 pub mod controller_arena;
 #[cfg(feature = "std")]
