@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `rust_robotics_manipulation::constrained`: `ConstrainedRrtConnect` plans arm
+  motions that keep the tool upright, in an orientation or within a box the whole
+  way (`ToolConstraint`), with the example `headless_arm_constraints` and a
+  comparison with MoveIt ([docs/moveit_parity.md](docs/moveit_parity.md)).
 - `NavigatorConfig::align_to_map` (on by default): `Navigator` lays each scan
   over the map and corrects the localizer's pose with it, so walls no longer
   pass for moving obstacles when that pose is some centimetres off.

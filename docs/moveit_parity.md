@@ -12,6 +12,9 @@ Lives in the `rust_robotics_manipulation` crate (umbrella feature
 # -> RRT-Connect -> TOPP-RA -> Cartesian approach
 cargo run --release -p rust_robotics --example headless_arm_motion_planning --features manipulation
 
+# Carry a cup over a wall without tilting it
+cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -40,7 +43,8 @@ the target.
 | Attached objects, grasp/place stages (MoveIt Task Constructor) | — | todo |
 | Mesh collision (FCL), octomap | — | todo |
 | Ruckig jerk-limited smoothing, servoing (MoveIt Servo) | — | todo |
-| Planning request adapters, constraints (orientation, joint) | — | todo |
+| Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
+| Planning request adapters | — | todo |
 
 ## Where we already differ on purpose
 
@@ -132,6 +136,54 @@ Limits of the comparison:
 - One 6-DOF arm and one table scene, single-shot RRTConnect with default
   settings. MoveIt's other planners, perception, grasping, servoing and
   hardware support are not compared.
+
+## Constraints along the way
+
+`ConstrainedRrtConnect` plans motions during which the tool keeps to
+`ToolConstraint`s: an axis that points one way (a cup kept upright), a whole
+orientation, or a box for the position, which can be as thin as a plane. Random
+joint states hardly ever keep such a constraint, so every step of the search is
+pulled back onto it with the Jacobian, after CBiRRT (Berenson, Srinivasa, Ferguson
+and Kuffner, 2009). The motions between two states are checked without gaps, as
+for collisions, and may exceed a tolerance by 2 % at most; rounded corners are
+checked again after timing. All solutions of the inverse kinematics found are
+goals at once, because a constraint can cut joint space into parts.
+
+`headless_arm_constraints` carries a cup over a wall, 50 tasks, tilt up to
+2.9°:
+
+| | Solved | Plan time, median | Motion, median | Worst tilt |
+|---|---|---|---|---|
+| No constraint | 50/50 | 16 ms | 1.5 s | 72° |
+| Cup kept upright | 50/50 | 35 ms | 3.2 s | 2.5° |
+
+The scene of the comparison above, with the tool pointing down within 3° from
+start to end (`--upright 3`, seeds 0 and 100, 60 queries, three attempts each).
+MoveIt gets the same demand as an orientation constraint and searches either as
+it does by default or in OMPL's projected state space:
+
+| | Ours | MoveIt 2 | MoveIt 2, projected |
+|---|---|---|---|
+| Solved | **58/60** | 53/60 | 52/60 |
+| Plan time, median of all | **6.8 ms** | 836 ms | 1201 ms |
+| – longest | 0.48 s | 5 s (its limit) | 5 s (its limit) |
+| Motion, where both solved | **1.75 s**, 1.74 s | 1.90 s | 1.84 s |
+| Worst tilt | 3.0° | 3.3° | 3.1° |
+
+- **Per query** ours is 91 and 73 times faster (median) and faster in every one
+  that both solved. Its motions are 0.15 s (0.03 to 0.30) and 0.10 s (0.01 to
+  0.21) shorter on average, but only 33 of 53 and 28 of 52 are.
+- **The two that ours did not solve** nobody solved. Twenty times the search and
+  200 goal candidates did not help, so they probably cannot be reached from their
+  start without tilting.
+- **Attempts:** MoveIt counts as having solved a query if one of its three
+  attempts did; ours counts the first only.
+- **Limits:** MoveIt has its default settings; precomputed constraint
+  approximations, which it also offers, were not tried. Its tolerance is
+  about two axes, so it may tilt a little further in between. The queries are
+  one arm at one table, and the search was improved on seeds 0 and 100, the
+  same that are shown: the four queries it first failed at led to searching from
+  all goals at once.
 
 ## Next steps
 

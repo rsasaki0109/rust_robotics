@@ -14,7 +14,10 @@ every result with the same code.
 Run step 1 on the machine that will report timings; copy the directory if
 ROS runs elsewhere (timings are then not comparable, quality metrics are).
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
-`--seed S` (a different map and query set).
+`--seed S` (a different map and query set), `--upright DEG` (arm queries that
+keep the tool pointing down the whole way; `moveit_bench.py` then sets a path
+constraint, and `--constrained-space` makes OMPL search in its projected
+state space).
 
 ## Nav2 controllers
 
