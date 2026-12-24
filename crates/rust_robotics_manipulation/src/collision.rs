@@ -1,12 +1,12 @@
 //! Planning scene: the robot, world objects and an allowed collision
 //! matrix, with self- and world-collision checks.
 //!
-//! Robot links are approximated by capsules (spheres are capsules of zero
-//! length) that contain their URDF geometry: cylinders become capsules of the
-//! same radius, boxes become capsules along their longest edge that contain
-//! all corners. The approximation is conservative, so a state reported free
-//! is free for the URDF geometry too. World objects may be spheres, capsules
+//! The boxes, cylinders, capsules and spheres of the robot's links are taken
+//! as they are. World objects may be spheres, capsules
 //! or boxes; capsule-box distances are exact.
+//!
+//! Objects can be attached to a link ([`PlanningScene::attach_object`]) and
+//! then move with it.
 
 use std::collections::HashSet;
 
@@ -15,6 +15,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
+use crate::convex;
 use crate::robot_model::{Frame, Geometry, KinematicChain};
 
 /// World object shape, centred on its pose.
@@ -65,6 +66,110 @@ struct Capsule {
 struct Body {
     link: usize,
     local: Capsule,
+    /// The shape itself, in the same coordinates, if it is not the capsule.
+    solid: Option<Solid>,
+    /// Index into the held objects.
+    held: Option<usize>,
+}
+
+/// Where only the padding matters, a cylinder counts as the capsule around it
+/// as long as that is this much further away \[m\].
+const CLOSE: f64 = 0.02;
+
+/// A shape that its capsule only encloses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// Half extents.
+    Box(Vector3<f64>),
+    /// Along z.
+    Cylinder { half_length: f64, radius: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Solid {
+    pose: Frame,
+    form: Form,
+}
+
+impl Solid {
+    /// Its point furthest in a direction.
+    fn furthest(&self, way: &Vector3<f64>) -> Vector3<f64> {
+        let [x, y, z] = self.pose.components(way);
+        self.pose.transform(&match self.form {
+            Form::Box(half) => {
+                Vector3::new(half.x.copysign(x), half.y.copysign(y), half.z.copysign(z))
+            }
+            Form::Cylinder {
+                half_length,
+                radius,
+            } => {
+                let share = radius / x.hypot(y).max(f64::MIN_POSITIVE);
+                Vector3::new(x * share, y * share, half_length.copysign(z))
+            }
+        })
+    }
+
+    /// Distance of its furthest point from the origin, at most.
+    fn extent(&self) -> f64 {
+        self.pose.origin.norm()
+            + match self.form {
+                Form::Box(half) => half.norm(),
+                Form::Cylinder {
+                    half_length,
+                    radius,
+                } => half_length.hypot(radius),
+            }
+    }
+
+    fn distance(&self, other: &Self, padding: f64) -> f64 {
+        match (&self.form, &other.form) {
+            (Form::Box(a), Form::Box(b)) => box_box_distance(&(self.pose, *a), &(other.pose, *b)),
+            _ => convex::distance(
+                |way| self.furthest(way),
+                |way| other.furthest(way),
+                self.pose.origin - other.pose.origin,
+                padding,
+            ),
+        }
+    }
+
+    fn capsule_distance(&self, c: &Capsule, padding: f64) -> f64 {
+        if let Form::Box(half) = &self.form {
+            let to_box = self.pose.inverse();
+            let a = to_box.transform(&c.a.coords).into();
+            let b = to_box.transform(&c.b.coords).into();
+            return (segment_box_distance(&a, &b, half) - c.radius).max(0.0);
+        }
+        let end = |way: &Vector3<f64>| match way.dot(&(c.b - c.a)) > 0.0 {
+            true => c.b.coords,
+            false => c.a.coords,
+        };
+        let between = self.pose.origin - c.centre().coords;
+        let apart = convex::distance(|way| self.furthest(way), end, between, padding + c.radius);
+        (apart - c.radius).max(0.0)
+    }
+
+    fn round(&self) -> bool {
+        matches!(self.form, Form::Cylinder { .. })
+    }
+}
+
+/// A body in the planning frame.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    link: usize,
+    capsule: Capsule,
+    solid: Option<Solid>,
+}
+
+/// Something the robot holds.
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    name: String,
+    shape: Shape,
+    link: usize,
+    /// Pose in the coordinates of the link.
+    grip: Isometry3<f64>,
 }
 
 /// Bodies further apart than this \[m\] by a cheap lower bound need no exact
@@ -73,7 +178,7 @@ const FAR: f64 = 0.3;
 
 /// Clearance beyond the padding below which a motion counts as touching.
 /// It bounds the number of steps of the continuous motion check \[m\].
-const MOTION_MARGIN: f64 = 1e-4;
+pub(crate) const MOTION_MARGIN: f64 = 1e-4;
 
 impl Capsule {
     fn centre(&self) -> Point3<f64> {
@@ -100,13 +205,8 @@ fn bounding_capsule(geometry: &Geometry, origin: &Isometry3<f64>) -> Option<Caps
     match geometry {
         Geometry::Sphere { radius } => Some(along(0.0, Vector3::z(), *radius)),
         Geometry::Cylinder { radius, length } => {
-            // The capsule must contain the cylinder rims: shorten the core
-            // segment by the radius but never below zero, then enlarge the
-            // radius if the rims still stick out.
-            let half = length / 2.0;
-            let core = (half - radius).max(0.0);
-            let rim = (half - core).hypot(*radius);
-            Some(along(core, Vector3::z(), rim.max(*radius)))
+            // As thick as the cylinder, which counts where it is close.
+            Some(along(length / 2.0, Vector3::z(), *radius))
         }
         Geometry::Capsule { radius, length } => Some(along(length / 2.0, Vector3::z(), *radius)),
         Geometry::Box { size } => {
@@ -125,6 +225,34 @@ fn bounding_capsule(geometry: &Geometry, origin: &Isometry3<f64>) -> Option<Caps
         }
         Geometry::Mesh { .. } => None,
     }
+}
+
+fn solid_of(shape: &Shape, pose: Frame) -> Option<Solid> {
+    match shape {
+        Shape::Box { half_extents } => Some(Solid {
+            pose,
+            form: Form::Box(*half_extents),
+        }),
+        _ => None,
+    }
+}
+
+/// The capsule around an object.
+fn enclose(shape: &Shape, pose: &Isometry3<f64>) -> Capsule {
+    let bounds = match shape {
+        Shape::Sphere { radius } => Geometry::Sphere { radius: *radius },
+        Shape::Capsule {
+            half_length,
+            radius,
+        } => Geometry::Capsule {
+            length: 2.0 * half_length,
+            radius: *radius,
+        },
+        Shape::Box { half_extents } => Geometry::Box {
+            size: 2.0 * half_extents,
+        },
+    };
+    bounding_capsule(&bounds, pose).expect("not a mesh")
 }
 
 /// Squared distance between segments `p1q1` and `p2q2` (Ericson,
@@ -249,6 +377,78 @@ fn capsule_capsule_distance(c1: &Capsule, c2: &Capsule) -> f64 {
     (segment_segment_distance(&c1.a, &c1.b, &c2.a, &c2.b) - c1.radius - c2.radius).max(0.0)
 }
 
+/// Distance between two boxes given by their poses and half extents. Where
+/// they are closest, or meet, an edge of one takes part.
+fn box_box_distance(first: &(Frame, Vector3<f64>), second: &(Frame, Vector3<f64>)) -> f64 {
+    let edges = |a: &(Frame, Vector3<f64>), b: &(Frame, Vector3<f64>)| {
+        let to_b = b.0.inverse().then(&a.0);
+        let mut best = f64::INFINITY;
+        for k in 0..3 {
+            for (u, v) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let mut end = a.1;
+                end[(k + 1) % 3] *= u;
+                end[(k + 2) % 3] *= v;
+                let mut other = end;
+                other[k] = -end[k];
+                let (p, q) = (to_b.transform(&end), to_b.transform(&other));
+                best = best.min(segment_box_distance(&p.into(), &q.into(), &b.1));
+            }
+        }
+        best
+    };
+    edges(first, second).min(edges(second, first))
+}
+
+impl Placed {
+    /// Distance if a cylinder counts as its capsule.
+    fn capsule_distance(&self, other: &Self) -> f64 {
+        let boxed = |body: &Self| body.solid.filter(|solid| !solid.round());
+        match (boxed(self), boxed(other)) {
+            (None, None) => capsule_capsule_distance(&self.capsule, &other.capsule),
+            (Some(a), Some(b)) => a.distance(&b, 0.0),
+            (Some(a), None) => a.capsule_distance(&other.capsule, 0.0),
+            (None, Some(b)) => b.capsule_distance(&self.capsule, 0.0),
+        }
+    }
+
+    /// Distance, of which a part of what is beyond `padding` may be missing.
+    /// It is exact if that is infinite.
+    fn distance(&self, other: &Self, padding: f64) -> f64 {
+        let least = self.capsule_distance(other);
+        let round = |body: &Self| body.solid.is_some_and(|solid| solid.round());
+        if least >= padding + CLOSE || !(round(self) || round(other)) {
+            return least;
+        }
+        least.max(match (&self.solid, &other.solid) {
+            (None, None) => least,
+            (Some(a), Some(b)) => a.distance(b, padding),
+            (Some(a), None) => a.capsule_distance(&other.capsule, padding),
+            (None, Some(b)) => b.capsule_distance(&self.capsule, padding),
+        })
+    }
+
+    /// The same for a world object.
+    fn object_distance(&self, object: &WorldObject, to_object: &Frame, padding: f64) -> f64 {
+        let Some(solid) = &self.solid else {
+            return capsule_object_distance(&self.capsule, object, to_object);
+        };
+        if solid.round() {
+            let least = capsule_object_distance(&self.capsule, object, to_object);
+            if least >= padding + CLOSE {
+                return least;
+            }
+        }
+        match object.shape {
+            Shape::Box { half_extents } => {
+                let pose = to_object.inverse();
+                let form = Form::Box(half_extents);
+                solid.distance(&Solid { pose, form }, padding)
+            }
+            _ => solid.capsule_distance(&enclose(&object.shape, &object.pose), padding),
+        }
+    }
+}
+
 /// Pair of things in contact (or closer than the padding).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contact {
@@ -273,9 +473,12 @@ pub struct PlanningScene {
     chain: KinematicChain,
     bodies: Vec<Body>,
     objects: Vec<WorldObject>,
+    held: Vec<Held>,
     allowed_links: HashSet<(usize, usize)>,
     allowed_reasons: Vec<((usize, usize), DisableReason)>,
     allowed_objects: HashSet<(usize, String)>,
+    /// Pairs of objects, either of which may be held.
+    allowed_between: HashSet<(String, String)>,
     padding: f64,
     /// Body index pairs to check, derived from the fields above.
     link_pairs: Vec<(usize, usize)>,
@@ -285,14 +488,16 @@ pub struct PlanningScene {
     to_objects: Vec<Frame>,
     /// Per body, the bound on its motion per unit of each joint.
     levers: Vec<Vec<f64>>,
+    /// The same for the outer body of each link pair, seen from the inner
+    /// one: only the joints between them count.
+    pair_levers: Vec<Vec<f64>>,
 }
 
 /// Memory for checking one state after the other.
 #[derive(Default)]
 struct Workspace {
     frames: Vec<Frame>,
-    /// The bodies in the planning frame, with their links.
-    bodies: Vec<(usize, Capsule)>,
+    bodies: Vec<Placed>,
 }
 
 impl PlanningScene {
@@ -309,35 +514,57 @@ impl PlanningScene {
                         b: turned(local.b),
                         ..local
                     };
-                    bodies.push(Body { link, local });
+                    bodies.push(Body {
+                        link,
+                        local,
+                        solid: match geometry.geometry {
+                            Geometry::Box { size } => Some(Form::Box(size / 2.0)),
+                            Geometry::Cylinder { radius, length } => Some(Form::Cylinder {
+                                half_length: length / 2.0,
+                                radius,
+                            }),
+                            _ => None,
+                        }
+                        .map(|form| Solid {
+                            pose: chain.pose_in_frame(link, &geometry.origin),
+                            form,
+                        }),
+                        held: None,
+                    });
                 }
             }
         }
-        let levers = bodies
-            .iter()
-            .map(|body| {
-                let end = body.local.a.coords.norm().max(body.local.b.coords.norm());
-                chain.motion_levers(body.link, end + body.local.radius)
-            })
-            .collect();
         let mut scene = Self {
             chain,
             bodies,
             objects: Vec::new(),
+            held: Vec::new(),
             allowed_links: HashSet::new(),
             allowed_reasons: Vec::new(),
             allowed_objects: HashSet::new(),
+            allowed_between: HashSet::new(),
             padding: 0.0,
             link_pairs: Vec::new(),
             object_pairs: Vec::new(),
             to_objects: Vec::new(),
-            levers,
+            levers: Vec::new(),
+            pair_levers: Vec::new(),
         };
+        scene.levers = scene.bodies.iter().map(|b| scene.levers_of(b)).collect();
         for link in 1..scene.chain.link_names().len() {
             scene.allow_pair(link - 1, link, DisableReason::Adjacent);
         }
         scene.update_pairs();
         scene
+    }
+
+    fn levers_of(&self, body: &Body) -> Vec<f64> {
+        let Capsule { a, b, radius } = &body.local;
+        let extent = match &body.solid {
+            Some(solid) => solid.extent(),
+            None => a.coords.norm().max(b.coords.norm()) + radius,
+        };
+        self.chain.motion_levers(body.link, extent)
     }
 
     fn allow_pair(&mut self, a: usize, b: usize, reason: DisableReason) {
@@ -364,8 +591,26 @@ impl PlanningScene {
         self.padding
     }
 
-    /// Add or replace a world object by name.
+    /// Names of the other world objects closer than `within` to this one.
+    pub(crate) fn objects_near(&self, object: &WorldObject, within: f64) -> Vec<String> {
+        let placed = Placed {
+            link: 0,
+            capsule: enclose(&object.shape, &object.pose),
+            solid: solid_of(&object.shape, Frame::new(&object.pose)),
+        };
+        let others = self.objects.iter().zip(&self.to_objects);
+        others
+            .filter(|(o, to_o)| {
+                o.name != object.name && placed.object_distance(o, to_o, f64::INFINITY) < within
+            })
+            .map(|(o, _)| o.name.clone())
+            .collect()
+    }
+
+    /// Add or replace a world object by name. If the robot holds one of that
+    /// name, it no longer does.
     pub fn add_object(&mut self, object: WorldObject) {
+        self.let_go(&object.name);
         self.remove_object(&object.name);
         self.objects.push(object);
         self.update_pairs();
@@ -376,6 +621,105 @@ impl PlanningScene {
         let removed = self.objects.remove(index);
         self.update_pairs();
         Some(removed)
+    }
+
+    /// Attach a world object to a link, where it is at `q`: from then on it
+    /// moves with the link. Links that may touch it, such as the fingers, are
+    /// those for which [`Self::allow_object_collision`] was called.
+    pub fn attach_object(&mut self, name: &str, link: &str, q: &[f64]) -> RoboticsResult<()> {
+        let link = self.link_index(link)?;
+        if q.len() != self.chain.dof() {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "state has {} values for a {}-DOF chain",
+                q.len(),
+                self.chain.dof()
+            )));
+        }
+        let object = self.remove_object(name).ok_or_else(|| {
+            RoboticsError::InvalidParameter(format!("no object '{name}' in the scene"))
+        })?;
+        let grip = self.chain.link_poses(q)[link].inverse() * object.pose;
+        let mut local = enclose(&object.shape, &grip);
+        for end in [&mut local.a, &mut local.b] {
+            *end = self.chain.in_frame(link, &end.coords).into();
+        }
+        let solid = solid_of(&object.shape, self.chain.pose_in_frame(link, &grip));
+        let body = Body {
+            link,
+            local,
+            solid,
+            held: Some(self.held.len()),
+        };
+        self.levers.push(self.levers_of(&body));
+        self.bodies.push(body);
+        self.held.push(Held {
+            name: object.name,
+            shape: object.shape,
+            link,
+            grip,
+        });
+        self.update_pairs();
+        Ok(())
+    }
+
+    /// Leave a held object in the world, where it is at `q`.
+    pub fn detach_object(&mut self, name: &str, q: &[f64]) -> RoboticsResult<()> {
+        if q.len() != self.chain.dof() {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "state has {} values for a {}-DOF chain",
+                q.len(),
+                self.chain.dof()
+            )));
+        }
+        let held = self.let_go(name).ok_or_else(|| {
+            RoboticsError::InvalidParameter(format!("the robot does not hold '{name}'"))
+        })?;
+        let pose = self.chain.link_poses(q)[held.link] * held.grip;
+        self.add_object(WorldObject::new(held.name, held.shape, pose));
+        Ok(())
+    }
+
+    fn let_go(&mut self, name: &str) -> Option<Held> {
+        let index = self.held.iter().position(|h| h.name == name)?;
+        let body = self.bodies.iter().position(|b| b.held == Some(index))?;
+        self.bodies.remove(body);
+        self.levers.remove(body);
+        for body in &mut self.bodies {
+            body.held = body.held.map(|h| if h > index { h - 1 } else { h });
+        }
+        let held = self.held.remove(index);
+        self.update_pairs();
+        Some(held)
+    }
+
+    /// Names of the objects that the robot holds, and of the links they are
+    /// attached to.
+    pub fn attached_objects(&self) -> impl Iterator<Item = (&str, &str)> {
+        let names = self.chain.link_names();
+        let each = self.held.iter();
+        each.map(move |h| (&h.name[..], &names[h.link][..]))
+    }
+
+    /// Allow two objects to touch, of which the robot holds one or both, e.g.
+    /// a part and the table it stands on. Two that it does not hold are never
+    /// checked against each other.
+    pub fn allow_objects_touching(&mut self, a: &str, b: &str) {
+        self.allowed_between.insert((a.to_string(), b.to_string()));
+        self.update_pairs();
+    }
+
+    fn may_touch(&self, a: &str, b: &str) -> bool {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        self.allowed_between.contains(&pair(a, b)) || self.allowed_between.contains(&pair(b, a))
+    }
+
+    /// Name of the link or the held object that a body stands for.
+    fn body_name(&self, body: usize) -> &str {
+        let body = &self.bodies[body];
+        match body.held {
+            Some(held) => &self.held[held].name,
+            None => &self.chain.link_names()[body.link],
+        }
     }
 
     fn link_index(&self, name: &str) -> RoboticsResult<usize> {
@@ -415,24 +759,53 @@ impl PlanningScene {
     /// Recompute which pairs are checked; call after any change to the
     /// objects or the allowed collisions.
     fn update_pairs(&mut self) {
-        self.link_pairs.clear();
-        self.object_pairs.clear();
         let inverse = |o: &WorldObject| Frame::new(&o.pose.inverse());
         self.to_objects = self.objects.iter().map(inverse).collect();
+        let held = |body: &Body| body.held.map(|h| &self.held[h].name[..]);
+        let touches = |link: usize, object: &str| {
+            let key = (link, object.to_string());
+            self.allowed_objects.contains(&key)
+        };
+        let mut link_pairs = Vec::new();
+        let mut object_pairs = Vec::new();
         for (i, first) in self.bodies.iter().enumerate() {
             for (j, second) in self.bodies.iter().enumerate().skip(i + 1) {
                 let key = (first.link.min(second.link), first.link.max(second.link));
-                if first.link != second.link && !self.allowed_links.contains(&key) {
-                    self.link_pairs.push((i, j));
+                let allowed = first.link == second.link
+                    || match (held(first), held(second)) {
+                        (None, None) => self.allowed_links.contains(&key),
+                        (Some(a), Some(b)) => self.may_touch(a, b),
+                        (Some(object), None) => touches(second.link, object),
+                        (None, Some(object)) => touches(first.link, object),
+                    };
+                if !allowed {
+                    link_pairs.push((i, j));
                 }
             }
             for (k, object) in self.objects.iter().enumerate() {
-                let key = (first.link, object.name.clone());
-                if !self.allowed_objects.contains(&key) {
-                    self.object_pairs.push((i, k));
+                let allowed = match held(first) {
+                    Some(name) => self.may_touch(name, &object.name),
+                    None => touches(first.link, &object.name),
+                };
+                if !allowed {
+                    object_pairs.push((i, k));
                 }
             }
         }
+        let between = |&(i, j): &(usize, usize)| {
+            let (i, j) = match self.bodies[i].link < self.bodies[j].link {
+                true => (i, j),
+                false => (j, i),
+            };
+            let before = self.chain.motion_levers(self.bodies[i].link, 1.0);
+            let levers = self.levers[j].iter().zip(before);
+            levers
+                .map(|(&lever, before)| if before > 0.0 { 0.0 } else { lever })
+                .collect()
+        };
+        self.pair_levers = link_pairs.iter().map(between).collect();
+        self.link_pairs = link_pairs;
+        self.object_pairs = object_pairs;
     }
 
     fn place_bodies(&self, q: &[f64], space: &mut Workspace) {
@@ -445,11 +818,19 @@ impl PlanningScene {
                 b: frame.transform(&body.local.b.coords).into(),
                 radius: body.local.radius,
             };
-            space.bodies.push((body.link, capsule));
+            let solid = body.solid.as_ref();
+            space.bodies.push(Placed {
+                link: body.link,
+                capsule,
+                solid: solid.map(|solid| Solid {
+                    pose: frame.then(&solid.pose),
+                    ..*solid
+                }),
+            });
         }
     }
 
-    fn world_bodies(&self, q: &[f64]) -> Vec<(usize, Capsule)> {
+    fn world_bodies(&self, q: &[f64]) -> Vec<Placed> {
         let mut space = Workspace::default();
         self.place_bodies(q, &mut space);
         space.bodies
@@ -459,21 +840,17 @@ impl PlanningScene {
     /// `false`.
     fn for_each_pair(&self, q: &[f64], mut visit: impl FnMut(&str, &str, f64) -> bool) {
         let bodies = self.world_bodies(q);
-        let names = self.chain.link_names();
-        for &(i, j) in &self.link_pairs {
-            let ((li, ci), (lj, cj)) = (&bodies[i], &bodies[j]);
-            if !visit(&names[*li], &names[*lj], capsule_capsule_distance(ci, cj)) {
-                return;
-            }
+        let links = self.link_pairs.iter().all(|&(i, j)| {
+            let distance = bodies[i].distance(&bodies[j], f64::INFINITY);
+            visit(self.body_name(i), self.body_name(j), distance)
+        });
+        if !links {
+            return;
         }
         for &(i, k) in &self.object_pairs {
-            let (li, ci) = &bodies[i];
             let object = &self.objects[k];
-            if !visit(
-                &names[*li],
-                &object.name,
-                capsule_object_distance(ci, object, &self.to_objects[k]),
-            ) {
+            let distance = bodies[i].object_distance(object, &self.to_objects[k], f64::INFINITY);
+            if !visit(self.body_name(i), &object.name, distance) {
                 return;
             }
         }
@@ -537,37 +914,45 @@ impl PlanningScene {
         mut visit: impl FnMut(usize, f64, &dyn Fn() -> f64) -> bool,
     ) -> bool {
         self.place_bodies(q, space);
-        let bodies = &space.bodies;
-        self.link_pairs.iter().all(|&(i, j)| {
-            let (ci, cj) = (&bodies[i].1, &bodies[j].1);
-            let bound = ci.sphere_gap(&cj.centre(), cj.outer_radius());
-            // Seen from the inner link, the outer one is moved only by the
-            // joints between them, a subset of those in its own bound.
-            let outer = if bodies[i].0 > bodies[j].0 { i } else { j };
-            visit(outer, bound, &|| capsule_capsule_distance(ci, cj))
+        let (bodies, padding) = (&space.bodies, self.padding);
+        self.link_pairs.iter().enumerate().all(|(k, &(i, j))| {
+            let (first, second) = (&bodies[i], &bodies[j]);
+            let other = &second.capsule;
+            let bound = first
+                .capsule
+                .sphere_gap(&other.centre(), other.outer_radius());
+            visit(bodies.len() + k, bound, &|| first.distance(second, padding))
         }) && self.object_pairs.iter().all(|&(i, k)| {
-            let (c, object) = (&bodies[i].1, &self.objects[k]);
+            let (body, object) = (&bodies[i], &self.objects[k]);
             let to_object = &self.to_objects[k];
-            let bound = Self::object_gap(c, object, to_object);
-            visit(i, bound, &|| capsule_object_distance(c, object, to_object))
+            let bound = Self::object_gap(&body.capsule, object, to_object);
+            visit(i, bound, &|| {
+                body.object_distance(object, to_object, padding)
+            })
         })
     }
 
     /// Fraction of a motion that can be travelled from `q` with no pair
     /// coming within the padding, given how far each body can move over the
     /// whole motion; `None` if a pair is already within the padding plus
-    /// [`MOTION_MARGIN`].
-    fn safe_advance(&self, q: &[f64], travel: &[f64], space: &mut Workspace) -> Option<f64> {
+    /// `margin`.
+    fn safe_advance(
+        &self,
+        q: &[f64],
+        travel: &[f64],
+        margin: f64,
+        space: &mut Workspace,
+    ) -> Option<f64> {
         let mut advance = f64::INFINITY;
         self.all_pairs(q, space, |body, lower_bound, exact| {
             let travel = travel[body];
             // A pair whose cheap lower bound cannot shorten the step is skipped.
             let slack = lower_bound - self.padding;
-            if slack > MOTION_MARGIN && slack >= advance * travel {
+            if slack > margin && slack >= advance * travel {
                 return true;
             }
             let slack = exact() - self.padding;
-            if slack <= MOTION_MARGIN {
+            if slack <= margin {
                 return false;
             }
             if travel > 0.0 {
@@ -578,10 +963,11 @@ impl PlanningScene {
         .then_some(advance)
     }
 
-    /// Upper bound on how far each body moves from `a` to `b`.
+    /// Upper bound on how far each body moves from `a` to `b`, and then on how
+    /// far those of each link pair move relative to each other.
     fn travel(&self, a: &[f64], b: &[f64], travel: &mut Vec<f64>) {
         travel.clear();
-        travel.extend(self.levers.iter().map(|levers| {
+        travel.extend(self.levers.iter().chain(&self.pair_levers).map(|levers| {
             let each = levers.iter().zip(a.iter().zip(b));
             each.map(|(lever, (x, y))| lever * (x - y).abs())
                 .sum::<f64>()
@@ -594,6 +980,12 @@ impl PlanningScene {
     /// so thin obstacles cannot be stepped over. Motions that come within
     /// 0.1 mm of the padding are rejected.
     pub fn is_motion_valid(&self, a: &[f64], b: &[f64]) -> bool {
+        self.is_motion_clear(a, b, MOTION_MARGIN)
+    }
+
+    /// The same with another margin at the states that are checked. The larger
+    /// it is, the fewer they can be.
+    pub(crate) fn is_motion_clear(&self, a: &[f64], b: &[f64], margin: f64) -> bool {
         // The limits are a box, so checking both ends covers the motion.
         if !self.chain.within_limits(a) || !self.chain.within_limits(b) {
             return false;
@@ -602,13 +994,13 @@ impl PlanningScene {
         let mut travel = Vec::new();
         self.travel(a, b, &mut travel);
         // The far end first: it is the likeliest to be invalid.
-        let Some(before_end) = self.safe_advance(b, &travel, &mut space) else {
+        let Some(before_end) = self.safe_advance(b, &travel, margin, &mut space) else {
             return false;
         };
         let mut t = 0.0;
         let mut q = a.to_vec();
         loop {
-            let Some(advance) = self.safe_advance(&q, &travel, &mut space) else {
+            let Some(advance) = self.safe_advance(&q, &travel, margin, &mut space) else {
                 return false;
             };
             t += advance;
@@ -703,14 +1095,17 @@ impl PlanningScene {
         let mut record = |scene: &Self, q: &[f64], hits: &mut Vec<Vec<usize>>| {
             let bodies = scene.world_bodies(q);
             let mut collided = HashSet::new();
-            for (i, (li, ci)) in bodies.iter().enumerate() {
-                for (lj, cj) in &bodies[i + 1..] {
-                    if li == lj {
+            for (i, first) in bodies.iter().enumerate() {
+                for (j, second) in bodies.iter().enumerate().skip(i + 1) {
+                    let (li, lj) = (&first.link, &second.link);
+                    // What it holds just now says nothing about the links.
+                    let held = scene.bodies[i].held.or(scene.bodies[j].held);
+                    if li == lj || held.is_some() {
                         continue;
                     }
                     let key = (*li.min(lj), *li.max(lj));
                     pair_seen[key.0][key.1] = true;
-                    if capsule_capsule_distance(ci, cj) <= scene.padding {
+                    if first.distance(second, scene.padding) <= scene.padding {
                         collided.insert(key);
                     }
                 }
@@ -1007,6 +1402,162 @@ mod tests {
         assert!(good > 20 && bad > 20, "{good} {bad}");
     }
 
+    /// Box shapes at random poses.
+    fn random_box(rng: &mut StdRng) -> (Frame, Vector3<f64>) {
+        let mut draw = |low, high| Vector3::from_fn(|_, _| rng.random_range(low..high));
+        let pose = Isometry3::new(draw(-0.6, 0.6), draw(-2.0, 2.0));
+        (Frame::new(&pose), draw(0.02, 0.4))
+    }
+
+    #[test]
+    fn distance_between_boxes_matches_projections() {
+        // Alternating projections come down to the distance of convex sets.
+        let mut rng = StdRng::seed_from_u64(6);
+        let mut touching = 0;
+        for _ in 0..300 {
+            let (a, b) = (random_box(&mut rng), random_box(&mut rng));
+            let onto = |p: Vector3<f64>, (frame, half): &(Frame, Vector3<f64>)| {
+                let q = frame.inverse().transform(&p);
+                frame.transform(&q.zip_map(half, |v, h| v.clamp(-h, h)))
+            };
+            let mut p = a.0.origin;
+            let mut q = p;
+            for _ in 0..3000 {
+                q = onto(p, &b);
+                p = onto(q, &a);
+            }
+            let found = box_box_distance(&a, &b);
+            let solid = |(pose, half)| Solid {
+                pose,
+                form: Form::Box(half),
+            };
+            let (first, second) = (solid(a), solid(b));
+            let other = convex::distance(
+                |way| first.furthest(way),
+                |way| second.furthest(way),
+                a.0.origin - b.0.origin,
+                f64::INFINITY,
+            );
+            assert!((found - other).abs() < 1e-5, "{found} {other}");
+            assert!(found <= (p - q).norm() + 1e-9, "{found} {}", (p - q).norm());
+            assert!(found >= (p - q).norm() - 5e-3);
+            assert!((found - box_box_distance(&b, &a)).abs() < 1e-12);
+            touching += usize::from(found == 0.0);
+        }
+        assert!(touching > 20 && touching < 280, "{touching}");
+    }
+
+    #[test]
+    fn distance_from_cylinders_matches_projections() {
+        let mut rng = StdRng::seed_from_u64(8);
+        let mut kinds = [0; 3];
+        for _ in 0..300 {
+            let (frame, half) = random_box(&mut rng);
+            let cylinder = Solid {
+                pose: frame,
+                form: Form::Cylinder {
+                    half_length: half.z,
+                    radius: half.x,
+                },
+            };
+            let (pose, half) = random_box(&mut rng);
+            let other = match rng.random_range(0..2) {
+                0 => Form::Box(half),
+                _ => Form::Cylinder {
+                    half_length: half.z,
+                    radius: half.x,
+                },
+            };
+            let other = Solid { pose, form: other };
+            let onto = |p: Vector3<f64>, solid: &Solid| {
+                let q = solid.pose.inverse().transform(&p);
+                solid.pose.transform(&match solid.form {
+                    Form::Box(half) => q.zip_map(&half, |v, h| v.clamp(-h, h)),
+                    Form::Cylinder {
+                        half_length,
+                        radius,
+                    } => {
+                        let share = (radius / q.x.hypot(q.y)).min(1.0);
+                        let z = q.z.clamp(-half_length, half_length);
+                        Vector3::new(q.x * share, q.y * share, z)
+                    }
+                })
+            };
+            let mut p = cylinder.pose.origin;
+            let mut q = p;
+            for _ in 0..3000 {
+                q = onto(p, &other);
+                p = onto(q, &cylinder);
+            }
+            let apart = (p - q).norm();
+            for found in [
+                cylinder.distance(&other, f64::INFINITY),
+                other.distance(&cylinder, f64::INFINITY),
+            ] {
+                assert!(
+                    found <= apart + 1e-9 && found >= apart - 5e-3,
+                    "{found} {apart}"
+                );
+            }
+            let rough = cylinder.distance(&other, 0.0);
+            assert!(rough <= apart + 1e-9 && rough >= 0.9 * apart - 5e-3);
+            // And from a sphere around a point.
+            let ball = Capsule {
+                a: pose.origin.into(),
+                b: pose.origin.into(),
+                radius: 0.01,
+            };
+            let apart = (onto(pose.origin, &cylinder) - pose.origin).norm();
+            let found = cylinder.capsule_distance(&ball, f64::INFINITY);
+            assert!((found - (apart - 0.01).max(0.0)).abs() < 1e-5);
+            kinds[usize::from(apart == 0.0) + usize::from(found == 0.0)] += 1;
+        }
+        assert!(kinds[0] > 20 && kinds[1] + kinds[2] > 5, "{kinds:?}");
+    }
+
+    #[test]
+    fn held_objects_move_with_the_hand() {
+        let mut scene = scene();
+        let half_extents = Vector3::new(0.4, 0.4, 0.05);
+        scene.add_object(WorldObject::new(
+            "table",
+            Shape::Box { half_extents },
+            Isometry3::translation(0.6, 0.0, 0.1),
+        ));
+        let q = [0.0, 0.3, 1.0, 0.0, 1.0, 0.0];
+        let tool = scene.chain().forward_kinematics(&q);
+        let half_extents = Vector3::new(0.02, 0.02, 0.15);
+        let bar = WorldObject::new("bar", Shape::Box { half_extents }, tool);
+        scene.add_object(bar);
+        assert!(!scene.is_state_valid(&q));
+        assert!(scene.attach_object("cup", "tool0", &q).is_err());
+        for link in ["gripper", "link6"] {
+            scene.allow_object_collision(link, "bar").unwrap();
+        }
+        scene.attach_object("bar", "tool0", &q).unwrap();
+        let held: Vec<_> = scene.attached_objects().collect();
+        assert_eq!(held, [("bar", "tool0")]);
+        assert!(scene.is_state_valid(&q), "{:?}", scene.contacts(&q));
+        // Lower until the bar, but not the hand, is in the table.
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut only_bar = 0;
+        for _ in 0..2000 {
+            let q: Vec<f64> = q.iter().map(|v| v + rng.random_range(-0.8..0.8)).collect();
+            let contacts = scene.contacts(&q);
+            let mut left = scene.clone();
+            left.detach_object("bar", &q).unwrap();
+            let expected = scene.chain().forward_kinematics(&q);
+            let bar = left.objects().last().unwrap();
+            assert!((bar.pose.to_homogeneous() - expected.to_homogeneous()).norm() < 1e-9);
+            let near = left.objects_near(bar, 1e-12);
+            let of_bar = contacts.iter().filter(|c| c.first == "bar");
+            let of_bar: Vec<_> = of_bar.map(|c| c.second.clone()).collect();
+            assert_eq!(of_bar, near);
+            only_bar += usize::from(!near.is_empty() && of_bar.len() == contacts.len());
+        }
+        assert!(only_bar > 20, "{only_bar}");
+    }
+
     #[test]
     fn motion_levers_bound_the_true_displacement() {
         let scene = scene();
@@ -1017,10 +1568,17 @@ mod tests {
             let (first, second) = (scene.world_bodies(&a), scene.world_bodies(&b));
             for (k, levers) in scene.levers.iter().enumerate() {
                 let bound: f64 = (0..6).map(|i| levers[i] * (a[i] - b[i]).abs()).sum();
-                let moved = (first[k].1.a - second[k].1.a)
+                let moved = (first[k].capsule.a - second[k].capsule.a)
                     .norm()
-                    .max((first[k].1.b - second[k].1.b).norm());
+                    .max((first[k].capsule.b - second[k].capsule.b).norm());
                 assert!(moved <= bound + 1e-12);
+            }
+            let mut travel = Vec::new();
+            scene.travel(&a, &b, &mut travel);
+            for (k, &(i, j)) in scene.link_pairs.iter().enumerate() {
+                let gap = |bodies: &[Placed]| bodies[i].distance(&bodies[j], f64::INFINITY);
+                let change = (gap(&first) - gap(&second)).abs();
+                assert!(change <= travel[scene.bodies.len() + k] + 2e-6);
             }
         }
     }

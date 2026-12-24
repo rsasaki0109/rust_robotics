@@ -50,10 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `PlanningScene` checks the boxes and cylinders of a robot as they are, not as
+  capsules around them, so arms get closer to things and solve more tasks.
+  Shortcuts of `RrtConnect` keep 1 mm on top of the padding.
 - Arm plans take about an eighth of the time (median 0.3–0.4 ms on the MoveIt
   comparison, with the same paths): time parameterization, inverse kinematics
   and collision distances were reworked. `PlanningScene::is_path_valid` checks
   a whole path ([docs/moveit_parity.md](docs/moveit_parity.md)).
+- `rust_robotics_manipulation::pick_place`: `PickPlace` plans a whole pick and
+  place task over many grasps, and `PlanningScene::attach_object` makes an
+  object part of the arm while it is held. Example `headless_pick_and_place`,
+  compared with the MoveIt Task Constructor in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
 - `rust_robotics_manipulation::constrained`: `ConstrainedRrtConnect` plans arm
   motions that keep the tool upright, in an orientation or within a box the whole
   way (`ToolConstraint`), with the example `headless_arm_constraints` and a

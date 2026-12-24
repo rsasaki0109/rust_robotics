@@ -405,6 +405,29 @@ impl Frame {
         self.rotate(p) + self.origin
     }
 
+    /// Components of a vector along the axes.
+    pub(crate) fn components(&self, vector: &Vector3<f64>) -> [f64; 3] {
+        self.axes.map(|axis| axis.dot(vector))
+    }
+
+    /// `inner`, given in the coordinates of this frame, in the outer ones.
+    pub(crate) fn then(&self, inner: &Self) -> Self {
+        Self {
+            axes: inner.axes.map(|axis| self.rotate(&axis)),
+            origin: self.transform(&inner.origin),
+        }
+    }
+
+    pub(crate) fn inverse(&self) -> Self {
+        let [x, y, z] = &self.axes;
+        let mut turned = Self {
+            axes: [0, 1, 2].map(|k| Vector3::new(x[k], y[k], z[k])),
+            origin: Vector3::zeros(),
+        };
+        turned.origin = -turned.rotate(&self.origin);
+        turned
+    }
+
     /// Turn about coordinate `k`.
     #[inline]
     fn turn(&mut self, k: usize, angle: f64) {
@@ -699,6 +722,15 @@ impl KinematicChain {
         match link.checked_sub(1) {
             Some(i) => self.segments[i].align.tr_mul(p),
             None => *p,
+        }
+    }
+
+    /// The same for a pose.
+    pub(crate) fn pose_in_frame(&self, link: usize, pose: &Isometry3<f64>) -> Frame {
+        let pose = Frame::new(pose);
+        Frame {
+            axes: pose.axes.map(|axis| self.in_frame(link, &axis)),
+            origin: self.in_frame(link, &pose.origin),
         }
     }
 

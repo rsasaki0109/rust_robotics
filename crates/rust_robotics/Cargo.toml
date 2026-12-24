@@ -256,6 +256,11 @@ path = "examples/headless_arm_motion_planning.rs"
 required-features = ["manipulation"]
 
 [[example]]
+name = "headless_pick_and_place"
+path = "examples/headless_pick_and_place.rs"
+required-features = ["manipulation"]
+
+[[example]]
 name = "parity_benchmark"
 path = "examples/parity_benchmark.rs"
 required-features = ["planning", "control", "manipulation"]

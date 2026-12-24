@@ -9,6 +9,7 @@ every result with the same code.
 | 2a. Nav2 | ROS 2 Jazzy + Nav2 | `ros2 launch scripts/parity/nav2_bench.launch.py dir:=target/parity` then `python3 scripts/parity/nav2_bench.py target/parity` |
 | 2c. Nav2 controllers and bare planner timing | same, plus `ros-jazzy-nav2-regulated-pure-pursuit-controller ros-jazzy-nav2-mppi-controller nlohmann-json3-dev` | see below |
 | 2b. MoveIt 2 | ROS 2 Jazzy + MoveIt 2 (`moveit_py`) | `python3 scripts/parity/moveit_bench.py target/parity` (add `--planner RRTstarkConfigDefault` etc. for more rows) |
+| 2d. Pick and place | same as 2b, plus `ros-jazzy-moveit-task-constructor-core` | `python3 scripts/parity/moveit_pick_place.py target/parity --ik-time 0.005` |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if

@@ -7,7 +7,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
-use crate::collision::PlanningScene;
+use crate::collision::{PlanningScene, MOTION_MARGIN};
 use crate::ik::{solve_ik_filtered, IkConfig};
 use crate::robot_model::KinematicChain;
 
@@ -188,6 +188,19 @@ pub(crate) fn ik_goals(
     goals
 }
 
+/// Clearance that shortcuts of a path have to keep on top of the padding, if
+/// its ends do \[m\]. Otherwise they are drawn to the obstacles until they all
+/// but touch, and checking such motions takes longest.
+const SHORTCUT_MARGIN: f64 = 1e-3;
+
+pub(crate) fn shortcut_margin(scene: &PlanningScene, path: &[Vec<f64>]) -> f64 {
+    let clear = |q: &Vec<f64>| scene.is_motion_clear(q, q, SHORTCUT_MARGIN);
+    match path.first().is_some_and(clear) && path.last().is_some_and(clear) {
+        true => SHORTCUT_MARGIN,
+        false => MOTION_MARGIN,
+    }
+}
+
 /// RRT-Connect planner bound to a planning scene.
 pub struct RrtConnect<'a> {
     scene: &'a PlanningScene,
@@ -313,6 +326,7 @@ impl<'a> RrtConnect<'a> {
     /// is valid, then drop waypoints that a direct segment can skip.
     pub fn shortcut(&self, mut path: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed ^ 0x5eed);
+        let margin = shortcut_margin(self.scene, &path);
         for _ in 0..self.config.shortcut_iterations {
             if path.len() < 3 {
                 break;
@@ -339,7 +353,7 @@ impl<'a> RrtConnect<'a> {
             if new + 1e-9 >= old {
                 continue;
             }
-            if self.scene.is_motion_valid(&a, &b) {
+            if self.scene.is_motion_clear(&a, &b, margin) {
                 let mut next = path[..=i].to_vec();
                 next.push(a);
                 next.push(b);
@@ -350,7 +364,7 @@ impl<'a> RrtConnect<'a> {
         // Drop redundant waypoints.
         let mut k = 0;
         while k + 2 < path.len() {
-            if self.scene.is_motion_valid(&path[k], &path[k + 2]) {
+            if self.scene.is_motion_clear(&path[k], &path[k + 2], margin) {
                 path.remove(k + 1);
             } else {
                 k += 1;

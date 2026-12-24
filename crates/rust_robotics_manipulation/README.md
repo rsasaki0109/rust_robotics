@@ -11,6 +11,8 @@ of what MoveIt provides for a single arm:
 - RRT-Connect in joint space with shortcut smoothing
 - planning with constraints on the tool along the way, such as a cup that must
   stay upright
+- picking an object up and putting it down elsewhere: the object is part of the
+  arm while it is held
 - time-optimal time parameterization (TOPP-RA) with blended corners
 - Cartesian paths with jump detection
 
