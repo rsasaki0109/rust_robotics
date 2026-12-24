@@ -899,6 +899,43 @@ In Gazebo, against our version before this (Nav2 was not run again):
 - With those delays the robot at times turned on the spot for minutes, before
   and after this change. That is solved next.
 
+#### A post through the middle of the only door
+
+On layout 86 a post goes up and down through the only door of a room, 1 m
+wide, so the robot has to slip in during the few seconds the post is out of it.
+It lost minutes there, although the planner kept finding a way. Now the timed
+way includes the time turns take and leads through the door also from beside
+the post's line; the robot keeps to a way once chosen instead of changing
+sides; the learned line outlasts a pose that is off for a moment; and the way
+needs 2 cm of room to the post instead of 8 cm, as tracked obstacles look some
+5 cm larger than they are.
+
+| | Before | Now |
+|---|---|---|
+| Gazebo, layout 86, first goal, three drives | 215 s, 274 s, timeout | 184 s, 66 s, 204 s |
+| – reached, all goals | 10/12 | 12/12 |
+| – hits | 1 | 0 |
+| Gazebo, layouts 91–94, not used before: reached, hits | 16/16, 0 | 16/16, 0 |
+| – mean time | 66.7 s | 62.0 s |
+| Fast simulation, layout 86, first goal, 16 drives | 237 s | 127 s |
+| – reached, all goals | 51/64 | 60/64 |
+| Fast simulation, 52 unused layouts: reached | 207/208 | 207/208 |
+| – hits | 6 | 4 |
+| – mean time | **52.4 s** | 53.4 s (+0.3 to +1.8) |
+
+(A timeout counts as 300 s in the mean times.)
+
+- **Shorter, not solved:** two of the three drives in Gazebo still took about
+  three minutes for a way of some 6 m.
+- **It costs about a second per goal** on ordinary layouts in the fast
+  simulation. The four layouts in Gazebo are too few to tell.
+- **Layout 86 was used to develop this**, and the room of 2 cm was chosen on
+  it, so expect less elsewhere.
+- **Looking for another way** after 20 s without progress did not help: there
+  is no other door.
+- A search takes 13 ms in the middle and 25 ms at most, 0.3 % of a core over a
+  drive.
+
 #### Bases that act late on commands
 
 A controller that does not know its commands take effect late corrects again
@@ -1091,5 +1128,5 @@ ours has no part for.
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: a wait of minutes at one spot of layout 86, more room to spare
+3. In Gazebo: shorter waits still at the door of layout 86, more room to spare
    when passing and turning, less waiting at doorways and dodging of posts; then a real robot.

@@ -71,7 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they turn back and predicts it (`MovingObstacle::turns`, `at`), and
   `plan_in_time` (`TimedPlannerConfig`) searches a costmap in space and time
   for where to wait and when to go. `Navigator` waits outside their line until
-  the way is clear, and prefers ways around it
+  the way is clear, and prefers ways around it. The way includes the time
+  that turns take, and the robot keeps to the one it has chosen
   ([docs/nav2_parity.md](docs/nav2_parity.md)).
 - Large maps: `Navigator` holds only the surroundings of the robot at full
   detail when a map is longer or wider than `NavigatorConfig::map_window`
