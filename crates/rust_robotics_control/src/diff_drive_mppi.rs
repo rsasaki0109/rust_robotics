@@ -174,8 +174,10 @@ pub struct DiffDriveMppiConfig {
     /// Cells that cost more than this lie in a tight place: `tight_weight`
     /// and `tight_speed` come in from here up to the highest free cost.
     pub tight_cost: u8,
-    /// Weight added for the mean square of how far cells are above
-    /// `tight_cost`, from 0 to 1.
+    /// Weight of the mean square of how much further rollouts come above
+    /// `tight_cost` than the path does there, from 0 to 1. Unlike
+    /// `obstacle_weight` it does not hold the robot back from a narrow gap
+    /// that the path leads through.
     pub tight_weight: f64,
     /// Top speed where the way only just fits; between `tight_cost` and there
     /// it falls off evenly. No effect at `vx_max` or above, and less the
@@ -196,8 +198,7 @@ pub struct DiffDriveMppiConfig {
     /// Weight of the mean squared distance from the path \[1/m^2\].
     pub path_weight: f64,
     /// Weight of path length not covered, as a fraction of what top speed
-    /// would cover over the horizon. If `obstacle_weight` and `tight_weight`
-    /// together outweigh it, the robot may not dare to enter a narrow gap.
+    /// would cover over the horizon.
     pub progress_weight: f64,
     /// Weight of `1 - cos` of the final heading error to the path.
     pub heading_weight: f64,
@@ -648,6 +649,10 @@ impl DiffDriveMppi {
             self.spacing,
             grid,
         );
+        let tightness: [f32; 256] = std::array::from_fn(|cost| match cost as u8 {
+            UNKNOWN_COST => 0.0,
+            cost => self.tightness(cost) as f32,
+        });
         let last_sample = (c.time_steps / PATH_STRIDE).max(1) * PATH_STRIDE - 1;
 
         let (sin, cos) = pose.yaw.sin_cos();
@@ -733,6 +738,9 @@ impl DiffDriveMppi {
             }
             if (t + 1) % PATH_STRIDE == 0 {
                 path.add_distances(x, y, &mut self.reach, &mut self.cost);
+                if c.tight_weight > 0.0 {
+                    path.add_tightness(grid, &tightness, &self.cell, &self.reach, &mut self.cost);
+                }
             }
             if t == last_sample {
                 path.add_progress(x, y, &self.reach, &mut self.cost);
@@ -782,17 +790,13 @@ impl DiffDriveMppi {
     fn cell_costs(&self, escaping: bool) -> [f32; 256] {
         let c = &self.config;
         let gain = c.obstacle_weight as f32 / c.time_steps as f32;
-        let tight = c.tight_weight as f32 / c.time_steps as f32;
         let mut costs = [0.0; 256];
         for (value, cost) in costs.iter_mut().enumerate() {
             *cost = match value as u8 {
                 UNKNOWN_COST if c.allow_unknown => gain,
                 BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
                 BLOCKED_COST..=u8::MAX => f32::INFINITY,
-                free => {
-                    let depth = self.tightness(free) as f32;
-                    gain * f32::from(free) / f32::from(BLOCKED_COST - 1) + tight * depth * depth
-                }
+                free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
             };
         }
         costs
@@ -923,6 +927,8 @@ struct LocalPoint {
     y: f32,
     tx: f32,
     ty: f32,
+    /// Cost of the cell it is in.
+    cost: u8,
     /// 0 near blocked stretches of the path, else 1.
     attracts: f32,
 }
@@ -945,6 +951,7 @@ struct LocalPath {
     look: usize,
     half_gap: f32,
     align: f32,
+    tight: f32,
     /// Points covered at top speed, and the cost of each one missing.
     covered: f32,
     progress: f32,
@@ -963,18 +970,23 @@ impl LocalPath {
         let ahead = (horizon / spacing).ceil() as usize;
         let mut points: Vec<LocalPoint> = path[..(ahead + 1).min(path.len())]
             .iter()
-            .map(|p| LocalPoint {
-                x: ((p.x - grid.origin.x) / grid.resolution) as f32,
-                y: ((p.y - grid.origin.y) / grid.resolution) as f32,
-                tx: p.tx as f32,
-                ty: p.ty as f32,
-                attracts: 1.0,
+            .map(|p| {
+                let x = ((p.x - grid.origin.x) / grid.resolution) as f32;
+                let y = ((p.y - grid.origin.y) / grid.resolution) as f32;
+                LocalPoint {
+                    x,
+                    y,
+                    tx: p.tx as f32,
+                    ty: p.ty as f32,
+                    cost: grid.cost(x, y),
+                    attracts: 1.0,
+                }
             })
             .collect();
         // Blocked stretches, widened by the margin, stop attracting.
         let margin = (c.detour_margin / spacing).round() as usize;
         for k in 0..points.len() {
-            let cost = grid.cost(points[k].x, points[k].y);
+            let cost = points[k].cost;
             if cost >= BLOCKED_COST && !(cost == UNKNOWN_COST && c.allow_unknown) {
                 let end = (k + margin + 1).min(points.len());
                 for p in &mut points[k.saturating_sub(margin)..end] {
@@ -987,6 +999,7 @@ impl LocalPath {
             look: (0.3 / spacing).ceil() as usize,
             half_gap: (0.5 * spacing / grid.resolution) as f32,
             align: (c.path_weight * grid.resolution * grid.resolution) as f32 / samples as f32,
+            tight: c.tight_weight as f32 / samples as f32,
             covered: (horizon / spacing).min((points.len() - 1) as f64) as f32,
             progress: (c.progress_weight * spacing / horizon) as f32,
             heading: c.heading_weight as f32,
@@ -1020,6 +1033,23 @@ impl LocalPath {
             let beyond = (along.abs() - self.half_gap).max(0.0);
             let d2 = (best_d2 - along * along).max(0.0) + beyond * beyond;
             *cost += self.align * point.attracts * d2;
+        }
+    }
+
+    /// Being in a tighter place than the path is there.
+    fn add_tightness(
+        &self,
+        grid: &CostGrid<'_>,
+        tightness: &[f32; 256],
+        cells: &[i32],
+        reach: &[u32],
+        costs: &mut [f32],
+    ) {
+        for ((cost, &cell), &reach) in costs.iter_mut().zip(cells).zip(reach) {
+            let here = grid.data.get(cell as usize).copied();
+            let more = tightness[usize::from(here.unwrap_or(BLOCKED_COST))]
+                - tightness[usize::from(self.points[reach as usize].cost)];
+            *cost += self.tight * more.max(0.0) * more.max(0.0);
         }
     }
 
@@ -1213,10 +1243,10 @@ mod tests {
 
     #[test]
     fn slows_down_for_a_tight_place() {
-        // A wall at x = 3 with an opening that only just fits: 230 of 252.
+        // A wall at x = 3 with an opening that only just fits: 248 of 252.
         let data: Vec<u8> = (0..N * N)
             .map(|i| match ((i % N) as f64 * RES - 3.0).abs() < 0.3 {
-                true if ((i / N) as f64 * RES - 3.0).abs() < 0.1 => 230,
+                true if ((i / N) as f64 * RES - 3.0).abs() < 0.1 => 248,
                 true => 254,
                 false => 0,
             })
@@ -1227,7 +1257,7 @@ mod tests {
             let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig {
                 batch_size: 500,
                 obstacle_weight: 20.0,
-                tight_weight: 15.0,
+                tight_weight: 60.0,
                 tight_speed,
                 ..Default::default()
             })
