@@ -113,13 +113,27 @@ const BUSY_COST: (u8, f64) = (180, 0.1);
 /// on the route \[m\], how far beyond the crossing it leads \[m\], and how much
 /// room to either side is searched \[m\].
 const CROSSING: (f64, f64, f64, f64) = (0.5, 5.0, 0.6, 1.5);
+/// Coming back to a line within this distance belongs to the same crossing
+/// \[m\].
+const BACK_AGAIN: f64 = 2.5;
+/// A timed way is kept while the robot is this close to where it should be,
+/// while it ends this close to the path, and with this much room to what
+/// moves, which looks larger than it is and is less than a new one needs \[m\]. If there is no other, it
+/// is enough if there is that room for so long \[s\].
+const KEPT: (f64, f64, f64, f64) = (0.25, 0.5, -0.03, 4.0);
+/// Room to moving obstacles that a timed way needs, and how much more is
+/// better \[m\]. Tracked obstacles look some 5 cm larger than they are, and in
+/// a doorway there is none to spare.
+const TIMED_ROOM: (f64, f64) = (0.02, 0.26);
 /// Room to moving obstacles that the controller aims for on a timed way \[m\].
 const CROSSING_ROOM: f64 = 0.12;
 /// While waiting, the robot turns towards where it will go: gain \[1/s\],
 /// fastest \[rad/s\], acceleration \[rad/s^2\] and good enough \[rad\].
 const FACING: (f64, f64, f64, f64) = (2.0, 0.8, 1.6, 0.15);
-/// Steps of a pause in the timed way that make the robot stop for it.
-const PAUSE: usize = 3;
+/// Length of a pause in the timed way that makes the robot stop for it, and
+/// time on the way before it that is not worth going \[s\].
+const PAUSE: f64 = 0.6;
+const SHORT_STEP: f64 = 0.3;
 /// Longest wait for a way past that counts as intended \[s\].
 const LONGEST_WAIT: f64 = 60.0;
 /// Scan points this close to a moving obstacle belong to it \[m\].
@@ -437,6 +451,8 @@ pub struct Navigator {
     /// When the way past what goes up and down was last timed, and whether
     /// the controller follows it instead of `path`.
     timed: (f64, bool),
+    /// The way in time that it is on.
+    kept: Option<KeptWay>,
     /// Waiting for such a way to open, the heading it starts with, and for
     /// how long so far \[s\].
     holding: Option<f64>,
@@ -626,6 +642,7 @@ impl Navigator {
             replan: false,
             last_plan: None,
             timed: (f64::NEG_INFINITY, false),
+            kept: None,
             holding: None,
             held_for: 0.0,
             failing: 0.0,
@@ -862,6 +879,7 @@ impl Navigator {
         self.turning_since = None;
         self.closest = None;
         self.holding = None;
+        self.kept = None;
         self.held_for = 0.0;
         self.failing = 0.0;
         self.standing = 0.0;
@@ -1142,18 +1160,18 @@ impl Navigator {
             .controller
             .set_moving_margin(self.config.controller.moving_margin);
         let followed = std::mem::replace(&mut self.timed, (time, false)).1;
-        if let Some(way) = self.timed_way(pose, time) {
+        if let Some((way, step)) = self.timed_way(pose, time) {
+            let same = |p: &Pose2D, q: &Pose2D| (p.x, p.y) == (q.x, q.y);
+            let long = (PAUSE / step).ceil() as usize;
             let pause = way
-                .windows(PAUSE + 1)
-                .position(|w| w.iter().all(|p| *p == w[0]));
+                .windows(long + 1)
+                .position(|w| w.iter().all(|p| same(p, &w[0])));
             // At first the step may be too short to matter.
-            if pause.is_some_and(|k| k <= 1) {
-                let here = way[0];
-                let onward = way
-                    .iter()
-                    .find(|p| (p.x - here.x).hypot(p.y - here.y) > 0.4)
-                    .map(|p| (p.y - here.y).atan2(p.x - here.x));
-                self.holding = Some(onward.unwrap_or(pose.yaw));
+            if pause.is_some_and(|k| k as f64 * step <= SHORT_STEP) {
+                // Face the way it will go already.
+                let k = pause.unwrap_or(0);
+                let onward = way[k..].iter().find(|p| !same(p, &way[k]));
+                self.holding = Some(onward.map_or(pose.yaw, |p| p.yaw));
                 self.timed.1 = true;
                 return;
             }
@@ -1165,7 +1183,8 @@ impl Navigator {
             }));
             if pause.is_none() {
                 let last = way[way.len() - 1];
-                points.extend(self.path[self.nearest_on_path(last)..].iter().skip(1));
+                let last = self.nearest_on_path(Point2D::new(last.x, last.y));
+                points.extend(self.path[last..].iter().skip(1));
             }
             if self.controller.set_path(&points).is_ok() {
                 let _ = self.controller.set_moving_margin(CROSSING_ROOM);
@@ -1214,7 +1233,8 @@ impl Navigator {
 
     /// The way past everything that goes up and down across the next stretch
     /// of the path, step by step. `None` if there is nothing or no way.
-    fn timed_way(&self, pose: Pose2D, time: f64) -> Option<Vec<Point2D>> {
+    fn timed_way(&mut self, pose: Pose2D, time: f64) -> Option<(Vec<Pose2D>, f64)> {
+        let kept = self.kept.take();
         let moving = self.tracker.obstacles(time);
         if self.path.len() < 2 || moving.iter().all(|o| o.turns.is_none()) {
             return None;
@@ -1223,15 +1243,23 @@ impl Navigator {
         let away = |a: &Point2D, b: &Point2D| (a.x - b.x).hypot(a.y - b.y);
         let ahead = &self.path[self.nearest_on_path(here)..];
         let (mut gone, mut last_in, mut target) = (0.0, None, ahead.len() - 1);
+        let mut beyond = false;
         let room = self.config.robot_radius + BUSY_COST.1;
         for (k, p) in ahead.iter().enumerate() {
             if k > 0 {
                 gone += away(&ahead[k - 1], p);
             }
             if gone < CROSSING.1 && moving.iter().any(|o| passes_by(o, *p, room)) {
+                // The way may leave a line and come back to it, as where the
+                // robot waits beside the end of one that leads through a door.
                 last_in = Some(gone);
-            } else if last_in.map_or(gone > CROSSING.1, |g| gone > g + CROSSING.2) {
+                beyond = false;
+                target = ahead.len() - 1;
+            } else if !beyond && last_in.map_or(gone > CROSSING.1, |g| gone > g + CROSSING.2) {
                 target = k;
+                beyond = true;
+            }
+            if beyond && last_in.map_or(true, |g| gone > g + BACK_AGAIN) {
                 break;
             }
         }
@@ -1250,21 +1278,61 @@ impl Navigator {
         let config = TimedPlannerConfig {
             robot_radius: self.config.robot_radius,
             cost_penalty: self.config.planner.cost_penalty,
+            margin: TIMED_ROOM.0,
+            comfort: TIMED_ROOM.1,
             ..Default::default()
         };
-        plan_in_time(
-            &config,
-            self.global.costmap(),
-            bounds,
-            here,
-            ahead[target],
-            |t| {
-                // Straight on is no more than a guess.
-                let known = |o: &&MovingObstacle| o.turns.is_some() || t <= 3.0;
-                let there = |o: &MovingObstacle| (o.at(t), o.radius);
-                moving.iter().filter(known).map(there).collect()
-            },
-        )
+        // Straight on is no more than a guess.
+        let at = |t: f64| {
+            let known = |o: &&MovingObstacle| o.turns.is_some() || t <= 3.0;
+            let there = |o: &MovingObstacle| (o.at(t), o.radius);
+            moving.iter().filter(known).map(there).collect::<Vec<_>>()
+        };
+        let map = self.global.costmap();
+        // Stick to a way once chosen: the next best may lead round the other
+        // side, and changing to and fro takes longer than either.
+        let kept = kept.and_then(|k| {
+            let gone = ((time - k.since) / k.step).round() as usize;
+            let way = k.way.get(gone..).filter(|w| w.len() > 1)?;
+            let away = |p: &Pose2D| (p.x - pose.x).hypot(p.y - pose.y);
+            // It may be early.
+            let first =
+                (0..way.len().min(5)).min_by(|&a, &b| away(&way[a]).total_cmp(&away(&way[b])))?;
+            let last = way[way.len() - 1];
+            let end = self.path[self.nearest_on_path(Point2D::new(last.x, last.y))];
+            if (end.x - last.x).hypot(end.y - last.y) > KEPT.1 {
+                return None;
+            }
+            let clear = |seconds: f64| {
+                let steps = (seconds / k.step) as usize;
+                let ahead = way.iter().enumerate().take(steps).skip(first + 1);
+                away(&way[first]) < KEPT.0
+                    && ahead.into_iter().all(|(n, p)| {
+                        let cost = map.cost_at_world(p.x, p.y);
+                        let clear = |(q, r): &(Point2D, f64)| {
+                            (p.x - q.x).hypot(p.y - q.y) - r - self.config.robot_radius > KEPT.2
+                        };
+                        cost.is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+                            && at(n as f64 * k.step).iter().all(clear)
+                    })
+            };
+            let good = (clear(f64::INFINITY), clear(KEPT.3));
+            Some(((way[first..].to_vec(), k.step), good))
+        });
+        let found = match kept {
+            Some((kept, (true, _))) => Some(kept),
+            _ => {
+                let before = kept.as_ref().map_or(&[][..], |k| &k.0 .0);
+                plan_in_time(&config, map, bounds, pose, ahead[target], before, at)
+                    .or_else(|| kept.filter(|k| k.1 .1).map(|k| k.0))
+            }
+        };
+        self.kept = found.as_ref().map(|(way, step)| KeptWay {
+            way: way.clone(),
+            step: *step,
+            since: time,
+        });
+        found
     }
 
     /// Command along the path, `None` if there is no path or no safe way.
@@ -1410,6 +1478,15 @@ impl Navigator {
             self.monitor.limit(&motion, command, fixed, &moving)
         }
     }
+}
+
+/// A way in time that the robot is on.
+#[derive(Debug)]
+struct KeptWay {
+    /// Poses, one for each step from `since` on.
+    way: Vec<Pose2D>,
+    step: f64,
+    since: f64,
 }
 
 /// Blocks the places where the robot could not get on.

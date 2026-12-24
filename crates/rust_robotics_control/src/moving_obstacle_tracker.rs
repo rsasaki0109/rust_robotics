@@ -20,8 +20,11 @@ const LETHAL_COST: u8 = 254;
 const TURNED: f64 = 0.15;
 /// Shortest line an obstacle goes up and down \[m\].
 const MIN_BEAT: f64 = 0.5;
-/// An obstacle further from its line than this has left it \[m\].
-const OFF_BEAT: f64 = 0.25;
+/// An obstacle further from its line than this for so long has left it \[m\],
+/// \[s\]; for a moment it may only look so when the robot's pose is off.
+const OFF_BEAT: (f64, f64) = (0.25, 1.0);
+/// This far from it, it has left at once \[m\].
+const FAR_OFF: f64 = 0.5;
 /// Largest root mean square error of a fit to the way up and down \[m\].
 const BEAT_ERROR: f64 = 0.08;
 /// One that goes up and down is assumed to go on, out of sight, for this
@@ -103,9 +106,9 @@ impl Beat {
         (dx * ux + dy * uy, dy * ux - dx * uy)
     }
 
-    fn is_near(&self, p: Point2D) -> bool {
+    fn is_near(&self, p: Point2D, distance: f64) -> bool {
         let (along, aside) = self.offset(p);
-        aside.abs() <= OFF_BEAT && (-OFF_BEAT..=self.length() + OFF_BEAT).contains(&along)
+        aside.abs() <= distance && (-distance..=self.length() + distance).contains(&along)
     }
 }
 
@@ -163,6 +166,8 @@ struct Track {
     /// Its speed on straight stretches \[m/s\].
     speed: Option<f64>,
     beat: Option<Beat>,
+    /// When it was last near that line.
+    near: f64,
     /// Turns to go until the next line it is seen on is relied on.
     doubt: u32,
 }
@@ -205,7 +210,12 @@ impl Track {
                 self.speed = Some(old + share * (fitted - old));
             }
         }
-        if self.beat.is_some_and(|b| !b.is_near(here)) {
+        let time = self.history[self.history.len() - 1].0;
+        if self.beat.map_or(true, |b| b.is_near(here, OFF_BEAT.0)) {
+            self.near = time;
+        }
+        let left = time - self.near > OFF_BEAT.1;
+        if self.beat.is_some_and(|b| left || !b.is_near(here, FAR_OFF)) {
             self.beat = None;
             self.doubt = DOUBT.1;
             self.leg = (here, false, here);
@@ -479,6 +489,7 @@ impl MovingObstacleTracker {
                 leg: (centre, false, centre),
                 speed: None,
                 beat: None,
+                near: time,
                 doubt: 1,
             });
             let hidden = track.history.back().map_or(0.0, |h| time - h.0);
@@ -524,8 +535,8 @@ impl MovingObstacleTracker {
             let (first, last) = (track.history[0].1, track.history[track.history.len() - 1].1);
             let (a, b1) = (b.offset(first).0, b.offset(last).0);
             let way = (last.x - first.x).hypot(last.y - first.y);
-            b.is_near(first)
-                && b.is_near(last)
+            b.is_near(first, OFF_BEAT.0)
+                && b.is_near(last, OFF_BEAT.0)
                 && (a - b1).abs() > 0.9 * way
                 && (0.7 * b.speed..1.4 * b.speed).contains(&speed)
         };
@@ -858,6 +869,25 @@ mod tests {
         // Two turns do not tell that it goes on like that.
         let found = after_shuttling(51, |_| true).obstacles(10.0);
         assert!(found.len() == 1 && found[0].turns.is_none(), "{found:?}");
+    }
+
+    #[test]
+    fn a_pose_that_is_off_for_a_moment_does_not_move_the_line() {
+        // At 14 s all of the scan jumps by 0.4 m across the line.
+        let after = |off: std::ops::Range<f64>| {
+            let mut tracker = after_shuttling(70, |_| true);
+            for k in 70..80 {
+                let time = 0.2 * f64::from(k);
+                let aside = if off.contains(&time) { 0.4 } else { 0.0 };
+                let hits = scan(Some(shuttle(time))).into_iter();
+                let hits: Vec<_> = hits.map(|p| Point2D::new(p.x, p.y + aside)).collect();
+                tracker.update_scan(&hits, time);
+            }
+            tracker.lines().count()
+        };
+        assert_eq!(after(14.0..14.7), 1);
+        // For longer it has really left it.
+        assert_eq!(after(14.0..20.0), 0);
     }
 
     #[test]
