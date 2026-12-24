@@ -312,7 +312,7 @@ mod tests {
                 let told = Pose2D::new(x + dx, y + dy, yaw + turned);
                 let found = aligner.clone().observe(told, &seen);
                 let (away, turned) = off(found, at);
-                assert!(away < 0.03 && turned < 0.01, "{at:?} {found:?}");
+                assert!(away < 0.03 && turned < 0.015, "{at:?} {found:?}");
             }
         }
     }

@@ -254,6 +254,14 @@ impl Track {
                     doubt,
                     grown: 0.0,
                 });
+            } else if let Some(beat) = self.beat.as_mut().filter(|_| long) {
+                // Back in sight on a line known from before.
+                let missed = apart(far, beat.from).min(apart(far, beat.to));
+                beat.doubt = if missed > DOUBT.0 {
+                    DOUBT.1
+                } else {
+                    beat.doubt.saturating_sub(1)
+                };
             }
             self.leg = (far, long, here);
         }
@@ -859,6 +867,18 @@ mod tests {
             let found = tracker.obstacles(29.4);
             assert!(found.len() == 1 && found[0].turns.is_some(), "{found:?}");
             assert!((found[0].at(2.0).x - shuttle(31.4) - 0.15).abs() < 0.12);
+        }
+    }
+
+    #[test]
+    fn a_turn_after_it_was_out_of_sight_counts() {
+        // Seen turning at 4 s and 8 s, out of sight, and turning at 16 s.
+        for (until, relied_on) in [(75, false), (86, true)] {
+            let tracker = after_shuttling(until, |t| !(10.0..12.8).contains(&t));
+            let time = 0.2 * f64::from(until - 1);
+            let found = tracker.obstacles(time);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].turns.is_some(), relied_on, "{time} {found:?}");
         }
     }
 
