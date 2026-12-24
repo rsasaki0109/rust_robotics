@@ -1005,6 +1005,28 @@ In Gazebo, layouts 74–79, none used before, one drive of 4 goals each:
   20° off is not corrected. The robot still waits 13 to 18 s at times where
   posts pass.
 
+#### Going slowly through tight places: tried, left off
+
+`DiffDriveMppiConfig` has `tight_speed`, a lower top speed where the way only
+just fits, and `tight_weight`, a cost for coming closer to walls there than the
+path does. `Navigator` uses neither:
+
+- **Going slowly** made the robot turn back before a gap of 50 cm in Gazebo
+  (layout 85) in 8 of 8 drives, against 2 of 6
+  without. In the fast simulation (208 goals) it brought no more room and took
+  61.8 instead of 60.1 s per goal, which may be chance.
+- **The cost alone** (weight 120) gave 0.7 cm more room on average (0.3 to 1.0)
+  over 416 unused goals of the fast simulation, with 22 passes closer than 10 cm
+  instead of 31, which may be chance. In Gazebo, layouts 85–90, it reached 22 of
+  24 goals and all 24 without it; both failures were waits of 300 s at one spot
+  of layout 86, where the robot without it lost some 200 s too. That may be
+  chance, but it is no reason to turn it on.
+- **Correction to the fast simulation:** until here it drove a robot of radius
+  0.22 m with accelerations of 2.5 m/s² and 3.2 rad/s², easier than Gazebo's
+  0.25 m, 1.0 m/s² and 2.0 rad/s². The figures from it further up compare
+  versions under those easier terms. A first gain of a fifth fewer close passes
+  was found that way and did not hold with Gazebo's values.
+
 ### Memory
 
 `scripts/parity/gazebo/memory.py` runs `navigator_node` or Nav2 on square
@@ -1069,5 +1091,5 @@ ours has no part for.
    our SLAM on the MIT Killian Court log, whose map is still wrong
    ([datasets](datasets.md)).
 2. Cost penalty in costmap-backed Hybrid-A*.
-3. In Gazebo: more room to spare when passing and turning, less waiting at
-   doorways and dodging of posts; then a real robot.
+3. In Gazebo: a wait of minutes at one spot of layout 86, more room to spare
+   when passing and turning, less waiting at doorways and dodging of posts; then a real robot.
