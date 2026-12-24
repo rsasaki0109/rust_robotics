@@ -24,7 +24,7 @@ import yaml
 from geometry_msgs.msg import Pose, PoseStamped
 from moveit.core.robot_state import RobotState
 from moveit.planning import MoveItPy, PlanRequestParameters
-from moveit_msgs.msg import CollisionObject
+from moveit_msgs.msg import CollisionObject, Constraints, OrientationConstraint
 from shape_msgs.msg import SolidPrimitive
 
 
@@ -33,7 +33,7 @@ def read(path):
         return f.read()
 
 
-def config_dict(moveit_dir, planner):
+def config_dict(moveit_dir, planner, constrained_space=False):
     joint_limits = yaml.safe_load(read(os.path.join(moveit_dir, "joint_limits.yaml")))
     kinematics = yaml.safe_load(read(os.path.join(moveit_dir, "kinematics.yaml")))
     # ROS parameters are strictly typed: "2" in YAML is an integer.
@@ -79,6 +79,7 @@ def config_dict(moveit_dir, planner):
                 "planner_configs": ["RRTConnectkConfigDefault", "RRTstarkConfigDefault", "BiTRRTkConfigDefault"],
                 "projection_evaluator": "joints(shoulder_pan,shoulder_lift)",
                 "longest_valid_segment_fraction": 0.005,
+                "enforce_constrained_state_space": constrained_space,
             },
         },
         "parity": {"plan_request_params": {
@@ -118,6 +119,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dir", nargs="?", default="target/parity")
     parser.add_argument("--planner", default="RRTConnectkConfigDefault")
+    parser.add_argument("--constrained-space", action="store_true",
+                        help="search with path constraints in OMPL's projected state space")
     args = parser.parse_args()
 
     moveit_dir = os.path.join(os.path.abspath(args.dir), "moveit")
@@ -127,7 +130,7 @@ def main():
         scene_spec = json.load(f)
 
     rclpy.init()
-    moveit = MoveItPy(node_name="parity_moveit_bench", config_dict=config_dict(moveit_dir, args.planner))
+    moveit = MoveItPy(node_name="parity_moveit_bench", config_dict=config_dict(moveit_dir, args.planner, args.constrained_space))
     robot_model = moveit.get_robot_model()
     monitor = moveit.get_planning_scene_monitor()
     with monitor.read_write() as scene:
@@ -145,6 +148,15 @@ def main():
     params.planning_time = 5.0
     params.max_velocity_scaling_factor = 1.0
     params.max_acceleration_scaling_factor = 1.0
+    upright = spec.get("upright_tolerance")
+    if upright:
+        # Free about the tool's z axis, which points down.
+        keep = OrientationConstraint()
+        keep.header.frame_id, keep.link_name = scene_spec["frame"], spec["queries"][0]["goal_link"]
+        keep.orientation.x, keep.orientation.w = 1.0, 0.0
+        keep.absolute_x_axis_tolerance = keep.absolute_y_axis_tolerance = upright
+        keep.absolute_z_axis_tolerance, keep.weight = 3.2, 1.0
+        arm.set_path_constraints(path_constraints=Constraints(orientation_constraints=[keep]))
     results = []
     for query in spec["queries"]:
         times, best, error = [], None, ""
@@ -181,10 +193,11 @@ def main():
         print(f"#{query['id']}: {'ok' if best is not None else error}", flush=True)
 
     name = args.planner.replace("kConfigDefault", "").lower()
+    name += "_projected" * args.constrained_space
     out = os.path.join(moveit_dir, f"results_moveit_{name}.json")
     with open(out, "w") as f:
         json.dump(
-            {"kind": "moveit", "planner": f"MoveIt 2 OMPL {args.planner} + TOTG", "results": results}, f
+            {"kind": "moveit", "planner": f"MoveIt 2 OMPL {args.planner}{" (projected)" * args.constrained_space} + TOTG", "results": results}, f
         )
     print(f"wrote {out}")
     # moveit_py 2.12 segfaults while tearing down; everything is on disk.

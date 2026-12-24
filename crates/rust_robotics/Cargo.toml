@@ -246,6 +246,11 @@ path = "examples/headless_costmap_navigation.rs"
 required-features = ["planning", "control"]
 
 [[example]]
+name = "headless_arm_constraints"
+path = "examples/headless_arm_constraints.rs"
+required-features = ["manipulation"]
+
+[[example]]
 name = "headless_arm_motion_planning"
 path = "examples/headless_arm_motion_planning.rs"
 required-features = ["manipulation"]

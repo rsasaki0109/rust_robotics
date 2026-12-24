@@ -51,9 +51,13 @@ pub(crate) struct Tree {
 
 impl Tree {
     pub(crate) fn new(root: Vec<f64>) -> Self {
+        Self::with_roots(vec![root])
+    }
+
+    pub(crate) fn with_roots(nodes: Vec<Vec<f64>>) -> Self {
         Self {
-            nodes: vec![root],
-            parents: vec![usize::MAX],
+            parents: vec![usize::MAX; nodes.len()],
+            nodes,
         }
     }
 
@@ -124,17 +128,17 @@ pub fn path_length(path: &[Vec<f64>]) -> f64 {
         .sum()
 }
 
-/// Joint goals for a tool pose from several IK seeds, nearest to `start`
-/// first.
+/// Joint goals for a tool pose from the IK seeds numbered `candidates`,
+/// nearest to `start` first.
 pub(crate) fn ik_goals(
     chain: &KinematicChain,
     start: &[f64],
     target: &Isometry3<f64>,
     ik: &IkConfig,
-    candidates: usize,
+    candidates: std::ops::Range<usize>,
     valid: impl Fn(&[f64]) -> bool,
 ) -> Vec<Vec<f64>> {
-    let mut goals: Vec<Vec<f64>> = (0..candidates.max(1))
+    let mut goals: Vec<Vec<f64>> = candidates
         .filter_map(|k| {
             let config = IkConfig {
                 seed: ik.seed.wrapping_add(k as u64 * 7919),
@@ -340,7 +344,7 @@ impl<'a> RrtConnect<'a> {
             start,
             target,
             ik,
-            goal_candidates,
+            0..goal_candidates.max(1),
             valid,
         );
         let goal = goals.first().ok_or_else(|| {

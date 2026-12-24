@@ -27,6 +27,8 @@ const OVERSHOOT: f64 = 0.02;
 /// Projection aims for this fraction of the tolerance, so that the straight
 /// motions between projected states stay within all of it.
 const INSIDE: f64 = 0.8;
+/// Inverse kinematics solutions tried directly before searching.
+const FIRST_GOALS: usize = 4;
 /// Largest joint step of the projection (norm) \[rad\].
 const PROJECTION_STEP: f64 = 0.3;
 
@@ -369,13 +371,25 @@ impl<'a> ConstrainedRrtConnect<'a> {
     /// Returns waypoints including both ends; the straight motions between
     /// them are valid.
     pub fn plan(&self, start: &[f64], goal: &[f64]) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        self.plan_to_any(start, &[goal.to_vec()])
+    }
+
+    /// [`plan`](Self::plan) to whichever of `goals` is reached first; those
+    /// listed first are tried first. Constraints can cut joint space into
+    /// parts, so that not every goal can be reached from `start`.
+    pub fn plan_to_any(
+        &self,
+        start: &[f64],
+        goals: &[Vec<f64>],
+    ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let dof = self.scene.chain().dof();
-        if start.len() != dof || goal.len() != dof {
+        if goals.is_empty() || start.len() != dof || goals.iter().any(|g| g.len() != dof) {
             return Err(RoboticsError::InvalidParameter(format!(
-                "start and goal need {dof} values"
+                "start and at least one goal need {dof} values"
             )));
         }
-        for (q, name) in [(start, "start"), (goal, "goal")] {
+        let goal_states = goals.iter().map(|g| (&g[..], "goal"));
+        for (q, name) in std::iter::once((start, "start")).chain(goal_states) {
             if self.usage(q) > 1.0 {
                 return Err(RoboticsError::PlanningError(format!(
                     "{name} state breaks a constraint"
@@ -388,15 +402,19 @@ impl<'a> ConstrainedRrtConnect<'a> {
             }
         }
         let mut stats = PlanStats::default();
-        let raw = match self.follow(start, goal) {
+        let raw = match goals.iter().find_map(|goal| self.follow(start, goal)) {
             Some(path) => path,
-            None => self.grow(start, goal, &mut stats)?,
+            None => self.grow(start, goals, &mut stats)?,
         };
+        Ok(self.finish(raw, stats))
+    }
+
+    fn finish(&self, raw: Vec<Vec<f64>>, mut stats: PlanStats) -> (Vec<Vec<f64>>, PlanStats) {
         stats.raw_waypoints = raw.len();
         stats.raw_length = path_length(&raw);
         let smoothed = self.shortcut(raw);
         stats.smoothed_length = path_length(&smoothed);
-        Ok((smoothed, stats))
+        (smoothed, stats)
     }
 
     /// The way from `a` to `b` without a search, if it is free.
@@ -417,11 +435,11 @@ impl<'a> ConstrainedRrtConnect<'a> {
     fn grow(
         &self,
         start: &[f64],
-        goal: &[f64],
+        goals: &[Vec<f64>],
         stats: &mut PlanStats,
     ) -> RoboticsResult<Vec<Vec<f64>>> {
         let mut rng = StdRng::seed_from_u64(self.config.seed);
-        let mut trees = [Tree::new(start.to_vec()), Tree::new(goal.to_vec())];
+        let mut trees = [Tree::new(start.to_vec()), Tree::with_roots(goals.to_vec())];
         let mut from_start = true;
         for iteration in 0..self.config.max_iterations {
             stats.iterations = iteration + 1;
@@ -487,9 +505,10 @@ impl<'a> ConstrainedRrtConnect<'a> {
         path
     }
 
-    /// Plan to a tool pose, which must keep the constraints itself. Of
-    /// several inverse kinematics solutions the nearest to `start` that can
-    /// be reached is taken.
+    /// Plan to a tool pose, which must keep the constraints itself. Takes
+    /// whichever solution of the inverse kinematics is reached first, trying
+    /// the direct ways to the ones nearest to `start` first. As not all of
+    /// them may be within reach, `goal_candidates` should be generous.
     pub fn plan_to_pose(
         &self,
         start: &[f64],
@@ -497,25 +516,37 @@ impl<'a> ConstrainedRrtConnect<'a> {
         ik: &IkConfig,
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        let chain = self.scene.chain();
         let valid = |q: &[f64]| self.is_state_valid(q);
-        let goals = ik_goals(
-            self.scene.chain(),
+        if !self.is_state_valid(start) {
+            return self.plan_to_any(start, &[start.to_vec()]);
+        }
+        // Most often one of the first solutions can be reached directly.
+        let some = FIRST_GOALS.min(goal_candidates.max(1));
+        let mut goals = ik_goals(chain, start, target, ik, 0..some, valid);
+        if let Some(path) = goals.iter().find_map(|goal| self.follow(start, goal)) {
+            return Ok(self.finish(path, PlanStats::default()));
+        }
+        goals.extend(ik_goals(
+            chain,
             start,
             target,
             ik,
-            goal_candidates,
+            some..goal_candidates.max(some),
             valid,
-        );
-        let mut last = RoboticsError::PlanningError(
-            "no valid IK solution for the target keeps the constraints".to_string(),
-        );
+        ));
+        let mut different: Vec<Vec<f64>> = Vec::new();
         for goal in goals {
-            match self.plan(start, &goal) {
-                Ok(found) => return Ok(found),
-                Err(error) => last = error,
+            if different.iter().all(|g| max_norm(g, &goal) > 1e-3) {
+                different.push(goal);
             }
         }
-        Err(last)
+        if different.is_empty() {
+            return Err(RoboticsError::PlanningError(
+                "no valid IK solution for the target keeps the constraints".to_string(),
+            ));
+        }
+        self.plan_to_any(start, &different)
     }
 
     /// Time the waypoints of [`plan`](Self::plan). Rounded corners leave its

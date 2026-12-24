@@ -30,6 +30,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
+use rust_robotics::manipulation::constrained::{
+    ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint,
+};
 use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::planner::{path_length, RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::robot_model::RobotModel;
@@ -62,6 +65,8 @@ struct Options {
     seed: u64,
     runs: usize,
     map: Option<PathBuf>,
+    /// Keep the tool pointing down on the whole way, give or take \[rad\].
+    upright: Option<f64>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
@@ -73,6 +78,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         seed: 0,
         runs: 12,
         map: None,
+        upright: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -97,6 +103,11 @@ fn parse_options(args: &[String]) -> Result<Options> {
             }
             "--runs" => {
                 options.runs = value(i)?;
+                i += 1;
+            }
+            "--upright" => {
+                let degrees = args.get(i + 1).ok_or("--upright needs degrees")?;
+                options.upright = Some(degrees.parse::<f64>()?.to_radians());
                 i += 1;
             }
             "--map" => {
@@ -676,17 +687,36 @@ struct Query {
 /// Pose goals reachable by construction: tool poses of random valid
 /// configurations with the tool above the table, each starting where the
 /// previous one ended.
-fn arm_queries(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Query> {
+///
+/// With `upright` the tool points down in all of them.
+fn arm_queries(
+    scene: &PlanningScene,
+    count: usize,
+    seed: u64,
+    upright: bool,
+) -> Result<Vec<Query>> {
+    let config = ConstrainedRrtConnectConfig::default();
+    let down = ConstrainedRrtConnect::new(scene, vec![tool_down(1e-3)], config)?;
     let chain = scene.chain();
     let mut rng = StdRng::seed_from_u64(seed);
     let mut queries = Vec::new();
     let mut start = HOME.to_vec();
+    if upright {
+        start = down.project(&start).ok_or("no upright home")?;
+    }
     while queries.len() < count {
         let q: Vec<f64> = chain
             .joints()
             .iter()
             .map(|j| rng.random_range(j.lower * 0.9..j.upper * 0.9))
             .collect();
+        let q = match upright {
+            true => match down.project(&q) {
+                Some(q) => q,
+                None => continue,
+            },
+            false => q,
+        };
         let pose = chain.forward_kinematics(&q);
         if !scene.is_state_valid(&q) || pose.translation.z < 0.3 || scene.min_distance(&q) < 0.03 {
             continue;
@@ -698,7 +728,18 @@ fn arm_queries(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Query> {
         });
         start = q;
     }
-    queries
+    Ok(queries)
+}
+
+/// IK solutions tried when the tool has to stay upright.
+const GOALS: usize = 16;
+
+fn tool_down(tolerance: f64) -> ToolConstraint {
+    ToolConstraint::Axis {
+        axis: Vector3::z(),
+        direction: -Vector3::z(),
+        tolerance,
+    }
 }
 
 fn srdf(scene: &PlanningScene) -> String {
@@ -754,7 +795,12 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
         }))?,
     )?;
 
-    let queries = arm_queries(&scene, options.queries, 11 + options.seed);
+    let queries = arm_queries(
+        &scene,
+        options.queries,
+        11 + options.seed,
+        options.upright.is_some(),
+    )?;
     let query_json: Vec<Value> = queries
         .iter()
         .enumerate()
@@ -775,6 +821,7 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
             "repeats": options.repeats,
             "position_tolerance": 1e-3,
             "orientation_tolerance": 1e-2,
+            "upright_tolerance": options.upright,
             "queries": query_json,
         }))?,
     )?;
@@ -784,6 +831,30 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
         let mut times = Vec::new();
         let mut outcome = None;
         for repeat in 0..options.repeats {
+            if let Some(tolerance) = options.upright {
+                let t = Instant::now();
+                let seed = repeat as u64;
+                let config = ConstrainedRrtConnectConfig {
+                    seed,
+                    ..Default::default()
+                };
+                let ik = IkConfig {
+                    seed,
+                    ..Default::default()
+                };
+                let planned =
+                    ConstrainedRrtConnect::new(&scene, vec![tool_down(tolerance)], config)
+                        .and_then(|planner| {
+                            let (path, _) =
+                                planner.plan_to_pose(&query.start, &query.goal, &ik, GOALS)?;
+                            Ok(planner.parameterize(&path, &Default::default())?.0)
+                        });
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                if repeat == 0 {
+                    outcome = Some(planned);
+                }
+                continue;
+            }
             let t = Instant::now();
             let planned = RrtConnect::new(
                 &scene,
@@ -843,6 +914,7 @@ struct ArmScore {
     lengths: Vec<f64>,
     clearances: Vec<f64>,
     goal_errors: Vec<f64>,
+    tilts: Vec<f64>,
     worst_v_ratio: f64,
     worst_a_ratio: f64,
 }
@@ -881,6 +953,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
             lengths: vec![f64::NAN; n],
             clearances: vec![f64::NAN; n],
             goal_errors: vec![f64::NAN; n],
+            tilts: vec![f64::NAN; n],
             worst_v_ratio: 0.0,
             worst_a_ratio: 0.0,
         };
@@ -913,6 +986,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
             // Clearance along the trajectory, with straight joint motions
             // between samples checked every 0.01 rad.
             let mut worst = f64::INFINITY;
+            let mut tilt = 0.0f64;
             for w in positions.windows(2) {
                 let span = w[0]
                     .iter()
@@ -928,9 +1002,11 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
                         .map(|(a, b)| a + t * (b - a))
                         .collect();
                     worst = worst.min(scene.min_distance(&q));
+                    tilt = tilt.max(tool_down(1.0).usage(&chain.forward_kinematics(&q)));
                 }
             }
             score.clearances[id] = worst;
+            score.tilts[id] = tilt;
             let q = &query_list[id];
             let target = nalgebra::Translation3::new(
                 q["goal_position"][0].as_f64().unwrap_or(0.0),
@@ -1048,6 +1124,18 @@ fn compare(dir: &Path) -> Result<()> {
                 s.worst_v_ratio,
                 s.worst_a_ratio,
             ));
+        }
+        let queries = fs::read_to_string(dir.join("moveit/queries.json"))?;
+        let queries: Value = serde_json::from_str(&queries)?;
+        if let Some(tolerance) = queries["upright_tolerance"].as_f64() {
+            let tolerance = tolerance.to_degrees();
+            report.push_str(&format!("\nThe tool had to point down within {tolerance:.1} degrees:\n\n| Planner | Worst tilt [deg] | Trajectories beyond |\n|---|---|---|\n"));
+            for s in &arm {
+                let worst = s.tilts.iter().copied().fold(0.0, f64::max).to_degrees();
+                let beyond = |t: &&f64| t.to_degrees() > 1.03 * tolerance;
+                let beyond = s.tilts.iter().filter(beyond).count();
+                report.push_str(&format!("| {} | {worst:.1} | {beyond} |\n", s.planner));
+            }
         }
         report.push_str("\nArm clearance uses the RustRobotics capsule model, which contains the URDF geometry: a trajectory MoveIt checked with exact cylinders and boxes can show 0 here while being collision-free in MoveIt's model.\n");
     }
