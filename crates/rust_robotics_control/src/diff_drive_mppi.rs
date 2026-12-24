@@ -196,7 +196,8 @@ pub struct DiffDriveMppiConfig {
     /// Weight of the mean squared distance from the path \[1/m^2\].
     pub path_weight: f64,
     /// Weight of path length not covered, as a fraction of what top speed
-    /// would cover over the horizon.
+    /// would cover over the horizon. If `obstacle_weight` and `tight_weight`
+    /// together outweigh it, the robot may not dare to enter a narrow gap.
     pub progress_weight: f64,
     /// Weight of `1 - cos` of the final heading error to the path.
     pub heading_weight: f64,
@@ -640,7 +641,13 @@ impl DiffDriveMppi {
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
         let cell_cost = self.cell_costs(escaping);
-        let path = LocalPath::new(c, &self.path[self.closest..], self.spacing, grid);
+        let path = LocalPath::new(
+            c,
+            self.vx_now,
+            &self.path[self.closest..],
+            self.spacing,
+            grid,
+        );
         let last_sample = (c.time_steps / PATH_STRIDE).max(1) * PATH_STRIDE - 1;
 
         let (sin, cos) = pose.yaw.sin_cos();
@@ -945,8 +952,14 @@ struct LocalPath {
 }
 
 impl LocalPath {
-    fn new(c: &DiffDriveMppiConfig, path: &[PathPoint], spacing: f64, grid: &CostGrid<'_>) -> Self {
-        let horizon = c.vx_max * c.model_dt * c.time_steps as f64;
+    fn new(
+        c: &DiffDriveMppiConfig,
+        vx_max: f64,
+        path: &[PathPoint],
+        spacing: f64,
+        grid: &CostGrid<'_>,
+    ) -> Self {
+        let horizon = vx_max * c.model_dt * c.time_steps as f64;
         let ahead = (horizon / spacing).ceil() as usize;
         let mut points: Vec<LocalPoint> = path[..(ahead + 1).min(path.len())]
             .iter()
@@ -1196,6 +1209,52 @@ mod tests {
             .is_err());
         assert!(mppi.set_path(&[Point2D::new(1.0, 1.0)]).is_err());
         assert!(mppi.set_path(&[]).is_err());
+    }
+
+    #[test]
+    fn slows_down_for_a_tight_place() {
+        // A wall at x = 3 with an opening that only just fits: 230 of 252.
+        let data: Vec<u8> = (0..N * N)
+            .map(|i| match ((i % N) as f64 * RES - 3.0).abs() < 0.3 {
+                true if ((i / N) as f64 * RES - 3.0).abs() < 0.1 => 230,
+                true => 254,
+                false => 0,
+            })
+            .collect();
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        // Top speeds well before and in the opening, and the hardest braking.
+        let speeds = |tight_speed: f64| {
+            let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig {
+                batch_size: 500,
+                obstacle_weight: 20.0,
+                tight_weight: 15.0,
+                tight_speed,
+                ..Default::default()
+            })
+            .unwrap();
+            mppi.set_path(&[Point2D::new(1.0, 3.025), Point2D::new(5.0, 3.025)])
+                .unwrap();
+            let (mut pose, mut v, mut w) = (Pose2D::new(1.0, 3.025, 0.0), 0.0, 0.0);
+            let (mut before, mut inside, mut braking) = (0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..400 {
+                let c = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+                braking = braking.max(v - c.linear);
+                (v, w) = (c.linear, c.angular);
+                pose = unicycle_step(pose, v, w, 0.05);
+                if (pose.x - 3.0).abs() < 0.25 {
+                    inside = inside.max(v);
+                } else if pose.x < 2.0 {
+                    before = before.max(v);
+                } else if pose.x > 4.5 {
+                    return (before, inside, braking);
+                }
+            }
+            panic!("did not get through: {pose:?}");
+        };
+        let (off, on) = (speeds(0.5), speeds(0.2));
+        assert!((on.0 - off.0).abs() < 0.02, "{on:?} {off:?}");
+        assert!(off.1 > 0.4 && on.1 < 0.32, "{on:?} {off:?}");
+        assert!(on.2 < 0.05, "{on:?} {off:?}");
     }
 
     #[test]
