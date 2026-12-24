@@ -246,6 +246,8 @@ impl Default for NavigatorConfig {
                 smoothness_weight: 40.0,
                 moving_smoothness_weight: 20.0,
                 obstacle_weight: 20.0,
+                tight_weight: 30.0,
+                tight_speed: 0.2,
                 path_weight: 1000.0,
                 ..Default::default()
             },
