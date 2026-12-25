@@ -110,6 +110,17 @@ pub(crate) fn distance(
     between: Vector3<f64>,
     need: Need,
 ) -> f64 {
+    nearest_points(first, second, between, need).0
+}
+
+/// The same, and the way from the nearest point of the second to that of the
+/// first, as far as it was worked out.
+pub(crate) fn nearest_points(
+    first: impl Fn(&Vector3<f64>) -> Vector3<f64>,
+    second: impl Fn(&Vector3<f64>) -> Vector3<f64>,
+    between: Vector3<f64>,
+    need: Need,
+) -> (f64, Vector3<f64>) {
     let furthest = |way: &Vector3<f64>| first(way) - second(&-way);
     let mut nearest = furthest(&-between);
     let mut points = Vec::with_capacity(4);
@@ -118,10 +129,10 @@ pub(crate) fn distance(
     for _ in 0..ITERATIONS {
         let length = nearest.norm();
         if length < TOLERANCE {
-            return 0.0;
+            return (0.0, nearest);
         }
         if need.touching(length) {
-            return length;
+            return (length, nearest);
         }
         let point = furthest(&-nearest);
         // Nothing of the difference is nearer than the plane through here.
@@ -138,5 +149,5 @@ pub(crate) fn distance(
         points.push(point);
         nearest = closest_to_origin(&mut points);
     }
-    proven
+    (proven, nearest)
 }

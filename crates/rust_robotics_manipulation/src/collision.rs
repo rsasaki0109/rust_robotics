@@ -129,6 +129,8 @@ enum Form {
         radius: f64,
     },
     Mesh(Arc<Mesh>),
+    /// One of a mesh.
+    Triangle([Vector3<f64>; 3]),
     /// Always checked voxel by voxel, see [`Placed::voxel_distance`].
     Voxels(Arc<Voxels>),
 }
@@ -155,6 +157,16 @@ impl Solid {
                 Vector3::new(x * share, y * share, half_length.copysign(z))
             }
             Form::Mesh(mesh) => mesh.furthest(&Vector3::new(x, y, z)),
+            Form::Triangle(corners) => {
+                let along = |p: &Vector3<f64>| p.dot(&Vector3::new(x, y, z));
+                let [a, b, c] = corners;
+                let ab = if along(a) >= along(b) { a } else { b };
+                if along(ab) >= along(c) {
+                    *ab
+                } else {
+                    *c
+                }
+            }
             Form::Voxels(voxels) => {
                 let (middle, half) = voxels.bounds().unwrap_or_default();
                 let corner =
@@ -176,6 +188,7 @@ impl Solid {
                 let (middle, half) = voxels.bounds().unwrap_or_default();
                 middle.norm() + half.norm()
             }
+            Form::Triangle(corners) => corners.iter().map(|p| p.norm()).fold(0.0, f64::max),
             Form::Mesh(mesh) => {
                 let corners = mesh.corners().iter();
                 let far = corners.map(|p| self.pose.transform(p).norm());
@@ -197,7 +210,7 @@ impl Solid {
                 let beside = (x.hypot(y) - radius).max(0.0);
                 beside.hypot((z.abs() - half_length).max(0.0))
             }
-            Form::Mesh(_) | Form::Voxels(_) => 0.0,
+            Form::Mesh(_) | Form::Triangle(_) | Form::Voxels(_) => 0.0,
         }
     }
 
@@ -209,7 +222,9 @@ impl Solid {
         }
     }
 
-    fn distance(&self, other: &Self, need: Need) -> f64 {
+    /// The distance, and by `note` the triangles of each, if they are hollow
+    /// meshes, that are the nearest so far.
+    fn distance(&self, other: &Self, need: Need, mut note: impl FnMut([Option<usize>; 2])) -> f64 {
         if let (Form::Box(a), Form::Box(b)) = (&self.form, &other.form) {
             return box_box_distance(&(self.pose, *a), &(other.pose, *b));
         }
@@ -223,14 +238,17 @@ impl Solid {
         if hulls >= need.enough.min(need.padding + NEAR) {
             return hulls;
         }
-        let (mesh, one, other) = match (self.concave(), other.concave()) {
-            (Some(mesh), _) => (mesh, self, other),
-            (_, Some(mesh)) => (mesh, other, self),
+        let (mesh, one, other, turned) = match (self.concave(), other.concave()) {
+            (Some(mesh), _) => (mesh, self, other, false),
+            (_, Some(mesh)) => (mesh, other, self, true),
             _ => return hulls,
         };
         let pose = one.pose.inverse().then(&other.pose);
+        let mut note = |one, other| note(if turned { [other, one] } else { [one, other] });
         hulls.max(match &other.form {
-            Form::Mesh(second) => mesh.distance_to_mesh(second, &pose, need),
+            Form::Mesh(second) => mesh.distance_to_mesh(second, &pose, need, |one, other| {
+                note(Some(one), Some(other))
+            }),
             form => {
                 let form = form.clone();
                 let other = Solid { pose, form };
@@ -239,12 +257,13 @@ impl Solid {
                     |p| other.point_distance(p),
                     &other.pose.origin,
                     need,
+                    |one| note(Some(one), None),
                 )
             }
         })
     }
 
-    fn capsule_distance(&self, c: &Capsule, need: Need) -> f64 {
+    fn capsule_distance(&self, c: &Capsule, need: Need, note: impl FnMut(usize)) -> f64 {
         let inverse = self.pose.inverse();
         let a: Point3<f64> = inverse.transform(&c.a.coords).into();
         let b: Point3<f64> = inverse.transform(&c.b.coords).into();
@@ -271,6 +290,7 @@ impl Solid {
                 |p| segment_segment_distance(&a, &b, &(*p).into(), &(*p).into()),
                 &nalgebra::center(&a, &b).coords,
                 need,
+                note,
             ));
         }
         (apart - c.radius).max(0.0)
@@ -539,14 +559,19 @@ impl Placed {
         }
         match (boxed(self), boxed(other)) {
             (None, None) => capsule_capsule_distance(&self.capsule, &other.capsule),
-            (Some(a), Some(b)) => a.distance(b, Need::EXACT),
-            (Some(a), None) => a.capsule_distance(&other.capsule, Need::EXACT),
-            (None, Some(b)) => b.capsule_distance(&self.capsule, Need::EXACT),
+            (Some(a), Some(b)) => a.distance(b, Need::EXACT, |_| ()),
+            (Some(a), None) => a.capsule_distance(&other.capsule, Need::EXACT, |_| ()),
+            (None, Some(b)) => b.capsule_distance(&self.capsule, Need::EXACT, |_| ()),
         }
     }
 
     /// The same if one of them is made of voxels.
-    fn voxel_distance(&self, other: &Self, need: Need) -> Option<f64> {
+    fn voxel_distance(
+        &self,
+        other: &Self,
+        need: Need,
+        note: impl FnMut(&Vector3<f64>, &Vector3<f64>),
+    ) -> Option<f64> {
         let voxels = |body: &Self| match &body.solid {
             Some(Solid {
                 form: Form::Voxels(voxels),
@@ -582,12 +607,12 @@ impl Placed {
             };
             other.distance(&cube, need)
         };
-        Some(voxels.distance(from_box, from_voxel, need))
+        Some(voxels.distance(from_box, from_voxel, need, note))
     }
 
     /// Distance, or a lower one that does as well for what it is needed for.
     fn distance(&self, other: &Self, need: Need) -> f64 {
-        if let Some(distance) = self.voxel_distance(other, need) {
+        if let Some(distance) = self.voxel_distance(other, need, |_, _| ()) {
             return distance;
         }
         let least = self.capsule_distance(other);
@@ -597,10 +622,103 @@ impl Placed {
         }
         least.max(match (&self.solid, &other.solid) {
             (None, None) => least,
-            (Some(a), Some(b)) => a.distance(b, need),
-            (Some(a), None) => a.capsule_distance(&other.capsule, need),
-            (None, Some(b)) => b.capsule_distance(&self.capsule, need),
+            (Some(a), Some(b)) => a.distance(b, need, |_| ()),
+            (Some(a), None) => a.capsule_distance(&other.capsule, need, |_| ()),
+            (None, Some(b)) => b.capsule_distance(&self.capsule, need, |_| ()),
         })
+    }
+}
+
+/// The part of a shape that is nearest to another one: a triangle or a voxel,
+/// and where it is in the coordinates of the shape.
+type Part = (Frame, Form);
+
+impl Placed {
+    /// What is nearest of each of them, if they are not to be looked at as a
+    /// whole. Distances between those parts are quick to work out.
+    fn nearest_parts(&self, other: &Self, need: Need) -> [Option<Part>; 2] {
+        let voxels = |body: &Self| match &body.solid {
+            Some(solid) => matches!(solid.form, Form::Voxels(_)),
+            None => false,
+        };
+        if voxels(self) || voxels(other) {
+            let mut best = None;
+            self.voxel_distance(other, need, |middle, half| {
+                let mut pose = Frame::new(&Isometry3::identity());
+                pose.origin = *middle;
+                best = Some((pose, Form::Box(*half)));
+            });
+            if best.is_none() {
+                return [None, None];
+            }
+            // The other one may be hollow.
+            if voxels(self) {
+                let [_, second] = self.only(&best).nearest_parts(other, need);
+                return [best, second];
+            }
+            let [first, _] = self.nearest_parts(&other.only(&best), need);
+            return [first, best];
+        }
+        let mut nearest = [None, None];
+        match (&self.solid, &other.solid) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                a.distance(b, need, |both| nearest = both);
+            }
+            (Some(a), None) => {
+                a.capsule_distance(&other.capsule, need, |one| nearest[0] = Some(one));
+            }
+            (None, Some(b)) => {
+                b.capsule_distance(&self.capsule, need, |one| nearest[1] = Some(one));
+            }
+        }
+        let part = |body: &Self, index: Option<usize>| {
+            let mesh = body.solid.as_ref()?.concave()?;
+            let form = Form::Triangle(mesh.triangles()[index?]);
+            Some((Frame::new(&Isometry3::identity()), form))
+        };
+        [part(self, nearest[0]), part(other, nearest[1])]
+    }
+
+    /// Its point furthest in a direction, which has a length of 1, if it is
+    /// convex.
+    fn furthest(&self, way: &Vector3<f64>) -> Vector3<f64> {
+        if let Some(solid) = &self.solid {
+            return solid.furthest(way);
+        }
+        let Capsule { a, b, radius } = &self.capsule;
+        let end = if way.dot(&(b - a)) > 0.0 { b } else { a };
+        end.coords + way * *radius
+    }
+
+    /// The direction from the other one to this one where they are nearest.
+    fn way_from(&self, other: &Self) -> Vector3<f64> {
+        let core = |body: &Self, way: &Vector3<f64>| match body.solid {
+            Some(_) => body.furthest(way),
+            None => body.furthest(way) - way * body.capsule.radius,
+        };
+        let (_, way) = convex::nearest_points(
+            |way| core(self, way),
+            |way| core(other, way),
+            self.capsule.centre() - other.capsule.centre(),
+            Need::EXACT,
+        );
+        way.try_normalize(0.0).unwrap_or_default()
+    }
+
+    /// Only this part of it.
+    fn only(&self, part: &Option<Part>) -> Self {
+        let solid = match (&self.solid, part) {
+            (Some(solid), Some((pose, form))) => Some(Solid {
+                pose: solid.pose.then(pose),
+                form: form.clone(),
+            }),
+            (solid, _) => solid.clone(),
+        };
+        Self {
+            capsule: self.capsule,
+            solid,
+        }
     }
 }
 
@@ -1273,6 +1391,98 @@ impl PlanningScene {
         close
     }
 
+    /// The pairs that are closer than `least` at `q`, `None` if that is not
+    /// known at the time `until`.
+    pub(crate) fn closer(
+        &self,
+        q: &[f64],
+        least: f64,
+        until: Option<Instant>,
+    ) -> Option<Vec<usize>> {
+        let bodies = self.world_bodies(q);
+        let need = Need {
+            padding: least,
+            least,
+            enough: least + MOTION_MARGIN,
+        };
+        let mut close = Vec::new();
+        for pair in 0..self.pairs() {
+            if self.pair_gap(&bodies, pair) >= least {
+                continue;
+            }
+            if until.is_some_and(|until| Instant::now() > until) {
+                return None;
+            }
+            if self.pair_distance(&bodies, pair, need) < least {
+                close.push(pair);
+            }
+        }
+        Some(close)
+    }
+
+    /// How far apart each of these pairs is at `q`, and by how much that changes
+    /// per motion of each joint, where they are nearest. The distance is rough
+    /// where it is not close to the padding and `margin`: up to a few times what
+    /// it is beyond that. `None` if that is not known at the time `until`.
+    pub(crate) fn slopes(
+        &self,
+        q: &[f64],
+        pairs: &[usize],
+        margin: f64,
+        until: Option<Instant>,
+    ) -> Option<Vec<(f64, Vec<f64>)>> {
+        /// Small enough to be a slope, large enough to be measured \[rad or m\].
+        const TURN: f64 = 3e-4;
+        let mut space = Workspace::default();
+        self.place_bodies(q, &mut space);
+        // Exact close to where the arm has to stop, and roughly further away.
+        let need = Need {
+            padding: self.padding + margin,
+            least: f64::INFINITY,
+            enough: f64::INFINITY,
+        };
+        let mut parts = Vec::with_capacity(pairs.len());
+        for &pair in pairs {
+            if until.is_some_and(|until| Instant::now() > until) {
+                return None;
+            }
+            let (first, second) = self.pair(&space.bodies, pair);
+            parts.push(first.nearest_parts(second, need));
+        }
+        // The way from one to the other where they are nearest. For small
+        // turns, how far apart they are is how far apart they are along that.
+        let ways: Vec<Vector3<f64>> = (0..pairs.len())
+            .map(|k| {
+                let (first, second) = self.pair(&space.bodies, pairs[k]);
+                let [a, b] = &parts[k];
+                first.only(a).way_from(&second.only(b))
+            })
+            .collect();
+        let distance = |space: &Workspace, k: usize| {
+            let (first, second) = self.pair(&space.bodies, pairs[k]);
+            let [a, b] = &parts[k];
+            let furthest = |body: Placed, way: Vector3<f64>| body.furthest(&way).dot(&way);
+            -furthest(first.only(a), -ways[k]) - furthest(second.only(b), ways[k])
+        };
+        let mut slopes: Vec<_> = (0..pairs.len())
+            .map(|k| (distance(&space, k).max(0.0), vec![0.0; q.len()]))
+            .collect();
+        for joint in 0..q.len() {
+            let mut there = q.to_vec();
+            there[joint] += TURN;
+            self.place_bodies(&there, &mut space);
+            for (k, (from, slope)) in slopes.iter_mut().enumerate() {
+                let only = (0..q.len()).map(|j| if j == joint { TURN } else { 0.0 });
+                let travel = self.pair_travel(pairs[k], only);
+                if travel > 0.0 {
+                    let change = distance(&space, k) - *from;
+                    slope[joint] = change.clamp(-travel, travel) / TURN;
+                }
+            }
+        }
+        Some(slopes)
+    }
+
     /// Smallest distance between any checked pair at `q` (clearance).
     pub fn min_distance(&self, q: &[f64]) -> f64 {
         let mut best = f64::INFINITY;
@@ -1329,12 +1539,18 @@ impl PlanningScene {
         self.object_gap(&bodies[i].capsule, k)
     }
 
-    fn pair_distance(&self, bodies: &[Placed], pair: usize, need: Need) -> f64 {
+    /// The two of a pair.
+    fn pair<'a>(&'a self, bodies: &'a [Placed], pair: usize) -> (&'a Placed, &'a Placed) {
         if let Some(&(i, j)) = self.link_pairs.get(pair) {
-            return bodies[i].distance(&bodies[j], need);
+            return (&bodies[i], &bodies[j]);
         }
         let (i, k) = self.object_pairs[pair - self.link_pairs.len()];
-        bodies[i].distance(&self.placed_objects[k], need)
+        (&bodies[i], &self.placed_objects[k])
+    }
+
+    fn pair_distance(&self, bodies: &[Placed], pair: usize, need: Need) -> f64 {
+        let (first, second) = self.pair(bodies, pair);
+        first.distance(second, need)
     }
 
     /// Upper bound on how far the two of a pair move relative to each other
@@ -1902,7 +2118,9 @@ mod tests {
                         let z = q.z.clamp(-half_length, half_length);
                         Vector3::new(q.x * share, q.y * share, z)
                     }
-                    Form::Mesh(_) | Form::Voxels(_) => unreachable!("not made here"),
+                    Form::Mesh(_) | Form::Triangle(_) | Form::Voxels(_) => {
+                        unreachable!("not made here")
+                    }
                 })
             };
             let mut p = cylinder.pose.origin;
@@ -1913,8 +2131,8 @@ mod tests {
             }
             let apart = (p - q).norm();
             for found in [
-                cylinder.distance(&other, Need::EXACT),
-                other.distance(&cylinder, Need::EXACT),
+                cylinder.distance(&other, Need::EXACT, |_| ()),
+                other.distance(&cylinder, Need::EXACT, |_| ()),
             ] {
                 assert!(
                     found <= apart + 1e-9 && found >= apart - 5e-3,
@@ -1926,7 +2144,7 @@ mod tests {
                 least: f64::INFINITY,
                 enough: f64::INFINITY,
             };
-            let rough = cylinder.distance(&other, need);
+            let rough = cylinder.distance(&other, need, |_| ());
             assert!(rough <= apart + 1e-9 && rough >= 0.9 * apart - 5e-3);
             // And from a sphere around a point.
             let ball = Capsule {
@@ -1935,7 +2153,7 @@ mod tests {
                 radius: 0.01,
             };
             let apart = (onto(pose.origin, &cylinder) - pose.origin).norm();
-            let found = cylinder.capsule_distance(&ball, Need::EXACT);
+            let found = cylinder.capsule_distance(&ball, Need::EXACT, |_| ());
             assert!((found - (apart - 0.01).max(0.0)).abs() < 1e-5);
             kinds[usize::from(apart == 0.0) + usize::from(found == 0.0)] += 1;
         }
@@ -2123,6 +2341,50 @@ mod tests {
             free += usize::from(nearest > 0.0);
         }
         assert!(free > 20 && free < 180, "{free}");
+    }
+
+    #[test]
+    fn slopes_tell_how_distances_change() {
+        let mut rng = StdRng::seed_from_u64(8);
+        let mesh = Shape::Mesh(Arc::new(angle().scaled(&Vector3::repeat(0.3)).unwrap()));
+        let ball = Shape::Sphere { radius: 0.05 };
+        let half_extents = Vector3::new(0.1, 0.05, 0.02);
+        let voxels = Shape::Voxels(Arc::new(random_voxels(&mut rng, 0.05)));
+        let shapes = [mesh, ball, Shape::Box { half_extents }, voxels];
+        let (mut seen, mut off) = (0, 0);
+        for k in 0..60 {
+            let mut scene = scene();
+            let q = scene.chain().random_state(&mut rng);
+            let near = scene.chain().forward_kinematics(&q).translation.vector;
+            let at = near + Vector3::from_fn(|_, _| rng.random_range(-0.3..0.3));
+            let shape = shapes[k % shapes.len()].clone();
+            scene.add_object(WorldObject::new("it", shape, Isometry3::from(at)));
+            let pairs = scene.closer(&q, 0.2, None).unwrap();
+            let slopes = scene.slopes(&q, &pairs, 0.0, None).unwrap();
+            for (&pair, (distance, slope)) in pairs.iter().zip(&slopes) {
+                let apart =
+                    |q: &[f64]| scene.pair_distance(&scene.world_bodies(q), pair, Need::EXACT);
+                if apart(&q) < 0.005 {
+                    continue;
+                }
+                // Of many parts, another one will do that is not much further.
+                let (least, most) = (0.8 * apart(&q) - 1e-4, 3.0 * apart(&q) + 1e-4);
+                assert!((least..most).contains(distance), "{least} {distance}");
+                if (apart(&q) - distance).abs() > 1e-5 {
+                    continue;
+                }
+                let turn: Vec<f64> = slope
+                    .iter()
+                    .map(|_| rng.random_range(-1e-3..1e-3))
+                    .collect();
+                let there: Vec<f64> = q.iter().zip(&turn).map(|(q, t)| q + t).collect();
+                let expected: f64 = slope.iter().zip(&turn).map(|(s, t)| s * t).sum();
+                seen += 1;
+                // Where another corner becomes the nearest one it is not that.
+                off += usize::from((apart(&there) - apart(&q) - expected).abs() > 5e-5);
+            }
+        }
+        assert!(seen > 100 && off * 20 < seen, "{off} of {seen}");
     }
 
     #[test]

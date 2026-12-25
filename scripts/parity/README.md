@@ -41,7 +41,8 @@ not have them.
 1 to 3 minutes for each, two at a time.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
-needs the `moveit` folder of a full export.
+needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or
+with `--goals` the targets in `servo_goals/`.
 
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
 `--seed S` (a different map and query set), `--upright DEG` (arm queries that

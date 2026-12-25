@@ -164,6 +164,7 @@ impl Voxels {
         from_box: impl Fn(&Vector3<f64>, &Vector3<f64>) -> f64,
         from_voxel: impl Fn(&Vector3<f64>, &Vector3<f64>, Need) -> f64,
         need: Need,
+        mut note: impl FnMut(&Vector3<f64>, &Vector3<f64>),
     ) -> f64 {
         let mut nearest = Nearest::new(need);
         if self.is_empty() {
@@ -182,9 +183,14 @@ impl Voxels {
             if count <= BLOCK {
                 for cell in &self.cells[first..first + count] {
                     let (middle, half) = self.cube(&[*cell; 2]);
-                    if nearest.could_be(from_box(&middle, &half))
-                        && nearest.found(from_voxel(&middle, &half, nearest.nearer()))
-                    {
+                    if !nearest.could_be(from_box(&middle, &half)) {
+                        continue;
+                    }
+                    let distance = from_voxel(&middle, &half, nearest.nearer());
+                    if nearest.could_be(distance) {
+                        note(&middle, &half);
+                    }
+                    if nearest.found(distance) {
                         return nearest.distance;
                     }
                 }
@@ -414,7 +420,10 @@ mod tests {
                     ((m - middle).abs() - half).sup(&Vector3::zeros()).norm()
                 };
                 let from_voxel = |m: &Vector3<f64>, _: &Vector3<f64>, _| (m - middle).norm();
-                assert_eq!(voxels.distance(from_box, from_voxel, Need::EXACT), 0.0);
+                assert_eq!(
+                    voxels.distance(from_box, from_voxel, Need::EXACT, |_, _| ()),
+                    0.0
+                );
             }
         }
         assert!(Voxels::from_points(&[], 0.0).is_err());

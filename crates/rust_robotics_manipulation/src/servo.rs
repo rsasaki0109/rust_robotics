@@ -8,13 +8,17 @@
 //! to a stop is checked without gaps before a step is taken. So it slows down
 //! ahead of an obstacle as late as it can and as early as it must.
 //!
-//! That holds for a scene that stays as it is. If something new appears on
-//! the way, the arm brakes at once.
+//! Where the way of the tool is blocked, it slides: it goes on as far as that
+//! brings it further, along the obstacle or around it with the elbow, and
+//! keeps its orientation, see [`ServoConfig::slide`].
+//!
+//! That nothing is touched holds for a scene that stays as it is. If something
+//! new appears on the way, the arm brakes at once.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nalgebra::{Isometry3, Vector3, Vector6};
+use nalgebra::{DMatrix, DVector, Isometry3, Matrix3, Vector3, Vector6};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
@@ -35,6 +39,12 @@ pub struct ServoConfig {
     /// length 1 in a direction that a command needs, it stops, and it brakes in
     /// time before. Commands that lead out of there are followed.
     pub singular: f64,
+    /// Whether the tool slides along what is in its way, and joints that are
+    /// not needed get out of the way of obstacles and limits. It leaves the line
+    /// that it was told to follow then, but does not move against the command, so
+    /// it stops where only a way back would lead around something. Without this
+    /// it stops at once. [`ServoCommand::Joints`] never slide.
+    pub slide: bool,
     /// Longest search for a safe velocity in a step \[s\]. What could not be
     /// checked by then does not count as safe, so that the arm goes on slower
     /// or brakes. One distance between large meshes can take 1 ms, and a step
@@ -50,6 +60,7 @@ impl Default for ServoConfig {
             linear_speed: 0.25,
             angular_speed: 1.0,
             singular: 0.01,
+            slide: true,
             time_limit: f64::INFINITY,
         }
     }
@@ -91,6 +102,8 @@ pub enum ServoStatus {
     Blocked,
     /// Something touches the arm already, so it does not move.
     Touching,
+    /// On another way than asked for, along an obstacle or a joint limit.
+    Sliding,
 }
 
 /// Next state for the motors.
@@ -132,6 +145,23 @@ const MARGIN: f64 = 1e-3;
 /// While the arm is closer to something than that, it moves only so
 /// far that it could stop within this \[rad or m\].
 const ESCAPE: f64 = 0.01;
+
+/// How far from the closest that it may get the arm slides along something
+/// \[m\], for the errors of a slope that is taken for a straight one.
+const BESIDE: f64 = 1e-3;
+
+/// Sliding, the tool rather moves this much elsewhere \[m\] than turn by 1 rad.
+const UPRIGHT: f64 = 30.0;
+
+/// The same for turning less far than told.
+const SHORT: f64 = 1.0;
+
+/// Below this share of the speed asked for the arm counts as stopped, not as
+/// sliding.
+const CREEPING: f64 = 0.02;
+
+/// How often it is looked at where the arm would go instead.
+const CUTS: usize = 4;
 
 fn invalid(what: &str) -> RoboticsError {
     RoboticsError::InvalidParameter(what.to_string())
@@ -309,9 +339,23 @@ impl Servo {
         // motion. How much of the command is that?
         let (last, size) = svd.singular_values.argmin();
         let along = u.column(last).dot(twist).abs() / twist.norm().max(f64::MIN_POSITIVE);
+        self.clear_of_singularity(chain, q, &joints, size, along)
+    }
+
+    /// These joint velocities, slowed down if a singularity is ahead, and
+    /// whether they are. The tool moves by `size` in the direction in which it
+    /// moves the least, and `along` is the share of the command in that.
+    fn clear_of_singularity(
+        &self,
+        chain: &KinematicChain,
+        q: &[f64],
+        joints: &[f64],
+        size: f64,
+        along: f64,
+    ) -> (Vec<f64>, bool) {
         let needed = (along / NEEDED).min(1.0);
         // How fast it gets less, and when it would be too little.
-        let joints = limited(chain, &joints);
+        let joints = limited(chain, joints);
         let most = joints.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
         if most == 0.0 {
             return (joints, false);
@@ -355,6 +399,114 @@ impl Servo {
             }
         }
         (scaled(&joints, 1.0 / time), singular)
+    }
+
+    /// Joint velocities close to `wanted` that lead along what is in the way,
+    /// if something is. They make the least of a difference to the motion of the
+    /// tool of all that keep the distance to everything near and the joint
+    /// limits, as far as those change evenly.
+    fn slid(
+        &self,
+        scene: &PlanningScene,
+        wanted: &[f64],
+        until: Option<Instant>,
+    ) -> Option<(Vec<f64>, bool)> {
+        let chain = scene.chain();
+        let dof = wanted.len();
+        if wanted.iter().all(|&v| v == 0.0) {
+            return None;
+        }
+        let (q, before) = self.now();
+        // The way to a stop is as long as that at full speed for this time.
+        let time = (1.0 + self.braking(chain, wanted) / 2.0) * self.config.period;
+        let least = scene.padding() + MARGIN + BESIDE;
+        // Rows and least values of what the velocity times them has to be.
+        let mut rows: Vec<(DVector<f64>, f64)> = Vec::new();
+        for (k, joint) in chain.joints().iter().enumerate() {
+            for (sign, room) in [(1.0, q[k] - joint.lower), (-1.0, joint.upper - q[k])] {
+                if !joint.continuous && room < wanted[k].abs().max(before[k].abs()) * 2.0 * time {
+                    let mut row = DVector::zeros(dof);
+                    row[k] = sign;
+                    rows.push((row, -(room - 1e-6).max(0.0) / time));
+                }
+            }
+        }
+        let end = |v: &[f64]| moved(q, v, v, time);
+        let mut close = scene.closer(&end(wanted), least, until)?;
+        if rows.is_empty() && close.is_empty() {
+            return None;
+        }
+
+        let jacobian = chain.jacobian(&moved(q, before, wanted, self.config.period / 2.0));
+        let first = DVector::from_column_slice(wanted);
+        let twist = &jacobian * &first;
+        let (linear, angular) = (twist.rows(0, 3).norm(), twist.rows(3, 3).norm());
+        // To turn on the spot is not to go elsewhere.
+        let still = (0.05 * angular / linear.max(1e-9)).clamp(1.0, UPRIGHT);
+        let mut weighted = jacobian.clone();
+        weighted.rows_mut(0, 3).scale_mut(still);
+        // The tool may turn less far than told, but not another way.
+        let axis = twist.fixed_rows::<3>(3).try_normalize(1e-6);
+        let axis = axis.unwrap_or_default();
+        let turning = jacobian.fixed_rows::<3>(3).tr_mul(&axis);
+        let kept = Matrix3::identity() * UPRIGHT - axis * axis.transpose() * (UPRIGHT - SHORT);
+        weighted
+            .fixed_rows_mut::<3>(3)
+            .copy_from(&(kept * jacobian.fixed_rows::<3>(3)));
+        // And it never goes back.
+        let towards = twist.fixed_rows::<3>(0).into_owned();
+        rows.push((jacobian.fixed_rows::<3>(0).tr_mul(&towards), 0.0));
+        rows.push((turning, 0.0));
+        // Little enough to matter only between motions that the tool does not feel.
+        let square = weighted.transpose() * &weighted + DMatrix::identity(dof, dof) * 1e-4;
+        let inverse = square.cholesky()?.inverse();
+        // Those that would come too close are kept apart. Where that does not
+        // do, as the way is not that straight, seen from where it leads to.
+        let mut v = first.clone();
+        let mut known: Vec<usize> = Vec::new();
+        for _ in 0..CUTS {
+            let (mut again, new): (Vec<_>, Vec<_>) = close.iter().partition(|&k| known.contains(k));
+            for (distance, slope) in scene.slopes(q, &new, MARGIN, until)? {
+                rows.push((slope.into(), (least - distance).min(BESIDE) / time));
+            }
+            // Without a distance there is no slope: from halfway there then.
+            let mut share = 1.0;
+            while !again.is_empty() && share > 0.2 {
+                let there = end(&scaled(v.as_slice(), share));
+                let slopes = scene.slopes(&there, &again, MARGIN, until)?;
+                let mut inside = Vec::new();
+                for (&pair, (distance, slope)) in again.iter().zip(slopes) {
+                    let slope = DVector::from(slope);
+                    let now = slope.dot(&v) * share;
+                    match distance > 0.0 {
+                        true => rows.push((slope, (least - distance) / time + now)),
+                        false => inside.push(pair),
+                    }
+                }
+                again = inside;
+                share /= 2.0;
+            }
+            known.extend(new);
+            v = nearest(&inverse, &first, &rows);
+            close = scene.closer(&end(v.as_slice()), least - BESIDE / 4.0, until)?;
+            if close.is_empty() {
+                break;
+            }
+        }
+        if (&v - &first).amax() <= 1e-9 || !v.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let svd = jacobian.svd(true, false);
+        let (last, size) = svd.singular_values.argmin();
+        let twist = chain.jacobian(q) * &v;
+        let along = svd.u?.column(last).dot(&twist).abs() / twist.norm().max(f64::MIN_POSITIVE);
+        let (v, _) = self.clear_of_singularity(chain, q, v.as_slice(), size, along);
+        let speed = |v: &[f64]| {
+            let twist = chain.jacobian(q) * DVector::from_column_slice(v);
+            twist.rows(0, 3).norm() + 0.1 * twist.rows(3, 3).norm()
+        };
+        let creeping = speed(&v) < CREEPING * speed(wanted);
+        Some((v, creeping))
     }
 
     /// By how many times too much the velocity would have to change in one
@@ -460,7 +612,22 @@ impl Servo {
         if !wanted.iter().all(|v| v.is_finite()) {
             return Err(invalid("the command has to be finite"));
         }
-        let wanted = limited(chain, &wanted);
+        let mut wanted = limited(chain, &wanted);
+        // A part of the time is for this, the rest for checking.
+        let start = Instant::now();
+        let time = Duration::try_from_secs_f64(self.config.time_limit).ok();
+        let until = |share: f64| time.map(|time| start + time.mul_f64(share));
+        let mut slid = None;
+        if self.config.slide && !matches!(command, ServoCommand::Stop | ServoCommand::Joints(_)) {
+            if let Some((along, creeping)) = self.slid(scene, &wanted, until(0.4)) {
+                wanted = along;
+                slid = Some(if creeping {
+                    ServoStatus::Blocked
+                } else {
+                    ServoStatus::Sliding
+                });
+            }
+        }
         // As far towards that as the accelerations allow.
         let target = match command {
             ServoCommand::Stop => braked,
@@ -483,9 +650,10 @@ impl Servo {
             },
         };
         let straight = !matches!(command, ServoCommand::Joints(_));
-        let (next, status) = self.safe(scene, &target, straight);
+        let (next, status) = self.safe(scene, &target, straight, [until(0.7), until(1.0)]);
         let status = match status {
             ServoStatus::Following if at_limit => ServoStatus::Blocked,
+            ServoStatus::Following if slid.is_some() => slid.unwrap_or(status),
             ServoStatus::Following if singular => ServoStatus::Singular,
             status => status,
         };
@@ -520,6 +688,7 @@ impl Servo {
         scene: &PlanningScene,
         target: &[f64],
         straight: bool,
+        [first, last]: [Option<Instant>; 2],
     ) -> (Vec<f64>, ServoStatus) {
         let chain = scene.chain();
         let braked = self.brake.pop_front();
@@ -527,17 +696,13 @@ impl Servo {
         if target == braked {
             return (braked, ServoStatus::Following);
         }
-        // Half of the time is for the first one, the rest for all others.
-        let limit = Duration::try_from_secs_f64(self.config.time_limit).ok();
-        let limit = limit.map(|limit| (Instant::now(), limit));
-        let until = |share: f64| limit.map(|(start, limit)| start + limit.mul_f64(share));
         let safe = |servo: &Self, v: &[f64], until: Option<Instant>| {
             let plan = servo.plan(chain, v, straight);
             scene
                 .is_way_clear(&servo.way(v, &plan), MARGIN, until)
                 .then_some(plan)
         };
-        if let Some(plan) = safe(self, target, until(0.5)) {
+        if let Some(plan) = safe(self, target, first) {
             self.brake = plan.into();
             self.stuck = false;
             return (target.to_vec(), ServoStatus::Following);
@@ -550,7 +715,7 @@ impl Servo {
                 false => (low + high) / 2.0,
             };
             let v = between(&braked, target, share);
-            if let Some(plan) = safe(self, &v, until(1.0)) {
+            if let Some(plan) = safe(self, &v, last) {
                 (best, low) = (Some((v, plan)), share);
             } else {
                 high = share;
@@ -610,6 +775,65 @@ impl Servo {
         });
         away.then_some((v, plan))
     }
+}
+
+/// The `v` closest to `first`, for the metric with this inverse, whose product
+/// with each row is no less than the number that comes with it, or one that is
+/// too little for some if there is none.
+fn nearest(
+    inverse: &DMatrix<f64>,
+    first: &DVector<f64>,
+    rows: &[(DVector<f64>, f64)],
+) -> DVector<f64> {
+    // How hard each row pushes, none less than 0, by an active set method (Lawson
+    // and Hanson, 1974).
+    let count = rows.len();
+    let pushes: Vec<DVector<f64>> = rows.iter().map(|(row, _)| inverse * row).collect();
+    let square = DMatrix::from_fn(count, count, |i, j| rows[i].0.dot(&pushes[j]));
+    let missing = DVector::from_fn(count, |i, _| rows[i].1 - rows[i].0.dot(first));
+    let mut force = DVector::<f64>::zeros(count);
+    let mut active: Vec<usize> = Vec::new();
+    for _ in 0..4 * count {
+        let left = &missing - &square * &force;
+        let free = (0..count).filter(|i| !active.contains(i) && left[*i] > 1e-9);
+        let Some(worst) = free.max_by(|&a, &b| left[a].total_cmp(&left[b])) else {
+            break;
+        };
+        active.push(worst);
+        while !active.is_empty() {
+            let n = active.len();
+            let mut part = DMatrix::from_fn(n, n, |i, j| square[(active[i], active[j])]);
+            for i in 0..n {
+                // Rows that say the same share the push.
+                part[(i, i)] *= 1.0 + 1e-9;
+                part[(i, i)] += 1e-12;
+            }
+            let Some(solver) = part.cholesky() else {
+                active.pop();
+                break;
+            };
+            let next = solver.solve(&DVector::from_fn(n, |i, _| missing[active[i]]));
+            // As far there as nothing pulls.
+            let pulls = (0..n).filter(|&i| next[i] <= 0.0);
+            let first = pulls
+                .map(|i| (i, force[active[i]] / (force[active[i]] - next[i])))
+                .map(|(i, share)| (i, if share.is_finite() { share } else { 0.0 }))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let share = first.map_or(1.0, |(_, share)| share);
+            for (i, &k) in active.iter().enumerate() {
+                force[k] += share * (next[i] - force[k]);
+            }
+            let Some((out, _)) = first else {
+                break;
+            };
+            force[active.remove(out)] = 0.0;
+        }
+    }
+    let mut v = first.clone();
+    for (push, force) in pushes.iter().zip(force.iter()) {
+        v.axpy(*force, push, 1.0);
+    }
+    v
 }
 
 fn average(states: &[Vec<f64>]) -> Vec<f64> {
@@ -697,7 +921,7 @@ mod tests {
             let mut servo = start(&scene);
             let mut rng = StdRng::seed_from_u64(seed);
             let mut last = vec![0.0; 6];
-            let mut seen = [0; 4];
+            let mut seen = [0; 5];
             for _ in 0..60 {
                 let mut draw = |most: f64| Vector3::from_fn(|_, _| rng.random_range(-most..most));
                 let (linear, angular, more) = (draw(1.0), draw(2.0), draw(3.0));
@@ -799,12 +1023,99 @@ mod tests {
                 step(&mut servo, &scene, &twist(0.0, 0.3, 0.0), &mut last);
             }
             let there = scene.min_distance(servo.positions());
-            assert!(there < 0.0115, "{there}");
+            assert!(there < 0.0121, "{there}");
             assert!(largest(servo.velocities()) < 1e-3);
             for _ in 0..50 {
                 step(&mut servo, &scene, &twist(0.0, -0.3, 0.0), &mut last);
             }
             assert!(scene.min_distance(servo.positions()) > 0.03);
+        }
+    }
+
+    #[test]
+    fn slides_along_a_wall_without_turning_or_going_back() {
+        for jerk in [f64::INFINITY, 40.0] {
+            for slide in [true, false] {
+                let mut scene = scene(jerk);
+                scene.set_padding(0.01);
+                let mut servo = start(&scene);
+                servo.config.slide = slide;
+                let tool = |servo: &Servo| scene.chain().forward_kinematics(servo.positions());
+                let from = tool(&servo);
+                let mut last = vec![0.0; 6];
+                // Into the divider, and up along it.
+                let command = Vector3::new(0.0, 0.2, 0.08);
+                let mut before = 0.0;
+                let mut status = ServoStatus::Following;
+                for _ in 0..300 {
+                    status = step(
+                        &mut servo,
+                        &scene,
+                        &twist(command.x, command.y, command.z),
+                        &mut last,
+                    )
+                    .status;
+                    let along =
+                        (tool(&servo).translation.vector - from.translation.vector).dot(&command);
+                    assert!(along >= before - 1e-5, "{along} {before}");
+                    before = along;
+                    assert!(tool(&servo).rotation.angle_to(&from.rotation) < 0.02);
+                }
+                let up = tool(&servo).translation.z - from.translation.z;
+                match slide {
+                    true => assert!(
+                        up > 0.2 && status != ServoStatus::Blocked,
+                        "{up} {status:?}"
+                    ),
+                    false => assert!(up < 0.15 && status == ServoStatus::Blocked, "{up}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gets_to_a_pose_behind_an_edge() {
+        let mut scene = scene(f64::INFINITY);
+        scene.remove_object("divider");
+        let from = scene.chain().forward_kinematics(&DOWN);
+        let goal = Isometry3::translation(0.0, 0.3, 0.05) * from;
+        // Something small in the way, not quite in the middle.
+        let tool = from.translation.vector;
+        scene.add_object(block(
+            "box",
+            [0.03; 3],
+            [tool.x, tool.y + 0.15, tool.z + 0.02],
+        ));
+        let arrives = |slide: bool| {
+            let mut servo = start(&scene);
+            servo.config.slide = slide;
+            let mut last = vec![0.0; 6];
+            let mut slid = 0;
+            for _ in 0..500 {
+                let next = step(&mut servo, &scene, &ServoCommand::Pose(goal), &mut last);
+                slid += usize::from(next.status == ServoStatus::Sliding);
+            }
+            let at = scene.chain().forward_kinematics(servo.positions());
+            (pose_error(&at, &goal).norm() < 1e-3, slid > 0)
+        };
+        assert_eq!(arrives(false), (false, false));
+        assert_eq!(arrives(true), (true, true));
+    }
+
+    #[test]
+    fn the_nearest_velocity_keeps_every_side() {
+        let mut rng = StdRng::seed_from_u64(4);
+        for _ in 0..300 {
+            let mut draw = |n: usize| DVector::from_fn(n, |_, _| rng.random_range(-1.0..1.0));
+            let first = draw(6);
+            let rows: Vec<_> = (0..8).map(|_| (draw(6), 0.0)).collect();
+            let v = nearest(&DMatrix::identity(6, 6), &first, &rows);
+            for (row, _) in &rows {
+                assert!(row.dot(&v) > -1e-6, "{}", row.dot(&v));
+            }
+            // It is the nearest: what is missing is square to it.
+            let left = (&first - &v).dot(&v);
+            assert!(left.abs() < 1e-5, "{left} {v}");
         }
     }
 

@@ -66,7 +66,7 @@ the target.
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
-| Servoing (MoveIt Servo) | `servo::Servo` | done: joint and tool velocities, poses; no messages or controllers around it |
+| Servoing (MoveIt Servo) | `servo::Servo` | done: joint and tool velocities, poses; slides along obstacles; no messages or controllers around it |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -449,8 +449,15 @@ acceleration and jerk. A step is taken only if the whole way to a stop after it 
 free of obstacles, checked without gaps, and within the joint limits. So the arm
 brakes as late as it can, and not earlier because something is near but not in the
 way. It stops before singularities too, and commands that lead away again are
-followed. `headless_arm_servo` moves onto a table, brakes for a box that
-appears and follows a target that goes around in a circle, 1 mm behind it.
+followed.
+
+Where the way is blocked, the arm does not just stop: it goes on along the obstacle,
+or the elbow gets out of the way, as long as that brings the tool further and without
+turning it. Each step on that way is checked like any other. It reports `Sliding` then.
+`ServoConfig::slide` turns this off, for tasks in which the tool has to stay on its line.
+
+`headless_arm_servo` moves onto a table, brakes for a box that appears, follows a
+target that goes around in a circle, 1 mm behind it, and slides along a wall.
 
 The comparison with MoveIt Servo gives both 2 s of a constant velocity of the tool
 from random states in the scene above, then 0.6 s to stop; many of these lead into
@@ -461,15 +468,18 @@ second instead of 10, and its Butterworth filter, which is its default:
 
 | Arm | Servo | Touching | Beyond a joint limit | Way along the command | Off its line, mean / worst | Highest acceleration / limit | Time per step, median / 99 % / longest |
 |---|---|---|---|---|---|---|---|
-| Example arm (6 joints) | **ours** | **0** | **0** | **0.34 m** | 3.4 / 37 mm | **1.0** | **0.02** / 0.10 / 0.3 ms |
+| Example arm (6 joints) | **ours** | **0** | **0** | **0.42 m** | 81 / 289 mm | **1.0** | **0.04** / 0.26 / 1.2 ms |
+| | **ours**, not sliding | **0** | **0** | 0.34 m | 3.4 / 37 mm | **1.0** | **0.03** / 0.16 / 0.5 ms |
 | | MoveIt, as in its example | 12 | 1 | 0.32 m | 1.0 / 6 mm | 26 | 0.20 / 0.60 / 21 ms |
 | | MoveIt, 100 checks/s | 9 | 1 | 0.31 m | 1.0 / 8 mm | 21 | 0.18 / 0.45 / 14 ms |
 | | MoveIt, Butterworth | 2 | 0 | 0.26 m | **0.3 / 1 mm** | 14 | 0.17 / 0.28 / 1.9 ms |
-| Panda (7 joints) | **ours** | **0** | 0 | **0.30 m** | 1.9 / 11 mm | **1.0** | **0.02** / 0.93 / 5.4 ms |
+| Panda (7 joints) | **ours** | **0** | 0 | **0.33 m** | 11 / 66 mm | **1.0** | **0.03** / 3.10 / 6.9 ms |
+| | **ours**, not sliding | **0** | 0 | 0.30 m | 1.9 / 11 mm | **1.0** | **0.02** / 1.47 / 5.9 ms |
 | | MoveIt, as in its example | 4 | 0 | 0.23 m | 0.7 / 4 mm | 18 | 0.22 / 0.34 / 4.2 ms |
 | | MoveIt, 100 checks/s | 2 | 0 | 0.22 m | 0.7 / 4 mm | 16 | 0.19 / 0.33 / 7.7 ms |
 | | MoveIt, Butterworth | 0 | 0 | 0.17 m | **0.2 / 1 mm** | 14 | 0.19 / 0.31 / 1.7 ms |
-| Fanuc | **ours** | **0** | 0 | **0.36 m** | 1.6 / 4 mm | **1.0** | **0.02** / 1.40 / 5.7 ms |
+| Fanuc | **ours** | **0** | 0 | **0.40 m** | 42 / 395 mm | **1.0** | **0.03** / 1.00 / 5.5 ms |
+| | **ours**, not sliding | **0** | 0 | 0.35 m | 1.4 / 4 mm | **1.0** | **0.02** / 2.12 / 6.5 ms |
 | | MoveIt, as in its example | 1 | 0 | 0.34 m | 0.4 / 2 mm | 13 | 0.19 / 0.34 / 2.0 ms |
 | | MoveIt, 100 checks/s | 2 | 0 | 0.34 m | 0.4 / 2 mm | 7 | 0.17 / 0.30 / 0.9 ms |
 | | MoveIt, Butterworth | 1 | 0 | 0.26 m | **0.3 / 1 mm** | 7 | 0.16 / 0.27 / 1.5 ms |
@@ -477,8 +487,10 @@ second instead of 10, and its Butterworth filter, which is its default:
 - **Touching** counts tasks. MoveIt Servo slows down the closer the arm is to
   something, whichever way it moves, and checks where the arm is, not where it is
   going to stop.
-- **MoveIt keeps closer to the line.** It does so with accelerations beyond the limits
-  in 38 to 40 of 40 tasks, in every setting. Ours keeps the limits, so where joints
+- **Sliding leaves the line**, that is what it is for: 9 to 22 % further along the
+  command, up to 40 cm beside its line at worst.
+- **MoveIt keeps closer to the line**, also than ours without sliding. It does so with
+  accelerations beyond the limits in 38 to 40 of 40 tasks, in every setting. Ours keeps the limits, so where joints
   have to speed up or brake quickly, mostly next to singularities, the tool leaves
   the line by up to a few centimetres.
 - **The highest accelerations** of MoveIt include its stops for a collision: it sends
@@ -488,16 +500,43 @@ second instead of 10, and its Butterworth filter, which is its default:
   thread of its own. `ServoConfig::time_limit`, half a period here, bounds them: what
   cannot be checked in time is not done, and the arm brakes. It is off by default;
   without it single steps of the Fanuc took up to 43 ms.
-- **Another 40 tasks per arm** (`--seed 1300`, ours only) had none touching, none
-  beyond the limits, and at most 27 mm off the line.
+- **Another 40 tasks per arm** (`--seed 1300`, ours without sliding) had none touching,
+  none beyond the limits, and at most 27 mm off the line.
 - **How it was run:** MoveIt Servo through its C++ interface, handled as its
   `servo_node` does, in real time and with three arms at a time on four cores. The arms are
   perfect: they are where they were sent at once.
 - **Limits:** no real arm has been moved with it. The promise not to touch anything
   holds for a scene that stays as it is; when something new gets in the way the arm
-  brakes at once, which may be too late. It stops in front of obstacles and does not
-  slide along them. A limited jerk adds a delay (`Servo::delay`). It keeps 1 mm away
-  from everything on top of the padding.
+  brakes at once, which may be too late. A limited jerk adds a delay (`Servo::delay`).
+  It keeps 1 mm away from everything on top of the padding, and slides 2 mm away.
+
+The second comparison gives a target pose instead, 6 s to get there, and the same
+three settings of MoveIt Servo. In half of the 40 tasks per arm an object is in the
+straight way, which would work without it. An arm has arrived if it is within 5 mm and
+0.02 rad (`--servo --queries 40 --seed 2100`, not used to develop this):
+
+| Arm | Servo | Arrived, way free | Arrived, object in the way | Left if in the way, median | Touching | Highest acceleration / limit |
+|---|---|---|---|---|---|---|
+| Example arm | **ours** | **19/20** | **7/20** | **58 mm** | **0** | **1.0** |
+| | ours, not sliding | **19/20** | 0/20 | 221 mm | **0** | **1.0** |
+| | MoveIt, as in its example | 8/20 | 0/20 | 213 mm | 16 | 35 |
+| | MoveIt, 100 checks/s | 8/20 | 0/20 | 222 mm | 12 | 30 |
+| | MoveIt, Butterworth | 11/20 | 0/20 | 231 mm | 2 | 17 |
+| Panda | **ours** | **19/20** | **11/20** | **0 mm** | **0** | **1.0** |
+| | ours, not sliding | **19/20** | 1/20 | 196 mm | **0** | **1.0** |
+| | MoveIt, as in its example | 12/20 | 0/20 | 184 mm | 14 | 23 |
+| | MoveIt, 100 checks/s | 14/20 | 0/20 | 202 mm | 7 | 18 |
+| | MoveIt, Butterworth | 16/20 | 1/20 | 209 mm | 1 | 13 |
+| Fanuc | **ours** | **20/20** | **2/20** | **79 mm** | **0** | **1.0** |
+| | ours, not sliding | **20/20** | 1/20 | 141 mm | **0** | **1.0** |
+| | MoveIt, as in its example | **20/20** | 0/20 | 153 mm | 8 | 23 |
+| | MoveIt, 100 checks/s | **20/20** | 0/20 | 153 mm | 4 | 28 |
+| | MoveIt, Butterworth | **20/20** | 0/20 | 159 mm | 5 | 13 |
+
+- **Sliding does not replace a planner.** Two in three of the blocked targets, and 18 of
+  20 with the Fanuc, were still not reached: the arm never moves away from the target to get
+  around something, so it ends in front of a flat side or with a link behind an edge.
+  It stops there and says `Blocked`; plan a motion then.
 
 ## When a plan fails
 
@@ -657,4 +696,4 @@ files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Two arms: handing over, and tasks for both at once.
-3. Servoing that slides along obstacles instead of stopping in front of them.
+3. Planning a way around when servoing towards a target ends in front of an obstacle.

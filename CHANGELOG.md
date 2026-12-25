@@ -96,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state for the motors. It takes a step only if the arm can still brake after it
   without touching anything or leaving its limits. Example `headless_arm_servo`,
   compared with MoveIt Servo in [docs/moveit_parity.md](docs/moveit_parity.md).
+- `Servo` slides along obstacles and joint limits instead of stopping in front of
+  them (`ServoConfig::slide`, on by default, and `ServoStatus::Sliding`), with
+  every step checked as before.
 - Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
   and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
   gradually from rest and back to it, and motions take little longer

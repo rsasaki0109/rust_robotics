@@ -345,6 +345,7 @@ impl Mesh {
         from_point: impl Fn(&Vector3<f64>) -> f64,
         within: &Vector3<f64>,
         need: Need,
+        mut note: impl FnMut(usize),
     ) -> f64 {
         let mut nearest = Nearest::new(need);
         let mut stack = vec![(0.0, 0.0, 0)];
@@ -353,15 +354,19 @@ impl Mesh {
                 continue;
             }
             match self.nodes[k].content {
-                Content::Triangle(t) => {
-                    let t = &self.triangles[t];
+                Content::Triangle(index) => {
+                    let t = &self.triangles[index];
                     let between = self.nodes[k].centre - within;
-                    if nearest.found(convex::distance(
+                    let distance = convex::distance(
                         |way| furthest(t, way),
                         &support,
                         between,
                         nearest.nearer(),
-                    )) {
+                    );
+                    if nearest.could_be(distance) {
+                        note(index);
+                    }
+                    if nearest.found(distance) {
                         return nearest.distance;
                     }
                 }
@@ -383,7 +388,13 @@ impl Mesh {
 
     /// Distance to another mesh, whose pose in the coordinates of this one is
     /// given.
-    pub(crate) fn distance_to_mesh(&self, other: &Self, pose: &Frame, need: Need) -> f64 {
+    pub(crate) fn distance_to_mesh(
+        &self,
+        other: &Self,
+        pose: &Frame,
+        need: Need,
+        mut note: impl FnMut(usize, usize),
+    ) -> f64 {
         let to_other = pose.inverse();
         // How far a box of the one reaches along the axes of the other.
         let (reach_a, reach_b) = (to_other.spread(), pose.spread());
@@ -407,16 +418,22 @@ impl Mesh {
             }
             let (a, b) = (&self.nodes[k], &other.nodes[l]);
             match (&a.content, &b.content) {
-                (Content::Triangle(s), Content::Triangle(t)) => {
-                    let s = &self.triangles[*s];
-                    let t = other.triangles[*t].each_ref().map(|p| pose.transform(p));
+                (Content::Triangle(first), Content::Triangle(second)) => {
+                    let s = &self.triangles[*first];
+                    let t = other.triangles[*second]
+                        .each_ref()
+                        .map(|p| pose.transform(p));
                     let between = a.centre - t[0];
-                    if nearest.found(convex::distance(
+                    let distance = convex::distance(
                         |way| furthest(s, way),
                         |way| furthest(&t, way),
                         between,
                         nearest.nearer(),
-                    )) {
+                    );
+                    if nearest.could_be(distance) {
+                        note(*first, *second);
+                    }
+                    if nearest.found(distance) {
                         return nearest.distance;
                     }
                 }
@@ -743,7 +760,7 @@ pub(crate) mod tests {
                 [0.0, 0.0, 0.1],
                 [0.1, 0.1, 0.4],
             ));
-            let from = |need| mesh.distance_to_convex(|_| p, |q| (p - q).norm(), &p, need);
+            let from = |need| mesh.distance_to_convex(|_| p, |q| (p - q).norm(), &p, need, |_| ());
             let found = from(Need::EXACT);
             assert!((found - expected).abs() < 1e-5, "{found} {expected}");
             let rough = from(ROUGH);
@@ -774,8 +791,8 @@ pub(crate) mod tests {
                     expected = expected.min(convex::distance(s, t, between, Need::EXACT));
                 }
             }
-            let there = a.distance_to_mesh(&b, &pose, Need::EXACT);
-            let back = b.distance_to_mesh(&a, &pose.inverse(), Need::EXACT);
+            let there = a.distance_to_mesh(&b, &pose, Need::EXACT, |_, _| ());
+            let back = b.distance_to_mesh(&a, &pose.inverse(), Need::EXACT, |_, _| ());
             assert!((there - back).abs() < 1e-5, "{there} {back}");
             // Or one is inside the other, which has no nearest triangles.
             assert!((there - expected).abs() < 1e-5 || there == 0.0);
@@ -795,8 +812,14 @@ pub(crate) mod tests {
             let small = Mesh::new(small).unwrap();
             let same = Frame::new(&Isometry3::identity());
             for need in [ROUGH, Need::EXACT] {
-                assert_eq!(mesh.distance_to_mesh(&small, &same, need) == 0.0, inside);
-                assert_eq!(small.distance_to_mesh(&mesh, &same, need) == 0.0, inside);
+                assert_eq!(
+                    mesh.distance_to_mesh(&small, &same, need, |_, _| ()) == 0.0,
+                    inside
+                );
+                assert_eq!(
+                    small.distance_to_mesh(&mesh, &same, need, |_, _| ()) == 0.0,
+                    inside
+                );
             }
         }
     }

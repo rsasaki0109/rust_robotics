@@ -89,7 +89,8 @@ int main(int argc, char** argv)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     moveit_servo::Servo servo(node, listener, monitor);
-    servo.setCommandType(moveit_servo::CommandType::TWIST);
+    const bool to_pose = task["goal"].IsDefined();
+    servo.setCommandType(to_pose ? moveit_servo::CommandType::POSE : moveit_servo::CommandType::TWIST);
     auto state = monitor->getStateMonitor()->getCurrentState();
     const auto* group = state->getJointModelGroup(params.move_group_name);
     state->setJointGroupPositions(group, q);
@@ -104,8 +105,16 @@ int main(int argc, char** argv)
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     moveit_servo::TwistCommand command{ world["frame"].as<std::string>(), Eigen::Vector<double, 6>::Zero() };
-    for (int i = 0; i < 6; ++i)
-      command.velocities[i] = task["twist"][i].as<double>();
+    moveit_servo::PoseCommand pose{ world["frame"].as<std::string>(), Eigen::Isometry3d::Identity() };
+    if (to_pose)
+    {
+      const auto goal = task["goal"].as<std::vector<double>>();
+      pose.pose = Eigen::Translation3d(goal[0], goal[1], goal[2]) *
+                  Eigen::Quaterniond(goal[3], goal[4], goal[5], goal[6]);
+    }
+    else
+      for (int i = 0; i < 6; ++i)
+        command.velocities[i] = task["twist"][i].as<double>();
     const int steps = task["steps"].as<int>(), stop = task["stop"].as<int>();
     std::vector<std::vector<double>> path{ q };
     std::vector<double> times;
@@ -121,7 +130,7 @@ int main(int argc, char** argv)
       moveit_servo::KinematicState wanted;
       if (k < steps)
       {
-        wanted = servo.getNextJointState(state, command);
+        wanted = to_pose ? servo.getNextJointState(state, pose) : servo.getNextJointState(state, command);
       }
       else
       {

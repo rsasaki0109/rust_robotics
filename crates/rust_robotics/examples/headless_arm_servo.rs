@@ -4,6 +4,8 @@
 //! 1. "Down" onto a table: it brakes in time, and goes back up.
 //! 2. A box appears on the way while it is moving: it brakes at once.
 //! 3. It follows a target that goes around in a circle.
+//! 4. Told to go into a wall at an angle it slides along it, and with
+//!    `slide: false` it stops in front of it.
 //!
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
@@ -117,6 +119,23 @@ fn main() -> Result<()> {
     }
     println!("  at most {:.1} mm behind it", 1e3 * worst);
 
+    println!("Into a wall at an angle");
+    let from = run.tool().translation.vector;
+    run.block("wall", [0.2, 0.02, 0.2], [from.x, from.y + 0.15, from.z]);
+    let q = run.servo.positions().to_vec();
+    let mut far = [0.0; 2];
+    for (slide, far) in [false, true].into_iter().zip(&mut far) {
+        let config = ServoConfig {
+            slide,
+            ..Default::default()
+        };
+        run.servo = Servo::new(run.scene.chain(), &q, config)?;
+        let name = if slide { "sliding" } else { "stopping" };
+        run.go(name, &along(-0.1, 0.2, 0.0), 150)?;
+        *far = from.x - run.tool().translation.x;
+        println!("  {:.0} mm along the wall in the end", 1e3 * *far);
+    }
+
     println!(
         "Never closer than {:.1} mm to anything; longest step {:.0} us",
         1e3 * run.closest,
@@ -124,6 +143,9 @@ fn main() -> Result<()> {
     );
     if run.closest < 0.01 || worst > 0.01 {
         return Err("the arm came too close or lost the target".into());
+    }
+    if far[1] < 1.5 * far[0] {
+        return Err("sliding should make the difference".into());
     }
     Ok(())
 }

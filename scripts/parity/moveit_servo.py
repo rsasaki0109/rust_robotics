@@ -9,7 +9,8 @@
 Everything is set as in the configuration that MoveIt Servo ships for the Panda
 arm, unless told otherwise. Takes as long as the motions do.
 
-Writes servo/results_moveit_<filter>_<rate>.json.
+With --goals it runs those of servo_goals/. Writes
+results_moveit_<filter>_<rate>.json next to the tasks.
 """
 
 import argparse
@@ -33,9 +34,11 @@ def main():
     parser.add_argument("dir", nargs="?", default="target/parity")
     parser.add_argument("--filter", choices=FILTERS, default="acceleration")
     parser.add_argument("--rate", type=float, default=10.0, help="collision checks per second")
+    parser.add_argument("--goals", action="store_true", help="the targets to move to instead")
     parser.add_argument("--harness", default="target/servo_harness/servo_harness")
     args = parser.parse_args()
-    moveit_dir, servo_dir = (os.path.join(args.dir, d) for d in ("moveit", "servo"))
+    moveit_dir = os.path.join(args.dir, "moveit")
+    servo_dir = os.path.join(args.dir, "servo_goals" if args.goals else "servo")
     with open(os.path.join(servo_dir, "tasks.json")) as f:
         tasks = json.load(f)
     tasks["label"] = f"MoveIt Servo ({args.filter}, {args.rate:g} Hz)"
