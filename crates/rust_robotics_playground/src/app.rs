@@ -365,7 +365,7 @@ impl PlaygroundApp {
                 "Why does the arm find no path? Open a recorded plan, see what touches, try what helps."
             }
             PlaygroundTab::YourArm => {
-                "Drop the folder with the URDF of your robot: see what is wrong with it, and let the arm plan."
+                "Drop the folder with the URDF or xacro file of your robot: see what is wrong with it, and let the arm plan."
             }
         }
     }

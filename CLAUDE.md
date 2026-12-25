@@ -43,9 +43,9 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録した走行 (navigator_node の NAVIGATOR_RECORD) をそのまま再現
-cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF とそのフォルダ・.zip は Your Arm タブ)
+cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ)
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
-cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
+cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (xacro も ROS・Python なしでそのまま読める: `robot.urdf.xacro 名前:=値`、`--urdf OUT` で変換だけ。`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
 cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation  # 工具を傾けずに運ぶ (拘束つき計画)
 cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation   # つかむ・運ぶ・置く

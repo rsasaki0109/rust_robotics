@@ -15,6 +15,7 @@ use rust_robotics::manipulation::sample_robots::{arm6_with_fingers, ARM6_URDF};
 use rust_robotics::manipulation::setup::{
     find_arms, ArmSetup, Files, Finding, SetupConfig, Severity, Trial,
 };
+use rust_robotics::manipulation::xacro::{self, Argument};
 use rust_robotics::manipulation::{
     PlanRecord, PlanningScene, RecordedGoal, RobotModel, Shape, WorldObject,
 };
@@ -111,6 +112,77 @@ impl Aim {
     }
 }
 
+/// Makes a URDF from a xacro file. Where the value of an argument makes no sense
+/// and it was not given, one that does is chosen.
+fn make(
+    files: &Files,
+    path: &str,
+    given: &mut Vec<(String, String)>,
+) -> Result<xacro::Xacro, Box<xacro::XacroError>> {
+    const TRIES: usize = 4;
+    for _ in 0..TRIES {
+        let error = match xacro::from_files(files, path, given) {
+            Ok(made) => return Ok(made),
+            Err(error) => error,
+        };
+        match error.closest_choice() {
+            Some((name, value)) if given.iter().all(|(n, _)| *n != name) => {
+                given.push((name, value));
+            }
+            _ => return Err(error),
+        }
+    }
+    xacro::from_files(files, path, given)
+}
+
+/// One argument to choose or to write; what it is now, if that changed.
+fn argument_ui(
+    ui: &mut egui::Ui,
+    replay: &mut PlanReplayDemo,
+    argument: &mut Argument,
+) -> Option<(String, String)> {
+    let before = argument.value.clone();
+    let mut done = true;
+    let place = format!("argument_{}", argument.name);
+    if argument.choices.len() > 1 {
+        ui.horizontal(|ui| {
+            ui.label(&argument.name);
+            let list = egui::ComboBox::from_id_salt(&place)
+                .selected_text(&argument.value)
+                .show_ui(ui, |ui| {
+                    for choice in &argument.choices {
+                        ui.selectable_value(&mut argument.value, choice.clone(), choice);
+                    }
+                });
+            replay.place(place, &list.response);
+        });
+    } else if let "true" | "false" = &argument.value.to_lowercase()[..] {
+        let mut on = argument.value.eq_ignore_ascii_case("true");
+        let toggle = ui.checkbox(&mut on, &argument.name);
+        replay.place(place, &toggle);
+        if toggle.changed() {
+            argument.value = on.to_string();
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(&argument.name);
+            // What is written is kept until it is finished.
+            let id = ui.id().with(&place);
+            let mut text = ui.data(|d| d.get_temp(id)).unwrap_or(before.clone());
+            let field = ui.text_edit_singleline(&mut text);
+            replay.place(place, &field);
+            done = field.lost_focus();
+            if field.has_focus() {
+                ui.data_mut(|d| d.insert_temp(id, text));
+            } else {
+                ui.data_mut(|d| d.remove::<String>(id));
+                argument.value = text;
+            }
+        });
+    }
+    (done && argument.value != before).then(|| (argument.name.clone(), argument.value.clone()))
+}
+
 fn angles(pose: &Isometry3<f64>) -> [f64; 3] {
     let (roll, pitch, yaw) = pose.rotation.euler_angles();
     [roll, pitch, yaw].map(f64::to_degrees)
@@ -131,6 +203,15 @@ pub struct YourArmDemo {
     /// Robots among the files, those with an arm first.
     robots: Vec<String>,
     robot: String,
+    /// The URDF of it, which is another file where it is made from xacro.
+    urdf: String,
+    /// What a xacro file was given, and all that it can be given.
+    given: Vec<(String, String)>,
+    arguments: Vec<Argument>,
+    /// Those that were chosen here, as those in the file do not work.
+    guessed: Vec<String>,
+    /// Packages that it names and that are not there.
+    lacking: Vec<String>,
     /// First and last link that were chosen.
     links: Option<(String, String)>,
     setup: Option<ArmSetup>,
@@ -166,6 +247,11 @@ impl Default for YourArmDemo {
             error: None,
             robots: Vec::new(),
             robot: String::new(),
+            urdf: String::new(),
+            given: Vec::new(),
+            arguments: Vec::new(),
+            guessed: Vec::new(),
+            lacking: Vec::new(),
             links: None,
             setup: None,
             took: Duration::ZERO,
@@ -213,9 +299,18 @@ impl YourArmDemo {
         self.asked.clear();
         self.reader = Reader::default();
         self.robots.clear();
-        self.robot.clear();
-        self.links = None;
+        self.choose_robot(String::new());
         self.drop_setup();
+    }
+
+    fn choose_robot(&mut self, robot: String) {
+        self.robot = robot;
+        self.urdf = self.robot.clone();
+        self.links = None;
+        self.given.clear();
+        self.arguments.clear();
+        self.guessed.clear();
+        self.lacking.clear();
     }
 
     /// The robot stays, what was made of it does not.
@@ -233,7 +328,8 @@ impl YourArmDemo {
         self.error = None;
         if folder.is_empty() {
             self.error = Some(
-                "There is nothing of a robot in this: no .urdf, .zip, .stl, .obj or .dae".into(),
+                "There is nothing of a robot in this: no .urdf, .xacro, .zip, .stl, .obj or .dae"
+                    .into(),
             );
             return;
         }
@@ -252,15 +348,17 @@ impl YourArmDemo {
     /// What came with nothing more to unpack: a robot, or what one lacks.
     fn sort_in(&mut self) {
         let came = std::mem::take(&mut self.came);
-        if self.lacks_meshes() {
+        let mut parts = came.iter().flat_map(|(path, _)| path.split('/'));
+        let needed = parts.any(|part| self.lacking.iter().any(|l| l == part));
+        if needed || self.lacks_meshes() {
             let mut files = self.files.clone();
             for (path, _) in &came {
                 if !self.handles.contains_key(path) {
                     files.add(path, None);
                 }
             }
-            let count = |files: &Files| files.meshes_of(&self.robot).map_or(0, |m| m.len());
-            if count(&files) > count(&self.files) {
+            let count = |files: &Files| files.meshes_of(&self.urdf).map_or(0, |m| m.len());
+            if needed || count(&files) > count(&self.files) {
                 self.files = files;
                 for (path, handle) in came {
                     self.handles.entry(path).or_insert(handle);
@@ -270,21 +368,17 @@ impl YourArmDemo {
                 return;
             }
         }
-        let any = |end: &str| came.iter().map(|f| &f.0).find(|path| path.ends_with(end));
-        if any(".urdf").is_none() {
+        let robots = ["urdf", "xacro"];
+        if !came
+            .iter()
+            .any(|(path, _)| robots.contains(&&ending(path)[..]))
+        {
             self.step = Step::Idle;
-            // Named like that, it is the whole robot and no part of one.
-            let xacro = any(".urdf.xacro").or_else(|| any(".xacro"));
-            self.error = Some(match (xacro, self.lacks_meshes()) {
-                (Some(path), _) => {
-                    let name = path.rsplit('/').next().unwrap_or(path);
-                    format!(
-                        "There is no .urdf in this, but a xacro file, which makes one. Run `xacro {name} > robot.urdf`, then drop robot.urdf together with this folder, or one after the other."
-                    )
-                }
-                (None, true) => "The meshes that are missing are not in this.".to_owned(),
-                (None, false) => "There is no .urdf in this.".to_owned(),
-            });
+            let why = match self.lacks_meshes() {
+                true => "The meshes that are missing are not in this.",
+                false => "There is no .urdf and no .xacro in this.",
+            };
+            self.error = Some(why.to_owned());
             return;
         }
         self.forget();
@@ -309,18 +403,81 @@ impl YourArmDemo {
     }
 
     /// Puts the robots with an arm first, and of those the ones that are less
-    /// deep down.
+    /// deep down. Most xacro files are only a part of others.
     fn find_robots(&mut self) {
-        let mut robots: Vec<(bool, usize, String)> = Vec::new();
-        for path in self.handles.keys().filter(|p| ending(p) == "urdf") {
-            let text = self.files.text(path).unwrap_or_default();
+        let mut robots = Vec::new();
+        let mut parts = BTreeSet::new();
+        for path in self.handles.keys() {
+            let is_xacro = ending(path) == "xacro";
+            if !is_xacro && ending(path) != "urdf" {
+                continue;
+            }
+            let mut failed = false;
+            let text = match is_xacro {
+                true => {
+                    let made = make(&self.files, path, &mut Vec::new());
+                    failed = made.is_err();
+                    made.map(|made| {
+                        parts.extend(made.files.into_iter().skip(1));
+                        made.urdf
+                    })
+                    .unwrap_or_default()
+                }
+                false => self.files.text(path).unwrap_or_default(),
+            };
             let model = RobotModel::from_urdf_str(&text);
             let armed = model.is_ok_and(|model| !find_arms(&model).is_empty());
-            robots.push((!armed, path.matches('/').count(), path.clone()));
+            // Named like that, it is the whole robot and no part of one.
+            let part = is_xacro && !path.ends_with(".urdf.xacro");
+            robots.push((!armed, !failed, is_xacro, part, path.clone()));
         }
-        robots.sort();
-        self.robots = robots.into_iter().map(|r| r.2).collect();
-        self.robot = self.robots.first().cloned().unwrap_or_default();
+        let armed = robots.iter().any(|r| !r.0);
+        let named = robots.iter().any(|r| !r.3);
+        robots.retain(|(unarmed, fine, is_xacro, part, path)| {
+            let part_of = parts.contains(std::path::Path::new(path));
+            // One that lacks something could be the robot that is meant.
+            let hopeless = armed && (*fine || *part) || !armed && named && *part;
+            !*is_xacro || !*unarmed && !part_of || *unarmed && !part_of && !hopeless
+        });
+        robots.sort_by_key(|(unarmed, fine, is_xacro, part, path)| {
+            let depth = path.matches('/').count();
+            (*unarmed, *fine, *is_xacro, *part, depth, path.clone())
+        });
+        self.robots = robots.into_iter().map(|r| r.4).collect();
+        let first = self.robots.first().cloned().unwrap_or_default();
+        self.choose_robot(first);
+    }
+
+    /// Makes the URDF if the robot is a xacro file; whether there is one.
+    fn make_urdf(&mut self) -> bool {
+        if ending(&self.robot) != "xacro" {
+            return true;
+        }
+        let before = self.given.len();
+        let made = make(&self.files, &self.robot, &mut self.given);
+        let chosen = self.given.iter().skip(before).map(|(name, _)| name.clone());
+        self.guessed.extend(chosen);
+        match made {
+            Ok(made) => {
+                self.urdf = format!("{}.urdf", self.robot);
+                self.files.add(&self.urdf, Some(made.urdf.into_bytes()));
+                self.arguments = made.arguments;
+                self.lacking = made.missing_packages;
+                true
+            }
+            Err(e) => {
+                self.error = Some(match e.missing_packages.is_empty() {
+                    true => e.to_string(),
+                    false => format!(
+                        "{e}. Drop the folder of the package {} as well: it is added.",
+                        e.missing_packages.join(", ")
+                    ),
+                });
+                self.arguments = e.arguments;
+                self.lacking = e.missing_packages;
+                false
+            }
+        }
     }
 
     fn advance(&mut self, ctx: &egui::Context) {
@@ -379,13 +536,20 @@ impl YourArmDemo {
                 }
                 ctx.request_repaint();
                 let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
-                if self.ask(ctx, |p| ending(p) == "urdf" || name(p) == "package.xml") {
+                let texts = ["urdf", "xacro", "yaml", "yml"];
+                let is_text = |p: &str| texts.contains(&&ending(p)[..]);
+                if self.ask(ctx, |p| is_text(p) || name(p) == "package.xml") {
                     return;
                 }
                 if self.robot.is_empty() {
                     self.find_robots();
                 }
-                let meshes = self.files.meshes_of(&self.robot);
+                if !self.make_urdf() {
+                    self.replay.clear(String::new(), "");
+                    self.step = Step::Idle;
+                    return;
+                }
+                let meshes = self.files.meshes_of(&self.urdf);
                 let meshes: BTreeSet<_> = meshes.unwrap_or_default().into_iter().collect();
                 if !self.ask(ctx, |p| meshes.contains(std::path::Path::new(p))) {
                     self.replay.wait("Working out which links can touch…");
@@ -412,7 +576,7 @@ impl YourArmDemo {
             ..Default::default()
         };
         let begin = web_time::Instant::now();
-        let setup = ArmSetup::from_files(&self.files, &self.robot, &config);
+        let setup = ArmSetup::from_files(&self.files, &self.urdf, &config);
         self.took = begin.elapsed();
         match setup {
             Ok(setup) => {
@@ -427,7 +591,7 @@ impl YourArmDemo {
                 self.plan();
             }
             Err(e) => {
-                let text = self.files.text(&self.robot).unwrap_or_default();
+                let text = self.files.text(&self.urdf).unwrap_or_default();
                 let model = RobotModel::from_urdf_str(&text);
                 self.error = Some(match (model, e) {
                     (Ok(model), _) if find_arms(&model).is_empty() => format!(
@@ -603,6 +767,7 @@ impl YourArmDemo {
 
     pub fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         self.source(ctx, ui);
+        self.arguments_ui(ui);
         if self.setup.is_some() {
             self.robot_ui(ui);
             self.goal_ui(ui);
@@ -612,7 +777,7 @@ impl YourArmDemo {
         crate::ui_kit::how_it_works(
             ui,
             "urdf_how",
-            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer, there with xacro.",
+            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer. A xacro file is made into a URDF here as well, without ROS or Python.",
         );
     }
 
@@ -634,7 +799,7 @@ impl YourArmDemo {
         let _ = ctx;
         hint(
             ui,
-            "Or drop them anywhere here: a .urdf with the folder of its meshes, or a .zip of both. They stay on your computer.",
+            "Or drop them anywhere here: a .urdf or .xacro with the folder that it is in, or a .zip of it. They stay on your computer.",
         );
         ui.horizontal_wrapped(|ui| {
             hint(ui, "Or try");
@@ -677,9 +842,55 @@ impl YourArmDemo {
             }
             if let Some(robot) = chosen {
                 self.drop_setup();
-                (self.robot, self.links) = (robot, None);
+                self.choose_robot(robot);
                 self.step = Step::Reading;
             }
+        }
+    }
+
+    /// What the xacro file can be asked for.
+    fn arguments_ui(&mut self, ui: &mut egui::Ui) {
+        if self.arguments.is_empty() {
+            return;
+        }
+        section(ui, "WHAT ITS XACRO FILE CAN BE GIVEN");
+        for name in &self.guessed {
+            let argument = self.arguments.iter().find(|a| a.name == *name);
+            if let Some(argument) = argument.filter(|a| !a.choices.is_empty()) {
+                hint(
+                    ui,
+                    &format!(
+                        "The file does not say which {name}: here is {}, choose yours.",
+                        argument.value
+                    ),
+                );
+            }
+        }
+        let mut changed = None;
+        let (some, more): (Vec<_>, Vec<_>) = self
+            .arguments
+            .iter_mut()
+            // One that has to be set is no use further down.
+            .partition(|a| a.choices.len() > 1 || a.default.is_none());
+        for argument in some {
+            changed = argument_ui(ui, &mut self.replay, argument).or(changed);
+        }
+        if !more.is_empty() {
+            let title = format!("More of it ({})", more.len());
+            egui::CollapsingHeader::new(title)
+                .id_salt("urdf_arguments")
+                .show(ui, |ui| {
+                    for argument in more {
+                        changed = argument_ui(ui, &mut self.replay, argument).or(changed.take());
+                    }
+                });
+        }
+        if let Some((name, value)) = changed {
+            self.guessed.retain(|n| *n != name);
+            self.given.retain(|(n, _)| *n != name);
+            self.given.push((name, value));
+            self.drop_setup();
+            self.step = Step::Reading;
         }
     }
 
@@ -874,6 +1085,14 @@ impl YourArmDemo {
                     });
                 }
             }
+            if self.urdf != self.robot {
+                let urdf = ui.button("Save the URDF");
+                self.replay.place("urdf", &urdf);
+                if urdf.clicked() {
+                    let text = self.files.text(&self.urdf).unwrap_or_default();
+                    self.saved = Some(files::save("robot.urdf", text.as_bytes()));
+                }
+            }
         });
         if let Some(saved) = &self.saved {
             hint(ui, saved);
@@ -936,6 +1155,9 @@ impl YourArmDemo {
         set("ready", u8::from(ready).to_string());
         set("error", self.error.clone().unwrap_or_default());
         set("robot", self.robot.clone());
+        let given = self.arguments.iter();
+        let given: Vec<_> = given.map(|a| format!("{}:={}", a.name, a.value)).collect();
+        set("arguments", given.join(" "));
         set("robots", self.robots.len().to_string());
         set("took", self.took.as_millis().to_string());
         let trial = self.trial.as_ref();
@@ -1069,17 +1291,6 @@ mod tests {
     fn puts_together_what_is_dropped_one_after_the_other() {
         let mut demo = YourArmDemo::default();
         screen(&mut demo, SIZE);
-        // Something that has to be made into a URDF first.
-        let xacro = ("my_arm/urdf/arm.urdf.xacro".to_owned(), bytes("<robot/>"));
-        demo.open(vec![xacro.clone()]);
-        screen(&mut demo, SIZE);
-        let error = demo.error.clone().unwrap();
-        assert!(
-            error.contains("xacro arm.urdf.xacro > robot.urdf"),
-            "{error}"
-        );
-        assert!(demo.setup.is_some(), "the one before stays");
-
         demo.open(vec![("robot.urdf".into(), bytes(&with_mesh()))]);
         screen(&mut demo, SIZE);
         assert!(demo.lacks_meshes() && demo.error.is_none());
@@ -1088,7 +1299,7 @@ mod tests {
         screen(&mut demo, SIZE);
         assert!(demo.lacks_meshes() && demo.error.is_some());
         // The folder with the meshes, in which there is no URDF.
-        demo.open(vec![xacro, ("my_arm/meshes/arm.obj".into(), bytes(MESH))]);
+        demo.open(vec![("my_arm/meshes/arm.obj".into(), bytes(MESH))]);
         screen(&mut demo, SIZE);
         assert!(!demo.lacks_meshes(), "{:?}", demo.error);
         assert!(demo.robot == "robot.urdf" && path(&demo));
@@ -1102,6 +1313,77 @@ mod tests {
         assert!(demo
             .share_query()
             .ends_with("urdf_sample=mistakes&urdf_box=1"));
+    }
+
+    /// Some xacro files of which one is a robot, in two sizes.
+    fn with_sizes() -> Folder {
+        let head = r#"<robot name="$(arg name)" xmlns:xacro="http://www.ros.org/wiki/xacro">"#;
+        let body = with_mesh().replace("\"2.1\"", "\"${sizes['turn']}\"");
+        let (_, body) = body[body.find("<robot").unwrap()..]
+            .split_once('>')
+            .unwrap();
+        let arm = format!(
+            r#"{head}<xacro:arg name="name" default="mine"/>
+            <xacro:arg name="kind" default="choose"/><xacro:arg name="hand" default="false"/>
+            <xacro:include filename="$(find parts)/hand.xacro"/>
+            <xacro:property name="sizes" value="${{xacro.load_yaml('../config/$(arg kind)/sizes.yaml')}}"/>
+            <xacro:if value="$(arg hand)"><xacro:hand/></xacro:if>{body}"#
+        );
+        let file = |path: &str, text: &str| (path.to_owned(), bytes(text));
+        vec![
+            file("my_arm/urdf/arm.urdf.xacro", &arm),
+            file(
+                "my_arm/urdf/a_part.xacro",
+                &head.replace("$(arg name)", "p").replace('>', "/>"),
+            ),
+            file("my_arm/config/long/sizes.yaml", "turn: 2.1"),
+            file("my_arm/config/short/sizes.yaml", "turn: !degrees 90"),
+            file(
+                "my_arm/package.xml",
+                "<package><name>my_arm</name></package>",
+            ),
+            file("my_arm/meshes/arm.obj", MESH),
+        ]
+    }
+
+    #[test]
+    fn makes_a_robot_from_xacro() {
+        let mut demo = YourArmDemo::default();
+        demo.open(with_sizes());
+        screen(&mut demo, SIZE);
+        // It says what it lacks, and takes it as well.
+        let error = demo.error.clone().unwrap();
+        assert!(
+            error.contains("Drop the folder of the package parts"),
+            "{error}"
+        );
+        assert_eq!(demo.robots, ["my_arm/urdf/arm.urdf.xacro"]);
+        let hand = r#"<robot xmlns:xacro="http://www.ros.org/wiki/xacro"><xacro:macro name="hand"><link name="hand"/><joint name="wrist" type="fixed"><parent link="tool0"/><child link="hand"/></joint></xacro:macro></robot>"#;
+        demo.open(vec![("parts/hand.xacro".into(), bytes(hand))]);
+        screen(&mut demo, SIZE);
+        assert_eq!(demo.error, None);
+        assert!(path(&demo) && !demo.lacks_meshes());
+        // There is nothing called "choose".
+        assert_eq!(
+            (&demo.guessed[..], demo.arguments.len()),
+            (&["kind".into()][..], 3)
+        );
+        let turn = |demo: &YourArmDemo| {
+            let setup = demo.setup.as_ref().unwrap();
+            let uppers = setup.scene.chain().joints().iter().map(|j| j.upper);
+            uppers.fold(f64::INFINITY, f64::min)
+        };
+        assert_eq!(turn(&demo), 2.1);
+        demo.given = vec![
+            ("kind".into(), "short".into()),
+            ("hand".into(), "true".into()),
+        ];
+        demo.drop_setup();
+        demo.step = Step::Reading;
+        screen(&mut demo, [320.0, 740.0]);
+        assert_eq!(turn(&demo), 90f64.to_radians());
+        let model = &demo.setup.as_ref().unwrap().model;
+        assert!(model.links.iter().any(|l| l.name == "hand") && model.name == "mine");
     }
 
     #[test]
@@ -1147,6 +1429,10 @@ mod tests {
         let clock = web_time::Instant::now();
         screen(&mut demo, SIZE);
         println!("{:?}, of which {:?} to set up", clock.elapsed(), demo.took);
+        println!(
+            "{:#?}\n{:?}, given {:?}",
+            demo.robots, demo.error, demo.given
+        );
         let case = demo.replay.case.as_ref().unwrap();
         for _ in 0..5 {
             println!("{:?}", view::time_to_draw(case, [700, 500]));

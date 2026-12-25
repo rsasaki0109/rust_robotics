@@ -62,6 +62,7 @@ the target.
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
 | `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes, voxels |
 | Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
+| The program `xacro` | `xacro::from_file`, or `rr-arm` with a xacro file | done, see [xacro without ROS](#xacro-without-ros) |
 | Setup Assistant as a whole | `setup::ArmSetup`, command `rr-arm`, and [in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) | done without questions: arm, tool, matrix and home state are worked out; writes an SRDF, no launch files or controllers |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
@@ -310,9 +311,41 @@ arms, and robots with two arms.
   can be dropped afterwards. 19 folders with robots, most of them from the lists above, opened with
   the arm moving 2.8 s after the drop (median) in Chromium, without a graphics card; 18 took less
   than 5 s and the Romeo 15 s, as it is slow to plan for. In programs: `ArmSetup::from_files`.
-- **Limits:** a xacro file needs the program `xacro`, so the browser cannot open one: it says how to
-  make the URDF. Acceleration limits and grasps are not in a
-  URDF and stay up to you. Nothing was tried on a real arm.
+- **Limits:** acceleration limits and grasps are not in a URDF and stay up to you. Nothing was tried
+  on a real arm.
+
+### Xacro without ROS
+
+Manufacturers hand out xacro files, and turning one into a URDF used to take ROS, or at least Python.
+`rr-arm`, `ArmSetup` and the browser read them as they are; `rr-arm FILE NAME:=VALUE --urdf robot.urdf`
+only converts. In programs: `xacro::from_file` and `xacro::from_files`.
+
+```text
+$ rr-arm ur_description/urdf/ur.urdf.xacro
+...: cannot read '.../config/ur5x/visual_parameters.yaml' ... Set ur_type:=, one of ur3, ur3e, ur5, ...
+```
+
+- **What it knows:** macros with blocks, defaults and forwarded parameters, properties with their
+  scopes, conditions, includes with namespaces and wildcards, YAML with units, `$(find)`, `$(arg)`,
+  `$(env)`, and the part of Python that expressions use, with list comprehensions, `lambda`, text
+  formatting and `math`.
+- **What it adds:** the values that make sense for an argument, taken from the files that are there.
+  In the browser the closest one is taken for a first look, which it says, and the others are in a
+  list. An argument in the name of the robot can have its default later in the file: the original
+  refuses `ur.urdf.xacro` without `name:=`. A package that is not there only matters if one of its
+  files is needed.
+- **How it compares:** all 204 xacro files of 29 ROS packages, from UR, KUKA, Elite, Kinova, ROBOTIS
+  and others, were run through both, as they are and with one argument changed at a time: 512
+  cases. Where the original gave a robot, ours was the same one in 328 of 330 cases. In the other
+  two, one package was installed twice, and ours took the meshes next to the file. There were 18 more
+  that only ours could read, and 164 that neither could, mostly as the changed value made no sense.
+  574 small files, with an expression or a rule of the language each, were made to find differences.
+  Those left are odd: `1:2` in YAML is 62 for the original, and `${}` in a CDATA section stays.
+- **Speed:** the UR10e takes 4 ms, and 0.12 s with the original.
+- **In the browser**, folders with nothing but xacro files opened with the arm moving after 1 to 6 s:
+  UR, Elite, KUKA Agilus, iisy and iiwa, CRANE+, PRBT and TurtleBot3 with its arm.
+- **Limits:** dictionaries and lists cannot be changed in place, as with `append`; f-strings are not
+  known; comments are left out of the URDF.
 
 ## Limited jerk
 

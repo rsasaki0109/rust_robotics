@@ -42,7 +42,7 @@ interactive demos by what a visitor wants to try:
 | Planning | Grid planners, sampling planners, parking |
 | Localization & SLAM | Belief update lab, live PF/EKF, LiDAR SLAM and classical SLAM replays |
 | Control | Controller arena, drive replay, MPPI, ADMM formation |
-| Manipulation & flight | Arm lab, your arm (from its URDF), plan replay, box pushing, drone race |
+| Manipulation & flight | Arm lab, your arm (from its URDF or xacro file), plan replay, box pushing, drone race |
 
 Selecting a topic changes the real screenshot preview, suggested experiment,
 and demo list. Topic URLs such as `?topic=perception` reopen that selection;

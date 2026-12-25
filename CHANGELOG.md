@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Xacro files without ROS and Python: `rr-arm`, `ArmSetup` and Your Arm in the
+  playground read them as they are, and `rr-arm FILE --urdf OUT` only converts.
+  It says which values an argument can have. In programs: `xacro::from_file`,
+  `xacro::from_files` and `SetupConfig::xacro_arguments`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#xacro-without-ros).
 - Your Arm in the playground: drop the folder with a URDF and its meshes on the
   page, or a .zip of it, and `ArmSetup` runs in the browser. It shows the arm,
   what is wrong with the file, and plans to wherever the tool is dragged.

@@ -734,7 +734,7 @@ const playTiles = [
   {
     id: "urdf", topic: "interaction",
     title: "Your arm",
-    text: "Drop the folder with the URDF of your robot. See what is wrong with it, drag the tool anywhere, and watch the arm plan its way. Nothing to install, and nothing is sent.",
+    text: "Drop the folder with the URDF or xacro file of your robot. See what is wrong with it, drag the tool anywhere, and watch the arm plan its way. Nothing to install, and nothing is sent.",
     image: "assets/playground/your-arm.png",
     link: "playground/?tab=urdf&urdf_sample=arm&urdf_box=1"
   },

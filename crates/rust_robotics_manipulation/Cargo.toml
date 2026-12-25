@@ -23,6 +23,8 @@ rand = { workspace = true }
 roxmltree = "0.21"
 # std::time::Instant panics in browsers; this is the same type anywhere else.
 web-time = "1"
+# Settings that xacro files load.
+yaml-rust2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
@@ -12,6 +12,7 @@ use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::setup::{ArmSetup, SetupConfig, Severity};
 use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
+use rust_robotics::manipulation::xacro::{self, Argument};
 use rust_robotics::manipulation::{PlanRecord, Shape, WorldObject};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -21,7 +22,8 @@ Sets up an arm from its URDF file and tries it out.
 
 Usage: rr-arm FILE [NAME:=VALUE ...] [OPTIONS]
 
-FILE is a URDF, or a xacro file if `xacro` is installed, with its arguments.
+FILE is a URDF, or a xacro file with its arguments. That needs neither ROS nor
+the program xacro.
 
 Options:
   --packages FOLDER    where the packages with the meshes are, if they are not
@@ -32,6 +34,7 @@ Options:
   --to X,Y,Z[,R,P,Y]   plan from the home state to this place of the tool
                        [m, rad], as seen from the base; without angles, the
                        tool keeps its orientation
+  --urdf OUT           only write the URDF that a xacro file makes, - for here
   --save FOLDER        write a program to start from (main.rs), an SRDF and the
                        plan (plan.rrarm, to look at in the playground)
   --tries N            random goals to try for at most 10 s, 50 by default
@@ -43,7 +46,7 @@ to the place asked for.
 #[derive(Default)]
 struct Options {
     file: PathBuf,
-    arguments: Vec<String>,
+    urdf: Option<PathBuf>,
     setup: SetupConfig,
     boxes: Vec<[f64; 6]>,
     to: Option<(Vector3<f64>, Option<Vector3<f64>>)>,
@@ -77,6 +80,7 @@ fn options() -> Result<Option<Options>> {
             "--packages" => options.setup.package_dirs.push(value()?.into()),
             "--base" => options.setup.base = Some(value()?),
             "--tip" => options.setup.tip = Some(value()?),
+            "--urdf" => options.urdf = Some(value()?.into()),
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
             "--box" => {
@@ -94,8 +98,14 @@ fn options() -> Result<Option<Options>> {
                     _ => return Err("--to needs three or six numbers".into()),
                 });
             }
-            _ if word.starts_with('-') => return Err(format!("unknown option {word}").into()),
-            _ if word.contains(":=") => options.arguments.push(word),
+            _ if word.starts_with('-') && !word.contains(":=") => {
+                return Err(format!("unknown option {word}").into())
+            }
+            _ if word.contains(":=") => {
+                let (name, value) = word.split_once(":=").unwrap_or_default();
+                let argument = (name.to_string(), value.to_string());
+                options.setup.xacro_arguments.push(argument);
+            }
             _ if file.is_none() => file = Some(word),
             _ => return Err(format!("what is '{word}' for? There is a file already").into()),
         }
@@ -107,30 +117,51 @@ fn options() -> Result<Option<Options>> {
     Ok(Some(options))
 }
 
-/// The URDF, made by `xacro` if need be.
-fn read(options: &Options) -> Result<String> {
-    let file = &options.file;
-    if file.extension().map_or(true, |e| e != "xacro") {
-        return std::fs::read_to_string(file)
-            .map_err(|e| format!("cannot read '{}': {e}", file.display()).into());
-    }
-    let run = Command::new("xacro")
-        .arg(file)
-        .args(&options.arguments)
-        .output();
-    match run {
-        Ok(run) if run.status.success() => Ok(String::from_utf8(run.stdout)?),
-        Ok(run) => {
-            let why = String::from_utf8_lossy(&run.stderr);
-            Err(format!("xacro failed: {}", why.trim()).into())
+/// What a xacro file can be asked for, one line each.
+fn asked(arguments: &[Argument]) -> String {
+    let mut lines = String::new();
+    for argument in arguments {
+        let _ = write!(lines, "\n  {}:={}", argument.name, argument.value);
+        if argument.choices.len() > 1 {
+            let _ = write!(lines, "   (one of {})", argument.choices.join(", "));
         }
-        Err(e) => Err(format!(
-            "'{}' has to be made into a URDF by the program xacro, which did not start ({e}). \
-             Install it with `pip install xacro` or set up ROS in this terminal",
-            file.display()
-        )
-        .into()),
     }
+    lines
+}
+
+/// The URDF, made from a xacro file if need be.
+fn read(options: &Options) -> Result<(String, bool)> {
+    let file = &options.file;
+    let urdf = std::fs::read_to_string(file)
+        .map_err(|e| format!("cannot read '{}': {e}", file.display()))?;
+    if file.extension().map_or(true, |e| e != "xacro") && !xacro::is_xacro(&urdf) {
+        return Ok((urdf, false));
+    }
+    let setup = &options.setup;
+    let made = xacro::from_file(file, &setup.xacro_arguments, &setup.package_dirs);
+    let made = made.map_err(|e| match e.arguments.is_empty() {
+        true => e.to_string(),
+        false => format!("{e}\nThe file can be given:{}", asked(&e.arguments)),
+    })?;
+    for warning in &made.warnings {
+        eprintln!("WARNING: {warning}");
+    }
+    if !made.missing_packages.is_empty() {
+        let missing = made.missing_packages.join(", ");
+        eprintln!("WARNING: not found, but named: the packages {missing}");
+    }
+    if options.urdf.is_none() && !made.arguments.is_empty() {
+        let given = |a: &Argument| setup.xacro_arguments.iter().any(|(n, _)| *n == a.name);
+        let mut all = made.arguments;
+        let (shown, more): (Vec<_>, Vec<_>) =
+            all.drain(..).partition(|a| given(a) || a.choices.len() > 1);
+        println!("Made from xacro with{}", asked(&shown));
+        if !more.is_empty() {
+            let names: Vec<_> = more.iter().map(|a| &a.name[..]).collect();
+            println!("  and as it comes: {}", names.join(", "));
+        }
+    }
+    Ok((made.urdf, true))
 }
 
 fn list(values: &[f64]) -> String {
@@ -143,6 +174,13 @@ fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f6
     let (roll, pitch, yaw) = goal.rotation.euler_angles();
     let at = goal.translation.vector;
     let mut config = String::new();
+    if !options.setup.xacro_arguments.is_empty() {
+        config.push_str("\n        xacro_arguments: vec![");
+        for (name, value) in &options.setup.xacro_arguments {
+            let _ = write!(config, "\n            ({name:?}.into(), {value:?}.into()),");
+        }
+        config.push_str("\n        ],");
+    }
     for dir in &options.setup.package_dirs {
         let dir = dir.canonicalize().unwrap_or(dir.clone());
         let _ = write!(config, "\n        package_dirs: vec![{dir:?}.into()],");
@@ -221,7 +259,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
 }
 
 fn run(options: &Options) -> Result<bool> {
-    let urdf = read(options)?;
+    let (urdf, made) = read(options)?;
+    if let Some(out) = &options.urdf {
+        match out.to_str() {
+            Some("-") => print!("{urdf}"),
+            _ => std::fs::write(out, &urdf)
+                .map_err(|e| format!("cannot write '{}': {e}", out.display()))?,
+        }
+        return Ok(true);
+    }
     let begin = Instant::now();
     let mut setup = ArmSetup::from_urdf_str(&urdf, &options.file, &options.setup)?;
     let took = begin.elapsed().as_secs_f64();
@@ -312,12 +358,10 @@ fn run(options: &Options) -> Result<bool> {
 
     if let Some(folder) = &options.save {
         std::fs::create_dir_all(folder)?;
-        let mut file = options.file.canonicalize()?;
-        if file.extension().is_some_and(|e| e == "xacro") {
-            // The meshes are looked for from where a file is.
-            println!("The program needs $AMENT_PREFIX_PATH or --packages to find the meshes");
-            file = folder.canonicalize()?.join("robot.urdf");
-            std::fs::write(&file, &urdf)?;
+        let file = options.file.canonicalize()?;
+        if made {
+            // For other programs; the one written here starts from the xacro file.
+            std::fs::write(folder.join("robot.urdf"), &urdf)?;
         }
         let program = program(options, &file, &setup, &goal);
         std::fs::write(folder.join("main.rs"), program)?;

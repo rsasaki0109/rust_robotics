@@ -122,6 +122,19 @@ export async function checkYourArm(page, shots, touch) {
     await writeFile(join(robot, 'urdf', 'my_arm.urdf'), urdf());
     await writeFile(join(robot, 'meshes', 'link2.obj'), mesh);
     await writeFile(join(folder, 'alone', 'robot.urdf'), urdf());
+    // The same arm as a xacro file, which has to be told how long its links are.
+    const xacro = join(folder, 'in_xacro');
+    for (const size of ['short', 'long']) {
+      await mkdir(join(xacro, 'config', size), { recursive: true });
+      await writeFile(join(xacro, 'config', size, 'size.yaml'), `length: ${size === 'long' ? 0.2 : 0.15}\n`);
+    }
+    await mkdir(join(xacro, 'urdf'));
+    await writeFile(join(xacro, 'package.xml'), '<package><name>in_xacro</name></package>');
+    await writeFile(join(xacro, 'urdf', 'arm.urdf.xacro'), urdf()
+      .replace('<robot name="my_arm">', `<robot name="my_arm" xmlns:xacro="http://www.ros.org/wiki/xacro">
+        <xacro:arg name="size" default="unknown"/>
+        <xacro:property name="size" value="\${xacro.load_yaml('$(find in_xacro)/config/$(arg size)/size.yaml')}"/>`)
+      .replaceAll('xyz="0 0 0.15"', 'xyz="0 0 ${size.length}"'));
 
     if (touch) {
       // Phones have no folders to choose: the files alone.
@@ -149,6 +162,19 @@ export async function checkYourArm(page, shots, touch) {
     assert.equal(d.urdfError, '');
     await page.waitForTimeout(300);
     await shot('folder');
+
+    await dropped(page, [xacro]);
+    d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
+    assert.equal(d.urdfArguments, 'size:=long', 'one that is there');
+    await press(page, 'argument_size', touch);
+    await page.waitForTimeout(400);
+    // The list opens below: long, short.
+    const [x, y] = JSON.parse((await state(page)).planActions).argument_size;
+    await shot('xacro');
+    await page.mouse.click(x - 15, y + 68);
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfArguments === 'size:=short');
+    d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
+    assert.equal(d.urdfArm, 'l0 -> l6, 6 joints');
   } finally {
     await rm(folder, { recursive: true });
   }

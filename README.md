@@ -64,7 +64,12 @@ arms to robots with two arms, it chose the right arm on 42, took 0.3 s to set on
 2085 of 2091 random motions, all in simulation
 ([how this was measured](docs/moveit_parity.md#from-a-urdf-to-a-plan)).
 
-**Nothing to install:** [drop the folder with your URDF on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
+Xacro files work as they are, without ROS and without Python:
+`rr-arm ur_description/urdf/ur.urdf.xacro ur_type:=ur10e`. If you leave the type out, it lists the 17
+that are there. On 328 real cases it made exactly what the original `xacro` makes
+([how it compares](docs/moveit_parity.md#xacro-without-ros)).
+
+**Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
 and the same happens in the browser. Drag the tool, and the arm plans its way there. The files stay on
 your computer.
 

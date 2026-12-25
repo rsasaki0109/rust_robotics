@@ -21,10 +21,9 @@
 //! # }
 //! ```
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use web_time::Instant;
@@ -35,10 +34,14 @@ use rand::SeedableRng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::{DisableReason, PlanningScene};
+use crate::files::{Packages, Source};
 use crate::ik::{solve_ik, IkConfig};
 use crate::planner::{RrtConnect, RrtConnectConfig};
 use crate::robot_model::{Geometry, Joint, JointType, RobotModel};
 use crate::time_parameterization::parameterize_collision_free;
+use crate::xacro;
+
+pub use crate::files::Files;
 
 /// Parameters of [`ArmSetup`].
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +49,8 @@ pub struct SetupConfig {
     /// Folders with the packages that meshes are in, looked at first. Those
     /// around the file and those of a ROS that is set up are found without.
     pub package_dirs: Vec<PathBuf>,
+    /// Names and values for a xacro file, as `name:=value` for that program.
+    pub xacro_arguments: Vec<(String, String)>,
     /// First and last link of the arm; those of the first of [`find_arms`]
     /// where there is none.
     pub base: Option<String>,
@@ -61,6 +66,7 @@ impl Default for SetupConfig {
     fn default() -> Self {
         Self {
             package_dirs: Vec::new(),
+            xacro_arguments: Vec::new(),
             base: None,
             tip: None,
             samples: 5_000,
@@ -309,25 +315,6 @@ pub struct ArmSetup {
     pub findings: Vec<Finding>,
 }
 
-/// Whether this is still to be made into a URDF. Traces of xacro in comments and
-/// in the settings of simulators do no harm.
-fn is_xacro(text: &str) -> bool {
-    let Ok(xml) = roxmltree::Document::parse(text) else {
-        return false;
-    };
-    let mut parts = xml.root_element().children().filter(|n| n.is_element());
-    parts.any(|part| {
-        let of_robot = part.has_tag_name("link") || part.has_tag_name("joint");
-        let namespace = part.tag_name().namespace().unwrap_or_default();
-        namespace.contains("xacro")
-            || of_robot
-                && part.descendants().any(|n| {
-                    let unknown = |v: &str| v.contains("${") || v.contains("$(");
-                    n.attributes().any(|a| unknown(a.value()))
-                })
-    })
-}
-
 fn invalid(what: impl Into<String>) -> RoboticsError {
     RoboticsError::InvalidParameter(what.into())
 }
@@ -507,224 +494,6 @@ pub fn find_arms(model: &RobotModel) -> Vec<Arm> {
     arms
 }
 
-/// A robot description that is not on a disk, such as a folder that was dropped
-/// on a web page: files by their paths, with `/` between the folders. The
-/// contents can come later, as a description often has more meshes than one robot
-/// needs: add all with `None`, ask [`Files::meshes_of`] a URDF, and add those
-/// again.
-#[derive(Debug, Clone, Default)]
-pub struct Files {
-    all: BTreeMap<PathBuf, Option<Vec<u8>>>,
-}
-
-/// The path without `.` and `..`.
-fn plain(path: &Path) -> PathBuf {
-    let mut plain = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::Normal(part) => plain.push(part),
-            Component::ParentDir => {
-                plain.pop();
-            }
-            _ => {}
-        }
-    }
-    plain
-}
-
-impl Files {
-    pub fn add(&mut self, path: impl AsRef<Path>, contents: Option<Vec<u8>>) {
-        self.all.insert(plain(path.as_ref()), contents);
-    }
-
-    /// The meshes that a URDF among the files needs and that are there, whether
-    /// or not their contents are.
-    pub fn meshes_of(&self, urdf: impl AsRef<Path>) -> RoboticsResult<Vec<PathBuf>> {
-        let urdf = urdf.as_ref();
-        let (model, _) = RobotModel::parse(&self.text(urdf)?, true)?;
-        let packages = Packages::new(urdf, &[], Source::Files(self));
-        let names = model.unread_meshes().into_iter();
-        let mut found: Vec<_> = names.filter_map(|name| packages.find(name).ok()).collect();
-        found.sort_unstable();
-        found.dedup();
-        Ok(found)
-    }
-
-    /// The text of a file whose contents are there.
-    pub fn text(&self, path: impl AsRef<Path>) -> RoboticsResult<String> {
-        // Whatever is not UTF-8 is in a comment or a name nobody asks for.
-        Source::Files(self)
-            .read(path.as_ref())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    /// The file whose path ends most like this one. For meshes without the
-    /// folders that they belong into.
-    fn like(&self, path: &Path) -> Option<&PathBuf> {
-        let common = |file: &Path| {
-            let pairs = file.components().rev().zip(path.components().rev());
-            pairs.take_while(|(a, b)| a == b).count()
-        };
-        let most = self.all.keys().map(|file| common(file)).max()?;
-        let mut best = self.all.keys().filter(|file| common(file) == most);
-        let first = best.next().filter(|_| most > 0);
-        // One of several could be the wrong one.
-        first.filter(|_| best.next().is_none())
-    }
-}
-
-/// Where files are read from.
-#[derive(Clone, Copy)]
-enum Source<'a> {
-    Disk,
-    Files(&'a Files),
-}
-
-impl Source<'_> {
-    fn is_file(self, path: &Path) -> bool {
-        match self {
-            Self::Disk => path.is_file(),
-            Self::Files(files) => files.all.contains_key(&plain(path)),
-        }
-    }
-
-    fn is_dir(self, path: &Path) -> bool {
-        match self {
-            Self::Disk => path.is_dir(),
-            Self::Files(files) => {
-                let path = plain(path);
-                files.all.keys().any(|file| file.starts_with(&path))
-            }
-        }
-    }
-
-    fn read(self, path: &Path) -> RoboticsResult<Vec<u8>> {
-        let read = match self {
-            Self::Disk => std::fs::read(path).map_err(|e| e.to_string()),
-            Self::Files(files) => match files.all.get(&plain(path)) {
-                Some(Some(bytes)) => Ok(bytes.clone()),
-                Some(None) => Err("it has no contents yet".to_string()),
-                None => Err("there is no such file".to_string()),
-            },
-        };
-        read.map_err(|e| invalid(format!("cannot read '{}': {e}", path.display())))
-    }
-}
-
-/// Folders that a mesh `package://NAME/...` may be in, given where the URDF
-/// file is: for each, the name of the package that it is, if it is one.
-struct Packages<'a> {
-    source: Source<'a>,
-    /// Folders with packages in them.
-    dirs: Vec<PathBuf>,
-    /// Folders that are a package, by their name and that in `package.xml`.
-    roots: Vec<(String, PathBuf)>,
-    /// All around the file.
-    around: Vec<PathBuf>,
-}
-
-impl<'a> Packages<'a> {
-    fn new(urdf: &Path, given: &[PathBuf], source: Source<'a>) -> Self {
-        let full = match source {
-            Source::Disk => urdf.canonicalize().unwrap_or(urdf.to_path_buf()),
-            Source::Files(_) => plain(urdf),
-        };
-        let around: Vec<PathBuf> = full.ancestors().skip(1).map(Path::to_path_buf).collect();
-        let mut dirs = given.to_vec();
-        dirs.extend(around.iter().cloned());
-        let mut known: Vec<PathBuf> = given.iter().chain(&around).cloned().collect();
-        match source {
-            Source::Disk => {
-                let listed = |name: &str| std::env::var_os(name).unwrap_or_default();
-                for dir in std::env::split_paths(&listed("AMENT_PREFIX_PATH")) {
-                    dirs.push(dir.join("share"));
-                }
-                dirs.extend(std::env::split_paths(&listed("ROS_PACKAGE_PATH")));
-                if let Ok(all) = std::fs::read_dir("/opt/ros") {
-                    dirs.extend(all.flatten().map(|ros| ros.path().join("share")));
-                }
-            }
-            // All of them can be looked at.
-            Source::Files(files) => {
-                let lists = files.all.keys().filter(|f| f.ends_with("package.xml"));
-                for package in lists.filter_map(|f| f.parent()) {
-                    known.push(package.to_path_buf());
-                    dirs.extend(package.parent().map(Path::to_path_buf));
-                }
-            }
-        }
-        let named = |dir: PathBuf| {
-            let text = source.read(&dir.join("package.xml")).ok()?;
-            let text = String::from_utf8(text).ok()?;
-            let xml = roxmltree::Document::parse(&text).ok()?;
-            let name = xml.root_element();
-            let name = name.children().find(|n| n.has_tag_name("name"))?;
-            Some((name.text()?.trim().to_string(), dir))
-        };
-        let roots = known.into_iter().filter_map(named).collect();
-        Self {
-            source,
-            dirs,
-            roots,
-            around,
-        }
-    }
-
-    fn find(&self, name: &str) -> RoboticsResult<PathBuf> {
-        self.find_exactly(name).or_else(|error| {
-            let Source::Files(files) = self.source else {
-                return Err(error);
-            };
-            let path = name.split_once("://").map_or(name, |(_, path)| path);
-            files.like(&plain(Path::new(path))).cloned().ok_or(error)
-        })
-    }
-
-    fn find_exactly(&self, name: &str) -> RoboticsResult<PathBuf> {
-        let is_file = |file: &PathBuf| self.source.is_file(file);
-        let inner = ["package://", "model://"]
-            .iter()
-            .find_map(|p| name.strip_prefix(p));
-        let Some(inner) = inner else {
-            let name = name.strip_prefix("file://").unwrap_or(name);
-            let next = self.around.first().map(|dir| dir.join(name));
-            // Paths of the computer that the file was made on do not hold here.
-            let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
-            let known = (0..parts.len()).map(|k| parts[k..].join("/"));
-            let moved = known
-                .filter(|inner| inner.contains('/'))
-                .flat_map(|inner| self.dirs.iter().map(move |dir| dir.join(&inner)));
-            let found = next.into_iter().chain(moved).find(is_file);
-            // Said once for all files that are missing in a folder.
-            return found.ok_or_else(|| {
-                invalid(match name.rsplit_once('/') {
-                    Some((folder, _)) => format!("they are not in '{folder}'"),
-                    None => format!("there is no '{name}'"),
-                })
-            });
-        };
-        let (package, rest) = inner.split_once('/').unwrap_or((inner, ""));
-        let in_dirs = self.dirs.iter().map(|dir| dir.join(inner));
-        let roots = self.roots.iter().filter(|(name, _)| name == package);
-        let in_roots = roots.map(|(_, dir)| dir.join(rest));
-        // A folder that was renamed, and says nothing of what it is.
-        let renamed = self.around.iter().map(|dir| dir.join(rest));
-        let mut all = in_dirs.chain(in_roots).chain(renamed);
-        all.find(is_file).ok_or_else(|| {
-            let known = self.dirs.iter().any(|dir| self.source.is_dir(&dir.join(package)));
-            invalid(match (known, self.source) {
-                (true, _) => format!("package '{package}' has no '{rest}'"),
-                (_, Source::Disk) => format!(
-                    "package '{package}' was not found around the file or in $AMENT_PREFIX_PATH; give the folder that it is in"
-                ),
-                (_, Source::Files(_)) => format!(
-                    "package '{package}' is not among the files; add the folder that it is in"
-                ),
-            })
-        })
-    }
-}
-
 /// How far the joints of the robot are apart at most, one after the other, and no
 /// less than 0.5 m.
 fn reach(model: &RobotModel) -> f64 {
@@ -775,7 +544,8 @@ fn shrink(model: &mut RobotModel, findings: &mut Vec<Finding>) -> RoboticsResult
 }
 
 impl ArmSetup {
-    /// Reads a robot and the meshes it refers to, and sets up one arm.
+    /// Reads a robot and the meshes it refers to, and sets up one arm. The file
+    /// can be a [`xacro`] file as well.
     pub fn from_urdf_file(path: impl AsRef<Path>, config: &SetupConfig) -> RoboticsResult<Self> {
         let path = path.as_ref();
         let urdf = std::fs::read_to_string(path)
@@ -783,15 +553,15 @@ impl ArmSetup {
         Self::from_urdf_str(&urdf, path, config)
     }
 
-    /// The same for a text that would be in the file `path`, for example one
-    /// that `xacro` wrote. Meshes are looked for from there.
+    /// The same for a text that would be in the file `path`. Meshes are looked for
+    /// from there.
     pub fn from_urdf_str(
         urdf: &str,
         path: impl AsRef<Path>,
         config: &SetupConfig,
     ) -> RoboticsResult<Self> {
         let packages = Packages::new(path.as_ref(), &config.package_dirs, Source::Disk);
-        Self::new(urdf, &packages, config)
+        Self::new(urdf, path.as_ref(), &packages, config)
     }
 
     /// The same for a URDF in memory, with the meshes that are there as well.
@@ -803,14 +573,20 @@ impl ArmSetup {
     ) -> RoboticsResult<Self> {
         let source = Source::Files(files);
         let packages = Packages::new(urdf.as_ref(), &config.package_dirs, source);
-        Self::new(&files.text(&urdf)?, &packages, config)
+        Self::new(&files.text(&urdf)?, urdf.as_ref(), &packages, config)
     }
 
-    fn new(urdf: &str, packages: &Packages, config: &SetupConfig) -> RoboticsResult<Self> {
-        if is_xacro(urdf) {
-            return Err(invalid(
-                "this is a xacro file, which makes a URDF: run `xacro FILE > robot.urdf` first",
-            ));
+    fn new(
+        urdf: &str,
+        path: &Path,
+        packages: &Packages,
+        config: &SetupConfig,
+    ) -> RoboticsResult<Self> {
+        let made;
+        let mut urdf = urdf;
+        if xacro::is_xacro(urdf) || path.extension().is_some_and(|e| e == "xacro") {
+            made = xacro::expand(Some(urdf), path, packages, &config.xacro_arguments)?.urdf;
+            urdf = &made;
         }
         let mut findings = Vec::new();
         let (mut model, looks) = RobotModel::parse(urdf, config.visuals)?;
@@ -1442,12 +1218,30 @@ mod tests {
             &|f| matches!(f, Finding::AlwaysTouch { share, .. } if *share == 1.0),
         );
 
+        // One that is made into a URDF first, with what it is asked for.
+        let xacro = first("<link", r#"<x:arg name="top" default="0"/><link"#)
+            .replacen(
+                "<robot",
+                r#"<robot xmlns:x="http://www.ros.org/wiki/xacro""#,
+                1,
+            )
+            .replacen(r#"upper="1""#, r#"upper="${2 * $(arg top)}""#, 1);
+        assert!(crate::xacro::is_xacro(&xacro));
+        for (top, wanted) in [("1", 2.0), ("0.25", 0.5)] {
+            let config = SetupConfig {
+                xacro_arguments: vec![("top".into(), top.into())],
+                ..CONFIG()
+            };
+            let arm = ArmSetup::from_urdf_str(&xacro, "robot.urdf", &config).unwrap();
+            assert_eq!(arm.model.joints[0].limits.unwrap().upper, wanted);
+        }
         // Traces of xacro only matter where they say something of the robot.
         let xacro = first(
             "<link",
             r#"<x:a xmlns:x="http://www.ros.org/wiki/xacro"/><link"#,
         );
-        assert!(set_up(&xacro).unwrap_err().to_string().contains("xacro"));
+        let error = set_up(&xacro).unwrap_err().to_string();
+        assert!(error.contains("no macro 'a'"), "{error}");
         assert!(set_up(&first("0.1 0 0.1", "${x} 0 0")).is_err());
         let harmless = "<!-- <xacro:a/> ${b} --><gazebo><c>${d}</c></gazebo><link";
         assert!(set_up(&first("<link", harmless)).is_ok());

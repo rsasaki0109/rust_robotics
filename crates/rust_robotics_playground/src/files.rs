@@ -29,7 +29,9 @@ pub fn of_robot(path: &str) -> bool {
     let hidden = path
         .split('/')
         .any(|part| part.starts_with('.') && part != "..");
-    let endings = ["urdf", "xacro", "xml", "stl", "obj", "dae", "zip"];
+    let endings = [
+        "urdf", "xacro", "xml", "yaml", "yml", "stl", "obj", "dae", "zip",
+    ];
     !hidden && endings.contains(&&ending(path)[..])
 }
 
@@ -124,14 +126,15 @@ pub fn walk(path: &std::path::Path) -> Folder {
 /// else its folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn around(path: &std::path::Path) -> Option<Folder> {
-    if path.is_dir() || ending(&path.to_string_lossy()) != "urdf" {
+    let end = ending(&path.to_string_lossy());
+    if path.is_dir() || end != "urdf" && end != "xacro" {
         return path.is_dir().then(|| walk(path));
     }
     let path = path.canonicalize().ok()?;
     let mut near = path.ancestors().skip(1).take(4);
     let package = near.find(|dir| dir.join("package.xml").is_file());
     let mut all = walk(package.or(path.parent())?);
-    // This one, not any other that is there.
+    // This one, not any other that is there. A xacro file can include others.
     all.retain(|(name, handle)| {
         ending(name) != "urdf" || matches!(handle, Handle::Disk(file) if *file == path)
     });
@@ -161,7 +164,7 @@ mod web {
 
     // The File System API of browsers hands out folders through callbacks only.
     #[wasm_bindgen(inline_js = r#"
-const ENDINGS = /\.(urdf|xacro|xml|stl|obj|dae|zip)$/i;
+const ENDINGS = /\.(urdf|xacro|xml|ya?ml|stl|obj|dae|zip)$/i;
 const SKIPPED = new Set(['node_modules', 'build', 'log']);
 const MOST = 20000;
 const wanted = (path) => ENDINGS.test(path) && !/(^|\/)\.[^.]/.test(path);

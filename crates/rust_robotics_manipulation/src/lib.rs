@@ -10,6 +10,7 @@
 //! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
 //! | Setup Assistant | [`setup::ArmSetup`] |
+//! | The program `xacro` | [`xacro`] |
 //! | Mesh collision (FCL) | [`mesh::Mesh`] |
 //! | Octomap and its updater for point clouds | [`voxels::VoxelMap`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
@@ -33,6 +34,7 @@ mod convex;
 mod dae;
 pub mod detour;
 pub mod explain;
+mod files;
 pub mod ik;
 pub mod load;
 pub mod mesh;
@@ -47,6 +49,7 @@ pub mod task;
 pub mod task_explain;
 pub mod time_parameterization;
 pub mod voxels;
+pub mod xacro;
 
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
