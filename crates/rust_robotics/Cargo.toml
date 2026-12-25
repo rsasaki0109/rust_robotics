@@ -266,6 +266,11 @@ path = "examples/headless_arm_point_cloud.rs"
 required-features = ["manipulation"]
 
 [[example]]
+name = "headless_arm_servo"
+path = "examples/headless_arm_servo.rs"
+required-features = ["manipulation"]
+
+[[example]]
 name = "headless_pick_and_place"
 path = "examples/headless_pick_and_place.rs"
 required-features = ["manipulation"]

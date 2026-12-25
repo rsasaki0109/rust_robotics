@@ -16,6 +16,7 @@
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
 //! | Ruckig jerk-limited smoothing | [`time_parameterization::parameterize_smooth`] |
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
+//! | MoveIt Servo | [`servo::Servo`] |
 //! | Task Constructor's pick and place | [`pick_place::PickPlace`] |
 
 pub mod cartesian;
@@ -28,6 +29,7 @@ pub mod pick_place;
 pub mod planner;
 pub mod robot_model;
 pub mod sample_robots;
+pub mod servo;
 pub mod time_parameterization;
 pub mod voxels;
 
@@ -38,6 +40,7 @@ pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
 pub use robot_model::{KinematicChain, RobotModel};
+pub use servo::{Servo, ServoCommand, ServoConfig, ServoStatus, ServoStep};
 pub use time_parameterization::{
     parameterize, parameterize_smooth, JointTrajectory, TimeParameterizationConfig,
 };

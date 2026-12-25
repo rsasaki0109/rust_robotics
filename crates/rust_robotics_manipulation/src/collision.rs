@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use nalgebra::{Isometry3, Point3, Translation3, Vector3};
 use rand::rngs::StdRng;
@@ -1108,6 +1109,27 @@ impl PlanningScene {
         contacts
     }
 
+    /// The pairs that are too close at `q` for motions to be valid, by their
+    /// number, and their distances.
+    pub(crate) fn too_close(&self, q: &[f64], margin: f64) -> Vec<(usize, f64)> {
+        let mut close = Vec::new();
+        let least = self.padding + margin + MOTION_MARGIN;
+        let bodies = self.world_bodies(q);
+        for pair in 0..self.pairs() {
+            if self.pair_gap(&bodies, pair) <= least {
+                let need = Need {
+                    enough: least + MOTION_MARGIN,
+                    ..Need::EXACT
+                };
+                let distance = self.pair_distance(&bodies, pair, need);
+                if distance <= least {
+                    close.push((pair, distance));
+                }
+            }
+        }
+        close
+    }
+
     /// Smallest distance between any checked pair at `q` (clearance).
     pub fn min_distance(&self, q: &[f64]) -> f64 {
         let mut best = f64::INFINITY;
@@ -1214,7 +1236,7 @@ impl PlanningScene {
     /// The same with another margin at the states that are checked. The larger
     /// it is, the fewer they can be.
     pub(crate) fn is_motion_clear(&self, a: &[f64], b: &[f64], margin: f64) -> bool {
-        self.is_way_clear(&[a, b], margin)
+        self.is_way_clear(&[a, b], margin, None)
     }
 
     /// Whether all the straight motions from each state of `path` to the next
@@ -1222,10 +1244,16 @@ impl PlanningScene {
     /// measured on one motion also counts for those around it, so this is much
     /// faster where the states are close together, as on a trajectory.
     pub fn is_path_valid(&self, path: &[Vec<f64>]) -> bool {
-        self.is_way_clear(path, MOTION_MARGIN)
+        self.is_way_clear(path, MOTION_MARGIN, None)
     }
 
-    fn is_way_clear<Q: AsRef<[f64]>>(&self, path: &[Q], margin: f64) -> bool {
+    /// What is not known to be clear at the time `until` does not count as clear.
+    pub(crate) fn is_way_clear<Q: AsRef<[f64]>>(
+        &self,
+        path: &[Q],
+        margin: f64,
+        until: Option<Instant>,
+    ) -> bool {
         // The limits are a box, so checking the ends of motions covers them.
         if !path.iter().all(|q| self.chain.within_limits(q.as_ref())) {
             return false;
@@ -1291,6 +1319,9 @@ impl PlanningScene {
                         least: self.padding + margin + MOTION_MARGIN / 10.0,
                         enough: self.padding + travel.max(margin + MOTION_MARGIN),
                     };
+                    if until.is_some_and(|until| Instant::now() > until) {
+                        return false;
+                    }
                     let slack = self.pair_distance(&space.bodies, pair, need) - self.padding;
                     if slack <= margin {
                         return false;

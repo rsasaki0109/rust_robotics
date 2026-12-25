@@ -24,6 +24,9 @@ cargo run --release -p rust_robotics --example headless_arm_meshes --features ma
 # Avoid what two depth cameras see
 cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation
 
+# Follow commands moment by moment, as from a joystick or a camera
+cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -54,7 +57,7 @@ the target.
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
-| Servoing (MoveIt Servo) | — | todo |
+| Servoing (MoveIt Servo) | `servo::Servo` | done: joint and tool velocities, poses; no messages or controllers around it |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -171,7 +174,7 @@ Limits of the comparison:
 - MoveIt's goal error is its goal tolerance (1 mm), not a failure to reach.
 - MoveIt's time includes its Python call and planning pipeline.
 - One table scene, other arms [below](#arms-made-of-meshes), single-shot RRTConnect with default
-  settings. MoveIt's other planners, perception, servoing and hardware support
+  settings. MoveIt's other planners, perception and hardware support
   are not compared.
 
 ## Arms made of meshes
@@ -381,8 +384,67 @@ grasps, distances and symmetric final poses. 120 tasks not used to develop this
   Constructor can put stages together in any way and also returns several
   solutions to choose from.
 
+## Following commands moment by moment
+
+`servo::Servo` is for a joystick, a camera or another program that says every 10 ms
+or so where to go: velocities of the joints or of the tool, or a pose that may move.
+It answers with the next state for the motors, within the limits on speed,
+acceleration and jerk. A step is taken only if the whole way to a stop after it is
+free of obstacles, checked without gaps, and within the joint limits. So the arm
+brakes as late as it can, and not earlier because something is near but not in the
+way. It stops before singularities too, and commands that lead away again are
+followed. `headless_arm_servo` moves onto a table, brakes for a box that
+appears and follows a target that goes around in a circle, 1 mm behind it.
+
+The comparison with MoveIt Servo gives both 2 s of a constant velocity of the tool
+from random states in the scene above, then 0.6 s to stop; many of these lead into
+an obstacle, a joint limit or a singularity. 40 tasks for each of three arms not used
+to develop the motions (`--servo --queries 40 --seed 900`), three settings of MoveIt
+Servo: as in its Panda example, the same with 100 collision checks per
+second instead of 10, and its Butterworth filter, which is its default:
+
+| Arm | Servo | Touching | Beyond a joint limit | Way along the command | Off its line, mean / worst | Highest acceleration / limit | Time per step, median / 99 % / longest |
+|---|---|---|---|---|---|---|---|
+| Example arm (6 joints) | **ours** | **0** | **0** | **0.34 m** | 3.4 / 37 mm | **1.0** | **0.02** / 0.10 / 0.3 ms |
+| | MoveIt, as in its example | 12 | 1 | 0.32 m | 1.0 / 6 mm | 26 | 0.20 / 0.60 / 21 ms |
+| | MoveIt, 100 checks/s | 9 | 1 | 0.31 m | 1.0 / 8 mm | 21 | 0.18 / 0.45 / 14 ms |
+| | MoveIt, Butterworth | 2 | 0 | 0.26 m | **0.3 / 1 mm** | 14 | 0.17 / 0.28 / 1.9 ms |
+| Panda (7 joints) | **ours** | **0** | 0 | **0.30 m** | 1.9 / 11 mm | **1.0** | **0.02** / 0.93 / 5.4 ms |
+| | MoveIt, as in its example | 4 | 0 | 0.23 m | 0.7 / 4 mm | 18 | 0.22 / 0.34 / 4.2 ms |
+| | MoveIt, 100 checks/s | 2 | 0 | 0.22 m | 0.7 / 4 mm | 16 | 0.19 / 0.33 / 7.7 ms |
+| | MoveIt, Butterworth | 0 | 0 | 0.17 m | **0.2 / 1 mm** | 14 | 0.19 / 0.31 / 1.7 ms |
+| Fanuc | **ours** | **0** | 0 | **0.36 m** | 1.6 / 4 mm | **1.0** | **0.02** / 1.40 / 5.7 ms |
+| | MoveIt, as in its example | 1 | 0 | 0.34 m | 0.4 / 2 mm | 13 | 0.19 / 0.34 / 2.0 ms |
+| | MoveIt, 100 checks/s | 2 | 0 | 0.34 m | 0.4 / 2 mm | 7 | 0.17 / 0.30 / 0.9 ms |
+| | MoveIt, Butterworth | 1 | 0 | 0.26 m | **0.3 / 1 mm** | 7 | 0.16 / 0.27 / 1.5 ms |
+
+- **Touching** counts tasks. MoveIt Servo slows down the closer the arm is to
+  something, whichever way it moves, and checks where the arm is, not where it is
+  going to stop.
+- **MoveIt keeps closer to the line.** It does so with accelerations beyond the limits
+  in 38 to 40 of 40 tasks, in every setting. Ours keeps the limits, so where joints
+  have to speed up or brake quickly, mostly next to singularities, the tool leaves
+  the line by up to a few centimetres.
+- **The highest accelerations** of MoveIt include its stops for a collision: it sends
+  nothing then, and the arm is taken to stop at once.
+- **Time:** our steps are the quicker ones in general, but with meshes close to
+  each other the slowest 1 % take longer than MoveIt's, which checks collisions in a
+  thread of its own. `ServoConfig::time_limit`, half a period here, bounds them: what
+  cannot be checked in time is not done, and the arm brakes. It is off by default;
+  without it single steps of the Fanuc took up to 43 ms.
+- **Another 40 tasks per arm** (`--seed 1300`, ours only) had none touching, none
+  beyond the limits, and at most 27 mm off the line.
+- **How it was run:** MoveIt Servo through its C++ interface, handled as its
+  `servo_node` does, in real time and with three arms at a time on four cores. The arms are
+  perfect: they are where they were sent at once.
+- **Limits:** no real arm has been moved with it. The promise not to touch anything
+  holds for a scene that stays as it is; when something new gets in the way the arm
+  brakes at once, which may be too late. It stops in front of obstacles and does not
+  slide along them. A limited jerk adds a delay (`Servo::delay`). It keeps 1 mm away
+  from everything on top of the padding.
+
 ## Next steps
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Pick and place with finger motions, handing over, and stages in any order.
-3. A servo loop that reuses the IK and collision checker.
+3. Servoing that slides along obstacles instead of stopping in front of them.

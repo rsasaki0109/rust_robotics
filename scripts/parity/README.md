@@ -10,6 +10,7 @@ every result with the same code.
 | 2c. Nav2 controllers and bare planner timing | same, plus `ros-jazzy-nav2-regulated-pure-pursuit-controller ros-jazzy-nav2-mppi-controller nlohmann-json3-dev` | see below |
 | 2b. MoveIt 2 | ROS 2 Jazzy + MoveIt 2 (`moveit_py`) | `python3 scripts/parity/moveit_bench.py target/parity` (add `--planner RRTstarkConfigDefault` etc. for more rows) |
 | 2d. Pick and place | same as 2b, plus `ros-jazzy-moveit-task-constructor-core` | `python3 scripts/parity/moveit_pick_place.py target/parity --ik-time 0.005` |
+| 2e. Servo | same as 2b, plus `ros-jazzy-moveit-servo` | build `servo_harness`, then `python3 scripts/parity/moveit_servo.py target/parity`, see the top of that script |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if
@@ -21,6 +22,9 @@ gives the table as two depth cameras see it, to MoveIt as an octomap.
 `--jerk K` limits the jerk to K times the acceleration limits, and has MoveIt smooth
 with Ruckig. Step 2b then also
 checks 5000 random states, and `compare` counts where the two disagree.
+
+`--servo` in steps 1 and 3 leaves out everything but the servo tasks. Step 2e also
+needs the `moveit` folder of a full export.
 
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
 `--seed S` (a different map and query set), `--upright DEG` (arm queries that

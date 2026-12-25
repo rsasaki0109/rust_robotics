@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Arms that follow commands moment by moment: `servo::Servo` takes velocities of
+  the joints or the tool, or a pose that may move, and answers with the next
+  state for the motors. It takes a step only if the arm can still brake after it
+  without touching anything or leaving its limits. Example `headless_arm_servo`,
+  compared with MoveIt Servo in [docs/moveit_parity.md](docs/moveit_parity.md).
 - Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
   and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
   gradually from rest and back to it, and motions take little longer

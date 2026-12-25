@@ -99,12 +99,15 @@ cargo run --release -p rust_robotics --example headless_costmap_navigation \
 URDF, planning scene with a sampled collision matrix, IK pose goals,
 RRT-Connect, TOPP-RA time parameterization with optional jerk limits, Cartesian
 moves and pick and place, for arms described by boxes and cylinders or by
-meshes, around obstacles that are described or seen by depth cameras:
+meshes, around obstacles that are described or seen by depth cameras. A servo loop
+follows a joystick or a camera and brakes before collisions:
 
 ```bash
 cargo run --release -p rust_robotics --example headless_arm_motion_planning \
   --features manipulation
 cargo run --release -p rust_robotics --example headless_pick_and_place \
+  --features manipulation
+cargo run --release -p rust_robotics --example headless_arm_servo \
   --features manipulation
 ```
 
