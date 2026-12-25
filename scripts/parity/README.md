@@ -42,7 +42,9 @@ not have them.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or
-with `--goals` the targets in `servo_goals/`.
+with `--goals` the targets in `servo_goals/`. `--servo --upright 3` exports targets
+to `servo_upright/` that are to be reached without tilting the tool by more than 3
+degrees; run them with `--upright`.
 
 Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
 `--seed S` (a different map and query set), `--upright DEG` (arm queries that

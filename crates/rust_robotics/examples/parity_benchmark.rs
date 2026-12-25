@@ -1399,6 +1399,11 @@ fn export(options: &Options) -> Result<()> {
         export_moveit(&options.dir, options)?;
         return task_failures::export(&options.dir, &options.robot, options.queries, options.seed);
     }
+    if let (true, Some(tilt)) = (options.only_servo, options.upright) {
+        let dir = options.dir.join("servo_upright");
+        let (count, seed) = (options.queries, options.seed);
+        return servo::export_goals(&dir, &options.robot, count, seed, Some(tilt));
+    }
     if options.only_servo {
         return servo::export(&options.dir, &options.robot, options.queries, options.seed);
     }

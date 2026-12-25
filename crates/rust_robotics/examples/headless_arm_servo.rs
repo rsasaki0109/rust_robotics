@@ -8,6 +8,7 @@
 //!    `slide: false` it stops in front of it.
 //! 5. Sent to the other side of a lower wall it notices that it does not get there
 //!    that way, plans a detour while it waits, and follows it.
+//! 6. The same with a cup in the hand that must not tilt.
 //!
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
@@ -17,10 +18,14 @@ use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Vector3};
 use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
+use rust_robotics::manipulation::constrained::ToolConstraint;
 use rust_robotics::manipulation::detour::{DetourConfig, PoseServo, Progress};
 use rust_robotics::manipulation::robot_model::RobotModel;
 use rust_robotics::manipulation::sample_robots::ARM6_URDF;
 use rust_robotics::manipulation::servo::{Servo, ServoCommand, ServoConfig, ServoStep};
+
+/// Most that a cup may tilt \[rad\].
+const TILT: f64 = 0.05;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -71,6 +76,53 @@ impl Run {
         let at = Isometry3::translation(at[0], at[1], at[2]);
         let object = WorldObject::new(name, Shape::Box { half_extents }, at);
         self.scene.add_object(object);
+    }
+
+    /// Gets from `q` to `goal`, with detours. Returns how far from it the tool
+    /// is in the end \[m\], and how far it tilted on the way \[rad\].
+    fn around(
+        &mut self,
+        q: &[f64],
+        goal: &Isometry3<f64>,
+        cup: &ToolConstraint,
+        constraints: Vec<ToolConstraint>,
+    ) -> Result<(f64, f64)> {
+        let config = ServoConfig {
+            constraints,
+            ..Default::default()
+        };
+        let servo = Servo::new(self.scene.chain(), q, config)?;
+        let mut servo = PoseServo::new(servo, DetourConfig::default())?;
+        let mut before = None;
+        let begin = Instant::now();
+        let (mut left, mut tilt) = (f64::INFINITY, 0.0_f64);
+        for k in 0..800 {
+            // In real time, as the plan is made meanwhile.
+            let time = f64::from(k) * 0.01;
+            let due = begin + Duration::from_secs_f64(time);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let start = Instant::now();
+            let step = servo.step(&self.scene, goal)?;
+            self.longest = self.longest.max(start.elapsed().as_secs_f64() * 1e6);
+            self.closest = self.closest.min(self.scene.min_distance(&step.positions));
+            let tool = self.scene.chain().forward_kinematics(&step.positions);
+            left = (tool.translation.vector - goal.translation.vector).norm();
+            tilt = tilt.max(cup.usage(&tool) * TILT);
+            let now = servo.progress();
+            if before != Some(now) {
+                before = Some(now);
+                let name = format!("{now:?}");
+                println!("  {time:.2} s  {name:<8} {:>4.0} mm to go", 1e3 * left);
+            }
+            if now == Progress::Direct && left < 1e-3 {
+                println!(
+                    "  {time:.2} s  there, tilted by up to {:.1} deg",
+                    tilt.to_degrees()
+                );
+                break;
+            }
+        }
+        Ok((left, tilt))
     }
 }
 
@@ -143,36 +195,12 @@ fn main() -> Result<()> {
     run.scene.remove_object("wall");
     let at = [from.x, from.y + 0.15, from.z - 0.05];
     run.block("wall", [0.15, 0.02, 0.1], at);
-    let servo = Servo::new(run.scene.chain(), &q, ServoConfig::default())?;
-    let mut servo = PoseServo::new(servo, DetourConfig::default())?;
-    let goal = Isometry3::translation(-0.12, 0.3, 0.0) * run.scene.chain().forward_kinematics(&q);
-    let mut before = None;
-    let begin = Instant::now();
-    let mut left = f64::INFINITY;
-    for k in 0..800 {
-        // In real time, as the plan is made meanwhile.
-        let time = f64::from(k) * 0.01;
-        let due = begin + Duration::from_secs_f64(time);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let start = Instant::now();
-        let step = servo.step(&run.scene, &goal)?;
-        run.longest = run.longest.max(start.elapsed().as_secs_f64() * 1e6);
-        run.closest = run.closest.min(run.scene.min_distance(&step.positions));
-        let tool = run.scene.chain().forward_kinematics(&step.positions);
-        left = (tool.translation.vector - goal.translation.vector).norm();
-        if before != Some(servo.progress()) {
-            before = Some(servo.progress());
-            println!(
-                "  {time:.2} s  {:<8} {:>4.0} mm to go",
-                format!("{:?}", servo.progress()),
-                1e3 * left
-            );
-        }
-        if servo.progress() == Progress::Direct && left < 1e-3 {
-            println!("  {time:.2} s  there");
-            break;
-        }
-    }
+    let tool = run.scene.chain().forward_kinematics(&q);
+    let goal = Isometry3::translation(-0.12, 0.3, 0.0) * tool;
+    let cup = ToolConstraint::keep_upright(&tool, TILT);
+    let (left, free) = run.around(&q, &goal, &cup, vec![])?;
+    println!("The same with a cup that must not tilt");
+    let (left_too, tilt) = run.around(&q, &goal, &cup, vec![cup.clone()])?;
 
     println!(
         "Never closer than {:.1} mm to anything; longest step {:.0} us",
@@ -185,8 +213,11 @@ fn main() -> Result<()> {
     if far[1] < 1.5 * far[0] {
         return Err("sliding should make the difference".into());
     }
-    if left > 1e-3 {
+    if left.max(left_too) > 1e-3 {
         return Err("it should get to the other side of the lower wall".into());
+    }
+    if tilt > 1.001 * TILT || free <= tilt {
+        return Err("only the constraint should keep the cup upright".into());
     }
     Ok(())
 }

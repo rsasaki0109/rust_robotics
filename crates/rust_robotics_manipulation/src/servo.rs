@@ -22,6 +22,7 @@ use nalgebra::{DMatrix, DVector, Isometry3, Matrix3, Vector3, Vector6};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
+use crate::constrained::{Bound, ToolConstraint};
 use crate::ik::pose_error;
 use crate::robot_model::KinematicChain;
 
@@ -45,6 +46,11 @@ pub struct ServoConfig {
     /// it stops where only a way back would lead around something. Without this
     /// it stops at once. [`ServoCommand::Joints`] never slide.
     pub slide: bool,
+    /// What the tool keeps to, whatever the command, such as not to tilt or to
+    /// stay in a box. Steps are checked for it as for obstacles, up to where
+    /// the arm would stop, and it slides along these limits too. If the tool
+    /// is beyond one already, it only gets closer to it.
+    pub constraints: Vec<ToolConstraint>,
     /// Longest search for a safe velocity in a step \[s\]. What could not be
     /// checked by then does not count as safe, so that the arm goes on slower
     /// or brakes. One distance between large meshes can take 1 ms, and a step
@@ -61,6 +67,7 @@ impl Default for ServoConfig {
             angular_speed: 1.0,
             singular: 0.01,
             slide: true,
+            constraints: Vec::new(),
             time_limit: f64::INFINITY,
         }
     }
@@ -97,12 +104,13 @@ pub enum ServoStatus {
     Following,
     /// Slower than asked for, or at rest, because of a singularity.
     Singular,
-    /// Slower than asked for, or at rest, because of an obstacle or a joint
-    /// limit ahead.
+    /// Slower than asked for, or at rest, because of an obstacle, a joint
+    /// limit or a constraint ahead.
     Blocked,
     /// Something touches the arm already, so it does not move.
     Touching,
-    /// On another way than asked for, along an obstacle or a joint limit.
+    /// On another way than asked for, along an obstacle, a joint limit or a
+    /// constraint.
     Sliding,
 }
 
@@ -155,6 +163,9 @@ const UPRIGHT: f64 = 30.0;
 
 /// The same for turning less far than told.
 const SHORT: f64 = 1.0;
+
+/// Share of the tolerance of a constraint to slide along.
+const INSIDE: f64 = 0.95;
 
 /// Below this share of the speed asked for the arm counts as stopped, not as
 /// sliding.
@@ -210,6 +221,9 @@ impl Servo {
             && config.time_limit > 0.0)
         {
             return Err(invalid("servo parameters must be positive"));
+        }
+        for constraint in &config.constraints {
+            constraint.validate()?;
         }
         if q.len() != chain.dof() || !chain.within_limits(q) {
             return Err(invalid("the servo has to start within the joint limits"));
@@ -421,6 +435,66 @@ impl Servo {
         (scaled(&joints, 1.0 / time), singular)
     }
 
+    pub(crate) fn constraints(&self) -> &[ToolConstraint] {
+        &self.config.constraints
+    }
+
+    fn bounds(&self, chain: &KinematicChain, q: &[f64]) -> Vec<Bound> {
+        let mut bounds = Vec::new();
+        if !self.config.constraints.is_empty() {
+            let pose = chain.forward_kinematics(q);
+            for constraint in &self.config.constraints {
+                constraint.add_bounds(&pose, &mut bounds);
+            }
+        }
+        bounds
+    }
+
+    /// Whether the constraints hold on all of `way`, or no less than where it
+    /// starts.
+    fn keeps_constraints(&self, chain: &KinematicChain, way: &[Vec<f64>]) -> bool {
+        if self.config.constraints.is_empty() {
+            return true;
+        }
+        let used = |b: Bound| b.value / b.tolerance;
+        let usage = |q: &[f64]| {
+            self.bounds(chain, q)
+                .into_iter()
+                .map(used)
+                .fold(0.0, f64::max)
+        };
+        let most = usage(&way[0]).max(1.0 - 1e-9) + 1e-9;
+        way[1..].iter().all(|q| usage(q) <= most)
+    }
+
+    /// What the velocity of the joints has to be for the tool not to break a
+    /// constraint, as [`nearest`] takes it, for those that it breaks at `end`,
+    /// where `v` leads in this time.
+    fn kept(
+        &self,
+        chain: &KinematicChain,
+        end: &[f64],
+        v: &DVector<f64>,
+        time: f64,
+    ) -> Vec<(DVector<f64>, f64)> {
+        let now = self.bounds(chain, &self.now().0);
+        let there = self.bounds(chain, end);
+        if there.is_empty() {
+            return Vec::new();
+        }
+        let jacobian = chain.jacobian(end);
+        let both = there.iter().zip(&now);
+        let over = both.filter_map(|(there, now)| {
+            let most = (INSIDE * there.tolerance).max(now.value);
+            (there.value > most + 1e-3 * there.tolerance).then(|| {
+                let row = -jacobian.tr_mul(&there.gradient);
+                let least = (there.value - most) / time + row.dot(v);
+                (row, least)
+            })
+        });
+        over.collect()
+    }
+
     /// Joint velocities close to `wanted` that lead along what is in the way,
     /// if something is. They make the least of a difference to the motion of the
     /// tool of all that keep the distance to everything near and the joint
@@ -453,12 +527,13 @@ impl Servo {
         }
         let end = |v: &[f64]| moved(q, v, v, time);
         let mut close = scene.closer(&end(wanted), least, until)?;
-        if rows.is_empty() && close.is_empty() {
+        let first = DVector::from_column_slice(wanted);
+        let mut broken = self.kept(chain, &end(wanted), &first, time);
+        if rows.is_empty() && close.is_empty() && broken.is_empty() {
             return None;
         }
 
         let jacobian = chain.jacobian(&moved(q, before, wanted, self.config.period / 2.0));
-        let first = DVector::from_column_slice(wanted);
         let twist = &jacobian * &first;
         let (linear, angular) = (twist.rows(0, 3).norm(), twist.rows(3, 3).norm());
         // To turn on the spot is not to go elsewhere.
@@ -507,9 +582,11 @@ impl Servo {
                 share /= 2.0;
             }
             known.extend(new);
+            rows.append(&mut broken);
             v = nearest(&inverse, &first, &rows);
+            broken = self.kept(chain, &end(v.as_slice()), &v, time);
             close = scene.closer(&end(v.as_slice()), least - BESIDE / 4.0, until)?;
-            if close.is_empty() {
+            if close.is_empty() && broken.is_empty() {
                 break;
             }
         }
@@ -770,8 +847,8 @@ impl Servo {
         }
         let safe = |servo: &Self, v: &[f64], until: Option<Instant>| {
             let plan = servo.plan(chain, v, straight);
-            scene
-                .is_way_clear(&servo.way(v, &plan), MARGIN, until)
+            let way = servo.way(v, &plan);
+            (servo.keeps_constraints(chain, &way) && scene.is_way_clear(&way, MARGIN, until))
                 .then_some(plan)
         };
         if let Some(plan) = safe(self, target, first) {
@@ -838,6 +915,9 @@ impl Servo {
             (far <= ESCAPE).then_some((v, plan, way))
         });
         let (v, plan, way) = short?;
+        if !self.keeps_constraints(chain, &way) {
+            return None;
+        }
         let away = way.iter().skip(1).all(|q| {
             chain.within_limits(q)
                 && scene.too_close(q, MARGIN).iter().all(|(pair, distance)| {
@@ -1152,6 +1232,83 @@ pub(crate) mod tests {
                     ),
                     false => assert!(up < 0.15 && status == ServoStatus::Blocked, "{up}"),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn does_not_tilt_whatever_it_is_told() {
+        const TILT: f64 = 0.05;
+        for (jerk, slide) in [(f64::INFINITY, true), (40.0, true), (40.0, false)] {
+            let scene = scene(jerk);
+            let from = scene.chain().forward_kinematics(&DOWN);
+            let config = ServoConfig {
+                slide,
+                constraints: vec![ToolConstraint::keep_upright(&from, TILT)],
+                ..Default::default()
+            };
+            let upright = config.constraints[0].clone();
+            let mut servo = Servo::new(scene.chain(), &DOWN, config).unwrap();
+            let mut last = vec![0.0; 6];
+            let mut rng = StdRng::seed_from_u64(6);
+            // Along the divider, and turning over meanwhile.
+            let command = ServoCommand::Twist {
+                linear: Vector3::new(0.1, 0.0, 0.05),
+                angular: Vector3::new(0.5, 0.3, 0.2),
+            };
+            for _ in 0..100 {
+                let next = step(&mut servo, &scene, &command, &mut last);
+                let pose = scene.chain().forward_kinematics(&next.positions);
+                assert!(upright.usage(&pose) <= 1.0 + 1e-6);
+            }
+            let to = scene.chain().forward_kinematics(servo.positions());
+            let moved = to.translation.vector - from.translation.vector;
+            assert_eq!(moved.x > 0.05, slide, "{moved}");
+            for _ in 0..40 {
+                let joints = (0..6).map(|_| rng.random_range(-2.0..2.0)).collect();
+                let turn = Vector3::from_fn(|_, _| rng.random_range(-2.0..2.0));
+                let commands = [
+                    ServoCommand::Joints(joints),
+                    ServoCommand::ToolTwist {
+                        linear: turn * 0.1,
+                        angular: turn,
+                    },
+                ];
+                for command in &commands {
+                    for _ in 0..15 {
+                        let next = step(&mut servo, &scene, command, &mut last);
+                        let pose = scene.chain().forward_kinematics(&next.positions);
+                        assert!(upright.usage(&pose) <= 1.0 + 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slides_along_the_sides_of_a_box_for_the_tool() {
+        let scene = scene(f64::INFINITY);
+        let from = scene.chain().forward_kinematics(&DOWN);
+        let config = ServoConfig {
+            constraints: vec![ToolConstraint::Position {
+                centre: from,
+                half_extents: Vector3::repeat(0.05),
+            }],
+            ..Default::default()
+        };
+        let mut servo = Servo::new(scene.chain(), &DOWN, config).unwrap();
+        let sides = from.rotation.inverse();
+        let mut last = vec![0.0; 6];
+        let command = sides.inverse() * Vector3::new(0.2, 0.05, 0.0);
+        for k in 0..90 {
+            let command = twist(command.x, command.y, command.z);
+            let next = step(&mut servo, &scene, &command, &mut last);
+            let at = scene.chain().forward_kinematics(&next.positions);
+            let at = sides * (at.translation.vector - from.translation.vector);
+            assert!(at.amax() < 0.05 + 1e-6, "{at}");
+            if k > 80 {
+                assert_eq!(next.status, ServoStatus::Sliding);
+                assert!(at.x > 0.045 && at.y > 0.03, "{at}");
             }
         }
     }

@@ -13,7 +13,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
 use rust_robotics::manipulation::collision::PlanningScene;
+use rust_robotics::manipulation::constrained::ToolConstraint;
 use rust_robotics::manipulation::detour::{DetourConfig, PoseServo};
+use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
 use rust_robotics::manipulation::robot_model::KinematicChain;
 use rust_robotics::manipulation::servo::{Servo, ServoCommand, ServoConfig};
 use serde_json::{json, Value};
@@ -83,11 +85,13 @@ fn tasks(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Task> {
 
 /// States without contact to start from and targets a hand's breadth or more
 /// away. The straight way there is within the limits of the arm, and for every
-/// other one an object is in the way.
+/// other one an object is in the way. If `upright`, the tool only has to turn
+/// about the vertical.
 fn goals(
     scene: &PlanningScene,
     count: usize,
     seed: u64,
+    upright: bool,
 ) -> Result<Vec<(Vec<f64>, Isometry3<f64>)>> {
     let mut rng = StdRng::seed_from_u64(seed);
     let chain = scene.chain();
@@ -104,8 +108,20 @@ fn goals(
         let start = starts.next().expect("there is one at least").start.clone();
         let from = chain.forward_kinematics(&start);
         for _ in 0..2000 {
-            let q = chain.random_state(&mut rng);
-            let goal = chain.forward_kinematics(&q);
+            let mut q = chain.random_state(&mut rng);
+            let mut goal = chain.forward_kinematics(&q);
+            if upright {
+                let turn = Vector3::z() * rng.random_range(-1.0..1.0);
+                goal.rotation = UnitQuaternion::new(turn) * from.rotation;
+                let ik = IkConfig {
+                    max_restarts: 0,
+                    ..Default::default()
+                };
+                let Ok(there) = solve_ik(chain, &goal, &q, &ik) else {
+                    continue;
+                };
+                q = there.q;
+            }
             let far = (goal.translation.vector - from.translation.vector).norm();
             let near = (0.15..0.5).contains(&far) && goal.rotation.angle_to(&from.rotation) < 1.0;
             if !near || goal.translation.z < 0.25 || !free.is_state_valid(&q) {
@@ -125,6 +141,18 @@ fn goals(
     Ok(goals)
 }
 
+/// The tool may tilt by no more than `tilt` from how it is at the start.
+fn config(scene: &PlanningScene, start: &[f64], tilt: Option<f64>) -> ServoConfig {
+    let from = scene.chain().forward_kinematics(start);
+    let constraints = tilt.map(|tilt| ToolConstraint::keep_upright(&from, tilt));
+    ServoConfig {
+        period: PERIOD,
+        time_limit: PERIOD / 2.0,
+        constraints: constraints.into_iter().collect(),
+        ..Default::default()
+    }
+}
+
 /// Follows a command for some steps, and then none.
 fn follow(
     scene: &PlanningScene,
@@ -132,13 +160,11 @@ fn follow(
     start: &[f64],
     command: &ServoCommand,
     (steps, stop): (usize, usize),
-    slide: bool,
+    (slide, tilt): (bool, Option<f64>),
 ) -> Result<Value> {
     let config = ServoConfig {
-        period: PERIOD,
-        time_limit: PERIOD / 2.0,
         slide,
-        ..Default::default()
+        ..config(scene, start, tilt)
     };
     let mut servo = Servo::new(scene.chain(), start, config)?;
     let (mut positions, mut times, mut status) = (vec![start.to_vec()], vec![], vec![]);
@@ -164,12 +190,9 @@ fn follow_around(
     start: &[f64],
     goal: &Isometry3<f64>,
     steps: usize,
+    tilt: Option<f64>,
 ) -> Result<Value> {
-    let config = ServoConfig {
-        period: PERIOD,
-        time_limit: PERIOD / 2.0,
-        ..Default::default()
-    };
+    let config = config(scene, start, tilt);
     let servo = Servo::new(scene.chain(), start, config)?;
     let mut servo = PoseServo::new(servo, DetourConfig::default())?;
     let (mut positions, mut times, mut status) = (vec![start.to_vec()], vec![], vec![]);
@@ -197,6 +220,7 @@ fn write_all(
     scene: &PlanningScene,
     tasks: Vec<(Value, Vec<f64>, ServoCommand)>,
     steps: (usize, usize),
+    tilt: Option<f64>,
 ) -> Result<()> {
     for (slide, file, name) in [
         (true, "results_rust.json", "RustRobotics Servo"),
@@ -209,7 +233,9 @@ fn write_all(
         let results = tasks
             .iter()
             .enumerate()
-            .map(|(id, (_, start, command))| follow(scene, id, start, command, steps, slide))
+            .map(|(id, (_, start, command))| {
+                follow(scene, id, start, command, steps, (slide, tilt))
+            })
             .collect::<Result<Vec<_>>>()?;
         write(
             &dir.join(file),
@@ -225,7 +251,20 @@ fn write_all(
         Some((id, &task.1, goal))
     });
     let around: Vec<_> = around.collect();
-    if !around.is_empty() {
+    let kept = [
+        (
+            tilt,
+            "results_rust_detours.json",
+            "RustRobotics Servo with detours",
+        ),
+        (
+            None,
+            "results_rust_detours_free.json",
+            "RustRobotics Servo with detours, free to tilt",
+        ),
+    ];
+    let kept = kept.iter().take(1 + usize::from(tilt.is_some()));
+    for (tilt, file, name) in kept.filter(|_| !around.is_empty()) {
         // Some at a time, as they mostly wait.
         let mut results = Vec::new();
         for some in around.chunks(4) {
@@ -234,7 +273,7 @@ fn write_all(
                     .iter()
                     .map(|&(id, start, goal)| {
                         let run = move || {
-                            follow_around(scene, id, start, goal, steps.0)
+                            follow_around(scene, id, start, goal, steps.0, *tilt)
                                 .map_err(|e| e.to_string())
                         };
                         threads.spawn(run)
@@ -246,9 +285,9 @@ fn write_all(
             results.extend(some);
         }
         write(
-            &dir.join("results_rust_detours.json"),
+            &dir.join(file),
             serde_json::to_string(&json!({
-                "kind": "servo", "planner": "RustRobotics Servo with detours", "results": results,
+                "kind": "servo", "planner": name, "results": results,
             }))?,
         )?;
     }
@@ -259,7 +298,7 @@ fn write_all(
     write(
         &dir.join("tasks.json"),
         serde_json::to_string(&json!({
-            "period": PERIOD, "joint_names": names, "robot": robot.to_json(), "tasks": listed,
+            "period": PERIOD, "joint_names": names, "robot": robot.to_json(), "tasks": listed, "tilt": tilt,
         }))?,
     )
 }
@@ -284,8 +323,23 @@ pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> 
         &scene,
         ways.collect(),
         (STEPS, STOP),
+        None,
     )?;
-    let goals = goals(&scene, count, seed)?.into_iter().enumerate();
+    export_goals(&dir.join("servo_goals"), robot, count, seed, None)
+}
+
+/// Targets, and with `tilt` as many without tilting the tool by more than that
+/// \[rad\].
+pub fn export_goals(
+    dir: &Path,
+    robot: &Robot,
+    count: usize,
+    seed: u64,
+    tilt: Option<f64>,
+) -> Result<()> {
+    let scene = robot.scene()?;
+    let goals = goals(&scene, count, seed, tilt.is_some())?;
+    let goals = goals.into_iter().enumerate();
     let goals = goals.map(|(id, (start, goal))| {
         let (at, turn) = (goal.translation, goal.rotation);
         let listed = json!({
@@ -294,13 +348,7 @@ pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> 
         });
         (listed, start, ServoCommand::Pose(goal))
     });
-    write_all(
-        &dir.join("servo_goals"),
-        robot,
-        &scene,
-        goals.collect(),
-        (GOAL_STEPS, 0),
-    )
+    write_all(dir, robot, &scene, goals.collect(), (GOAL_STEPS, 0), tilt)
 }
 
 /// Whether anything touches on the way, looked at four times per step.
@@ -335,7 +383,6 @@ fn numbers(v: &Value) -> Vec<f64> {
 }
 
 fn compare_goals(dir: &Path) -> Result<String> {
-    let dir = dir.join("servo_goals");
     if !dir.join("tasks.json").exists() {
         return Ok(String::new());
     }
@@ -344,14 +391,15 @@ fn compare_goals(dir: &Path) -> Result<String> {
     let chain = scene.chain();
     let tasks = spec["tasks"].as_array().cloned().unwrap_or_default();
     let mut report = format!(
-        "## Servo to a target ({} tasks)\n\n| Servo | Arrived, straight way free | Arrived, blocked | Distance left if blocked, median / mean [mm] | Time to arrive, median [s] | Touching | Beyond a joint limit | Peak a/a_max |\n|---|---|---|---|---|---|---|---|\n",
+        "## Servo to a target ({} tasks)\n\n| Servo | Arrived, straight way free | Arrived, blocked | Distance left if blocked, median / mean [mm] | Time to arrive, median [s] | Touching | Beyond a joint limit | Peak a/a_max | Worst tilt [deg] | Tilted too far |\n|---|---|---|---|---|---|---|---|---|---|\n",
         tasks.len()
     );
-    for file in results_files(&dir)? {
+    for file in results_files(dir)? {
         let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
         let (mut arrived, mut all) = ([0; 2], [0; 2]);
         let (mut left, mut times) = (vec![], vec![]);
         let (mut touching, mut beyond, mut worst) = (0, 0, 0.0f64);
+        let (mut tilted, mut spilled) = (0.0f64, 0);
         for r in data["results"].as_array().into_iter().flatten() {
             let task = &tasks[r["id"].as_u64().unwrap_or(0) as usize];
             let path = r["positions"].as_array().into_iter().flatten();
@@ -385,9 +433,16 @@ fn compare_goals(dir: &Path) -> Result<String> {
             touching += usize::from(touches(&scene, &path));
             beyond += usize::from(path.iter().any(|q| !chain.within_limits(q)));
             worst = worst.max(peak(chain, &path));
+            if let Some(most) = spec["tilt"].as_f64() {
+                let cup = ToolConstraint::keep_upright(&chain.forward_kinematics(&path[0]), 1.0);
+                let tilts = path.iter().map(|q| cup.usage(&chain.forward_kinematics(q)));
+                let tilt = tilts.fold(0.0, f64::max);
+                tilted = tilted.max(tilt);
+                spilled += usize::from(tilt > 1.001 * most);
+            }
         }
         report.push_str(&format!(
-            "| {} | {}/{} | {}/{} | {:.0} / {:.0} | {:.2} | {touching} | {beyond} | {worst:.2} |\n",
+            "| {} | {}/{} | {}/{} | {:.0} / {:.0} | {:.2} | {touching} | {beyond} | {worst:.2} | {:.1} | {spilled} |\n",
             data["planner"].as_str().unwrap_or("?"),
             arrived[0],
             all[0],
@@ -396,6 +451,7 @@ fn compare_goals(dir: &Path) -> Result<String> {
             median(&left),
             mean(&left),
             median(&times),
+            tilted.to_degrees(),
         ));
     }
     report.push('\n');
@@ -403,10 +459,11 @@ fn compare_goals(dir: &Path) -> Result<String> {
 }
 
 pub fn compare(dir: &Path) -> Result<String> {
-    let goals = compare_goals(dir)?;
+    let goals = compare_goals(&dir.join("servo_goals"))?;
+    let goals = goals + &compare_goals(&dir.join("servo_upright"))?;
     let dir = dir.join("servo");
     if !dir.join("tasks.json").exists() {
-        return Ok(String::new());
+        return Ok(goals);
     }
     let spec: Value = serde_json::from_str(&fs::read_to_string(dir.join("tasks.json"))?)?;
     let scene = Robot::from_json(&spec["robot"]).scene()?;

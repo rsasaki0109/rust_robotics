@@ -62,11 +62,11 @@ pub enum ToolConstraint {
 }
 
 /// One quantity that must not exceed its tolerance.
-struct Bound {
-    value: f64,
-    tolerance: f64,
+pub(crate) struct Bound {
+    pub value: f64,
+    pub tolerance: f64,
     /// Change of `value` with the tool's motion `[v; w]`.
-    gradient: Vector6<f64>,
+    pub gradient: Vector6<f64>,
 }
 
 /// Memory for looking at one state after the other.
@@ -87,7 +87,7 @@ impl ToolConstraint {
         }
     }
 
-    fn validate(&self) -> RoboticsResult<()> {
+    pub(crate) fn validate(&self) -> RoboticsResult<()> {
         let fine = |tolerance: f64| tolerance > 0.0 && !tolerance.is_nan();
         let unit = |v: &Vector3<f64>| (v.norm() - 1.0).abs() < 1e-6;
         let ok = match self {
@@ -108,7 +108,7 @@ impl ToolConstraint {
         }
     }
 
-    fn add_bounds(&self, pose: &Isometry3<f64>, bounds: &mut Vec<Bound>) {
+    pub(crate) fn add_bounds(&self, pose: &Isometry3<f64>, bounds: &mut Vec<Bound>) {
         let turning = |w: Vector3<f64>| Vector6::new(0.0, 0.0, 0.0, w.x, w.y, w.z);
         match self {
             Self::Axis {
@@ -157,6 +157,18 @@ impl ToolConstraint {
                 }));
             }
         }
+    }
+
+    /// The same with this share of the tolerance.
+    pub(crate) fn tightened(&self, share: f64) -> Self {
+        let mut tight = self.clone();
+        match &mut tight {
+            Self::Axis { tolerance, .. } | Self::Orientation { tolerance, .. } => {
+                *tolerance *= share;
+            }
+            Self::Position { half_extents, .. } => *half_extents *= share,
+        }
+        tight
     }
 
     /// How much of the tolerance the tool uses at `pose`: up to 1 the
@@ -285,7 +297,7 @@ impl<'a> ConstrainedRrtConnect<'a> {
         self.keeps_constraints(a, b) && self.scene.is_motion_valid(a, b)
     }
 
-    fn keeps_constraints(&self, a: &[f64], b: &[f64]) -> bool {
+    pub(crate) fn keeps_constraints(&self, a: &[f64], b: &[f64]) -> bool {
         // Upper bounds on how far the tool moves and turns on the way.
         let (mut far, mut turn) = (0.0, 0.0);
         for ((x, y), lever) in a.iter().zip(b).zip(&self.levers) {
@@ -315,6 +327,23 @@ impl<'a> ConstrainedRrtConnect<'a> {
                 *v = x + t * (y - x);
             }
         }
+    }
+
+    /// What a small motion from `q` has to do for the constraints that do not
+    /// hold there with room to spare: rows, and the least that the motion times
+    /// each of them has to be.
+    pub(crate) fn rows_inside(&self, q: &[f64]) -> Vec<(DVector<f64>, f64)> {
+        let mut space = Workspace::default();
+        self.bounds(q, &mut space);
+        let excess = |b: &Bound| b.value - INSIDE * b.tolerance;
+        space.bounds.retain(|b| excess(b) > 0.1 * b.tolerance);
+        if space.bounds.is_empty() {
+            return Vec::new();
+        }
+        let jacobian = self.scene.chain().jacobian(q);
+        let rows = space.bounds.iter();
+        rows.map(|b| (-jacobian.tr_mul(&b.gradient), excess(b)))
+            .collect()
     }
 
     /// The nearest state found from `q` that keeps the constraints, with some

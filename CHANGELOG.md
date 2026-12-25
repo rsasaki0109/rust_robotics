@@ -102,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `detour::PoseServo`: a `Servo` for a target pose that notices when it is stuck
   in front of an obstacle, plans a way around in a thread of its own, follows it
   and goes on servoing.
+- `ServoConfig::constraints`: what the tool keeps to whatever the command, such as
+  not to tilt a cup or to stay in a box, also on the detours of `PoseServo`.
 - Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
   and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
   gradually from rest and back to it, and motions take little longer

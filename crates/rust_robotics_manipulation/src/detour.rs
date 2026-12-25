@@ -11,8 +11,9 @@
 //! On the way around each step is checked like any other, so what turns up there
 //! is not run into. If it is blocked, there is another plan from where the arm is.
 //!
-//! The tool may turn any way on a detour. Where it has to stay upright, use
-//! [`Servo`] and [`ConstrainedRrtConnect`](crate::ConstrainedRrtConnect).
+//! The tool may turn any way on a detour, unless the servo has
+//! [`constraints`](crate::ServoConfig::constraints), such as to keep a cup
+//! upright: these hold on detours as on the direct way.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -25,6 +26,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
+use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 use crate::ik::{pose_error, IkConfig};
 use crate::planner::{RrtConnect, RrtConnectConfig};
 use crate::servo::{nearest, Servo, ServoCommand, ServoStatus, ServoStep, MARGIN};
@@ -47,8 +49,11 @@ pub struct DetourConfig {
     /// Time until the next try if there was no way \[s\].
     pub retry: f64,
     pub planner: RrtConnectConfig,
+    /// The planner if the servo has constraints.
+    pub constrained: ConstrainedRrtConnectConfig,
     pub ik: IkConfig,
-    /// Goal postures for the pose.
+    /// Goal postures for the pose. With constraints there are three times as
+    /// many, as not all of them can be reached.
     pub goal_candidates: usize,
     /// Share of the limits on speeds and accelerations to use on a detour, which
     /// leaves some for getting back onto it.
@@ -67,6 +72,10 @@ impl Default for DetourConfig {
             moved: (0.05, 0.3),
             retry: 1.0,
             planner: RrtConnectConfig {
+                max_time: Some(Duration::from_millis(500)),
+                ..Default::default()
+            },
+            constrained: ConstrainedRrtConnectConfig {
                 max_time: Some(Duration::from_millis(500)),
                 ..Default::default()
             },
@@ -128,9 +137,10 @@ const STILL: f64 = 1e-3;
 /// looks for another way.
 const LEAST: f64 = 0.1;
 
-/// How much more than it has to a detour stays away from everything \[m\], if
-/// there is a way like that: the first one that works.
-const ROOM: [f64; 3] = [4e-3, 1e-3, 2e-4];
+/// How much more than it has to a detour stays away from everything \[m\], and
+/// the share of the tolerances of constraints that it uses, if there is a way
+/// like that: the first one that works.
+const ROOM: [(f64, f64); 3] = [(4e-3, 0.85), (1e-3, 0.95), (2e-4, 0.975)];
 
 fn is_near(a: &Isometry3<f64>, b: &Isometry3<f64>, (far, turn): (f64, f64)) -> bool {
     let error = pose_error(a, b);
@@ -154,19 +164,20 @@ fn backed_off(
     q: &[f64],
     least: f64,
     room: f64,
+    keeping: &ConstrainedRrtConnect,
     seed: u64,
 ) -> Option<Vec<f64>> {
     // With a little less, as it may start as close as it can be.
     let margin = 0.9 * (least - scene.padding());
     let clear = |to: &Vec<f64>| scene.is_way_clear(&[q, to], margin, None);
-    if let Some(to) = shortest_off(scene, q, least + room).filter(clear) {
+    if let Some(to) = shortest_off(scene, q, least + room, keeping).filter(clear) {
         return Some(to);
     }
     let mut rng = StdRng::seed_from_u64(seed);
     (1..=TRIES).find_map(|k| {
         let most = FAR * f64::from(k) / f64::from(TRIES);
         let to = q.iter().map(|q| q + rng.random_range(-most..most));
-        let to: Vec<f64> = to.collect();
+        let to = keeping.project(&to.collect::<Vec<f64>>())?;
         let has_room = scene.closer(&to, least + room, None)?.is_empty();
         (has_room && clear(&to)).then_some(to)
     })
@@ -174,13 +185,19 @@ fn backed_off(
 
 /// The state close to `q` where nothing is closer than `wanted`, found by
 /// following how the distances change.
-fn shortest_off(scene: &PlanningScene, q: &[f64], wanted: f64) -> Option<Vec<f64>> {
+fn shortest_off(
+    scene: &PlanningScene,
+    q: &[f64],
+    wanted: f64,
+    keeping: &ConstrainedRrtConnect,
+) -> Option<Vec<f64>> {
     let dof = q.len();
     let from = DVector::from_column_slice(q);
     let mut to = from.clone();
     for _ in 0..10 {
         let close = scene.closer(to.as_slice(), wanted, None)?;
-        if close.is_empty() {
+        let over = keeping.rows_inside(to.as_slice());
+        if close.is_empty() && over.is_empty() {
             return Some(to.as_slice().to_vec());
         }
         // From here again, with what is close here.
@@ -189,6 +206,7 @@ fn shortest_off(scene: &PlanningScene, q: &[f64], wanted: f64) -> Option<Vec<f64
         let mut rows: Vec<_> = slopes
             .map(|(distance, slope)| (DVector::from(slope), wanted + SLACK - distance))
             .collect();
+        rows.extend(over);
         for (k, joint) in scene.chain().joints().iter().enumerate() {
             for (sign, left) in [(1.0, to[k] - joint.lower), (-1.0, joint.upper - to[k])] {
                 if !joint.continuous && left < FAR {
@@ -212,6 +230,7 @@ fn find(
     scene: &PlanningScene,
     q: &[f64],
     goal: &Isometry3<f64>,
+    constraints: &[ToolConstraint],
     config: &DetourConfig,
     period: f64,
 ) -> Option<Way> {
@@ -227,18 +246,29 @@ fn find(
         acceleration_scaling: config.scaling,
         ..Default::default()
     };
-    ROOM.iter().find_map(|room| {
-        scene.set_padding(padding);
+    let mut near = scene.clone();
+    ROOM.iter().find_map(|(room, share)| {
+        near.set_padding(padding);
+        scene.set_padding(least + 0.9 * room);
+        let tight = constraints.iter().map(|c| c.tightened(*share)).collect();
+        let keeping = config.constrained.clone();
+        let keeping = ConstrainedRrtConnect::new(&scene, tight, keeping).ok()?;
         // An arm that cannot go on is as close as it may be: back off first.
-        let start = backed_off(&scene, q, least, *room, config.planner.seed)?;
+        let start = backed_off(&near, q, least, *room, &keeping, config.planner.seed)?;
         let first = [q.to_vec(), start.clone()];
         let first = parameterize_for_chain(scene.chain(), &first, &timing).ok()?;
-        scene.set_padding(least + 0.9 * room);
-        let planner = RrtConnect::new(&scene, config.planner.clone()).ok()?;
-        let path = planner.plan_to_pose(&start, goal, &config.ik, config.goal_candidates);
+        let path = if constraints.is_empty() {
+            let planner = RrtConnect::new(&scene, config.planner.clone()).ok()?;
+            planner.plan_to_pose(&start, goal, &config.ik, config.goal_candidates)
+        } else {
+            keeping.plan_to_pose(&start, goal, &config.ik, 3 * config.goal_candidates)
+        };
         let (path, _) = path.ok()?;
-        scene.set_padding(least + 0.2 * room);
-        let valid = |path: &[Vec<f64>]| scene.is_path_valid(path);
+        near.set_padding(least + 0.2 * room);
+        let valid = |path: &[Vec<f64>]| {
+            let mut ways = path.windows(2);
+            ways.all(|w| keeping.keeps_constraints(&w[0], &w[1])) && near.is_path_valid(path)
+        };
         let (then, _) = parameterize_checked(scene.chain(), &path, &timing, valid).ok()?;
         // The second one starts where the first one ends.
         let positions = first
@@ -304,12 +334,14 @@ impl PoseServo {
         let mut config = self.config.clone();
         // Another try where the last one did not find anything.
         config.planner.seed = config.planner.seed.wrapping_add(self.plans);
+        config.constrained.seed = config.constrained.seed.wrapping_add(self.plans);
         config.ik.seed = config.ik.seed.wrapping_add(self.plans);
         self.plans += 1;
+        let constraints = self.servo.constraints().to_vec();
         self.state = State::Planning(goal, receive);
         let work = move || {
             // Nobody waits for it if the servo is gone.
-            let _ = send.send(find(&scene, &q, &goal, &config, period));
+            let _ = send.send(find(&scene, &q, &goal, &constraints, &config, period));
         };
         if self.config.background {
             // Without a thread there is no way, as the sender is gone.
@@ -483,6 +515,32 @@ mod tests {
     }
 
     #[test]
+    fn carries_a_cup_to_the_other_side_of_a_wall() {
+        const TILT: f64 = 0.05;
+        for jerk in [f64::INFINITY, 40.0] {
+            let mut scene = scene(jerk);
+            let from = scene.chain().forward_kinematics(&DOWN);
+            let upright = ToolConstraint::keep_upright(&from, TILT);
+            let goal = behind(&scene);
+            let mut servo = start(&scene, false);
+            servo.config.constrained.max_time = None;
+            let config = ServoConfig {
+                constraints: vec![upright.clone()],
+                ..Default::default()
+            };
+            servo.servo = Servo::new(scene.chain(), &DOWN, config).unwrap();
+            let keeps = |_: usize, scene: &mut PlanningScene, servo: &PoseServo| {
+                let pose = scene.chain().forward_kinematics(servo.servo().positions());
+                assert!(upright.usage(&pose) <= 1.0 + 1e-6);
+                goal
+            };
+            let steps = go(&mut servo, &mut scene, keeps, 1500);
+            assert!(steps.is_some(), "{:?}", servo.progress());
+            assert_eq!(servo.plans(), 1);
+        }
+    }
+
+    #[test]
     fn plans_while_it_waits() {
         let mut scene = scene(f64::INFINITY);
         let goal = behind(&scene);
@@ -557,13 +615,15 @@ mod tests {
         }
         let q = plain.positions();
         assert!(scene.min_distance(q) < 0.0025);
-        let to = shortest_off(&scene, q, 0.005).unwrap();
+        let other = scene.clone();
+        let free = ConstrainedRrtConnect::new(&other, Vec::new(), Default::default()).unwrap();
+        let to = shortest_off(&scene, q, 0.005, &free).unwrap();
         assert!((0.005..0.0055).contains(&scene.min_distance(&to)));
         let far = q.iter().zip(&to).map(|(a, b)| (a - b).abs());
         assert!(far.fold(0.0, f64::max) < 0.03);
         // Also where no direction is known to help.
         scene.set_padding(0.0);
-        let to = backed_off(&scene, q, MARGIN, 4e-3, 1).unwrap();
+        let to = backed_off(&scene, q, MARGIN, 4e-3, &free, 1).unwrap();
         assert!(scene.min_distance(&to) >= MARGIN + 4e-3);
     }
 }

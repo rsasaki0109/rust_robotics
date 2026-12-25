@@ -66,7 +66,7 @@ the target.
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
-| Servoing (MoveIt Servo) | `servo::Servo`, `detour::PoseServo` | done: joint and tool velocities, poses; slides along obstacles; plans a way around when stuck; no messages or controllers around it |
+| Servoing (MoveIt Servo) | `servo::Servo`, `detour::PoseServo` | done: joint and tool velocities, poses; slides along obstacles; keeps constraints on the tool; plans a way around when stuck; no messages or controllers around it |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -463,9 +463,14 @@ is in the way in a thread of its own, follows it, and servos on from there. If s
 new blocks the detour or the target moves away, it plans again, and `progress()` says
 what it is doing.
 
+`ServoConfig::constraints` takes the `ToolConstraint`s of the planner: a cup that must not
+tilt, or a box that the tool must not leave. They are checked like obstacles, up to
+where the arm would stop, whatever the command is, and the arm slides along them too.
+Detours keep them as well: they are planned with `ConstrainedRrtConnect` then.
+
 `headless_arm_servo` moves onto a table, brakes for a box that appears, follows a
 target that goes around in a circle, 1 mm behind it, slides along a wall and gets to
-the other side of one.
+the other side of one, also with a cup that must not tilt.
 
 The comparison with MoveIt Servo gives both 2 s of a constant velocity of the tool
 from random states in the scene above, then 0.6 s to stop; many of these lead into
@@ -554,8 +559,39 @@ straight way, which would work without it. An arm has arrived if it is within 5 
 - **MoveIt Servo has no such thing in it.** With MoveIt it is up to the program around it
   to notice that the arm is stuck, to plan with `move_group` and to switch back; that was
   not built for this comparison.
-- **On a detour the tool may turn any way** and leaves the straight line. To carry
-  something upright, use `Servo` alone, or plan with `ConstrainedRrtConnect`.
+- **On a detour the tool may turn any way** unless there are constraints, and leaves the
+  straight line.
+
+The third comparison has targets that the tool can be moved to without tilting it, as with
+a cup in the hand. Ours was told not to tilt by more than 3°. MoveIt Servo cannot be told,
+so it only got the target (`--servo --upright 3 --queries 40 --seed 2200`, not used to
+develop this):
+
+| Arm | Servo | Arrived, way free | Arrived, object in the way | Touching | Worst tilt | Tilted by more than 3° |
+|---|---|---|---|---|---|---|
+| Example arm | **ours, with detours** | **20/20** | **20/20** | **0** | 2.5° | **0** |
+| | ours, free to tilt | **20/20** | **20/20** | **0** | 135° | 11 |
+| | ours, without detours | **20/20** | 5/20 | **0** | 1.2° | **0** |
+| | MoveIt, as in its example | 15/20 | 0/20 | 14 | 6.0° | 4 |
+| | MoveIt, 100 checks/s | 15/20 | 0/20 | 12 | 5.8° | 2 |
+| | MoveIt, Butterworth | 19/20 | 0/20 | 2 | **0.6°** | **0** |
+| Panda | **ours, with detours** | **20/20** | **20/20** | **0** | 2.6° | **0** |
+| | ours, free to tilt | **20/20** | **20/20** | **0** | 131° | 9 |
+| | ours, without detours | **20/20** | 11/20 | **0** | **1.5°** | **0** |
+| | MoveIt, as in its example | 13/20 | 0/20 | 16 | 15.8° | 4 |
+| | MoveIt, 100 checks/s | 15/20 | 0/20 | 14 | 15.8° | 4 |
+| | MoveIt, Butterworth | 18/20 | 1/20 | 1 | 16.6° | 5 |
+| Fanuc | **ours, with detours** | **20/20** | **19/20** | **0** | 2.6° | **0** |
+| | ours, free to tilt | **20/20** | 19/20 | **0** | 137° | 17 |
+| | ours, without detours | **20/20** | 1/20 | **0** | 1.3° | **0** |
+| | MoveIt, as in its example | **20/20** | 0/20 | 11 | 0.9° | **0** |
+| | MoveIt, 100 checks/s | **20/20** | 0/20 | 6 | 0.9° | **0** |
+| | MoveIt, Butterworth | **20/20** | 0/20 | 2 | **0.1°** | **0** |
+
+- **Keeping upright costs nothing here:** as many arrive as when free to tilt, in the
+  median within 0.03 s of the same time. The one that is missing is the same for both.
+- **Only the angle is kept.** How fast a cup speeds up, which spills it as well, is up to
+  the limits on accelerations and jerk.
 
 ## When a plan fails
 
@@ -715,4 +751,4 @@ files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Two arms: handing over, and tasks for both at once.
-3. Detours that keep the tool upright.
+3. Limits on how fast what the tool carries may speed up.
