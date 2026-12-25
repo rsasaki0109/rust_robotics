@@ -211,8 +211,7 @@ fn descend(
             }
             before = cost;
         }
-        columns.clear();
-        columns.extend(chain.jacobian_columns(&frames, tip));
+        chain.jacobian_columns(&frames, tip, &mut columns);
         if config.position_only {
             for column in &mut columns {
                 column.fixed_rows_mut::<3>(3).fill(0.0);

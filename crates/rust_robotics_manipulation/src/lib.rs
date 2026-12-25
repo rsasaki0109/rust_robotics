@@ -9,6 +9,7 @@
 //! | `JointModelGroup` (chain) | [`robot_model::KinematicChain`] |
 //! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
+//! | Setup Assistant | [`setup::ArmSetup`] |
 //! | Mesh collision (FCL) | [`mesh::Mesh`] |
 //! | Octomap and its updater for point clouds | [`voxels::VoxelMap`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
@@ -29,6 +30,7 @@ pub mod cartesian;
 pub mod collision;
 pub mod constrained;
 mod convex;
+mod dae;
 pub mod detour;
 pub mod explain;
 pub mod ik;
@@ -40,6 +42,7 @@ pub mod record;
 pub mod robot_model;
 pub mod sample_robots;
 pub mod servo;
+pub mod setup;
 pub mod task;
 pub mod task_explain;
 pub mod time_parameterization;
@@ -57,6 +60,7 @@ pub use planner::{RrtConnect, RrtConnectConfig};
 pub use record::{PlanRecord, RecordedGoal, TaskRecord};
 pub use robot_model::{KinematicChain, RobotModel};
 pub use servo::{Servo, ServoCommand, ServoConfig, ServoStatus, ServoStep};
+pub use setup::{ArmSetup, SetupConfig};
 pub use task::{
     pick, put, Action, Direction, Gripper, Step, Straight, Target, Task, TaskConfig, TaskPlan,
 };

@@ -10,7 +10,7 @@
 //! Objects can be attached to a link ([`PlanningScene::attach_object`]) and
 //! then move with it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +22,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::convex::{self, Need};
 use crate::load::Load;
 use crate::mesh::Mesh;
-use crate::robot_model::{Frame, Geometry, KinematicChain, RobotModel};
+use crate::robot_model::{Follows, Frame, Geometry, KinematicChain, RobotModel};
 use crate::voxels::Voxels;
 
 /// World object shape, centred on its pose.
@@ -731,6 +731,16 @@ pub struct Contact {
     pub distance: f64,
 }
 
+/// See [`PlanningScene::sampled_pairs`].
+pub(crate) struct SampledPair {
+    pub links: (usize, usize),
+    /// In how many of the random states they touch.
+    pub hits: usize,
+    /// Whether they come close in any of them.
+    pub close: bool,
+    pub at_zero: bool,
+}
+
 /// Why the allowed collision matrix disables a pair, as in the MoveIt Setup
 /// Assistant's SRDF `disable_collisions` reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -897,6 +907,11 @@ impl PlanningScene {
     /// See [`KinematicChain::set_jerk_limits`].
     pub fn set_jerk_limits(&mut self, limits: &[f64]) -> RoboticsResult<()> {
         self.chain.set_jerk_limits(limits)
+    }
+
+    /// See [`KinematicChain::set_acceleration_limits`].
+    pub fn set_acceleration_limits(&mut self, limits: &[f64]) -> RoboticsResult<()> {
+        self.chain.set_acceleration_limits(limits)
     }
 
     /// See [`KinematicChain::set_load`].
@@ -1127,6 +1142,20 @@ impl PlanningScene {
         scene.padding = parts.padding;
         scene.update_pairs();
         scene
+    }
+
+    /// Joints that follow others, by their segments, as a record has them apart
+    /// from the rest. Whether there are such segments.
+    pub(crate) fn set_follows(&mut self, follows: Vec<(usize, Follows)>) -> bool {
+        for (k, follows) in follows {
+            match self.chain.segments.get_mut(k) {
+                Some(segment) if segment.joint.is_some() => segment.follows = Some(follows),
+                _ => return false,
+            }
+        }
+        self.levers = self.bodies.iter().map(|b| self.levers_of(b)).collect();
+        self.update_pairs();
+        true
     }
 
     /// Leave a held object in the world, where it is at `q`.
@@ -1718,89 +1747,167 @@ impl PlanningScene {
         always_fraction: f64,
         seed: u64,
     ) -> usize {
-        let links = self.chain.link_names().len();
         let before = self.allowed_links.len();
-        let zero = vec![0.0; self.chain.dof()];
-        let zero = {
-            let mut z = zero;
-            self.chain.clamp_to_limits(&mut z);
-            z
-        };
-        let mut pair_hits = vec![vec![0usize; links]; links];
-        let mut pair_seen = vec![vec![false; links]; links];
-        let mut record = |scene: &Self, q: &[f64], hits: &mut Vec<Vec<usize>>| {
-            let bodies = scene.world_bodies(q);
-            let need = Need {
-                padding: scene.padding,
-                least: f64::INFINITY,
-                enough: scene.padding + MOTION_MARGIN,
-            };
-            let mut collided = HashSet::new();
-            for (i, first) in bodies.iter().enumerate() {
-                for (j, second) in bodies.iter().enumerate().skip(i + 1) {
-                    let (li, lj) = (&scene.bodies[i].link, &scene.bodies[j].link);
-                    // What it holds just now says nothing about the links.
-                    let held = scene.bodies[i].held.or(scene.bodies[j].held);
-                    if li == lj || held.is_some() {
-                        continue;
-                    }
-                    let key = (*li.min(lj), *li.max(lj));
-                    pair_seen[key.0][key.1] = true;
-                    if first.distance(second, need) <= scene.padding {
-                        collided.insert(key);
-                    }
-                }
-            }
-            for (a, b) in collided {
-                hits[a][b] += 1;
-            }
-        };
-        let mut default_hits = vec![vec![0usize; links]; links];
-        record(self, &zero, &mut default_hits);
-        let default_pairs: Vec<(usize, usize)> = default_hits
-            .iter()
-            .enumerate()
-            .flat_map(|(a, row)| {
-                row.iter()
-                    .enumerate()
-                    .filter(move |&(b, &hits)| b > a && hits > 0)
-                    .map(move |(b, _)| (a, b))
-            })
-            .collect();
-        for (a, b) in default_pairs {
-            self.allow_pair(a, b, DisableReason::Default);
+        let pairs = self.sampled_pairs(samples, 0.0, seed);
+        for pair in pairs.iter().filter(|p| p.at_zero) {
+            self.allow_pair(pair.links.0, pair.links.1, DisableReason::Default);
         }
-        let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..samples {
-            let q: Vec<f64> = self
-                .chain
-                .joints()
-                .iter()
-                .map(|j| {
-                    if j.lower < j.upper {
-                        rng.random_range(j.lower..=j.upper)
-                    } else {
-                        j.lower
-                    }
-                })
-                .collect();
-            record(self, &q, &mut pair_hits);
-        }
-        for a in 0..links {
-            for b in a + 1..links {
-                if !pair_seen[a][b] {
-                    continue;
-                }
-                let hits = pair_hits[a][b];
-                if samples > 0 && hits as f64 >= always_fraction * samples as f64 {
-                    self.allow_pair(a, b, DisableReason::Default);
-                } else if hits == 0 {
-                    self.allow_pair(a, b, DisableReason::Never);
-                }
+        for pair in &pairs {
+            let (a, b) = pair.links;
+            if samples > 0 && pair.hits as f64 >= always_fraction * samples as f64 {
+                self.allow_pair(a, b, DisableReason::Default);
+            } else if pair.hits == 0 {
+                self.allow_pair(a, b, DisableReason::Never);
             }
         }
         self.update_pairs();
         self.allowed_links.len() - before
+    }
+
+    /// How often each two links with shapes that are checked touch, in this
+    /// many random states and at zero, and whether they come as close as this.
+    pub(crate) fn sampled_pairs(&self, samples: usize, close: f64, seed: u64) -> Vec<SampledPair> {
+        // Pairs of bodies by their links, without what it holds just now, as
+        // that says nothing about the links.
+        let mut pairs: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+        for (i, first) in self.bodies.iter().enumerate() {
+            for (j, second) in self.bodies.iter().enumerate().skip(i + 1) {
+                let key = (first.link.min(second.link), first.link.max(second.link));
+                let held = first.held.or(second.held).is_some();
+                if key.0 != key.1 && !held && !self.allowed_links.contains(&key) {
+                    pairs.entry(key).or_default().push((i, j));
+                }
+            }
+        }
+        // Beyond what it does not matter how far apart they are.
+        let up_to = |far: f64| Need {
+            padding: self.padding,
+            least: far + MOTION_MARGIN,
+            enough: far + MOTION_MARGIN,
+        };
+        let near = self.padding + close;
+        // For each pair how often they touch, and whether they come close.
+        let count = |states: &[Vec<f64>]| {
+            let mut seen = vec![(0usize, false); pairs.len()];
+            for q in states {
+                let bodies = self.world_bodies(q);
+                for ((hits, close), all) in seen.iter_mut().zip(pairs.values()) {
+                    // Once is enough.
+                    let need = up_to(if *close { self.padding } else { near });
+                    let each = all
+                        .iter()
+                        .map(|&(i, j)| bodies[i].distance(&bodies[j], need));
+                    let least = each.fold(f64::INFINITY, f64::min);
+                    *hits += usize::from(least <= self.padding);
+                    *close |= least <= near;
+                }
+            }
+            seen
+        };
+        let mut zero = vec![0.0; self.chain.dof()];
+        self.chain.clamp_to_limits(&mut zero);
+        let at_zero = count(&[zero]);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut any = |j: &crate::robot_model::ChainJoint| match j.lower < j.upper {
+            true => rng.random_range(j.lower..=j.upper),
+            false => j.lower,
+        };
+        let states: Vec<Vec<f64>> = (0..samples)
+            .map(|_| self.chain.joints().iter().map(&mut any).collect())
+            .collect();
+        // Not all systems have threads, and too few states are not worth them.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = samples.div_ceil(threads).max(100);
+        let mut seen = vec![(0usize, false); pairs.len()];
+        let mut add = |part: Vec<(usize, bool)>| {
+            for ((hits, close), more) in seen.iter_mut().zip(part) {
+                *hits += more.0;
+                *close |= more.1;
+            }
+        };
+        if share >= samples {
+            add(count(&states));
+        } else {
+            std::thread::scope(|scope| {
+                let parts = states.chunks(share);
+                let parts: Vec<_> = parts
+                    .map(|part| (part, scope.spawn(|| count(part))))
+                    .collect();
+                for (part, thread) in parts {
+                    add(thread.join().unwrap_or_else(|_| count(part)));
+                }
+            });
+        }
+        let each = pairs.keys().zip(seen).zip(at_zero);
+        each.map(|((&links, (hits, close)), at_zero)| SampledPair {
+            links,
+            hits,
+            close,
+            at_zero: at_zero.0 > 0,
+        })
+        .collect()
+    }
+
+    /// Whether some state was found in which these links come this close, going
+    /// from random ones to where they are ever closer. That finds the few states
+    /// that [`Self::sampled_pairs`] does not come by.
+    pub(crate) fn can_come_close(&self, links: (usize, usize), close: f64, seed: u64) -> bool {
+        const STARTS: usize = 20;
+        const STEPS: usize = 100;
+        let of = |link: usize| {
+            let all = self.bodies.iter().enumerate();
+            let own = all.filter(move |(_, body)| body.link == link && body.held.is_none());
+            own.map(|(k, _)| k).collect::<Vec<usize>>()
+        };
+        let (first, second) = (of(links.0), of(links.1));
+        // Only the joints between them matter.
+        let segments = &self.chain.segments[links.0.min(links.1)..links.0.max(links.1)];
+        let joints: BTreeSet<usize> = segments.iter().filter_map(|s| s.joint).collect();
+        let distance = |q: &[f64], enough: f64| {
+            let bodies = self.world_bodies(q);
+            let need = Need {
+                padding: close,
+                least: enough,
+                enough,
+            };
+            let pairs = first
+                .iter()
+                .flat_map(|&i| second.iter().map(move |&j| (i, j)));
+            let each = pairs.map(|(i, j)| bodies[i].distance(&bodies[j], need));
+            each.fold(f64::INFINITY, f64::min)
+        };
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..STARTS).any(|_| {
+            let mut q = self.chain.random_state(&mut rng);
+            let mut least = distance(&q, f64::INFINITY);
+            let mut step = 0.3;
+            for _ in 0..STEPS {
+                if least <= close {
+                    return true;
+                }
+                let mut next = q.clone();
+                for &k in &joints {
+                    let joint = &self.chain.joints[k];
+                    let by = step * (joint.upper - joint.lower) * rng.random_range(-1.0..=1.0);
+                    next[k] = (q[k] + by).clamp(joint.lower, joint.upper);
+                }
+                let there = distance(&next, least);
+                if there < least {
+                    (q, least) = (next, there);
+                } else {
+                    step *= 0.93;
+                }
+            }
+            least <= close
+        })
+    }
+
+    /// Ignore collisions between these links, by their places on the chain.
+    pub(crate) fn allow_pairs(&mut self, pairs: &[(usize, usize, DisableReason)]) {
+        for &(a, b, reason) in pairs {
+            self.allow_pair(a, b, reason);
+        }
+        self.update_pairs();
     }
 }
 

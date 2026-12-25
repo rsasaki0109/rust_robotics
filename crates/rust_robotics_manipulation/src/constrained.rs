@@ -74,6 +74,7 @@ pub(crate) struct Bound {
 struct Workspace {
     frames: Vec<Frame>,
     bounds: Vec<Bound>,
+    columns: Vec<Vector6<f64>>,
 }
 
 impl ToolConstraint {
@@ -364,8 +365,9 @@ impl<'a> ConstrainedRrtConnect<'a> {
             // How each joint changes each bound that is not met.
             let count = space.bounds.len();
             let mut jacobian = Vec::with_capacity(count * chain.dof());
-            for column in chain.jacobian_columns(&space.frames, tip) {
-                jacobian.extend(space.bounds.iter().map(|b| b.gradient.dot(&column)));
+            chain.jacobian_columns(&space.frames, tip, &mut space.columns);
+            for column in &space.columns {
+                jacobian.extend(space.bounds.iter().map(|b| b.gradient.dot(column)));
             }
             let left = space.bounds.iter().map(excess);
             let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();

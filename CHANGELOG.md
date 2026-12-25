@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Joints on a `KinematicChain` with a `<mimic>` follow their leader instead of
+  moving on their own, and their limits count for it, so such chains have fewer
+  joints than before.
+- Convex hulls of dense meshes are made in a fraction of a second; for 25 000
+  corners it could take minutes. `generate_collision_matrix` uses all cores and
+  only looks at whether links touch.
 - `DiffDriveMppi` takes about 28 % less time per cycle and stores no paths:
   rollouts are scored step by step, and noise comes from a table made once.
   Same behaviour within the spread of random seeds, but not the same commands
@@ -53,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `rr-arm`, a command that needs nothing but the URDF of an arm: it finds the
+  joints, the tool and the meshes, works out which links need no collision check
+  and where to start from, says what is wrong with the file, tries random goals
+  and plans to a given one. It writes a program to start from, an SRDF and a
+  file for Plan Replay. In programs: `ArmSetup`, `find_arms`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#from-a-urdf-to-a-plan).
+- COLLADA (`.dae`) meshes in URDF files: `Mesh::from_dae`.
 - Reasons for drives that fail: `Navigator::explain` says what is wrong with the
   sensors, the pose, the goal, the way or the base, in numbers and places on the
   map, with changes that open a way. `navigator_node` publishes it. Example

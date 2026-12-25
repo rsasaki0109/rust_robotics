@@ -49,8 +49,8 @@ use crate::load::Load;
 use crate::mesh::Mesh;
 use crate::planner::{ik_goals, PlanStats, RrtConnect, RrtConnectConfig};
 use crate::robot_model::{
-    ChainJoint, CollisionGeometry, Frame, Geometry, Joint, JointLimits, JointType, KinematicChain,
-    Link, Mimic, RobotModel, Segment,
+    ChainJoint, CollisionGeometry, Follows, Frame, Geometry, Joint, JointLimits, JointType,
+    KinematicChain, Link, Mimic, RobotModel, Segment,
 };
 use crate::task::{Action, Direction, Gripper, Step, Straight, Target, Task, TaskConfig, TaskPlan};
 use crate::task_explain::{
@@ -233,7 +233,7 @@ impl PlanRecord {
         self.goal.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
-        put_load(&self.scene, &mut bytes);
+        put_more(&self.scene, &mut bytes);
         seal(MAGIC, bytes, to)
     }
 
@@ -247,7 +247,7 @@ impl PlanRecord {
                 config: Code::get(from)?,
                 why: Code::get(from)?,
             };
-            get_load(&mut record.scene, from)?;
+            get_more(&mut record.scene, from)?;
             Ok(record)
         })?;
         let dof = record.scene.chain().dof();
@@ -387,7 +387,7 @@ impl TaskRecord {
         self.steps.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
-        put_load(&self.scene, &mut bytes);
+        put_more(&self.scene, &mut bytes);
         seal(TASK_MAGIC, bytes, to)
     }
 
@@ -407,7 +407,7 @@ impl TaskRecord {
                 config: Code::get(from)?,
                 why: Code::get(from)?,
             };
-            get_load(&mut record.scene, from)?;
+            get_more(&mut record.scene, from)?;
             Ok(record)
         })?;
         if record.start.len() != record.scene.chain().dof() {
@@ -419,19 +419,30 @@ impl TaskRecord {
     }
 }
 
-/// What the arm carries comes last, and only if there is something: files from
-/// before that end there.
-fn put_load(scene: &PlanningScene, to: &mut Vec<u8>) {
-    if let Some(load) = scene.chain().load() {
-        load.put(to);
+/// What came to be stored later: what the arm carries, and joints that follow
+/// others. Comes last, and only if there is something: files from before that
+/// end there.
+fn put_more(scene: &PlanningScene, to: &mut Vec<u8>) {
+    let chain = scene.chain();
+    let segments = chain.segments.iter().enumerate();
+    let follows: Vec<(usize, Follows)> = segments
+        .filter_map(|(k, segment)| Some((k, segment.follows?)))
+        .collect();
+    if chain.load().is_some() || !follows.is_empty() {
+        chain.load().copied().put(to);
+        follows.put(to);
     }
 }
 
-fn get_load(scene: &mut PlanningScene, from: &mut &[u8]) -> io::Result<()> {
-    match from.is_empty() {
-        true => Ok(()),
-        false => scene.set_load(Some(Code::get(from)?)).map_err(|_| broken()),
+fn get_more(scene: &mut PlanningScene, from: &mut &[u8]) -> io::Result<()> {
+    if from.is_empty() {
+        return Ok(());
     }
+    let (load, follows): (Option<Load>, Vec<(usize, Follows)>) = Code::get(from)?;
+    if !follows.is_empty() && !scene.set_follows(follows) {
+        return Err(broken());
+    }
+    scene.set_load(load).map_err(|_| broken())
 }
 
 fn scene_from(from: &mut &[u8]) -> io::Result<PlanningScene> {
@@ -774,7 +785,11 @@ structs! {
         load,
     }
     Load { at, acceleration }
-    Segment { origin, joint, fixed, straight, along, align }
+    Segment {
+        origin, joint, fixed, straight, along, align;
+        follows,
+    }
+    Follows { prismatic, multiplier, offset }
     Frame { axes, origin }
     ChainJoint {
         name, prismatic, continuous, lower, upper, max_velocity, max_acceleration, max_jerk,
@@ -1063,6 +1078,19 @@ mod tests {
     }
 
     #[test]
+    fn joints_that_follow_others_come_back() {
+        let model = RobotModel::from_urdf_str(crate::robot_model::tests::LINKAGE).unwrap();
+        let chain = model.chain("base", "d").unwrap();
+        let scene = PlanningScene::new(chain.clone());
+        let goal = Goal::Joints(&[0.5, 0.0]);
+        let record = PlanRecord::new(&scene, &[0.0, 0.0], goal, ExplainConfig::default());
+        let mut file = Vec::new();
+        record.write(&mut file).unwrap();
+        let back = PlanRecord::read(&file[..]).unwrap();
+        assert_eq!(back.scene.chain(), &chain);
+    }
+
+    #[test]
     fn a_load_comes_back_and_files_without_stay_the_same() {
         let goal = down(0.45, 0.25, 0.3);
         let record = |scene: &PlanningScene| {
@@ -1078,8 +1106,8 @@ mod tests {
         assert_eq!(again(&record(&scene)).scene.chain().load(), None);
         let load = Load::resting(Vector3::new(0.0, 0.1, 0.2), 0.3, 0.05).unwrap();
         scene.set_load(Some(load)).unwrap();
-        // Four numbers more.
-        assert_eq!(bytes(&record(&scene)), before + 32);
+        // That there is one, four numbers, and that no joint follows another.
+        assert_eq!(bytes(&record(&scene)), before + 1 + 32 + 8);
         assert_eq!(again(&record(&scene)).scene.chain().load(), Some(&load));
     }
 

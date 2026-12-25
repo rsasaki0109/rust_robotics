@@ -55,6 +55,11 @@ serde_json = "1"
 
 # === Headless examples (require domain features but not viz) ===
 
+[[bin]]
+name = "rr-arm"
+path = "src/bin/rr-arm.rs"
+required-features = ["manipulation"]
+
 [[example]]
 name = "headless_grid_planners"
 path = "examples/headless_grid_planners.rs"

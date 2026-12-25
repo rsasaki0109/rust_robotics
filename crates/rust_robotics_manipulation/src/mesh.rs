@@ -1,4 +1,4 @@
-//! Triangle meshes for collision checks: reading them from STL and OBJ files,
+//! Triangle meshes for collision checks: reading them from STL, OBJ and DAE files,
 //! and exact distances from their surfaces.
 //!
 //! Most checks need only the convex hull, for which a mesh is prepared once.
@@ -10,7 +10,11 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use nalgebra::{Matrix3, Vector3};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
+
+use crate::dae;
 
 use crate::convex::{self, Need};
 use crate::robot_model::Frame;
@@ -240,10 +244,18 @@ impl Mesh {
             Self::from_stl(data)
         } else if lower.ends_with(".obj") {
             Self::from_obj(&String::from_utf8_lossy(data))
+        } else if lower.ends_with(".dae") {
+            Self::from_dae(&String::from_utf8_lossy(data))
         } else {
-            Err(invalid("only STL and OBJ meshes can be read"))
+            Err(invalid("only STL, OBJ and DAE meshes can be read"))
         };
         mesh.map_err(|e| invalid(format!("mesh '{name}': {e}")))
+    }
+
+    /// Read the surfaces of a COLLADA file where its scene puts them, in metres.
+    /// As in RViz and MoveIt, it does not matter which axis it calls up.
+    pub fn from_dae(text: &str) -> RoboticsResult<Self> {
+        Self::new(dae::triangles(text)?)
     }
 
     /// The mesh with its coordinates multiplied by `scale`.
@@ -557,13 +569,32 @@ fn build(triangles: &[Triangle], order: &mut [usize], nodes: &mut Vec<Node>) {
 type Plane = (Vector3<f64>, f64);
 
 fn convex_hull(points: &[Vector3<f64>]) -> Hull {
+    let exact = points;
     let everything = || Hull {
-        corners: points.to_vec(),
+        corners: exact.to_vec(),
         planes: Vec::new(),
         neighbours: Vec::new(),
         starts: Vec::new(),
         furthest: Vec::new(),
     };
+    // Many points in a plane or on a line, give or take the last digit of the
+    // file, make faces of which it is anyone's guess where they look. So close
+    // ones become one, and all move by less than is of interest.
+    let first = points.first().copied().unwrap_or_default();
+    let (low, high) = points
+        .iter()
+        .fold((first, first), |(l, h), p| (l.inf(p), h.sup(p)));
+    let size = (high - low).norm();
+    let mut cells = HashSet::new();
+    let mut rng = StdRng::seed_from_u64(0);
+    let cell = |p: &Vector3<f64>| [0, 1, 2].map(|i| ((p[i] - low[i]) / (1e-6 * size)) as i64);
+    let (kept, points): (Vec<usize>, Vec<Vector3<f64>>) = (points.iter().enumerate())
+        .filter(|(_, p)| cells.insert(cell(p)))
+        .map(|(k, p)| {
+            let by = Vector3::from_fn(|_, _| rng.random_range(-1e-7..1e-7));
+            (k, p + by * size)
+        })
+        .unzip();
     let by = |score: &dyn Fn(&Vector3<f64>) -> f64| {
         let best = |a: &usize, b: &usize| score(&points[*a]).total_cmp(&score(&points[*b]));
         (0..points.len()).max_by(best).unwrap_or(0)
@@ -575,9 +606,9 @@ fn convex_hull(points: &[Vector3<f64>]) -> Hull {
     let c = by(&|p| (p - points[a]).cross(&edge).norm_squared());
     let normal = edge.cross(&(points[c] - points[a]));
     let d = by(&|p| (p - points[a]).dot(&normal).abs());
-    let size = edge.norm();
-    let slack = 1e-9 * size;
-    if normal.norm() < 1e-12 || (points[d] - points[a]).dot(&normal).abs() < slack * normal.norm() {
+    let slack = 1e-11 * size;
+    let height = (points[d] - points[a]).dot(&normal).abs();
+    if normal.norm() < 1e-12 || height < 1e-6 * size * normal.norm() {
         return everything();
     }
     let plane = |[i, j, k]: [usize; 3]| {
@@ -585,52 +616,80 @@ fn convex_hull(points: &[Vector3<f64>]) -> Hull {
         let normal = normal / normal.norm();
         (normal, normal.dot(&points[i]))
     };
-    let mut faces: Vec<([usize; 3], Plane)> = Vec::new();
+    /// A face, with the points outside it that no other face has.
+    struct Face {
+        corners: [usize; 3],
+        plane: Plane,
+        outside: Vec<usize>,
+    }
+    let above = |(normal, d): &Plane, k: usize| normal.dot(&points[k]) - d;
+    let mut faces: Vec<Face> = Vec::new();
     for ([i, j, k], opposite) in [
         ([a, b, c], d),
         ([a, b, d], c),
         ([a, c, d], b),
         ([b, c, d], a),
     ] {
-        let (normal, d) = plane([i, j, k]);
-        let face = match normal.dot(&points[opposite]) < d {
+        let corners = match above(&plane([i, j, k]), opposite) < 0.0 {
             true => [i, j, k],
             false => [i, k, j],
         };
-        faces.push((face, plane(face)));
+        faces.push(Face {
+            corners,
+            plane: plane(corners),
+            outside: Vec::new(),
+        });
     }
-    // The outer ones first, so that most of the others are inside at once.
-    let centre = [a, b, c, d].map(|k| points[k]).iter().sum::<Vector3<f64>>() / 4.0;
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    let away = |k: &usize| (points[*k] - centre).norm_squared();
-    order.sort_by(|a, b| away(b).total_cmp(&away(a)));
-    for new in order {
-        let p = &points[new];
-        let sees = |(_, (normal, d)): &([usize; 3], Plane)| normal.dot(p) > d + slack;
-        let mut edges: HashSet<(usize, usize)> = HashSet::new();
-        for (face, _) in faces.iter().filter(|face| sees(face)) {
-            for k in 0..3 {
-                let (from, to) = (face[k], face[(k + 1) % 3]);
-                // Those between two such faces go.
-                if !edges.remove(&(to, from)) {
-                    edges.insert((from, to));
-                }
+    // Points go to the first face that they are outside of; those that are
+    // outside of none are inside for good.
+    let hand_out = |points: Vec<usize>, faces: &mut [Face]| {
+        for k in points {
+            let mut outer = faces.iter_mut();
+            if let Some(face) = outer.find(|f| above(&f.plane, k) > slack) {
+                face.outside.push(k);
             }
         }
-        if edges.is_empty() {
-            continue;
+    };
+    hand_out((0..points.len()).collect(), &mut faces);
+    while let Some(face) = faces.iter().rev().find(|face| !face.outside.is_empty()) {
+        let height = |k: &usize| above(&face.plane, *k);
+        let highest = |a: &usize, b: &usize| height(a).total_cmp(&height(b));
+        let Some(new) = face.outside.iter().copied().max_by(highest) else {
+            break;
+        };
+        let (seen, kept): (Vec<Face>, Vec<Face>) = std::mem::take(&mut faces)
+            .into_iter()
+            .partition(|face| above(&face.plane, new) > slack);
+        faces = kept;
+        let mut edges: Vec<(usize, usize)> = Vec::with_capacity(3 * seen.len());
+        for face in &seen {
+            let [i, j, k] = face.corners;
+            edges.extend([(i, j), (j, k), (k, i)]);
         }
-        faces.retain(|face| !sees(face));
-        let mut edges: Vec<_> = edges.into_iter().collect();
         edges.sort_unstable();
-        for (from, to) in edges {
-            let face = [from, to, new];
-            faces.push((face, plane(face)));
+        // Those between two such faces go.
+        let rim = |&&(from, to): &&(usize, usize)| edges.binary_search(&(to, from)).is_err();
+        let first = faces.len();
+        for &(from, to) in edges.iter().filter(rim) {
+            let corners = [from, to, new];
+            faces.push(Face {
+                corners,
+                plane: plane(corners),
+                outside: Vec::new(),
+            });
         }
+        let mut free: Vec<usize> = seen.into_iter().flat_map(|face| face.outside).collect();
+        free.retain(|&k| k != new);
+        if faces.len() > 2 * points.len() {
+            // More than a hull can have.
+            return everything();
+        }
+        hand_out(free, &mut faces[first..]);
     }
+    let faces: Vec<([usize; 3], Plane)> = faces.iter().map(|f| (f.corners, f.plane)).collect();
     let planes: Vec<Plane> = faces.iter().map(|&(_, plane)| plane).collect();
-    let inside = |p: &Vector3<f64>| planes.iter().all(|(n, d)| n.dot(p) <= d + 1e-6 * size);
-    if !points.iter().all(inside) {
+    let inside = |p: &Vector3<f64>| planes.iter().all(|(n, d)| n.dot(p) <= d + 3e-6 * size);
+    if !exact.iter().all(inside) {
         return everything();
     }
     // Each edge comes once in either direction.
@@ -641,7 +700,7 @@ fn convex_hull(points: &[Vector3<f64>]) -> Hull {
     edges.sort_unstable();
     let mut used: Vec<usize> = edges.iter().map(|&(from, _)| from).collect();
     used.dedup();
-    let corners: Vec<Vector3<f64>> = used.iter().map(|&k| points[k]).collect();
+    let corners: Vec<Vector3<f64>> = used.iter().map(|&k| exact[kept[k]]).collect();
     let mut hull = Hull {
         planes,
         neighbours: Vec::new(),
@@ -673,8 +732,6 @@ fn convex_hull(points: &[Vector3<f64>]) -> Hull {
 pub(crate) mod tests {
     use super::*;
     use nalgebra::Isometry3;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
 
     const ROUGH: Need = Need {
         padding: 0.0,

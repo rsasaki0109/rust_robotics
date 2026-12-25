@@ -199,6 +199,12 @@ fn parse_geometry(node: roxmltree::Node) -> RoboticsResult<Option<Geometry>> {
 impl RobotModel {
     /// Parse a URDF document.
     pub fn from_urdf_str(urdf: &str) -> RoboticsResult<Self> {
+        Ok(Self::parse(urdf, false)?.0)
+    }
+
+    /// The robot, and if `visuals`, the links that have a shape to look at but
+    /// none for collisions, which then is used for those.
+    pub(crate) fn parse(urdf: &str, visuals: bool) -> RoboticsResult<(Self, Vec<String>)> {
         let doc = roxmltree::Document::parse(urdf)
             .map_err(|e| RoboticsError::InvalidParameter(format!("invalid URDF XML: {e}")))?;
         let robot = doc.root_element();
@@ -209,18 +215,29 @@ impl RobotModel {
         }
         let name = robot.attribute("name").unwrap_or_default().to_string();
 
+        let mut seen = Vec::new();
         let mut links = Vec::new();
         for link in robot.children().filter(|n| n.has_tag_name("link")) {
             let link_name = link
                 .attribute("name")
                 .ok_or_else(|| RoboticsError::InvalidParameter("<link> without name".into()))?;
-            let mut collisions = Vec::new();
-            for collision in link.children().filter(|n| n.has_tag_name("collision")) {
-                if let Some(geometry) = parse_geometry(collision)? {
-                    collisions.push(CollisionGeometry {
-                        origin: parse_origin(collision)?,
-                        geometry,
-                    });
+            let shapes = |tag: &str| {
+                let mut shapes = Vec::new();
+                for shape in link.children().filter(|n| n.has_tag_name(tag)) {
+                    if let Some(geometry) = parse_geometry(shape)? {
+                        shapes.push(CollisionGeometry {
+                            origin: parse_origin(shape)?,
+                            geometry,
+                        });
+                    }
+                }
+                RoboticsResult::Ok(shapes)
+            };
+            let mut collisions = shapes("collision")?;
+            if visuals && collisions.is_empty() {
+                collisions = shapes("visual")?;
+                if !collisions.is_empty() {
+                    seen.push(link_name.to_string());
                 }
             }
             links.push(Link {
@@ -311,7 +328,7 @@ impl RobotModel {
             joints,
         };
         model.validate_tree()?;
-        Ok(model)
+        Ok((model, seen))
     }
 
     /// Parse a URDF file and read the meshes it refers to. Those named
@@ -362,12 +379,24 @@ impl RobotModel {
         names
     }
 
-    /// Read the collision meshes, STL or OBJ, given a function that returns
+    /// Read the collision meshes, STL, OBJ or DAE, given a function that returns
     /// the contents of a file named as in the URDF.
     pub fn load_meshes(
         &mut self,
-        mut read: impl FnMut(&str) -> RoboticsResult<Vec<u8>>,
+        read: impl FnMut(&str) -> RoboticsResult<Vec<u8>>,
     ) -> RoboticsResult<()> {
+        match self.load_some_meshes(read).into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// The same, going on where one cannot be read. Returns those.
+    pub(crate) fn load_some_meshes(
+        &mut self,
+        mut read: impl FnMut(&str) -> RoboticsResult<Vec<u8>>,
+    ) -> Vec<(String, RoboticsError)> {
+        let mut failed: Vec<(String, RoboticsError)> = Vec::new();
         let mut loaded: Vec<(String, Vector3<f64>, Arc<Mesh>)> = Vec::new();
         let collisions = self.links.iter_mut().flat_map(|l| &mut l.collisions);
         for collision in collisions {
@@ -380,23 +409,32 @@ impl RobotModel {
                 continue;
             };
             let same = |(name, by, _): &&(String, Vector3<f64>, _)| name == filename && by == scale;
+            if failed.iter().any(|(name, _)| name == filename) {
+                continue;
+            }
             let known = loaded.iter().find(same).map(|(_, _, mesh)| mesh.clone());
             let made = match known {
                 Some(made) => made,
                 None => {
-                    let raw = Mesh::from_named(filename, &read(filename)?)?;
+                    let raw = read(filename).and_then(|data| Mesh::from_named(filename, &data));
                     let made = match *scale == Vector3::repeat(1.0) {
                         true => raw,
-                        false => raw.scaled(scale)?,
+                        false => raw.and_then(|raw| raw.scaled(scale)),
                     };
-                    let made = Arc::new(made);
+                    let made = match made {
+                        Ok(made) => Arc::new(made),
+                        Err(error) => {
+                            failed.push((filename.clone(), error));
+                            continue;
+                        }
+                    };
                     loaded.push((filename.clone(), *scale, made.clone()));
                     made
                 }
             };
             *mesh = Some(made);
         }
-        Ok(())
+        failed
     }
 
     fn validate_tree(&self) -> RoboticsResult<()> {
@@ -489,6 +527,23 @@ impl RobotModel {
         }
     }
 
+    /// The joint that this one follows, by which factor, and with which offset.
+    pub(crate) fn leader(&self, joint: &Joint) -> Option<(&Joint, f64, f64)> {
+        let mimic = joint.mimic.as_ref()?;
+        let mut leader = self.joint(&mimic.joint)?;
+        let (mut multiplier, mut offset) = (mimic.multiplier, mimic.offset);
+        // That may follow one too, but not in a circle.
+        for _ in 0..self.joints.len() {
+            let Some(next) = &leader.mimic else {
+                return Some((leader, multiplier, offset));
+            };
+            offset += multiplier * next.offset;
+            multiplier *= next.multiplier;
+            leader = self.joint(&next.joint)?;
+        }
+        None
+    }
+
     /// Transform over a joint that is not on the chain.
     fn fixed_transform(&self, joint: &Joint, others: &[(&str, f64)]) -> Isometry3<f64> {
         let given = |name: &str| others.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
@@ -529,11 +584,37 @@ pub struct ChainJoint {
     pub max_jerk: f64,
 }
 
+impl ChainJoint {
+    /// Heeds the limits of a joint that follows this one.
+    fn led_by(&mut self, follower: &Joint, multiplier: f64, offset: f64) {
+        // A full turn of this one is not one of the other.
+        self.continuous = false;
+        let turns = follower.joint_type == JointType::Continuous;
+        let Some(limits) = follower.limits.filter(|_| multiplier != 0.0) else {
+            return;
+        };
+        let ends = [limits.lower, limits.upper].map(|end| (end - offset) / multiplier);
+        let lower = self.lower.max(ends[0].min(ends[1]));
+        let upper = self.upper.min(ends[0].max(ends[1]));
+        // Limits that leave nothing are taken for a mistake.
+        if !turns && lower < upper {
+            (self.lower, self.upper) = (lower, upper);
+        }
+        let velocity = limits.velocity.abs() / multiplier.abs();
+        if velocity > 0.0 && velocity < self.max_velocity {
+            self.max_velocity = velocity;
+            self.max_acceleration = 2.0 * velocity;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Segment {
     pub(crate) origin: Isometry3<f64>,
     /// Index into `joints`, or `None` for a fixed joint.
     pub(crate) joint: Option<usize>,
+    /// Set if that joint only leads the one of this segment.
+    pub(crate) follows: Option<Follows>,
     /// Fixed transform from the previous [`Frame`] to the one of this joint.
     pub(crate) fixed: Frame,
     /// Whether that does not turn, as is common.
@@ -542,6 +623,28 @@ pub(crate) struct Segment {
     pub(crate) along: (usize, f64),
     /// Turns that axis onto the one of the joint.
     pub(crate) align: Matrix3<f64>,
+}
+
+impl Segment {
+    /// Whether the joint of this segment slides.
+    fn is_prismatic(&self, joints: &[ChainJoint]) -> bool {
+        let of = |follows: Follows| follows.prismatic;
+        let own = || self.joint.is_some_and(|k| joints[k].prismatic);
+        self.follows.map_or_else(own, of)
+    }
+
+    /// Where it is, given the joint of the chain.
+    fn position(&self, q: f64) -> f64 {
+        self.follows.map_or(q, |f| f.multiplier * q + f.offset)
+    }
+}
+
+/// How a joint follows another one: see [`Mimic`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Follows {
+    pub(crate) prismatic: bool,
+    pub(crate) multiplier: f64,
+    pub(crate) offset: f64,
 }
 
 /// Pose of a chain link, if need be turned about its origin so that the axis
@@ -688,39 +791,9 @@ impl KinematicChain {
         let mut segments: Vec<Segment> = Vec::new();
         let mut joints = Vec::new();
         for joint in &path {
-            let index = match joint.joint_type {
-                JointType::Fixed => None,
-                JointType::Revolute | JointType::Continuous | JointType::Prismatic => {
-                    let limits = joint.limits.unwrap_or(JointLimits {
-                        lower: -std::f64::consts::PI,
-                        upper: std::f64::consts::PI,
-                        velocity: 1.0,
-                        effort: 0.0,
-                    });
-                    let continuous = joint.joint_type == JointType::Continuous;
-                    let (lower, upper) = if continuous {
-                        (-std::f64::consts::PI, std::f64::consts::PI)
-                    } else {
-                        (limits.lower, limits.upper)
-                    };
-                    if lower.is_nan() || upper.is_nan() || lower > upper {
-                        return Err(RoboticsError::InvalidParameter(format!(
-                            "joint '{}' has lower > upper",
-                            joint.name
-                        )));
-                    }
-                    joints.push(ChainJoint {
-                        name: joint.name.clone(),
-                        prismatic: joint.joint_type == JointType::Prismatic,
-                        continuous,
-                        lower,
-                        upper,
-                        max_velocity: limits.velocity.abs().max(1e-6),
-                        max_acceleration: 2.0 * limits.velocity.abs().max(1e-6),
-                        max_jerk: f64::INFINITY,
-                    });
-                    Some(joints.len() - 1)
-                }
+            let moves = match joint.joint_type {
+                JointType::Fixed => false,
+                JointType::Revolute | JointType::Continuous | JointType::Prismatic => true,
                 other => {
                     return Err(RoboticsError::InvalidParameter(format!(
                         "joint '{}' of type {other:?} is not supported in a chain",
@@ -728,6 +801,56 @@ impl KinematicChain {
                     )))
                 }
             };
+            if !moves || model.leader(joint).is_some() {
+                continue;
+            }
+            let limits = joint.limits.unwrap_or(JointLimits {
+                lower: -std::f64::consts::PI,
+                upper: std::f64::consts::PI,
+                velocity: 1.0,
+                effort: 0.0,
+            });
+            let continuous = joint.joint_type == JointType::Continuous;
+            let (lower, upper) = if continuous {
+                (-std::f64::consts::PI, std::f64::consts::PI)
+            } else {
+                (limits.lower, limits.upper)
+            };
+            if lower.is_nan() || upper.is_nan() || lower > upper {
+                return Err(RoboticsError::InvalidParameter(format!(
+                    "joint '{}' has lower > upper",
+                    joint.name
+                )));
+            }
+            joints.push(ChainJoint {
+                name: joint.name.clone(),
+                prismatic: joint.joint_type == JointType::Prismatic,
+                continuous,
+                lower,
+                upper,
+                max_velocity: limits.velocity.abs().max(1e-6),
+                max_acceleration: 2.0 * limits.velocity.abs().max(1e-6),
+                max_jerk: f64::INFINITY,
+            });
+        }
+        for joint in &path {
+            let of = |name: &str| joints.iter().position(|j: &ChainJoint| j.name == name);
+            let (mut index, mut follows) = (of(&joint.name), None);
+            let mut origin = joint.origin;
+            if let Some((leader, multiplier, offset)) = model.leader(joint) {
+                index = of(&leader.name);
+                if let Some(leads) = index.map(|k| &mut joints[k]) {
+                    leads.led_by(joint, multiplier, offset);
+                    follows = Some(Follows {
+                        prismatic: joint.joint_type == JointType::Prismatic,
+                        multiplier,
+                        offset,
+                    });
+                } else {
+                    // It stays where the leader is.
+                    origin = model.fixed_transform(joint, others);
+                }
+            }
             let before = segments
                 .last()
                 .map_or_else(Matrix3::identity, |s| s.align.transpose());
@@ -739,12 +862,13 @@ impl KinematicChain {
                 let turn = Rotation3::rotation_between(&Vector3::z(), &joint.axis);
                 ((2, 1.0), turn.unwrap_or_default().into_inner())
             };
-            let rotation = before * joint.origin.rotation.to_rotation_matrix() * align;
+            let rotation = before * origin.rotation.to_rotation_matrix() * align;
             segments.push(Segment {
-                origin: joint.origin,
+                origin,
                 joint: index,
+                follows,
                 straight: rotation == Matrix3::identity(),
-                fixed: Frame::from_parts(&rotation, before * joint.origin.translation.vector),
+                fixed: Frame::from_parts(&rotation, before * origin.translation.vector),
                 along,
                 align,
             });
@@ -984,11 +1108,13 @@ impl KinematicChain {
         for segment in self.segments[..link].iter().rev() {
             if let Some(i) = segment.joint {
                 let joint = &self.joints[i];
-                if joint.prismatic {
-                    levers[i] = 1.0;
-                    reach += joint.lower.abs().max(joint.upper.abs());
+                let per = segment.follows.map_or(1.0, |f| f.multiplier.abs());
+                if segment.is_prismatic(&self.joints) {
+                    levers[i] += per;
+                    let ends = [joint.lower, joint.upper].map(|q| segment.position(q).abs());
+                    reach += ends[0].max(ends[1]);
                 } else {
-                    levers[i] = reach;
+                    levers[i] += per * reach;
                 }
             }
             reach += segment.origin.translation.vector.norm();
@@ -1021,10 +1147,11 @@ impl KinematicChain {
             }
             if let Some(i) = segment.joint {
                 let (k, sign) = segment.along;
-                if self.joints[i].prismatic {
-                    frame.origin += frame.axes[k] * (sign * q[i]);
+                let q = segment.position(q[i]);
+                if segment.is_prismatic(&self.joints) {
+                    frame.origin += frame.axes[k] * (sign * q);
                 } else {
-                    frame.turn(k, sign * q[i]);
+                    frame.turn(k, sign * q);
                 }
             }
             frames.push(frame);
@@ -1072,21 +1199,27 @@ impl KinematicChain {
 
     /// Columns of the [Jacobian](Self::jacobian) for these frames, with the
     /// tool centre point at `tip`.
-    pub(crate) fn jacobian_columns<'a>(
-        &'a self,
-        frames: &'a [Frame],
+    pub(crate) fn jacobian_columns(
+        &self,
+        frames: &[Frame],
         tip: Vector3<f64>,
-    ) -> impl Iterator<Item = Vector6<f64>> + 'a {
-        let moved = self.segments.iter().zip(&frames[1..]);
-        moved.filter_map(move |(segment, frame)| {
-            let axis = frame.axes[segment.along.0] * segment.along.1;
-            Some(if self.joints[segment.joint?].prismatic {
+        columns: &mut Vec<Vector6<f64>>,
+    ) {
+        columns.clear();
+        columns.resize(self.dof(), Vector6::zeros());
+        for (segment, frame) in self.segments.iter().zip(&frames[1..]) {
+            let Some(joint) = segment.joint else {
+                continue;
+            };
+            let per = segment.follows.map_or(1.0, |f| f.multiplier);
+            let axis = frame.axes[segment.along.0] * (segment.along.1 * per);
+            columns[joint] += if segment.is_prismatic(&self.joints) {
                 Vector6::new(axis.x, axis.y, axis.z, 0.0, 0.0, 0.0)
             } else {
                 let v = axis.cross(&(tip - frame.origin));
                 Vector6::new(v.x, v.y, v.z, axis.x, axis.y, axis.z)
-            })
-        })
+            };
+        }
     }
 
     /// Pose of every chain link in the base frame, base first.
@@ -1112,7 +1245,9 @@ impl KinematicChain {
         self.frames(q, &mut frames);
         let tip = (self.tool_pose(&frames) * nalgebra::Point3::from(*at)).coords;
         let mut jacobian = Matrix3xX::zeros(self.dof());
-        for (i, column) in self.jacobian_columns(&frames, tip).enumerate() {
+        let mut columns = Vec::new();
+        self.jacobian_columns(&frames, tip, &mut columns);
+        for (i, column) in columns.iter().enumerate() {
             jacobian.set_column(i, &column.fixed_rows::<3>(0));
         }
         jacobian
@@ -1125,8 +1260,10 @@ impl KinematicChain {
         self.frames(q, &mut frames);
         let tip = self.tool_pose(&frames).translation.vector;
         let mut jacobian = Matrix6xX::zeros(self.dof());
-        for (i, column) in self.jacobian_columns(&frames, tip).enumerate() {
-            jacobian.set_column(i, &column);
+        let mut columns = Vec::new();
+        self.jacobian_columns(&frames, tip, &mut columns);
+        for (i, column) in columns.iter().enumerate() {
+            jacobian.set_column(i, column);
         }
         jacobian
     }
@@ -1299,6 +1436,66 @@ pub(crate) mod tests {
   <joint name="open_too" type="prismatic"><parent link="hand"/><child link="right"/>
     <axis xyz="0 -1 0"/><limit lower="0" upper="0.04" velocity="1" effort="1"/><mimic joint="open"/></joint>
 </robot>"#;
+
+    /// A hinge that turns another one back twice and pushes a slide out.
+    pub(crate) const LINKAGE: &str = r#"
+<robot name="linkage"><link name="base"/><link name="a"/><link name="b"/><link name="c"/><link name="d"/>
+  <joint name="slide" type="prismatic"><parent link="base"/><child link="a"/>
+    <axis xyz="0 0 1"/><limit lower="0" upper="0.3" velocity="0.2" effort="1"/><mimic joint="turn" multiplier="0.1" offset="0.1"/></joint>
+  <joint name="turn" type="revolute"><parent link="a"/><child link="b"/><origin xyz="0.2 0 0"/>
+    <axis xyz="0 1 0"/><limit lower="-3" upper="3" velocity="4" effort="1"/></joint>
+  <joint name="back" type="revolute"><parent link="b"/><child link="c"/><origin xyz="0.5 0 0"/>
+    <axis xyz="0 1 0"/><limit lower="-3" upper="3" velocity="4" effort="1"/><mimic joint="turn" multiplier="-2"/></joint>
+  <joint name="wrist" type="continuous"><parent link="c"/><child link="d"/><origin xyz="0.3 0.1 0"/><axis xyz="1 0 0"/></joint>
+</robot>"#;
+
+    #[test]
+    fn joints_on_the_chain_follow_others() {
+        let model = RobotModel::from_urdf_str(LINKAGE).unwrap();
+        let chain = model.chain("base", "d").unwrap();
+        let names: Vec<&str> = chain.joints().iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(names, ["turn", "wrist"]);
+        // The slide allows -1 to 2 rad and 2 rad/s, the way back 1.5 and 2.
+        let turn = &chain.joints()[0];
+        assert!((turn.lower + 1.0).abs() < 1e-12 && (turn.upper - 1.5).abs() < 1e-12);
+        assert!((turn.max_velocity - 2.0).abs() < 1e-12);
+
+        let q = [0.4f64, 0.7];
+        let tip = chain.forward_kinematics(&q);
+        let (sin, cos) = q[0].sin_cos();
+        // Up 0.14 m, 0.5 m along the first bar, 0.3 m along the second.
+        let x = 0.2 + 0.5 * cos + 0.3 * cos;
+        let z = 0.14 - 0.5 * sin + 0.3 * sin;
+        assert!((tip.translation.vector - Vector3::new(x, 0.1, z)).norm() < 1e-12);
+
+        let jacobian = chain.jacobian(&q);
+        for k in 0..2 {
+            let mut moved = q;
+            moved[k] += 1e-6;
+            let after = chain.forward_kinematics(&moved);
+            let v = (after.translation.vector - tip.translation.vector) / 1e-6;
+            let w = (after.rotation * tip.rotation.inverse()).scaled_axis() / 1e-6;
+            let column = jacobian.column(k);
+            assert!((column.fixed_rows::<3>(0) - v).norm() < 1e-5);
+            assert!((column.fixed_rows::<3>(3) - w).norm() < 1e-5);
+        }
+
+        // No point moves further than the levers say.
+        let levers = chain.motion_levers(4, 0.0);
+        let mut rng: rand::rngs::StdRng = rand::SeedableRng::seed_from_u64(1);
+        for _ in 0..1000 {
+            let q = chain.random_state(&mut rng);
+            let v = chain.jacobian(&q).column(0).fixed_rows::<3>(0).norm();
+            assert!(v <= levers[0]);
+        }
+
+        // Without its leader on the chain, a joint stays where that one is.
+        let model = RobotModel::from_urdf_str(LINKAGE).unwrap();
+        let end = model.chain_with("b", "d", &[("turn", 0.3)]).unwrap();
+        assert_eq!(end.dof(), 1);
+        let turned = end.forward_kinematics(&[0.0]).rotation.scaled_axis();
+        assert!((turned.y + 0.6).abs() < 1e-12);
+    }
 
     #[test]
     fn a_chain_carries_the_rest_of_the_robot() {

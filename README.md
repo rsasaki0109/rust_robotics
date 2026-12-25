@@ -49,6 +49,21 @@ Pause, replay, and share your experiment. No installation or account required.
 [Course editor](docs/assets/drone-editor.mp4) ·
 [Flight photograph](docs/assets/drone-photo-wide.png)
 
+## Your arm, from nothing but its URDF
+
+No setup assistant, no configuration package. Give it the file and a place to go:
+
+```bash
+cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4 --save my_arm
+```
+
+It finds the arm, its tool and the meshes, works out which links can touch, lists what is wrong
+with the file (limits in degrees, meshes in millimetres or missing), tries random goals, and
+plans. `my_arm` then has a program to start from. On 44 robots it had never seen, from UR and KUKA
+arms to robots with two arms, it chose the right arm on 42, took 0.3 s to set one up, and planned
+2085 of 2091 random motions, all in simulation
+([how this was measured](docs/moveit_parity.md#from-a-urdf-to-a-plan)).
+
 ## When it fails, it says why
 
 "Planning failed" is where hours go with robot arms. Here you ask why, and get the

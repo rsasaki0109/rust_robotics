@@ -8,6 +8,9 @@ Lives in the `rust_robotics_manipulation` crate (umbrella feature
 ## Run it
 
 ```bash
+# Your own arm: finds joints, tool and meshes, says what is wrong with the file, and plans
+cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4
+
 # URDF -> planning scene -> sampled collision matrix -> IK pose goal
 # -> RRT-Connect -> TOPP-RA -> Cartesian approach
 cargo run --release -p rust_robotics --example headless_arm_motion_planning --features manipulation
@@ -52,13 +55,14 @@ the target.
 
 | MoveIt | `rust_robotics_manipulation` | Status |
 |---|---|---|
-| `RobotModel` from URDF (links, joints, limits, collision geometry) | `RobotModel::from_urdf_file`, `from_urdf_str` + `load_meshes` | done; STL and OBJ meshes, no DAE |
-| `JointModelGroup` (serial chain), tool frame | `KinematicChain`, `with_tool_offset` | done; one chain is planned for, other joints (fingers, mimic joints included) stay where `chain_with` puts them |
+| `RobotModel` from URDF (links, joints, limits, collision geometry) | `RobotModel::from_urdf_file`, `from_urdf_str` + `load_meshes` | done; STL, OBJ and DAE meshes |
+| `JointModelGroup` (serial chain), tool frame | `KinematicChain`, `with_tool_offset` | done; one chain is planned for, on which mimic joints follow their leader; other joints (fingers) stay where `chain_with` puts them |
 | `joint_limits.yaml` (velocity / acceleration overrides) | `set_velocity_limits`, `set_acceleration_limits` | done |
 | FK, Jacobian | `forward_kinematics`, `link_poses`, `jacobian` | done |
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
 | `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes, voxels |
 | Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
+| Setup Assistant as a whole | `setup::ArmSetup`, command `rr-arm` | done without questions: arm, tool, matrix and home state are worked out; writes an SRDF, no launch files or controllers |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
 | Pose goals via IK | `RrtConnect::plan_to_pose` | done; tries the closest solutions first, then all found at once |
@@ -240,8 +244,67 @@ solved a query if one of its attempts did, ours only if the first did.
 - **During development** (seed 0) 13 of the first 94 queries failed: ours had
   picked one arm posture as goal, which was sometimes cut off from the start. Now
   it searches towards all of them at once and solves 119 of 120.
-- **Limits:** no DAE files, and something wholly inside a mesh whose surface has
+- **Limits:** something wholly inside a mesh whose surface has
   gaps may not be noticed.
+
+## From a URDF to a plan
+
+MoveIt plans once a package with the settings of the robot exists: groups, end effector, collision
+matrix, poses, joint limits, kinematics and controllers. The Setup Assistant asks for them one by
+one. `rr-arm`, or `ArmSetup` in a program, works them out from the URDF:
+
+```text
+$ rr-arm ur5e.urdf --to 0.5,0.2,0.5,3.14159,0,0 --box 0.4,-0.6,0.2,0.05,0.4,0.4
+ur, set up in 0.1 s
+  arm    world -> tool0, 6 joints: shoulder_pan_joint, shoulder_lift_joint, elbow_joint, ...
+  links  7 with a shape, 10 of their 21 pairs need no collision check
+  home   0.069, -0.176, 1.921, 0.642, -0.953, 0.877
+note: a URDF has no acceleration limits; assumed 6.3, 6.3, 6.3, 6.3, 6.3, 6.3 rad/s^2, ...
+Tried out: 50/50 random tool poses reached (0.01 ms each), 50/50 motions planned (0.7 ms each, ...)
+Planned in 1 ms: a motion of 1.30 s to 0.130, -0.974, 0.755, 1.790, 1.571, 1.701
+```
+
+- **The arm** is the row of joints up to where it parts into fingers. Two arms on a torso are two
+  arms; wheels, legs and heads are none. `--base` and `--tip` choose another one.
+- **Meshes** are looked for around the file, in a folder with the right `package.xml`, in
+  `$AMENT_PREFIX_PATH` and in `--packages`. A missing one is an error that says where it should
+  be, while the others are still read.
+- **What is wrong with the file** is listed: limits in degrees, meshes in millimetres (made
+  smaller), a velocity limit of 0, links without a collision shape (what they look like is used),
+  links that always touch, and links that make most states impossible.
+- **Links that need no check** are those that never come within 2 cm in 5000 random states, and
+  not within 5 mm when they are brought together on purpose. Random states alone, as the Setup
+  Assistant uses them, are not enough: that way the UR10e's base and wrist were taken for a pair
+  that never touches, and they do in 1 of 7000 states.
+- **`--save`** writes a program to start from, an SRDF, and the plan for the
+  [browser](#looking-at-it-in-the-browser).
+
+How well that works was tried on robots from ROS packages and `example-robot-data`. While it was
+made, it saw 55 URDF files. Then it was tried once on 44 others: more URs, KUKA Agilus and Elite
+arms, and robots with two arms.
+
+| | seen before | new |
+|---|---|---|
+| robots | 55 | 44 |
+| right arm chosen | 32 of 34 with a human-made SRDF | 42 |
+| set up, median / longest | 0.2 s / 5.3 s | 0.3 s / 5.5 s |
+| random motions planned | 1637 of 1650 | 2085 of 2091 |
+| time per plan, median | 0.9 ms | 1.8 ms |
+| unchecked pairs that touch in 200 000 states | 0 of 182 | 0 of 195 |
+
+- **Arms:** the two that differ from the SRDF are a Z1, where the SRDF counts the gripper as part
+  of the arm, and the Stretch, whose SRDF leaves out the joints that follow another one; ours moves
+  them along. Of the new ones, it chose the neck of the Romeo first, which was then corrected, and
+  still takes the spine of a model of the human body for an arm.
+- **Slow ones:** the Romeo takes 2.6 s per plan, as its wrist is made of dense meshes that nearly
+  always touch, of which `rr-arm` warns. The human takes 0.4 s.
+- **Pairs** were counted on 26 and 41 robots, and the way to find them was improved after three of
+  the new robots had one that touches. So the zero there is not from robots it had never seen.
+- **Motions that fail** are mostly those of a few arms: 5 of 13 on the arm of a Hextilt drone, and
+  5 of 30 on each of the two OpenMANIPULATOR-Y. A plan is given 2 s; that their goals cannot be
+  reached from the home state is likely, but was not proven.
+- **Limits:** a xacro file needs the program `xacro`. Acceleration limits and grasps are not in a
+  URDF and stay up to you. Nothing was tried on a real arm.
 
 ## Limited jerk
 
