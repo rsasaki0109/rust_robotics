@@ -5,6 +5,9 @@
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
 //! ```
+//!
+//! Name a folder after `--` to keep the recordings, for the playground's Drive
+//! Replay or the example `replay_drive`.
 
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{normalize_angle, Point2D, Pose2D, RoboticsResult};
@@ -152,6 +155,12 @@ fn main() -> RoboticsResult<()> {
         println!("{status:?}");
         assert_ne!(status, NavigationStatus::Reached);
 
+        if let Some(folder) = std::env::args().nth(1) {
+            let path =
+                std::path::Path::new(&folder).join(format!("{}.rrnav", name.replace(' ', "_")));
+            std::fs::write(&path, &file)?;
+            println!("-> {}", path.display());
+        }
         // The same again from the recording, without world or robot.
         let mut replay = Replay::new(&file[..])?;
         let mut updates = 0;

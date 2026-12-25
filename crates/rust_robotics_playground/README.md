@@ -8,6 +8,7 @@ and GitHub Pages deployment.
 
 ```bash
 cargo run -p rust_robotics_playground
+cargo run --release -p rust_robotics_playground -- drive.rrnav   # look at a recorded drive
 ```
 
 ## Run in the browser (WASM)
@@ -31,14 +32,14 @@ Live demo: https://rsasaki0109.github.io/rust_robotics/playground/
 
 ## Choose an experiment
 
-The [showcase](https://rsasaki0109.github.io/rust_robotics/) groups all eleven
+The [showcase](https://rsasaki0109.github.io/rust_robotics/) groups all twelve
 interactive demos by what a visitor wants to try:
 
 | Topic | Experiments |
 | --- | --- |
 | Planning | Grid planners, sampling planners, parking |
 | Localization & SLAM | Belief update lab, live PF/EKF, LiDAR SLAM and classical SLAM replays |
-| Control | Controller arena, MPPI, ADMM formation |
+| Control | Controller arena, drive replay, MPPI, ADMM formation |
 | Manipulation & flight | Arm lab, box pushing, drone race |
 
 Selecting a topic changes the real screenshot preview, suggested experiment,
@@ -84,6 +85,8 @@ All tabs encode their important configuration in share links:
 - ADMM Formation: noise, visible runs, timeline frame, and playback state
 - Controller Arena: path preset (or the course you drew), target speed, and
   turn response, exact replay frame, playback state, replay rate, and selected controller
+- Drive Replay: which of the built-in drives, and the moment if paused. An opened
+  recording is not shared, as it stays on the visitor's computer
 - MPPI: sample count, horizon, temperature λ, noise σ, moving obstacles,
   start, goal, and obstacles
 - Pushing: goal pose, pusher friction, run state, and obstacles; Contact lab:

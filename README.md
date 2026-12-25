@@ -83,7 +83,11 @@ Of 40 drives with one known fault each (blocked or narrow ways, wrong clocks, a 
 wrong pose, a base that does not obey) it named the fault in 39, and in the other the robot arrived
 all the same. Nav2's result and log named it in 12
 ([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). A drive can also be
-recorded and done again, bit for bit, without a robot, simulator or ROS.
+recorded and done again, bit for bit, without a robot, simulator or ROS, and
+[looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay),
+where nothing needs to be installed and the file stays on your computer:
+
+[![A drive that failed: the robot in front of a door closed by a box, with the reason and the place to clear](docs/assets/playground/drive-replay.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay)
 
 ```bash
 cargo run --release -p rust_robotics --example headless_navigator_explain \

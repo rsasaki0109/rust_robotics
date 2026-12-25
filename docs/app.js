@@ -704,6 +704,13 @@ const playTiles = [
     link: "playground/?tab=arena&preset=hairpin&arena_frame=100&arena_playing=0&arena_focus=stanley"
   },
   {
+    id: "replay", topic: "control",
+    title: "Drive replay",
+    text: "Why did the robot not arrive? Go back and forth in a drive that failed, read the reason, and try what is suggested. Or open your own recording.",
+    image: "assets/playground/drive-replay.png",
+    link: "playground/?tab=replay&replay_sample=door"
+  },
+  {
     id: "mppi", topic: "control",
     title: "MPPI decision lab",
     text: "Choose a candidate future. Inspect its cost, weight and predicted motion beside MPPI's weighted control plan.",

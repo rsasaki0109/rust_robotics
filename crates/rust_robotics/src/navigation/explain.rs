@@ -281,6 +281,10 @@ impl Watch {
         };
     }
 
+    pub(super) fn last_scan(&self) -> Option<&Scan> {
+        self.scan.as_ref().map(|(scan, _)| scan)
+    }
+
     pub(super) fn turn_failed(&mut self) {
         self.turn_failed = true;
     }

@@ -866,6 +866,12 @@ impl Navigator {
         self.pose
     }
 
+    /// The last scan as it came, before any correction of its pose. After
+    /// giving up, the last one before that.
+    pub fn last_scan(&self) -> Option<&Scan> {
+        self.watch.last_scan()
+    }
+
     /// Obstacles that are on the move at `time`.
     pub fn moving_obstacles(&self, time: f64) -> Vec<MovingObstacle> {
         self.tracker.obstacles(time)

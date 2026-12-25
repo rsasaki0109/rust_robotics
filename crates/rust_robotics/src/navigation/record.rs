@@ -34,7 +34,7 @@ use std::ops::Deref;
 
 use super::*;
 
-const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x01";
+const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x02";
 
 /// A [`Navigator`] that writes down what it gets. Read from it as from a
 /// `Navigator`.
@@ -62,6 +62,7 @@ impl<W: Write> Recorder<W> {
         (map.resolution, map.origin).put(&mut head);
         let navigator = Navigator::new(config, map)?;
         head.extend(map.cells.iter().map(|&c| c as u8));
+        checksum(&head[MAGIC.len()..]).put(&mut head);
         sink.write_all(&head).map_err(RoboticsError::IoError)?;
         Ok(Self {
             navigator,
@@ -157,6 +158,8 @@ pub struct ReplayStep {
 pub struct Replay<R: Read> {
     navigator: Navigator,
     source: R,
+    /// Width, height, resolution, origin and cells of the map.
+    map: (usize, usize, f64, Point2D, Vec<i8>),
 }
 
 impl<R: Read> Replay<R> {
@@ -178,19 +181,23 @@ impl<R: Read> Replay<R> {
             return Err(invalid("not a recording of a drive, or of another version"));
         }
         let head = |source: &mut R| -> io::Result<_> {
-            let config = NavigatorConfig::get(source)?;
-            let (width, height) = <(usize, usize)>::get(source)?;
-            let (resolution, origin) = <(f64, Point2D)>::get(source)?;
-            let count = width
-                .checked_mul(height)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            let mut cells = Vec::new();
-            source.take(count as u64).read_to_end(&mut cells)?;
-            Ok((config, width, height, resolution, origin, cells))
+            // Also as it was read, for the checksum.
+            let mut read = Vec::new();
+            let config = NavigatorConfig::get(&mut Tee(source, &mut read))?;
+            let (width, height) = <(usize, usize)>::get(&mut Tee(source, &mut read))?;
+            let place = <(f64, Point2D)>::get(&mut Tee(source, &mut read))?;
+            let count = width.checked_mul(height).ok_or_else(broken)?;
+            let start = read.len();
+            source.take(count as u64).read_to_end(&mut read)?;
+            // With parameters that are not what they were, anything could happen.
+            if u64::get(source)? != checksum(&read) {
+                return Err(broken());
+            }
+            let cells: Vec<i8> = read[start..].iter().map(|&c| c as i8).collect();
+            Ok((config, width, height, place.0, place.1, cells))
         };
         let (mut config, width, height, resolution, origin, cells) =
             head(&mut source).map_err(RoboticsError::IoError)?;
-        let cells: Vec<i8> = cells.into_iter().map(|c| c as i8).collect();
         change(&mut config);
         let map = OccupancyMap {
             width,
@@ -202,6 +209,7 @@ impl<R: Read> Replay<R> {
         Ok(Self {
             navigator: Navigator::new(config, &map)?,
             source,
+            map: (width, height, resolution, origin, cells),
         })
     }
 
@@ -228,6 +236,18 @@ impl<R: Read> Replay<R> {
                     }));
                 }
             }
+        }
+    }
+
+    /// The map it drove by.
+    pub fn map(&self) -> OccupancyMap<'_> {
+        let (width, height, resolution, origin, ref cells) = self.map;
+        OccupancyMap {
+            width,
+            height,
+            resolution,
+            origin,
+            cells,
         }
     }
 
@@ -270,6 +290,24 @@ impl Outcome {
 
     fn bits(self) -> (u64, u64, u8) {
         (self.linear.to_bits(), self.angular.to_bits(), self.status)
+    }
+}
+
+/// FNV-1a: tells accidents, not intent.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| {
+        (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Reads and keeps what was read.
+struct Tee<'a, R>(&'a mut R, &'a mut Vec<u8>);
+
+impl<R: Read> Read for Tee<'_, R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(to)?;
+        self.1.extend_from_slice(&to[..n]);
+        Ok(n)
     }
 }
 

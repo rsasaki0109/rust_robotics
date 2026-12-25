@@ -825,6 +825,10 @@ mod why {
         let count = std::iter::from_fn(|| broken.step().unwrap()).count();
         assert_eq!(count, updates.len() - 1);
         assert!(Replay::new(&b"something else"[..]).is_err());
+        // A parameter that is not what it was.
+        let mut spoiled = file.clone();
+        spoiled[20] ^= 64;
+        assert!(Replay::new(&spoiled[..]).is_err());
     }
 
     #[test]

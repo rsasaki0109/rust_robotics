@@ -2,6 +2,8 @@
 //! [`Navigator::explain`] and Nav2 (`scripts/parity/nav2_stranded.py`): is the
 //! reason told, and does the robot arrive with the suggestions?
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::Path;
 use std::time::Instant;
 
@@ -10,8 +12,8 @@ use rand::{Rng, SeedableRng};
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{normalize_angle, Point2D, Pose2D};
 use rust_robotics::navigation::{
-    explain::Fix, Goal, NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState,
-    Scan,
+    explain::Fix, record::Recorder, Goal, NavigationStatus, Navigator, NavigatorConfig,
+    OccupancyMap, RobotState, Scan,
 };
 use serde_json::{json, Value};
 
@@ -237,7 +239,7 @@ fn case(kind: &'static str, rng: &mut StdRng) -> Case {
 
 struct Run {
     status: NavigationStatus,
-    navigator: Navigator,
+    navigator: Recorder<BufWriter<File>>,
     truth: Pose2D,
 }
 
@@ -245,7 +247,8 @@ fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
     Pose2D::new(p.x + by[0], p.y + by[1], normalize_angle(p.yaw + by[2]))
 }
 
-fn run(case: &Case) -> Result<Run> {
+/// `file` gets the recording.
+fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
     let (known, all) = (case.cells(false), case.cells(true));
     let occupancy: Vec<i8> = known.iter().map(|&o| 100 * i8::from(o)).collect();
     let map = OccupancyMap {
@@ -259,7 +262,13 @@ fn run(case: &Case) -> Result<Run> {
         robot_radius: case.radius,
         ..Default::default()
     };
-    let mut navigator = Navigator::new(config, &map)?;
+    let mut navigator = match file {
+        Some(file) => {
+            let file = BufWriter::new(File::create(file)?);
+            Recorder::new(config, &map, file)?
+        }
+        None => Recorder::off(Navigator::new(config, &map)?),
+    };
     let mut truth = case.start;
     // Turned about the start, as if the localizer began there wrongly.
     let turn = case.pose_error[2];
@@ -365,13 +374,14 @@ fn helps(case: &Case, first: &Run, fix: &Fix) -> Result<bool> {
         Fix::SmallerRadius(r) => case.radius = *r,
         Fix::TryAgain => {}
     }
-    let run = run(&case)?;
+    let run = run(&case, None)?;
     let away = (run.truth.x - case.goal.x).hypot(run.truth.y - case.goal.y);
     Ok(run.status == NavigationStatus::Reached && away < 0.4)
 }
 
 pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let dir = dir.join("stranded");
+    std::fs::create_dir_all(&dir)?;
     let each = count.div_ceil(KINDS.len());
     let mut cases = Vec::new();
     for (k, (kind, _)) in KINDS.iter().enumerate() {
@@ -381,7 +391,8 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     // In four threads, since the drives take a while.
     let one = |(id, case): (usize, &Case)| -> std::result::Result<Value, String> {
         let text = |e: Box<dyn std::error::Error>| e.to_string();
-        let run = run(case).map_err(text)?;
+        let file = dir.join(format!("drive_{id}.rrnav"));
+        let run = run(case, Some(&file)).map_err(text)?;
         let t = Instant::now();
         let why = run.navigator.explain();
         let time = t.elapsed().as_secs_f64() * 1e3;

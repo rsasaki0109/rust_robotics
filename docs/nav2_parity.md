@@ -602,6 +602,25 @@ another program. It is exact for the same version on the same kind of computer. 
 other parameters (`Replay::with`) the robot still moves as it did, so that answers what
 would have been done at a moment, not how the drive would have ended.
 
+### Looking at it in the browser
+
+[Drive Replay](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay) in the
+playground opens such a file, by dialog or dropped on the page. It shows map, scans, path
+and robot at any moment, what the robot was doing over time, and what `explain` says, with
+the places marked. The page runs the same Rust code; the file is not sent anywhere.
+Four failing drives are built in, and there the suggestions can be tried with a click.
+
+A browser rounds differently from the robot's computer, so many commands differ in the
+last digits, which the page says. This did not change the outcome: 44 drives
+(`parity_benchmark export --stranded --queries 44 --seed 7`, which also keeps the
+recordings) ended the same way in Chromium, with the same text for the reason. In 37 no
+command differed by more than 0.00002 m/s or rad/s, but in three single ones did by up to 0.2 m/s
+and 0.8 rad/s. Drives of one to two minutes opened in 1 to 54 s without a graphics card, and can
+be looked at meanwhile. Reasons are asked for when the status changes, every 5 to 40 s
+while the robot stays in one place, and at the end.
+
+The start of a file has a checksum, so that a broken one is told instead of believed.
+
 ## In Gazebo, against all of Nav2
 
 Here nothing of Nav2 is reimplemented. `ros2_nodes/navigator_node` wraps

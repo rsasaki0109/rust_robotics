@@ -241,6 +241,8 @@ mod tests {
             include_str!("controller_arena.rs"),
             include_str!("controller_arena/dwa.rs"),
             include_str!("controller_arena/dwa/view.rs"),
+            include_str!("drive_replay.rs"),
+            include_str!("drive_replay/view.rs"),
             include_str!("grid_planners.rs"),
             include_str!("localization.rs"),
             include_str!("parking.rs"),

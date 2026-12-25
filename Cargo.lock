@@ -3526,6 +3526,7 @@ dependencies = [
  "nalgebra",
  "rand",
  "rand_distr",
+ "rust_robotics",
  "rust_robotics_control",
  "rust_robotics_core",
  "rust_robotics_localization",

@@ -4,6 +4,7 @@ mod admm_formation;
 mod app;
 mod arm;
 mod controller_arena;
+mod drive_replay;
 mod drone_race;
 mod engagement;
 mod grid_planners;

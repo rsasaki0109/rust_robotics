@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Navigator` gets, and `Replay` does the same drive again, bit for bit.
   `NAVIGATOR_RECORD` turns it on in `navigator_node`, and the example
   `replay_drive` goes through a file.
+- Drive Replay in the playground: open such a recording in the browser, go back
+  and forth in it, and see on the map why the robot did not arrive. Four
+  failing drives are built in, with suggestions to try. For viewers:
+  `Navigator::last_scan` and `Replay::map`.
 - Reasons for arm plans that fail: `explain` says what is wrong in numbers, with
   the names of joints, links and objects, and suggests changes that it has tried.
   The errors of `RrtConnect` for invalid states say what is wrong with them.
