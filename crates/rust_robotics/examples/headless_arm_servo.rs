@@ -6,15 +6,18 @@
 //! 3. It follows a target that goes around in a circle.
 //! 4. Told to go into a wall at an angle it slides along it, and with
 //!    `slide: false` it stops in front of it.
+//! 5. Sent to the other side of a lower wall it notices that it does not get there
+//!    that way, plans a detour while it waits, and follows it.
 //!
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
 //! ```
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Vector3};
 use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
+use rust_robotics::manipulation::detour::{DetourConfig, PoseServo, Progress};
 use rust_robotics::manipulation::robot_model::RobotModel;
 use rust_robotics::manipulation::sample_robots::ARM6_URDF;
 use rust_robotics::manipulation::servo::{Servo, ServoCommand, ServoConfig, ServoStep};
@@ -136,6 +139,41 @@ fn main() -> Result<()> {
         println!("  {:.0} mm along the wall in the end", 1e3 * *far);
     }
 
+    println!("To the other side of a lower wall");
+    run.scene.remove_object("wall");
+    let at = [from.x, from.y + 0.15, from.z - 0.05];
+    run.block("wall", [0.15, 0.02, 0.1], at);
+    let servo = Servo::new(run.scene.chain(), &q, ServoConfig::default())?;
+    let mut servo = PoseServo::new(servo, DetourConfig::default())?;
+    let goal = Isometry3::translation(-0.12, 0.3, 0.0) * run.scene.chain().forward_kinematics(&q);
+    let mut before = None;
+    let begin = Instant::now();
+    let mut left = f64::INFINITY;
+    for k in 0..800 {
+        // In real time, as the plan is made meanwhile.
+        let time = f64::from(k) * 0.01;
+        let due = begin + Duration::from_secs_f64(time);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let start = Instant::now();
+        let step = servo.step(&run.scene, &goal)?;
+        run.longest = run.longest.max(start.elapsed().as_secs_f64() * 1e6);
+        run.closest = run.closest.min(run.scene.min_distance(&step.positions));
+        let tool = run.scene.chain().forward_kinematics(&step.positions);
+        left = (tool.translation.vector - goal.translation.vector).norm();
+        if before != Some(servo.progress()) {
+            before = Some(servo.progress());
+            println!(
+                "  {time:.2} s  {:<8} {:>4.0} mm to go",
+                format!("{:?}", servo.progress()),
+                1e3 * left
+            );
+        }
+        if servo.progress() == Progress::Direct && left < 1e-3 {
+            println!("  {time:.2} s  there");
+            break;
+        }
+    }
+
     println!(
         "Never closer than {:.1} mm to anything; longest step {:.0} us",
         1e3 * run.closest,
@@ -146,6 +184,9 @@ fn main() -> Result<()> {
     }
     if far[1] < 1.5 * far[0] {
         return Err("sliding should make the difference".into());
+    }
+    if left > 1e-3 {
+        return Err("it should get to the other side of the lower wall".into());
     }
     Ok(())
 }

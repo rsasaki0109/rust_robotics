@@ -51,7 +51,7 @@ cargo run --release -p rust_robotics --example headless_pick_and_place --feature
 cargo run --release -p rust_robotics --example headless_arm_task --features manipulation         # 指の開閉と自由に組める作業手順 (MoveIt Task Constructor 相当)
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation       # メッシュの腕・物の衝突判定 (引数に URDF を渡せる)
 cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation  # カメラの点群を障害物として避ける (OctoMap 相当)
-cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation        # 操縦桿やカメラの指示をその場で追い、障害物に沿って滑る (MoveIt Servo 相当)
+cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation        # 操縦桿やカメラの指示をその場で追い、障害物に沿って滑り、行き詰まったら回り道を計画 (MoveIt Servo 相当)
 cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation      # 計画が失敗した理由と、試して確かめた直し方 (`-- FOLDER` でファイルに残す)
 cargo run --release -p rust_robotics --example headless_arm_task_explain --features manipulation # つかむ・運ぶ作業が失敗した手順と理由、試して確かめた直し方 (`-- FOLDER` で .rrtask に残す)
 cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity       # Nav2/MoveIt 同一問題ベンチ (scripts/parity/README.md)

@@ -99,6 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Servo` slides along obstacles and joint limits instead of stopping in front of
   them (`ServoConfig::slide`, on by default, and `ServoStatus::Sliding`), with
   every step checked as before.
+- `detour::PoseServo`: a `Servo` for a target pose that notices when it is stuck
+  in front of an obstacle, plans a way around in a thread of its own, follows it
+  and goes on servoing.
 - Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
   and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
   gradually from rest and back to it, and motions take little longer

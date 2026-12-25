@@ -140,7 +140,7 @@ const NEEDED: f64 = 0.1;
 
 /// How much further than the padding the arm stays away from everything \[m\]:
 /// the closer it may get, the longer the checks take.
-const MARGIN: f64 = 1e-3;
+pub(crate) const MARGIN: f64 = 1e-3;
 
 /// While the arm is closer to something than that, it moves only so
 /// far that it could stop within this \[rad or m\].
@@ -162,6 +162,15 @@ const CREEPING: f64 = 0.02;
 
 /// How often it is looked at where the arm would go instead.
 const CUTS: usize = 4;
+
+/// What a velocity is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Stop,
+    Joints,
+    Tool,
+    Path,
+}
 
 fn invalid(what: &str) -> RoboticsError {
     RoboticsError::InvalidParameter(what.to_string())
@@ -219,6 +228,17 @@ impl Servo {
             brake: VecDeque::new(),
             stuck: false,
         })
+    }
+
+    /// How long it takes from one pose to the other at full speed.
+    pub(crate) fn time_to(&self, from: &Isometry3<f64>, to: &Isometry3<f64>) -> f64 {
+        let error = pose_error(from, to);
+        let linear = error.fixed_rows::<3>(0).norm() / self.config.linear_speed;
+        linear.max(error.fixed_rows::<3>(3).norm() / self.config.angular_speed)
+    }
+
+    pub(crate) fn period(&self) -> f64 {
+        self.config.period
     }
 
     /// Where the arm was sent last.
@@ -580,10 +600,9 @@ impl Servo {
         }
         let (q, v) = self.now().clone();
         let rest = vec![0.0; dof];
-        let braked = self.brake.front().unwrap_or(&rest).clone();
         let mut at_limit = false;
         let (wanted, singular) = match command {
-            ServoCommand::Stop => (braked.clone(), false),
+            ServoCommand::Stop => (self.brake.front().unwrap_or(&rest).clone(), false),
             ServoCommand::Joints(joints) => {
                 if joints.len() != dof {
                     return Err(invalid("need one velocity per joint"));
@@ -612,13 +631,66 @@ impl Servo {
         if !wanted.iter().all(|v| v.is_finite()) {
             return Err(invalid("the command has to be finite"));
         }
-        let mut wanted = limited(chain, &wanted);
+        let kind = match command {
+            ServoCommand::Stop => Kind::Stop,
+            ServoCommand::Joints(_) => Kind::Joints,
+            _ => Kind::Tool,
+        };
+        self.go(scene, &wanted, kind, [at_limit, singular])
+    }
+
+    /// Take a step along a path, given by where the arm should be after each
+    /// period and how fast, from the place on it at or after `at` that is the
+    /// closest. Checked like any other. `at` becomes that place.
+    pub(crate) fn step_along(
+        &mut self,
+        scene: &PlanningScene,
+        path: &[(Vec<f64>, Vec<f64>)],
+        at: &mut usize,
+    ) -> RoboticsResult<ServoStep> {
+        /// Share of what it is off the path that is made up for in each step.
+        const BACK: f64 = 0.2;
+        /// Closer than that is there \[rad or m\].
+        const THERE: f64 = 1e-4;
+        /// How far ahead the closest place may be.
+        const AHEAD: usize = 10;
+        let (q, v) = self.now();
+        let far = |p: &[f64]| -> f64 { p.iter().zip(q).map(|(a, b)| (a - b).powi(2)).sum() };
+        let places = *at..path.len().min(*at + AHEAD);
+        let closest = places.min_by(|&a, &b| far(&path[a].0).total_cmp(&far(&path[b].0)));
+        *at = closest.unwrap_or(*at);
+        // Some places all but coincide, as where one path follows another.
+        while *at + 1 < path.len() && far(&path[*at + 1].0) < THERE * THERE {
+            *at += 1;
+        }
+        let (place, speed) = &path[(*at + 1).min(path.len() - 1)];
+        let period = self.config.period;
+        let off = place.iter().zip(moved(q, v, speed, period));
+        let wanted = speed.iter().zip(off);
+        let wanted: Vec<f64> = wanted
+            .map(|(v, (to, there))| v + BACK * (to - there) / period)
+            .collect();
+        self.go(scene, &wanted, Kind::Path, [false; 2])
+    }
+
+    /// Move on by one period with a velocity as close to `wanted` as it can be.
+    fn go(
+        &mut self,
+        scene: &PlanningScene,
+        wanted: &[f64],
+        kind: Kind,
+        [at_limit, singular]: [bool; 2],
+    ) -> RoboticsResult<ServoStep> {
+        let chain = scene.chain();
+        let dof = wanted.len();
+        let v = self.now().1.clone();
+        let mut wanted = limited(chain, wanted);
         // A part of the time is for this, the rest for checking.
         let start = Instant::now();
         let time = Duration::try_from_secs_f64(self.config.time_limit).ok();
         let until = |share: f64| time.map(|time| start + time.mul_f64(share));
         let mut slid = None;
-        if self.config.slide && !matches!(command, ServoCommand::Stop | ServoCommand::Joints(_)) {
+        if self.config.slide && kind == Kind::Tool {
             if let Some((along, creeping)) = self.slid(scene, &wanted, until(0.4)) {
                 wanted = along;
                 slid = Some(if creeping {
@@ -629,9 +701,9 @@ impl Servo {
             }
         }
         // As far towards that as the accelerations allow.
-        let target = match command {
-            ServoCommand::Stop => braked,
-            ServoCommand::Joints(_) => {
+        let target = match kind {
+            Kind::Stop => wanted,
+            Kind::Joints => {
                 let most = chain.joints().iter();
                 let most = most.map(|j| j.max_acceleration * self.config.period);
                 let both = v.iter().zip(&wanted).zip(most);
@@ -649,7 +721,7 @@ impl Servo {
                 }
             },
         };
-        let straight = !matches!(command, ServoCommand::Joints(_));
+        let straight = matches!(kind, Kind::Tool | Kind::Stop);
         let (next, status) = self.safe(scene, &target, straight, [until(0.7), until(1.0)]);
         let status = match status {
             ServoStatus::Following if at_limit => ServoStatus::Blocked,
@@ -780,7 +852,7 @@ impl Servo {
 /// The `v` closest to `first`, for the metric with this inverse, whose product
 /// with each row is no less than the number that comes with it, or one that is
 /// too little for some if there is none.
-fn nearest(
+pub(crate) fn nearest(
     inverse: &DMatrix<f64>,
     first: &DVector<f64>,
     rows: &[(DVector<f64>, f64)],
@@ -847,7 +919,7 @@ fn average(states: &[Vec<f64>]) -> Vec<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collision::{Shape, WorldObject};
     use crate::robot_model::RobotModel;
@@ -856,15 +928,15 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use std::f64::consts::PI;
 
-    const DOWN: [f64; 6] = [-0.8, 0.5, 1.4, 0.0, PI - 1.9, 0.0];
+    pub(crate) const DOWN: [f64; 6] = [-0.8, 0.5, 1.4, 0.0, PI - 1.9, 0.0];
 
-    fn block(name: &str, half: [f64; 3], at: [f64; 3]) -> WorldObject {
+    pub(crate) fn block(name: &str, half: [f64; 3], at: [f64; 3]) -> WorldObject {
         let half_extents = Vector3::from(half);
         let at = Isometry3::translation(at[0], at[1], at[2]);
         WorldObject::new(name, Shape::Box { half_extents }, at)
     }
 
-    fn scene(jerk: f64) -> PlanningScene {
+    pub(crate) fn scene(jerk: f64) -> PlanningScene {
         let model = RobotModel::from_urdf_str(ARM6_URDF).unwrap();
         let mut scene = PlanningScene::new(model.chain("base_link", "tool0").unwrap());
         scene.generate_collision_matrix(2000, 0.95, 1);
@@ -896,8 +968,20 @@ mod tests {
         command: &ServoCommand,
         last: &mut Vec<f64>,
     ) -> ServoStep {
-        let before = (servo.positions().to_vec(), servo.velocities().to_vec());
+        let before = servo.clone();
         let next = servo.step(scene, command).unwrap();
+        check(&before, scene, &next, last);
+        next
+    }
+
+    /// Checks a step after `before`, whose accelerations were `last`.
+    pub(crate) fn check(
+        before: &Servo,
+        scene: &PlanningScene,
+        next: &ServoStep,
+        last: &mut Vec<f64>,
+    ) {
+        let before = (before.positions().to_vec(), before.velocities().to_vec());
         for (j, joint) in scene.chain().joints().iter().enumerate() {
             let moved = next.positions[j] - before.0[j];
             let mean = (before.1[j] + next.velocities[j]) / 2.0;
@@ -910,7 +994,6 @@ mod tests {
         assert!(scene.chain().within_limits(&next.positions));
         assert!(scene.min_distance(&next.positions) > scene.padding());
         last.clone_from(&next.accelerations);
-        next
     }
 
     #[test]

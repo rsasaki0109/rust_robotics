@@ -66,7 +66,7 @@ the target.
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
-| Servoing (MoveIt Servo) | `servo::Servo` | done: joint and tool velocities, poses; slides along obstacles; no messages or controllers around it |
+| Servoing (MoveIt Servo) | `servo::Servo`, `detour::PoseServo` | done: joint and tool velocities, poses; slides along obstacles; plans a way around when stuck; no messages or controllers around it |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -456,8 +456,16 @@ or the elbow gets out of the way, as long as that brings the tool further and wi
 turning it. Each step on that way is checked like any other. It reports `Sliding` then.
 `ServoConfig::slide` turns this off, for tasks in which the tool has to stay on its line.
 
+Sliding never leads away from a target, so it can end in front of an obstacle.
+`detour::PoseServo` is `Servo` for a target pose that gets out of there: when the arm
+hardly gets closer for 0.1 s, it backs off a few millimetres, plans a motion around what
+is in the way in a thread of its own, follows it, and servos on from there. If something
+new blocks the detour or the target moves away, it plans again, and `progress()` says
+what it is doing.
+
 `headless_arm_servo` moves onto a table, brakes for a box that appears, follows a
-target that goes around in a circle, 1 mm behind it, and slides along a wall.
+target that goes around in a circle, 1 mm behind it, slides along a wall and gets to
+the other side of one.
 
 The comparison with MoveIt Servo gives both 2 s of a constant velocity of the tool
 from random states in the scene above, then 0.6 s to stop; many of these lead into
@@ -517,17 +525,20 @@ straight way, which would work without it. An arm has arrived if it is within 5 
 
 | Arm | Servo | Arrived, way free | Arrived, object in the way | Left if in the way, median | Touching | Highest acceleration / limit |
 |---|---|---|---|---|---|---|
-| Example arm | **ours** | **19/20** | **7/20** | **58 mm** | **0** | **1.0** |
-| | ours, not sliding | **19/20** | 0/20 | 221 mm | **0** | **1.0** |
+| Example arm | **ours, with detours** | **20/20** | **20/20** | **0 mm** | **0** | **1.0** |
+| | ours | 19/20 | 7/20 | 58 mm | **0** | **1.0** |
+| | ours, not sliding | 19/20 | 0/20 | 221 mm | **0** | **1.0** |
 | | MoveIt, as in its example | 8/20 | 0/20 | 213 mm | 16 | 35 |
 | | MoveIt, 100 checks/s | 8/20 | 0/20 | 222 mm | 12 | 30 |
 | | MoveIt, Butterworth | 11/20 | 0/20 | 231 mm | 2 | 17 |
-| Panda | **ours** | **19/20** | **11/20** | **0 mm** | **0** | **1.0** |
-| | ours, not sliding | **19/20** | 1/20 | 196 mm | **0** | **1.0** |
+| Panda | **ours, with detours** | **20/20** | **20/20** | **0 mm** | **0** | **1.0** |
+| | ours | 19/20 | 11/20 | **0 mm** | **0** | **1.0** |
+| | ours, not sliding | 19/20 | 1/20 | 196 mm | **0** | **1.0** |
 | | MoveIt, as in its example | 12/20 | 0/20 | 184 mm | 14 | 23 |
 | | MoveIt, 100 checks/s | 14/20 | 0/20 | 202 mm | 7 | 18 |
 | | MoveIt, Butterworth | 16/20 | 1/20 | 209 mm | 1 | 13 |
-| Fanuc | **ours** | **20/20** | **2/20** | **79 mm** | **0** | **1.0** |
+| Fanuc | **ours, with detours** | **20/20** | **19/20** | **0 mm** | **0** | **1.0** |
+| | ours | **20/20** | 2/20 | 79 mm | **0** | **1.0** |
 | | ours, not sliding | **20/20** | 1/20 | 141 mm | **0** | **1.0** |
 | | MoveIt, as in its example | **20/20** | 0/20 | 153 mm | 8 | 23 |
 | | MoveIt, 100 checks/s | **20/20** | 0/20 | 153 mm | 4 | 28 |
@@ -536,7 +547,15 @@ straight way, which would work without it. An arm has arrived if it is within 5 
 - **Sliding does not replace a planner.** Two in three of the blocked targets, and 18 of
   20 with the Fanuc, were still not reached: the arm never moves away from the target to get
   around something, so it ends in front of a flat side or with a link behind an edge.
-  It stops there and says `Blocked`; plan a motion then.
+  It stops there and says `Blocked`.
+- **With detours** 119 of 120 were reached, 43 of them on a planned way. The arm stood
+  still for 40 to 65 ms (median for each arm) to plan it. The one that is missing found no
+  way in three tries of about a second.
+- **MoveIt Servo has no such thing in it.** With MoveIt it is up to the program around it
+  to notice that the arm is stuck, to plan with `move_group` and to switch back; that was
+  not built for this comparison.
+- **On a detour the tool may turn any way** and leaves the straight line. To carry
+  something upright, use `Servo` alone, or plan with `ConstrainedRrtConnect`.
 
 ## When a plan fails
 
@@ -696,4 +715,4 @@ files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Two arms: handing over, and tasks for both at once.
-3. Planning a way around when servoing towards a target ends in front of an obstacle.
+3. Detours that keep the tool upright.

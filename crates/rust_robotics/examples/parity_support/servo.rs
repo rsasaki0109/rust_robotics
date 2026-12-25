@@ -6,13 +6,14 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
 use rust_robotics::manipulation::collision::PlanningScene;
+use rust_robotics::manipulation::detour::{DetourConfig, PoseServo};
 use rust_robotics::manipulation::robot_model::KinematicChain;
 use rust_robotics::manipulation::servo::{Servo, ServoCommand, ServoConfig};
 use serde_json::{json, Value};
@@ -156,6 +157,39 @@ fn follow(
     Ok(json!({"id": id, "positions": positions, "times_us": times, "status": status}))
 }
 
+/// Gets to a target, with detours.
+fn follow_around(
+    scene: &PlanningScene,
+    id: usize,
+    start: &[f64],
+    goal: &Isometry3<f64>,
+    steps: usize,
+) -> Result<Value> {
+    let config = ServoConfig {
+        period: PERIOD,
+        time_limit: PERIOD / 2.0,
+        ..Default::default()
+    };
+    let servo = Servo::new(scene.chain(), start, config)?;
+    let mut servo = PoseServo::new(servo, DetourConfig::default())?;
+    let (mut positions, mut times, mut status) = (vec![start.to_vec()], vec![], vec![]);
+    let begin = Instant::now();
+    for k in 0..steps {
+        // In real time, as plans take some of it.
+        let due = begin + Duration::from_secs_f64(k as f64 * PERIOD);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let t = Instant::now();
+        let step = servo.step(scene, goal)?;
+        times.push(t.elapsed().as_secs_f64() * 1e6);
+        status.push(servo.progress() as usize);
+        positions.push(step.positions);
+    }
+    let plans = servo.plans();
+    Ok(json!({
+        "id": id, "positions": positions, "times_us": times, "progress": status, "plans": plans,
+    }))
+}
+
 /// Writes tasks and what becomes of them, with and without sliding.
 fn write_all(
     dir: &Path,
@@ -181,6 +215,40 @@ fn write_all(
             &dir.join(file),
             serde_json::to_string(&json!({
                 "kind": "servo", "planner": name, "results": results,
+            }))?,
+        )?;
+    }
+    let around = tasks.iter().enumerate().filter_map(|(id, task)| {
+        let ServoCommand::Pose(goal) = &task.2 else {
+            return None;
+        };
+        Some((id, &task.1, goal))
+    });
+    let around: Vec<_> = around.collect();
+    if !around.is_empty() {
+        // Some at a time, as they mostly wait.
+        let mut results = Vec::new();
+        for some in around.chunks(4) {
+            let some = std::thread::scope(|threads| {
+                let running: Vec<_> = some
+                    .iter()
+                    .map(|&(id, start, goal)| {
+                        let run = move || {
+                            follow_around(scene, id, start, goal, steps.0)
+                                .map_err(|e| e.to_string())
+                        };
+                        threads.spawn(run)
+                    })
+                    .collect();
+                let ends = running.into_iter().map(|run| run.join().expect("no panic"));
+                ends.collect::<std::result::Result<Vec<_>, _>>()
+            })?;
+            results.extend(some);
+        }
+        write(
+            &dir.join("results_rust_detours.json"),
+            serde_json::to_string(&json!({
+                "kind": "servo", "planner": "RustRobotics Servo with detours", "results": results,
             }))?,
         )?;
     }

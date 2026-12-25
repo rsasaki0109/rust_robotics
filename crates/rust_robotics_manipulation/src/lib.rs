@@ -16,7 +16,7 @@
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
 //! | Ruckig jerk-limited smoothing | [`time_parameterization::parameterize_smooth`] |
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
-//! | MoveIt Servo | [`servo::Servo`] |
+//! | MoveIt Servo | [`servo::Servo`], and [`detour::PoseServo`], which plans a way around |
 //! | Task Constructor | [`task::Task`], and [`pick_place::PickPlace`] |
 //!
 //! When a plan fails, [`explain`](explain::explain) says why and what helps,
@@ -28,6 +28,7 @@ pub mod cartesian;
 pub mod collision;
 pub mod constrained;
 mod convex;
+pub mod detour;
 pub mod explain;
 pub mod ik;
 pub mod mesh;
@@ -44,6 +45,7 @@ pub mod voxels;
 
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
+pub use detour::{DetourConfig, PoseServo, Progress};
 pub use explain::{explain, ExplainConfig, Explanation, Fix, Goal, Problem, Reason};
 pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use mesh::Mesh;
