@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Point clouds as obstacles for arms: `VoxelMap` gathers scans in voxels and
+  forgets what later ones see through, `Shape::Voxels` puts them into a
+  `PlanningScene`, and `PlanningScene::sort_points` leaves out the arm and known
+  objects. Example `headless_arm_point_cloud`, compared with MoveIt's octomap in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
 - Arms and objects made of triangle meshes: `RobotModel::from_urdf_file` reads
   the STL and OBJ files of a URDF, `Shape::Mesh` is for objects, and hollows
   stay hollow. Links off the planned chain, such as fingers, are carried along

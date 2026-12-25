@@ -10,6 +10,7 @@
 //! | KDL / TRAC-IK kinematics plugin | [`ik::solve_ik`] |
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
 //! | Mesh collision (FCL) | [`mesh::Mesh`] |
+//! | Octomap and its updater for point clouds | [`voxels::VoxelMap`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
 //! | Path constraints (orientation, position) | [`constrained::ConstrainedRrtConnect`] |
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
@@ -27,6 +28,7 @@ pub mod planner;
 pub mod robot_model;
 pub mod sample_robots;
 pub mod time_parameterization;
+pub mod voxels;
 
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
@@ -36,3 +38,4 @@ pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
 pub use robot_model::{KinematicChain, RobotModel};
 pub use time_parameterization::{parameterize, JointTrajectory, TimeParameterizationConfig};
+pub use voxels::{VoxelMap, VoxelMapConfig, Voxels};

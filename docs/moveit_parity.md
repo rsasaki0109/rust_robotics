@@ -21,6 +21,9 @@ cargo run --release -p rust_robotics --example headless_pick_and_place --feature
 # Reach into a bin made of triangles; with arguments, try another URDF
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
 
+# Avoid what two depth cameras see
+cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -39,7 +42,7 @@ the target.
 | `joint_limits.yaml` (velocity / acceleration overrides) | `set_velocity_limits`, `set_acceleration_limits` | done |
 | FK, Jacobian | `forward_kinematics`, `link_poses`, `jacobian` | done |
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
-| `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes |
+| `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes, voxels |
 | Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
@@ -49,7 +52,7 @@ the target.
 | Attached collision objects | `PlanningScene::attach_object`, `detach_object` | done |
 | Pick and place of the MoveIt Task Constructor | `pick_place::PickPlace`, `box_grasps` | done for a fixed order of stages; no freely composed tasks, no finger motions |
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
-| Octomap | — | todo |
+| Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing, servoing (MoveIt Servo) | — | todo |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
@@ -202,9 +205,9 @@ solved a query if one of its attempts did, ours only if the first did.
   both solved, attempts out of time not counted.
 - **The slowest** plan that ours found took 0.6 s. The slowest of an earlier set
   (`--seed 300`), on the UR10, went from 6.8 to 1.5 s, and the sum over each arm to
-  between a sixth and two thirds, with paths of the same length. Two changes did that: motions
-  are checked from the middle, looking closer only at the pairs that need it, and
-  shortcuts end once 50 of them gain less than 1 %.
+  between a sixth and two thirds, with paths of the same length. Two changes did
+  that: motions are checked from the middle, looking closer only at the pairs that
+  need it, and shortcuts end once 50 of them gain less than 1 %.
 - **Giving up** takes long, up to 9 s on the Fanuc for the two queries it did not
   solve. `max_time` in `RrtConnectConfig` sets a limit; a path found by then
   is returned as it is.
@@ -222,6 +225,43 @@ solved a query if one of its attempts did, ours only if the first did.
   it searches towards all of them at once and solves 119 of 120.
 - **Limits:** no DAE files, and something wholly inside a mesh whose surface has
   gaps may not be noticed.
+
+## Obstacles from point clouds
+
+What stands around the arm need not be described: `VoxelMap` gathers the points of
+depth cameras or laser scanners in cubes, 2 cm by default, and
+`Shape::Voxels` puts them into the scene. `PlanningScene::sort_points` first tells
+apart what is new and what is the arm, the object it holds or an object that the
+scene knows already. A voxel that later scans see through is forgotten; one
+that is hidden from view stays.
+
+`headless_arm_point_cloud` plans around a box that only the cameras know, then
+around another one that blocks the first way. A scan of 640 x 480 points
+takes about 40 ms: 22 ms to sort the points and 13 to 18 ms to take them in.
+
+The comparison with MoveIt has the table and divider replaced by the
+voxels that two simulated cameras make of them (`--voxels 0.02`, 2210 to 2556
+voxels). MoveIt gets the same ones as an octomap. 30 queries per arm not
+used to develop this (`--seed 500`), five attempts each:
+
+| | Solved, ours | MoveIt 2 | Plan time, ours | MoveIt 2, if in time | Attempts out of time (5 s), MoveIt 2 | Motion, ours | MoveIt 2 |
+|---|---|---|---|---|---|---|---|
+| Panda (7 joints) | 30/30 | 28/30 | **0.9 ms** | 60.6 ms | 0 % | 1.53 s | 1.79 s |
+| UR5e | 30/30 | 29/30 | **1.0 ms** | 44.4 ms | 41 % | 1.37 s | 2.97 s |
+| UR10 | 30/30 | 27/30 | **1.3 ms** | 51.9 ms | 39 % | 1.55 s | 2.81 s |
+| Fanuc | 30/30 | 30/30 | **0.5 ms** | 42.8 ms | 5 % | 1.05 s | 1.18 s |
+
+- **The same collisions:** on 5000 random states per arm, both agree on all 20 000.
+  A check takes 5, 13, 25 and 47 µs, with FCL 46, 38, 34 and 65 µs.
+- **Per query** ours is 62 times faster (median) and faster in 112 of the 114 that
+  both solved, attempts out of time not counted. Its slowest plan took 0.25 s.
+- **Touching:** none of our trajectories, three of MoveIt's.
+- **Two arms at a time** were measured, on four cores, which slows both sides.
+- **Limits:** simulated cameras only. What no sensor has seen counts as free, as in
+  MoveIt, so a side that no camera sees is not avoided. Places where a
+  camera reports nothing at all do not clear voxels. The map itself was not
+  compared with MoveIt's updater, only planning with the same voxels.
+
 ## Constraints along the way
 
 `ConstrainedRrtConnect` plans motions during which the tool keeps to
@@ -308,6 +348,5 @@ grasps, distances and symmetric final poses. 120 tasks not used to develop this
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Pick and place with finger motions, handing over, and stages in any order.
-3. An octomap or point cloud as world.
-4. Jerk-limited smoothing and a servo loop that reuses the IK and
+3. Jerk-limited smoothing and a servo loop that reuses the IK and
    collision checker.

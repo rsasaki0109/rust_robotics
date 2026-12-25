@@ -4,7 +4,8 @@
 //! The boxes, cylinders, capsules and spheres of the robot's links are taken
 //! as they are, and so are meshes once they have been read
 //! ([`RobotModel::load_meshes`](crate::RobotModel::load_meshes)). World objects
-//! may be spheres, capsules, boxes or meshes.
+//! may be spheres, capsules, boxes, meshes or what a sensor has seen
+//! ([`crate::voxels`]).
 //!
 //! Objects can be attached to a link ([`PlanningScene::attach_object`]) and
 //! then move with it.
@@ -12,7 +13,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nalgebra::{Isometry3, Point3, Vector3};
+use nalgebra::{Isometry3, Point3, Translation3, Vector3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
@@ -20,6 +21,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::convex::{self, Need};
 use crate::mesh::Mesh;
 use crate::robot_model::{Frame, Geometry, KinematicChain};
+use crate::voxels::Voxels;
 
 /// World object shape, centred on its pose.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,12 +39,15 @@ pub enum Shape {
     },
     /// In coordinates relative to the pose.
     Mesh(Arc<Mesh>),
+    /// In coordinates relative to the pose.
+    Voxels(Arc<Voxels>),
 }
 
 impl Shape {
     pub(crate) fn is_convex(&self) -> bool {
         match self {
             Shape::Mesh(mesh) => mesh.is_convex(),
+            Shape::Voxels(voxels) => voxels.len() < 2,
             _ => true,
         }
     }
@@ -120,6 +125,8 @@ enum Form {
         radius: f64,
     },
     Mesh(Arc<Mesh>),
+    /// Always checked voxel by voxel, see [`Placed::voxel_distance`].
+    Voxels(Arc<Voxels>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +151,12 @@ impl Solid {
                 Vector3::new(x * share, y * share, half_length.copysign(z))
             }
             Form::Mesh(mesh) => mesh.furthest(&Vector3::new(x, y, z)),
+            Form::Voxels(voxels) => {
+                let (middle, half) = voxels.bounds().unwrap_or_default();
+                let corner =
+                    Vector3::new(half.x.copysign(x), half.y.copysign(y), half.z.copysign(z));
+                middle + corner
+            }
         })
     }
 
@@ -155,6 +168,10 @@ impl Solid {
                 half_length,
                 radius,
             } => half_length.hypot(*radius),
+            Form::Voxels(voxels) => {
+                let (middle, half) = voxels.bounds().unwrap_or_default();
+                middle.norm() + half.norm()
+            }
             Form::Mesh(mesh) => {
                 let corners = mesh.corners().iter();
                 let far = corners.map(|p| self.pose.transform(p).norm());
@@ -164,7 +181,7 @@ impl Solid {
         self.pose.origin.norm() + around
     }
 
-    /// Distance from a point; not for meshes.
+    /// Distance from a point; not for meshes and voxels.
     fn point_distance(&self, p: &Vector3<f64>) -> f64 {
         let [x, y, z] = self.pose.components(&(p - self.pose.origin));
         match &self.form {
@@ -176,7 +193,7 @@ impl Solid {
                 let beside = (x.hypot(y) - radius).max(0.0);
                 beside.hypot((z.abs() - half_length).max(0.0))
             }
-            Form::Mesh(_) => 0.0,
+            Form::Mesh(_) | Form::Voxels(_) => 0.0,
         }
     }
 
@@ -346,6 +363,10 @@ fn solid_of(shape: &Shape, pose: Frame) -> Option<Solid> {
             pose,
             form: Form::Mesh(mesh.clone()),
         }),
+        Shape::Voxels(voxels) => Some(Solid {
+            pose,
+            form: Form::Voxels(voxels.clone()),
+        }),
         _ => None,
     }
 }
@@ -369,6 +390,12 @@ fn enclose(shape: &Shape, pose: &Isometry3<f64>) -> Capsule {
             scale: Vector3::repeat(1.0),
             mesh: Some(mesh.clone()),
         },
+        Shape::Voxels(voxels) => {
+            let (middle, half) = voxels.bounds().unwrap_or_default();
+            let pose = pose * Translation3::from(middle);
+            let size = 2.0 * half;
+            return bounding_capsule(&Geometry::Box { size }, &pose).expect("not a mesh");
+        }
     };
     bounding_capsule(&bounds, pose).expect("the mesh is there")
 }
@@ -514,8 +541,51 @@ impl Placed {
         }
     }
 
+    /// The same if one of them is made of voxels.
+    fn voxel_distance(&self, other: &Self, need: Need) -> Option<f64> {
+        let voxels = |body: &Self| match &body.solid {
+            Some(Solid {
+                form: Form::Voxels(voxels),
+                pose,
+            }) => Some((voxels.clone(), *pose)),
+            _ => None,
+        };
+        let (other, (voxels, pose)) = match (voxels(self), voxels(other)) {
+            (Some(voxels), _) => (other, voxels),
+            (_, Some(voxels)) => (self, voxels),
+            _ => return None,
+        };
+        let to_voxels = pose.inverse();
+        let a = to_voxels.transform(&other.capsule.a.coords);
+        let b = to_voxels.transform(&other.capsule.b.coords);
+        let from_box = |middle: &Vector3<f64>, half: &Vector3<f64>| {
+            let (a, b) = ((a - middle).into(), (b - middle).into());
+            (segment_box_distance(&a, &b, half) - other.capsule.radius).max(0.0)
+        };
+        let from_voxel = |middle: &Vector3<f64>, half: &Vector3<f64>, need| {
+            let mut pose = pose;
+            pose.origin = pose.transform(middle);
+            let cube = Placed {
+                capsule: Capsule {
+                    a: pose.origin.into(),
+                    b: pose.origin.into(),
+                    radius: half.norm(),
+                },
+                solid: Some(Solid {
+                    pose,
+                    form: Form::Box(*half),
+                }),
+            };
+            other.distance(&cube, need)
+        };
+        Some(voxels.distance(from_box, from_voxel, need))
+    }
+
     /// Distance, or a lower one that does as well for what it is needed for.
     fn distance(&self, other: &Self, need: Need) -> f64 {
+        if let Some(distance) = self.voxel_distance(other, need) {
+            return distance;
+        }
         let least = self.capsule_distance(other);
         let exact = |body: &Self| body.solid.as_ref().map_or(true, Solid::is_box);
         if least >= need.far() || (exact(self) && exact(other)) {
@@ -676,6 +746,47 @@ impl PlanningScene {
 
     pub fn padding(&self) -> f64 {
         self.padding
+    }
+
+    /// Sorts the points of a scan into those that are news and those that are
+    /// known: no further than `margin` \[m\] from the robot at `q`, from what it
+    /// holds or from a world object other than voxels. The margin covers errors
+    /// of the sensor and of the robot model, and the diagonal of a voxel if
+    /// points are to become voxels that keep clear of the robot. Points that
+    /// are not finite are left out.
+    pub fn sort_points(
+        &self,
+        q: &[f64],
+        points: &[Point3<f64>],
+        margin: f64,
+    ) -> (Vec<Point3<f64>>, Vec<Point3<f64>>) {
+        let bodies = self.world_bodies(q);
+        let shapes = self.objects.iter().zip(&self.placed_objects);
+        let objects = shapes.filter(|(o, _)| !matches!(o.shape, Shape::Voxels(_)));
+        let known: Vec<&Placed> = bodies
+            .iter()
+            .chain(objects.map(|(_, there)| there))
+            .collect();
+        let need = Need {
+            padding: margin,
+            least: margin + MOTION_MARGIN,
+            enough: margin + MOTION_MARGIN,
+        };
+        let is_news = |p: &Point3<f64>| {
+            let point = Placed {
+                capsule: Capsule {
+                    a: *p,
+                    b: *p,
+                    radius: 0.0,
+                },
+                solid: None,
+            };
+            known.iter().all(|body| {
+                body.capsule.sphere_gap(p, 0.0) > margin || body.distance(&point, need) > margin
+            })
+        };
+        let finite = points.iter().filter(|p| p.iter().all(|v| v.is_finite()));
+        finite.copied().partition(is_news)
     }
 
     /// Names of the other world objects closer than `within` to this one.
@@ -1014,6 +1125,14 @@ impl PlanningScene {
             Shape::Box { half_extents } => {
                 let p = self.to_objects[object].transform(&c.centre().coords);
                 let outside = (p.abs() - half_extents).sup(&Vector3::zeros());
+                outside.norm() - c.outer_radius()
+            }
+            Shape::Voxels(voxels) => {
+                let Some((middle, half)) = voxels.bounds() else {
+                    return f64::INFINITY;
+                };
+                let p = self.to_objects[object].transform(&c.centre().coords) - middle;
+                let outside = (p.abs() - half).sup(&Vector3::zeros());
                 outside.norm() - c.outer_radius()
             }
             _ => {
@@ -1604,7 +1723,7 @@ mod tests {
                         let z = q.z.clamp(-half_length, half_length);
                         Vector3::new(q.x * share, q.y * share, z)
                     }
-                    Form::Mesh(_) => unreachable!("not made here"),
+                    Form::Mesh(_) | Form::Voxels(_) => unreachable!("not made here"),
                 })
             };
             let mut p = cylinder.pose.origin;
@@ -1764,5 +1883,119 @@ mod tests {
         assert_eq!(scene.allow_from_srdf(&srdf(&some)).unwrap(), 0);
         assert_eq!(scene.allow_from_srdf(&srdf(&(some + &rest))).unwrap(), 1);
         assert!(scene.allow_from_srdf("<robot>").is_err());
+    }
+
+    fn random_voxels(rng: &mut StdRng, size: f64) -> Voxels {
+        let points: Vec<Point3<f64>> = (0..200)
+            .map(|_| Point3::from(Vector3::from_fn(|_, _| rng.random_range(-0.5..0.5))))
+            .collect();
+        Voxels::from_points(&points, size).unwrap()
+    }
+
+    #[test]
+    fn distance_from_voxels_is_that_of_the_nearest_cube() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let shapes = [
+            Shape::Sphere { radius: 0.05 },
+            Shape::Capsule {
+                half_length: 0.1,
+                radius: 0.02,
+            },
+            Shape::Box {
+                half_extents: Vector3::new(0.02, 0.05, 0.1),
+            },
+            Shape::Mesh(Arc::new(angle().scaled(&Vector3::repeat(0.5)).unwrap())),
+        ];
+        let mut free = 0;
+        for k in 0..200 {
+            let voxels = random_voxels(&mut rng, 0.04);
+            let mut pose = |far: f64| {
+                let mut draw = |r: f64| Vector3::from_fn(|_, _| rng.random_range(-r..r));
+                Isometry3::new(draw(far), draw(2.0))
+            };
+            let (there, at) = (pose(0.2), pose(0.8));
+            let item = Placed::object(&WorldObject::new("item", shapes[k % 4].clone(), at));
+            let half_extents = Vector3::repeat(0.02);
+            let nearest = voxels
+                .centres()
+                .map(|p| {
+                    let cube = there * Translation3::from(p.coords);
+                    let cube = WorldObject::new("cube", Shape::Box { half_extents }, cube);
+                    item.distance(&Placed::object(&cube), Need::EXACT)
+                })
+                .fold(f64::INFINITY, f64::min);
+            let voxels = Placed::object(&WorldObject::new(
+                "seen",
+                Shape::Voxels(Arc::new(voxels)),
+                there,
+            ));
+            let found = item.distance(&voxels, Need::EXACT);
+            assert!((found - nearest).abs() < 1e-5, "{found} {nearest}");
+            assert_eq!(found, voxels.distance(&item, Need::EXACT));
+            let need = Need {
+                padding: 0.0,
+                least: 1e-4,
+                enough: 0.05,
+            };
+            let rough = item.distance(&voxels, need);
+            assert!(rough <= nearest + 1e-9);
+            assert_eq!(rough > 0.0, nearest > 0.0);
+            assert!(nearest <= 1e-4 || rough >= 1e-4);
+            free += usize::from(nearest > 0.0);
+        }
+        assert!(free > 20 && free < 180, "{free}");
+    }
+
+    #[test]
+    fn no_voxels_are_no_obstacle() {
+        let mut scene = scene();
+        let home = [0.0, 0.3, 1.2, 0.0, 1.0, 0.0];
+        let before = scene.min_distance(&home);
+        let none = Voxels::from_points(&[Point3::new(f64::NAN, 0.0, 0.0)], 0.02).unwrap();
+        assert!(none.is_empty());
+        scene.add_object(WorldObject::new(
+            "seen",
+            Shape::Voxels(Arc::new(none)),
+            Isometry3::identity(),
+        ));
+        assert_eq!(scene.min_distance(&home), before);
+        assert!(scene.is_motion_valid(&home, &[0.5, 0.3, 1.2, 0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn knows_itself_and_known_objects_in_a_scan() {
+        let mut scene = scene();
+        let home = [0.0, 0.3, 1.2, 0.0, 1.0, 0.0];
+        let tool = scene.chain().forward_kinematics(&home);
+        let half_extents = Vector3::repeat(0.03);
+        scene.add_object(WorldObject::new("part", Shape::Box { half_extents }, tool));
+        scene.attach_object("part", "tool0", &home).unwrap();
+        let table = Isometry3::translation(-1.0, 0.0, 0.0);
+        scene.add_object(WorldObject::new(
+            "table",
+            Shape::Box { half_extents },
+            table,
+        ));
+        let news = Point3::new(1.5, 0.0, 0.5);
+        let mut points = vec![
+            news,
+            Point3::new(f64::INFINITY, 0.0, 0.0),
+            Point3::new(-1.0, 0.0, 0.05),
+            Point3::from(tool.translation.vector),
+        ];
+        // Known voxels are no reason to leave out what is seen again.
+        let seen = Voxels::from_points(&[news], 0.02).unwrap();
+        scene.add_object(WorldObject::new(
+            "seen",
+            Shape::Voxels(Arc::new(seen)),
+            Isometry3::identity(),
+        ));
+        for pose in scene.chain().link_poses(&home).iter().skip(1) {
+            points.push(Point3::from(pose.translation.vector));
+        }
+        let (found, known) = scene.sort_points(&home, &points, 0.05);
+        assert_eq!(found, [news]);
+        assert_eq!(known.len(), points.len() - 2);
+        assert!(scene.sort_points(&home, &points, 0.01).0.len() > 1);
     }
 }

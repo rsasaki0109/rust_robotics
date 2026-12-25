@@ -15,6 +15,7 @@ Writes moveit/results_moveit_<planner>.json.
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -24,6 +25,7 @@ import yaml
 from geometry_msgs.msg import Pose, PoseStamped
 from moveit.core.robot_state import RobotState
 from moveit.planning import MoveItPy, PlanRequestParameters
+from octomap_msgs.msg import Octomap
 from moveit_msgs.msg import CollisionObject, Constraints, OrientationConstraint
 from shape_msgs.msg import SolidPrimitive
 
@@ -117,6 +119,33 @@ def collision_objects(scene_spec):
         yield co
 
 
+def octomap(scene_spec):
+    """The voxels of the scene as a binary octomap message."""
+    size = scene_spec["voxels"]["size"]
+    root = {}
+    for centre in scene_spec["voxels"]["centres"]:
+        key = [math.floor(v / size) + 32768 for v in centre]
+        node = root
+        for bit in range(15, -1, -1):
+            child = sum((key[i] >> bit & 1) << i for i in range(3))
+            node = node.setdefault(child, {})
+    data = bytearray()
+
+    def write(node):
+        # Two bits per child: 3 for one with children, 2 for an occupied leaf.
+        bits = sum((3 if child else 2) << 2 * i for i, child in node.items())
+        data.extend(bits.to_bytes(2, "little"))
+        for i in sorted(node):
+            if node[i]:
+                write(node[i])
+
+    write(root)
+    msg = Octomap(binary=True, id="OcTree", resolution=size)
+    msg.header.frame_id = scene_spec["frame"]
+    msg.data = [b - 256 if b > 127 else b for b in data]
+    return msg
+
+
 def check_states(moveit_dir, robot_model, monitor, group):
     """Check the exported random states for collisions."""
     with open(os.path.join(moveit_dir, "states.json")) as f:
@@ -158,6 +187,8 @@ def main():
             scene.apply_collision_object(co)
         for a, b in scene_spec.get("allowed_collisions", []):
             scene.allowed_collision_matrix.set_entry(a, b, True)
+        if scene_spec.get("voxels"):
+            scene.process_octomap(octomap(scene_spec))
         scene.current_state.update()
 
     check_states(moveit_dir, robot_model, monitor, spec["group"])

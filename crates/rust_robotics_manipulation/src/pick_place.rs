@@ -556,6 +556,8 @@ fn smaller(shape: &Shape) -> Shape {
         Shape::Box { half_extents } => Shape::Box {
             half_extents: half_extents.map(less),
         },
+        // Made of cubes that are larger than what is in them already.
+        Shape::Voxels(_) => shape.clone(),
         Shape::Mesh(mesh) => {
             let smaller = mesh.shrunk(REST);
             smaller.map_or_else(|_| shape.clone(), |mesh| Shape::Mesh(Arc::new(mesh)))

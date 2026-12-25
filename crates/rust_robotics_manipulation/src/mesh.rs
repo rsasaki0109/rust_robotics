@@ -442,13 +442,13 @@ fn push_nearer_last<T>(stack: &mut Vec<(f64, f64, T)>, a: (f64, f64, T), b: (f64
 }
 
 /// The smallest distance found so far.
-struct Nearest {
-    distance: f64,
+pub(crate) struct Nearest {
+    pub(crate) distance: f64,
     need: Need,
 }
 
 impl Nearest {
-    fn new(need: Need) -> Self {
+    pub(crate) fn new(need: Need) -> Self {
         Self {
             distance: f64::INFINITY,
             need,
@@ -456,7 +456,7 @@ impl Nearest {
     }
 
     /// What a further distance is needed for: only a smaller one matters.
-    fn nearer(&self) -> Need {
+    pub(crate) fn nearer(&self) -> Need {
         Need {
             enough: self.proven(),
             ..self.need
@@ -465,14 +465,14 @@ impl Nearest {
 
     /// Notes a distance worked out for [`Self::nearer`]. Whether no other
     /// needs to be looked at.
-    fn found(&mut self, distance: f64) -> bool {
+    pub(crate) fn found(&mut self, distance: f64) -> bool {
         if self.could_be(distance) {
             self.distance = distance;
         }
         self.need.touching(self.distance)
     }
 
-    fn proven(&self) -> f64 {
+    pub(crate) fn proven(&self) -> f64 {
         let Need {
             padding,
             least,
@@ -489,7 +489,7 @@ impl Nearest {
         }
     }
 
-    fn could_be(&self, bound: f64) -> bool {
+    pub(crate) fn could_be(&self, bound: f64) -> bool {
         bound < self.proven()
     }
 }

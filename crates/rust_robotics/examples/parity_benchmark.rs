@@ -17,7 +17,8 @@
 //! 50), `--queries N` (MoveIt queries and pick and place tasks, default 30), `--repeats N` (timing
 //! repeats, default 5), `--seed S` (another map and query set, default 0),
 //! `--robot URDF`, `--packages FOLDER`, `--chain BASE,TIP` (another arm for the
-//! MoveIt queries, with its meshes) and `--scale S` (size of the table scene),
+//! MoveIt queries, with its meshes), `--scale S` (size of the table scene) and
+//! `--voxels SIZE` (the table as two depth cameras see it, not as boxes),
 //! `--runs N` (closed-loop runs per kind, default 12), `--map FILE` (use a
 //! 20 m piece of this PGM map, chosen by the seed, instead of a generated
 //! office). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
@@ -27,7 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nalgebra::{Isometry3, Vector3};
+use nalgebra::{Isometry3, Point3, Vector3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::core::{Point2D, Pose2D};
@@ -42,6 +43,7 @@ use rust_robotics::manipulation::sample_robots::ARM6_URDF;
 use rust_robotics::manipulation::time_parameterization::{
     parameterize_collision_free, TimeParameterizationConfig,
 };
+use rust_robotics::manipulation::voxels::{VoxelMap, VoxelMapConfig, Voxels};
 use rust_robotics::planning::costmap::{
     Costmap2D, CostmapPlanner, CostmapPlannerConfig, InflationLayer, InflationLayerConfig,
     LayeredCostmap, StaticLayer, StaticLayerConfig, INSCRIBED_INFLATED_OBSTACLE,
@@ -136,6 +138,11 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--scale" => {
                 let scale = args.get(i + 1).ok_or("--scale needs a number")?;
                 options.robot.scale = scale.parse()?;
+                i += 1;
+            }
+            "--voxels" => {
+                let size = args.get(i + 1).ok_or("--voxels needs a size")?;
+                options.robot.voxels = Some(size.parse()?);
                 i += 1;
             }
             "--map" => {
@@ -697,6 +704,8 @@ struct Robot {
     tip: String,
     /// Size of the scene.
     scale: f64,
+    /// Size of the voxels if the table is only known from cameras \[m\].
+    voxels: Option<f64>,
 }
 
 impl Default for Robot {
@@ -707,6 +716,7 @@ impl Default for Robot {
             base: "base_link".into(),
             tip: "tool0".into(),
             scale: 1.0,
+            voxels: None,
         }
     }
 }
@@ -714,7 +724,7 @@ impl Default for Robot {
 impl Robot {
     fn to_json(&self) -> Value {
         json!({"urdf": self.urdf, "packages": self.packages, "base": self.base,
-               "tip": self.tip, "scale": self.scale})
+               "tip": self.tip, "scale": self.scale, "voxels": self.voxels})
     }
 
     fn from_json(value: &Value) -> Self {
@@ -725,15 +735,60 @@ impl Robot {
             base: text("base"),
             tip: text("tip"),
             scale: value["scale"].as_f64().unwrap_or(1.0),
+            voxels: value["voxels"].as_f64(),
         }
     }
 
     fn objects(&self) -> Vec<(&'static str, [f64; 3], [f64; 3])> {
         let sized = |v: [f64; 3]| v.map(|v| v * self.scale);
         let objects = table_objects().into_iter();
+        // The floor stays, as the base stands on it.
         objects
+            .filter(|(name, ..)| self.voxels.is_none() || *name == "floor")
             .map(|(name, half, at)| (name, sized(half), sized(at)))
             .collect()
+    }
+
+    /// The table scene from two depth cameras of 160 x 120 pixels, one on
+    /// either side of it.
+    fn seen(&self, size: f64) -> Result<Voxels> {
+        let sized = |v: [f64; 3]| Vector3::from(v) * self.scale;
+        let boxes: Vec<_> = table_objects()
+            .into_iter()
+            .map(|(_, half, at)| (sized(half), sized(at)))
+            .collect();
+        let mut map = VoxelMap::new(VoxelMapConfig {
+            size,
+            max_range: 10.0,
+            ..VoxelMapConfig::default()
+        })?;
+        for side in [-1.0, 1.0] {
+            let eye = sized([0.2, 1.2 * side, 1.2]);
+            let ahead = (sized([0.55, 0.0, 0.2]) - eye).normalize();
+            let right = ahead.cross(&Vector3::z()).normalize();
+            let up = right.cross(&ahead);
+            let mut points = Vec::new();
+            for row in -60..60 {
+                for column in -80..80 {
+                    let (u, v) = (f64::from(column) / 80.0, f64::from(row) / 80.0);
+                    let way = ahead + right * u + up * v;
+                    let far = boxes.iter().filter_map(|(half, at)| {
+                        let (a, b) = ((at - half - eye), (at + half - eye));
+                        let (a, b) = (a.component_div(&way), b.component_div(&way));
+                        let (enter, leave) = (a.inf(&b).max(), a.sup(&b).min());
+                        (enter > 0.0 && enter <= leave).then_some(enter)
+                    });
+                    let far = far.fold(f64::INFINITY, f64::min);
+                    if far.is_finite() {
+                        points.push(Point3::from(eye + way * far));
+                    }
+                }
+            }
+            // What is on the floor is known.
+            points.retain(|p| p.z > size / 2.0);
+            map.add_scan(&eye.into(), &points, &[]);
+        }
+        Ok(map.voxels())
     }
 
     /// The arm scene shared with MoveIt: no padding, base bolted to the floor,
@@ -752,6 +807,10 @@ impl Robot {
                 },
                 Isometry3::translation(at[0], at[1], at[2]),
             ));
+        }
+        if let Some(size) = self.voxels {
+            let seen = Shape::Voxels(self.seen(size)?.into());
+            scene.add_object(WorldObject::new("seen", seen, Isometry3::identity()));
         }
         for link in bolted(&scene) {
             scene.allow_object_collision(&link, "floor")?;
@@ -934,10 +993,19 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
                    "position": at, "orientation_xyzw": [0.0, 0.0, 0.0, 1.0]})
         })
         .collect();
+    let voxels = match robot.voxels {
+        Some(size) => {
+            let centres = robot.seen(size)?;
+            let centres: Vec<_> = centres.centres().map(|p| [p.x, p.y, p.z]).collect();
+            json!({"size": size, "centres": centres})
+        }
+        None => Value::Null,
+    };
     write(
         &dir.join("scene.json"),
         serde_json::to_string_pretty(&json!({
             "frame": robot.base,
+            "voxels": voxels,
             "robot": robot.to_json(),
             "objects": objects,
             "allowed_collisions": allowed,
