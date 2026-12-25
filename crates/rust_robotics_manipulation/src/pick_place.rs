@@ -17,27 +17,20 @@
 //! before the long motions between them. The straight stages are worked out
 //! from the grasp and the place outwards. The gripper closes before the lift
 //! and opens before the retreat, while the arm stands still.
-
-use std::sync::Arc;
+//!
+//! This is a [`Task`] with a fixed order of steps. For another
+//! order, or for fingers that move, see [`crate::task`].
 
 use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
-use crate::cartesian::{compute_cartesian_path, CartesianConfig};
-use crate::collision::{PlanningScene, Shape, WorldObject};
-use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
+use crate::cartesian::CartesianConfig;
+use crate::collision::PlanningScene;
+use crate::constrained::ConstrainedRrtConnectConfig;
 use crate::ik::IkConfig;
-use crate::planner::{ik_goals, max_norm, path_length, RrtConnect, RrtConnectConfig};
-use crate::time_parameterization::{
-    parameterize_collision_free, JointTrajectory, TimeParameterizationConfig,
-};
-
-/// Things closer to the object than the padding and this \[m\] count as what it
-/// stands on; it may reach as deep into them.
-const REST: f64 = 0.002;
-
-/// Share of the iterations that the first try of each combination gets.
-const FIRST_TRY: usize = 20;
+use crate::planner::RrtConnectConfig;
+use crate::task::{pick, put, Action, Gripper, Step, Task, TaskConfig};
+use crate::time_parameterization::{JointTrajectory, TimeParameterizationConfig};
 
 /// Parameters of [`PickPlace`].
 #[derive(Debug, Clone, PartialEq)]
@@ -133,43 +126,6 @@ impl PickPlacePlan {
     }
 }
 
-type Path = Vec<Vec<f64>>;
-
-/// A way to pick the object up.
-struct Pick {
-    grasp: usize,
-    approach: Path,
-    lift: Path,
-    /// The scene with the object in the hand, and the same while it may touch
-    /// what it stood on.
-    holding: PlanningScene,
-    lifting: PlanningScene,
-}
-
-/// A way to put it down after a [`Pick`].
-struct Release {
-    place: usize,
-    lower: Path,
-    retreat: Path,
-    /// The scenes for these.
-    lowering: PlanningScene,
-    placed: PlanningScene,
-}
-
-/// The way with the object, with its timing if that has been worked out.
-enum Transfer {
-    Path(Path),
-    Timed(JointTrajectory),
-}
-
-/// How far the search came, for the error if it fails.
-#[derive(Default)]
-struct Progress {
-    picks: usize,
-    drops: usize,
-    reached: usize,
-}
-
 /// Planner for pick and place tasks in a planning scene.
 pub struct PickPlace<'a> {
     scene: &'a PlanningScene,
@@ -198,372 +154,51 @@ impl<'a> PickPlace<'a> {
         grasps: &[Isometry3<f64>],
         places: &[Isometry3<f64>],
     ) -> RoboticsResult<PickPlacePlan> {
-        let scene = self.scene;
-        let item = scene.objects().iter().find(|o| o.name == object);
-        let item = item.ok_or_else(|| {
-            RoboticsError::InvalidParameter(format!("no object '{object}' in the scene"))
-        })?;
-        if !scene.is_state_valid(start) {
-            return Err(RoboticsError::PlanningError(
-                "start state is invalid".to_string(),
-            ));
+        let config = &self.config;
+        let mut steps = pick(object, grasps.to_vec(), config.approach, config.lift);
+        steps.extend(put(places.to_vec(), None, config.lift, config.approach));
+        if let Step::Move { keep_upright, .. } = &mut steps[TRANSFER] {
+            *keep_upright = config.keep_upright;
         }
-        let mut near = scene.clone();
-        for link in &self.config.touch_links {
-            near.allow_object_collision(link, object)?;
-        }
-        let task = Task {
-            scene,
-            near,
-            config: &self.config,
-            item,
-            grasps,
-            places,
+        let links: Vec<&str> = config.touch_links.iter().map(|l| &l[..]).collect();
+        let settings = TaskConfig {
+            postures: config.postures,
+            max_combinations: config.max_combinations,
+            ik: config.ik.clone(),
+            cartesian: config.cartesian.clone(),
+            rrt: config.rrt.clone(),
+            constrained: config.constrained.clone(),
+            timing: config.timing.clone(),
         };
-        task.plan(start)
-    }
-}
-
-/// One call of [`PickPlace::plan`].
-struct Task<'a> {
-    scene: &'a PlanningScene,
-    /// The scene in which the hand may touch the object.
-    near: PlanningScene,
-    config: &'a PickPlaceConfig,
-    item: &'a WorldObject,
-    grasps: &'a [Isometry3<f64>],
-    places: &'a [Isometry3<f64>],
-}
-
-impl Task<'_> {
-    fn plan(&self, start: &[f64]) -> RoboticsResult<PickPlacePlan> {
-        let mut progress = Progress::default();
-        let mut picks = self.picks(start)?;
-        progress.picks = picks.len();
-        // The nearest first.
-        picks.sort_by(|a, b| {
-            let away = |p: &Pick| max_norm(start, &p.approach[0]);
-            away(a).total_cmp(&away(b))
-        });
-        // A short try for each combination; what is hard is left for later.
-        let mut left = Vec::new();
-        let mut tried = 0;
-        for pick in picks {
-            if tried >= self.config.max_combinations {
-                break;
-            }
-            let drops = self.drops(&pick)?;
-            progress.drops += drops.len();
-            if drops.is_empty() {
-                continue;
-            }
-            let reach = self.reach(start, &pick, FIRST_TRY);
-            progress.reached += usize::from(reach.is_some());
-            for drop in &drops {
-                if reach.is_none() || tried >= self.config.max_combinations {
-                    break;
-                }
-                tried += 1;
-                let transfer = self.transfer(&pick, drop, FIRST_TRY);
-                if let (Some(reach), Some(transfer)) = (&reach, transfer) {
-                    if let Ok(plan) = self.timed(&pick, drop, reach, &transfer) {
-                        return Ok(plan);
-                    }
-                }
-            }
-            left.push((pick, drops, reach));
-        }
-        for (pick, drops, reach) in &left {
-            let Some(reach) = reach.clone().or_else(|| self.reach(start, pick, 1)) else {
-                continue;
+        let task = Task::new(self.scene, Gripper::fixed(&links), steps, settings)?;
+        let plan = task.plan(start)?;
+        let choice = |step: usize| plan.choices.iter().find(|c| c.0 == step)?.1;
+        let (grasp, place) = (choice(0), choice(TRANSFER));
+        let stages = plan.actions.into_iter().filter_map(|(step, action)| {
+            use StageKind::{Approach, Lift, Lower, Reach, Retreat, Transfer};
+            let (kind, trajectory) = match action {
+                Action::Free(way) if step < TRANSFER => (Reach, way),
+                Action::Free(way) => (Transfer, way),
+                Action::Straight(way) => match step {
+                    0 => (Approach, way),
+                    TRANSFER => (Lower, way),
+                    step if step < TRANSFER => (Lift, way),
+                    _ => (Retreat, way),
+                },
+                _ => return None,
             };
-            // One place is enough for this much effort.
-            if let Some(transfer) = self.transfer(pick, &drops[0], 1) {
-                if let Ok(plan) = self.timed(pick, &drops[0], &reach, &transfer) {
-                    return Ok(plan);
-                }
-            }
-        }
-        let why = match progress {
-            Progress { picks: 0, .. } => "no grasp can be reached and lifted",
-            Progress { drops: 0, .. } => "no grasp lets the object be put down",
-            Progress { reached: 0, .. } => "found no way to a grasp",
-            _ => "found no way from a grasp to a place",
-        };
-        Err(RoboticsError::PlanningError(format!(
-            "'{}': {why}",
-            self.item.name
-        )))
-    }
-
-    /// Different arm postures with the tool at `target`, that nearest to
-    /// `near` first.
-    fn postures(&self, scene: &PlanningScene, near: &[f64], target: &Isometry3<f64>) -> Path {
-        let valid = |q: &[f64]| scene.is_state_valid(q);
-        let ik = &self.config.ik;
-        let found = ik_goals(
-            scene.chain(),
-            near,
-            target,
-            ik,
-            0..self.config.postures,
-            valid,
-        );
-        let mut different: Path = Vec::new();
-        for q in found {
-            if different.iter().all(|d| max_norm(d, &q) > 1e-2) {
-                different.push(q);
-            }
-        }
-        different
-    }
-
-    /// The tool moved by `by` on a straight line from `q`, or as far as it
-    /// gets but at least the share `least` of it.
-    fn straight(
-        &self,
-        scene: &PlanningScene,
-        q: &[f64],
-        least: f64,
-        by: impl Fn(&Isometry3<f64>) -> Isometry3<f64>,
-    ) -> Option<Path> {
-        let target = by(&scene.chain().forward_kinematics(q));
-        let path = compute_cartesian_path(scene, q, &[target], &self.config.cartesian).ok()?;
-        (path.fraction >= least && scene.is_path_valid(&path.states)).then_some(path.states)
-    }
-
-    fn back_off(&self, scene: &PlanningScene, q: &[f64]) -> Option<Path> {
-        let (least, most) = self.config.approach;
-        let back = Translation3::new(0.0, 0.0, -most);
-        self.straight(scene, q, least / most, |tool| tool * back)
-    }
-
-    fn raise(&self, scene: &PlanningScene, q: &[f64]) -> Option<Path> {
-        let (least, most) = self.config.lift;
-        let up = Translation3::new(0.0, 0.0, most);
-        self.straight(scene, q, least / most, |tool| up * tool)
-    }
-
-    /// `scene`, with the object allowed to touch what it stands on at `pose`.
-    /// A straight motion away from there only gets further out of it if both
-    /// are convex; see [`Self::raise_off`] for the others.
-    fn resting(&self, scene: &PlanningScene, pose: &Isometry3<f64>) -> PlanningScene {
-        let item = self.item_at(pose);
-        let mut resting = scene.clone();
-        for other in scene.objects_near(&item, scene.padding() + REST) {
-            resting.allow_objects_touching(&item.name, &other);
-        }
-        resting
-    }
-
-    /// The object held at `q` raised from `pose` with the scene that
-    /// [`Self::resting`] gives for that. If it or what it stands on has a
-    /// hollow, such as a bin with the object in it, the object made a little
-    /// smaller also has to stay clear of that on the way.
-    fn raise_off(
-        &self,
-        holding: &PlanningScene,
-        resting: &PlanningScene,
-        pose: &Isometry3<f64>,
-        q: &[f64],
-    ) -> Option<Path> {
-        let path = self.raise(resting, q)?;
-        let item = self.item_at(pose);
-        let below = holding.objects_near(&item, holding.padding() + REST);
-        let around = holding.objects().iter();
-        let mut around = around.filter(|o| below.contains(&o.name));
-        if item.shape.is_convex() && around.all(|o| o.shape.is_convex()) {
-            return Some(path);
-        }
-        let mut strict = holding.clone();
-        strict.detach_object(&item.name, q).ok()?;
-        strict.add_object(WorldObject {
-            shape: smaller(&item.shape),
-            ..item.clone()
+            Some(Stage { kind, trajectory })
         });
-        let hand = strict.chain().link_names().last()?.clone();
-        strict.attach_object(&item.name, &hand, q).ok()?;
-        strict.set_padding(strict.padding().min(REST / 2.0));
-        strict.is_path_valid(&path).then_some(path)
-    }
-
-    fn item_at(&self, pose: &Isometry3<f64>) -> WorldObject {
-        WorldObject {
-            pose: *pose,
-            ..self.item.clone()
-        }
-    }
-
-    fn picks(&self, start: &[f64]) -> RoboticsResult<Vec<Pick>> {
-        let (near, item) = (&self.near, self.item);
-        let hand = self.scene.chain().link_names().last();
-        let hand = hand.expect("a chain has links").clone();
-        let mut picks = Vec::new();
-        for (grasp, tool) in self.grasps.iter().enumerate() {
-            for q in self.postures(near, start, &(item.pose * tool)) {
-                let Some(mut approach) = self.back_off(near, &q) else {
-                    continue;
-                };
-                approach.reverse();
-                if !self.scene.is_state_valid(&approach[0]) {
-                    continue;
-                }
-                let mut holding = near.clone();
-                holding.attach_object(&item.name, &hand, &q)?;
-                let lifting = self.resting(&holding, &item.pose);
-                let Some(lift) = self.raise_off(&holding, &lifting, &item.pose, &q) else {
-                    continue;
-                };
-                if holding.is_state_valid(&lift[lift.len() - 1]) {
-                    picks.push(Pick {
-                        grasp,
-                        approach,
-                        lift,
-                        holding,
-                        lifting,
-                    });
-                }
-            }
-        }
-        Ok(picks)
-    }
-
-    fn drops(&self, pick: &Pick) -> RoboticsResult<Vec<Release>> {
-        let lifted = &pick.lift[pick.lift.len() - 1];
-        let mut drops = Vec::new();
-        for (place, pose) in self.places.iter().enumerate() {
-            let goal = self.item_at(pose);
-            // It may rest on things but not be inside them.
-            let inside = WorldObject {
-                shape: smaller(&goal.shape),
-                ..goal.clone()
-            };
-            if !pick.holding.objects_near(&inside, 1e-9).is_empty() {
-                continue;
-            }
-            let lowering = self.resting(&pick.holding, pose);
-            for q in self.postures(&lowering, lifted, &(pose * self.grasps[pick.grasp])) {
-                let Some(mut lower) = self.raise_off(&pick.holding, &lowering, pose, &q) else {
-                    continue;
-                };
-                lower.reverse();
-                if !pick.holding.is_state_valid(&lower[0]) {
-                    continue;
-                }
-                let mut placed = pick.holding.clone();
-                placed.detach_object(&goal.name, &q)?;
-                let Some(retreat) = self.back_off(&placed, &q) else {
-                    continue;
-                };
-                let mut after = self.scene.clone();
-                after.add_object(goal.clone());
-                if after.is_state_valid(&retreat[retreat.len() - 1]) {
-                    drops.push(Release {
-                        place,
-                        lower,
-                        retreat,
-                        lowering: lowering.clone(),
-                        placed,
-                    });
-                }
-            }
-        }
-        let away = |d: &Release| path_length(&[lifted.clone(), d.lower[0].clone()]);
-        drops.sort_by(|a, b| away(a).total_cmp(&away(b)));
-        Ok(drops)
-    }
-
-    fn free(&self, scene: &PlanningScene, from: &[f64], to: &[f64], part: usize) -> Option<Path> {
-        let config = RrtConnectConfig {
-            max_iterations: (self.config.rrt.max_iterations / part).max(1),
-            ..self.config.rrt.clone()
-        };
-        let planner = RrtConnect::new(scene, config).ok()?;
-        Some(planner.plan(from, to).ok()?.0)
-    }
-
-    fn reach(&self, start: &[f64], pick: &Pick, part: usize) -> Option<Path> {
-        self.free(self.scene, start, &pick.approach[0], part)
-    }
-
-    fn transfer(&self, pick: &Pick, drop: &Release, part: usize) -> Option<Transfer> {
-        let (from, to) = (&pick.lift[pick.lift.len() - 1], &drop.lower[0]);
-        let Some(tolerance) = self.config.keep_upright else {
-            return self.free(&pick.holding, from, to, part).map(Transfer::Path);
-        };
-        let upright = ToolConstraint::Axis {
-            axis: self.grasps[pick.grasp].rotation.inverse() * Vector3::z(),
-            direction: Vector3::z(),
-            tolerance,
-        };
-        let config = ConstrainedRrtConnectConfig {
-            max_iterations: (self.config.constrained.max_iterations / part).max(1),
-            ..self.config.constrained.clone()
-        };
-        let planner = ConstrainedRrtConnect::new(&pick.holding, vec![upright], config).ok()?;
-        let (path, _) = planner.plan(from, to).ok()?;
-        let timed = planner.parameterize(&path, &self.config.timing).ok()?;
-        Some(Transfer::Timed(timed.0))
-    }
-
-    fn timed(
-        &self,
-        pick: &Pick,
-        drop: &Release,
-        reach: &Path,
-        transfer: &Transfer,
-    ) -> RoboticsResult<PickPlacePlan> {
-        let time = |scene: &PlanningScene, path: &Path| {
-            Ok::<_, RoboticsError>(parameterize_collision_free(scene, path, &self.config.timing)?.0)
-        };
-        let transfer = match transfer {
-            Transfer::Path(path) => time(&pick.holding, path)?,
-            Transfer::Timed(trajectory) => trajectory.clone(),
-        };
-        let trajectories = [
-            (StageKind::Reach, time(self.scene, reach)?),
-            (StageKind::Approach, time(&self.near, &pick.approach)?),
-            (StageKind::Lift, time(&pick.lifting, &pick.lift)?),
-            (StageKind::Transfer, transfer),
-            (StageKind::Lower, time(&drop.lowering, &drop.lower)?),
-            (StageKind::Retreat, time(&drop.placed, &drop.retreat)?),
-        ];
         Ok(PickPlacePlan {
-            grasp: pick.grasp,
-            place: drop.place,
-            stages: trajectories
-                .into_iter()
-                .map(|(kind, trajectory)| Stage { kind, trajectory })
-                .collect(),
+            grasp: grasp.unwrap_or(0),
+            place: place.unwrap_or(0),
+            stages: stages.collect(),
         })
     }
 }
 
-/// The shape without its outermost [`REST`].
-fn smaller(shape: &Shape) -> Shape {
-    let less = |v: f64| (v - REST).max(0.0);
-    match shape {
-        Shape::Sphere { radius } => Shape::Sphere {
-            radius: less(*radius),
-        },
-        Shape::Capsule {
-            half_length,
-            radius,
-        } => Shape::Capsule {
-            half_length: *half_length,
-            radius: less(*radius),
-        },
-        Shape::Box { half_extents } => Shape::Box {
-            half_extents: half_extents.map(less),
-        },
-        // Made of cubes that are larger than what is in them already.
-        Shape::Voxels(_) => shape.clone(),
-        Shape::Mesh(mesh) => {
-            let smaller = mesh.shrunk(REST);
-            smaller.map_or_else(|_| shape.clone(), |mesh| Shape::Mesh(Arc::new(mesh)))
-        }
-    }
-}
+/// The step in which the object is carried, after those of [`pick`].
+const TRANSFER: usize = 3;
 
 /// Grasps of a box for a gripper with two fingers that close along the
 /// tool's x axis and point along its z axis, as poses of the tool relative to
@@ -603,7 +238,11 @@ pub fn box_grasps(half_extents: &Vector3<f64>, opening: f64, depth: f64) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::collision::{Shape, WorldObject};
+    use crate::planner::max_norm;
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;
 
@@ -753,9 +392,9 @@ mod tests {
             assert!(error.to_string().contains(why), "{error}");
         };
         // Inside the divider, out of reach, no grasp at all.
-        fails([0.5, 0.0, 0.25], &grasps, "put down");
-        fails([1.5, 0.0, 0.25], &grasps, "put down");
-        fails([0.5, 0.3, 0.25], &[], "no grasp can be reached");
+        fails([0.5, 0.0, 0.25], &grasps, "put the object down");
+        fails([1.5, 0.0, 0.25], &grasps, "put the object down");
+        fails([0.5, 0.3, 0.25], &[], "no way to reach a grasp");
         assert!(planner.plan(&HOME, "cup", &grasps, &[]).is_err());
     }
 

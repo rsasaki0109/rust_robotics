@@ -18,6 +18,9 @@ cargo run --release -p rust_robotics --example headless_arm_constraints --featur
 # Grasp a part, lift it over a divider and put it down
 cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation
 
+# Swap two parts and stack them with fingers: 24 steps put together freely
+cargo run --release -p rust_robotics --example headless_arm_task --features manipulation
+
 # Reach into a bin made of triangles; with arguments, try another URDF
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
 
@@ -53,7 +56,7 @@ the target.
 | Time-optimal trajectory generation | `time_parameterization::parameterize` | done: corner blends (as in TOTG) + **TOPP-RA** |
 | `computeCartesianPath` (eef_step, jump threshold) | `cartesian::compute_cartesian_path` | done |
 | Attached collision objects | `PlanningScene::attach_object`, `detach_object` | done |
-| Pick and place of the MoveIt Task Constructor | `pick_place::PickPlace`, `box_grasps` | done for a fixed order of stages; no freely composed tasks, no finger motions |
+| MoveIt Task Constructor | `task::Task`, `Step`, `Gripper`; `pick_place::PickPlace`, `box_grasps` | done for one arm: steps in any order, choices, fingers, several solutions; no two arms, no stages of one's own |
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
@@ -362,17 +365,17 @@ The MoveIt Task Constructor (0.1.8) got the same tasks through
 `scripts/parity/moveit_pick_place.py`: boxes of random size and pose on the
 table of the comparison above, to be put down across the divider, with the same
 grasps, distances and symmetric final poses. 120 tasks not used to develop this
-(`--seed 101 102`), scored by playing the stages back in one scene:
+(`--seed 101 102 --queries 60`), scored by playing the stages back in one scene:
 
 | | Ours | MoveIt Task Constructor |
 |---|---|---|
-| Solved | 78/120 | 78/120 (the same ones) |
-| Plan time, median | **31 ms** | 174 and 191 ms |
-| – longest | 57 ms | 2.1 s |
-| Motion, mean | **4.52 s** | 4.80 s |
-| Something touched | **0** | 4 |
+| Solved | **90/120** | 88/120 (none besides) |
+| Plan time, median | **25 ms** | 254 ms |
+| – longest | 40 ms | 1.2 s |
+| Motion, mean | **4.48 s** | 4.73 s |
+| Something touched | **0** | 9 |
 
-- **The other 42** neither solved. They are most likely out of reach of this
+- **The other 30** neither solved. They are most likely out of reach of this
   arm: on 120 further tasks, about 50 times the search for arm postures solved
   none more (89 both times).
 - **What touched** were the part or a link and the divider, for a moment between
@@ -380,9 +383,55 @@ grasps, distances and symmetric final poses. 120 tasks not used to develop this
 - **Its settings:** RRTConnect and stopping at the first solution, as here, and
   5 ms for the postures of each grasp. With 50 ms it took 0.9 s and solved
   no more on the development tasks.
-- **Limits:** boxes, one arm without finger joints, one table. The Task
-  Constructor can put stages together in any way and also returns several
-  solutions to choose from.
+- **Limits:** boxes, one arm without finger joints, one table.
+
+## Tasks of any steps, with fingers
+
+`PickPlace` is one fixed list of steps for `task::Task`, which takes any list:
+moves to a state, a pose, a grasp or a place, straight motions, fingers that open,
+fingers that close on an object and hold it, letting go, and choices between lists of
+further steps. `pick` and `put` give the usual ones. Places can be relative to another
+object, wherever that is by then, and `plan_several` returns several plans, the
+quickest first.
+
+- **Fingers** close until they touch the object, and it only counts as held if two of
+  them do. Their motions are checked without gaps like those of the arm.
+- **The search** works out the ends of all motions first and the long free motions
+  last. What can come next depends on where the objects are, how the hand holds one
+  and where the fingers are, but hardly on how the arm got there. So each such
+  situation is worked out once, however many ways lead to it. Without
+  that, giving up on a task that cannot be done took up to 24 s instead of half a
+  second.
+- **An error** names the step that no way was found for.
+
+The comparison uses the Panda with its meshes and its hand, on the same table and with
+the same grasps for both, through `scripts/parity/moveit_tasks.py`. In half of the
+tasks a box is carried across the divider; in the other half two boxes on one side
+change places, which takes three moves and 25 motions in a row.
+40 tasks not used to develop this (`--seed 950 951 --queries 20`), scored by playing the motions
+back in one scene; times and motions are for the tasks that all solved:
+
+| | Ours | Task Constructor, IK 10 ms | IK 50 ms |
+|---|---|---|---|
+| One move: solved | **20/20** | 18/20 | 19/20 |
+| – plan time, median | **47 ms** | 291 ms | 631 ms |
+| – motion of the arm, mean | **4.24 s** | 5.12 s | 5.01 s |
+| Three moves: solved | 17/20 | 17/20 (the same ones) | 17/20 (the same ones) |
+| – plan time, median | **94 ms** | 2.1 s | 4.9 s |
+| – motion of the arm, mean | **9.94 s** | 11.17 s | 11.55 s |
+| Longest time, also to give up | **0.18 s** | 46 s | stopped at 60 s |
+| Something touched | **0** | 4 | 5 |
+
+- **Its settings:** the stages of its own pick and place demo for each move, RRTConnect,
+  up to 8 arm postures for each grasp within the time given, and the first solution.
+  As in the demo its fingers close all the way through the object, with contacts
+  allowed; here they stop at it. The time for the fingers is left out of the motions.
+- **Fewer grasps would make it faster:** it works on all of them side by side, up to 16 for a
+  box. It was given what is given here, and not tuned further.
+- **What touched** did so for a moment between two of the states that MoveIt checks.
+- **Limits:** one arm, boxes, one table, and grasps that are given, not found. The Task
+  Constructor also plans for two arms, with handing over, and takes stages and costs of
+  one's own.
 
 ## Following commands moment by moment
 
@@ -446,5 +495,5 @@ second instead of 10, and its Butterworth filter, which is its default:
 ## Next steps
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
-2. Pick and place with finger motions, handing over, and stages in any order.
+2. Two arms: handing over, and tasks for both at once.
 3. Servoing that slides along obstacles instead of stopping in front of them.

@@ -476,15 +476,21 @@ impl RobotModel {
         KinematicChain::new(self, base, tip, others)
     }
 
-    /// Transform over a joint that is not on the chain.
-    fn fixed_transform(&self, joint: &Joint, others: &[(&str, f64)]) -> Isometry3<f64> {
-        let given = |name: &str| others.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
-        let clamped = |joint: &Joint| match (joint.joint_type, joint.limits) {
-            (JointType::Revolute | JointType::Prismatic, Some(limits)) => {
+    /// Position of a joint that nothing else is known about: zero, or as near
+    /// to it as the limits allow.
+    pub(crate) fn rest_position(&self, name: &str) -> f64 {
+        match self.joint(name).map(|j| (j.joint_type, j.limits)) {
+            Some((JointType::Revolute | JointType::Prismatic, Some(limits))) => {
                 0.0f64.max(limits.lower).min(limits.upper)
             }
             _ => 0.0,
-        };
+        }
+    }
+
+    /// Transform over a joint that is not on the chain.
+    fn fixed_transform(&self, joint: &Joint, others: &[(&str, f64)]) -> Isometry3<f64> {
+        let given = |name: &str| others.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        let clamped = |joint: &Joint| self.rest_position(&joint.name);
         let position = given(&joint.name).unwrap_or_else(|| match &joint.mimic {
             Some(mimic) => {
                 let leader = self.joint(&mimic.joint).map_or(0.0, clamped);
@@ -639,6 +645,10 @@ pub struct KinematicChain {
     carried: Vec<(String, usize)>,
     /// Per chain link, the names of those that `link_geometry` is from.
     shaped: Vec<Vec<String>>,
+    /// The link of each shape in `link_geometry`.
+    owners: Vec<Vec<String>>,
+    /// Where joints that are not on the chain were put.
+    others: Vec<(String, f64)>,
     tool_offset: Isometry3<f64>,
 }
 
@@ -743,6 +753,7 @@ impl KinematicChain {
         let mut link_geometry = Vec::with_capacity(link_names.len());
         let mut carried = Vec::new();
         let mut shaped = vec![Vec::new(); link_names.len()];
+        let mut owners = vec![Vec::new(); link_names.len()];
         for (index, name) in link_names.iter().enumerate() {
             let mut geometry = Vec::new();
             let mut stack = vec![(name.as_str(), name.as_str(), Isometry3::identity())];
@@ -752,6 +763,7 @@ impl KinematicChain {
                     origin: offset * c.origin,
                     geometry: c.geometry.clone(),
                 }));
+                owners[index].extend(collisions.iter().map(|_| link.to_string()));
                 if link != name {
                     carried.push((link.to_string(), index));
                 }
@@ -784,8 +796,57 @@ impl KinematicChain {
             link_geometry,
             carried,
             shaped,
+            owners,
+            others: others.iter().map(|&(n, v)| (n.to_string(), v)).collect(),
             tool_offset: Isometry3::identity(),
         })
+    }
+
+    /// Move some of the joints that are not on the chain, such as fingers. The
+    /// others stay where they are, and so do limits and the tool offset.
+    pub fn move_others(
+        &mut self,
+        model: &RobotModel,
+        joints: &[(&str, f64)],
+    ) -> RoboticsResult<()> {
+        let on_chain = |name: &str| self.joints.iter().any(|j| j.name == name);
+        if let Some((name, _)) = joints.iter().find(|(name, _)| on_chain(name)) {
+            return Err(RoboticsError::InvalidParameter(format!(
+                "joint '{name}' is on the chain"
+            )));
+        }
+        let mut all = joints.to_vec();
+        let kept = self.others.iter().map(|(n, v)| (n.as_str(), *v));
+        all.extend(kept.filter(|(n, _)| joints.iter().all(|(m, _)| m != n)));
+        let ends = (
+            &self.link_names[0],
+            &self.link_names[self.link_names.len() - 1],
+        );
+        let moved = Self::new(model, ends.0, ends.1, &all)?;
+        if moved.link_names != self.link_names || moved.owners != self.owners {
+            return Err(RoboticsError::InvalidParameter(
+                "the chain is not from this robot".to_string(),
+            ));
+        }
+        self.link_geometry = moved.link_geometry;
+        self.others = moved.others;
+        Ok(())
+    }
+
+    pub(crate) fn other_joints(&self) -> &[(String, f64)] {
+        &self.others
+    }
+
+    /// Where [`RobotModel::chain_with`] and [`Self::move_others`] put a joint
+    /// that is not on the chain.
+    pub fn other_joint(&self, name: &str) -> Option<f64> {
+        let joint = self.others.iter().find(|(n, _)| n == name);
+        joint.map(|&(_, position)| position)
+    }
+
+    /// Name of the link of each shape in [`Self::link_geometry`].
+    pub(crate) fn shape_owners(&self, index: usize) -> &[String] {
+        &self.owners[index]
     }
 
     /// Add a fixed transform from the tip link to the tool centre point.

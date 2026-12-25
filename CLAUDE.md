@@ -44,7 +44,8 @@ cargo run --release -p rust_robotics --example headless_navigator --features "pl
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
 cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation  # 工具を傾けずに運ぶ (拘束つき計画)
-cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation   # つかむ・運ぶ・置く (MoveIt Task Constructor 相当)
+cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation   # つかむ・運ぶ・置く
+cargo run --release -p rust_robotics --example headless_arm_task --features manipulation         # 指の開閉と自由に組める作業手順 (MoveIt Task Constructor 相当)
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation       # メッシュの腕・物の衝突判定 (引数に URDF を渡せる)
 cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation  # カメラの点群を障害物として避ける (OctoMap 相当)
 cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation        # 操縦桿やカメラの指示をその場で追う (MoveIt Servo 相当)

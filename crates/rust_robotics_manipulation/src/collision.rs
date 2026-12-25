@@ -21,7 +21,7 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::convex::{self, Need};
 use crate::mesh::Mesh;
-use crate::robot_model::{Frame, Geometry, KinematicChain};
+use crate::robot_model::{Frame, Geometry, KinematicChain, RobotModel};
 use crate::voxels::Voxels;
 
 /// World object shape, centred on its pose.
@@ -90,6 +90,9 @@ struct Body {
     solid: Option<Solid>,
     /// Index into the held objects.
     held: Option<usize>,
+    /// The link that the shape belongs to, which may be one carried by
+    /// `link`. For held objects their name.
+    owner: String,
 }
 
 /// Where only the padding matters, a shape counts as the capsule or the convex
@@ -654,43 +657,67 @@ struct Workspace {
     bodies: Vec<Placed>,
 }
 
+impl Body {
+    /// Largest distance between where a point of it is here and in `other`,
+    /// the same body elsewhere on its link; at least that.
+    fn moved_from(&self, other: &Self) -> f64 {
+        let (Some(here), Some(there)) = (&self.solid, &other.solid) else {
+            let (a, b) = (&self.local, &other.local);
+            return (a.a - b.a).norm().max((a.b - b.b).norm());
+        };
+        let moved = |p: Vector3<f64>| here.pose.transform(&p) - there.pose.transform(&p);
+        let origin = moved(Vector3::zeros());
+        let turned = (0..3).map(|k| (moved(Vector3::ith(k, 1.0)) - origin).norm_squared());
+        let reach = here.extent() + here.pose.transform(&Vector3::zeros()).norm();
+        origin.norm() + turned.sum::<f64>().sqrt() * reach
+    }
+}
+
+/// The bodies of the links and of what they carry.
+fn link_bodies(chain: &KinematicChain) -> Vec<Body> {
+    let mut bodies = Vec::new();
+    for link in 0..chain.link_names().len() {
+        let owners = chain.shape_owners(link).iter();
+        for (geometry, owner) in chain.link_geometry(link).iter().zip(owners) {
+            if let Some(local) = bounding_capsule(&geometry.geometry, &geometry.origin) {
+                let turned = |p: Point3<f64>| chain.in_frame(link, &p.coords).into();
+                let local = Capsule {
+                    a: turned(local.a),
+                    b: turned(local.b),
+                    ..local
+                };
+                bodies.push(Body {
+                    link,
+                    local,
+                    solid: match &geometry.geometry {
+                        Geometry::Mesh { mesh, .. } => mesh.clone().map(Form::Mesh),
+                        Geometry::Box { size } => Some(Form::Box(size / 2.0)),
+                        Geometry::Cylinder { radius, length } => Some(Form::Cylinder {
+                            half_length: length / 2.0,
+                            radius: *radius,
+                        }),
+                        _ => None,
+                    }
+                    .map(|form| Solid {
+                        pose: chain.pose_in_frame(link, &geometry.origin),
+                        form,
+                    }),
+                    held: None,
+                    owner: owner.clone(),
+                });
+            }
+        }
+    }
+    bodies
+}
+
 impl PlanningScene {
     /// Scene with no world objects. Collisions between adjacent links (and
     /// between bodies of the same link) are allowed from the start. Meshes
     /// that were not read have no shape here, see
     /// [`RobotModel::unread_meshes`](crate::RobotModel::unread_meshes).
     pub fn new(chain: KinematicChain) -> Self {
-        let mut bodies = Vec::new();
-        for link in 0..chain.link_names().len() {
-            for geometry in chain.link_geometry(link) {
-                if let Some(local) = bounding_capsule(&geometry.geometry, &geometry.origin) {
-                    let turned = |p: Point3<f64>| chain.in_frame(link, &p.coords).into();
-                    let local = Capsule {
-                        a: turned(local.a),
-                        b: turned(local.b),
-                        ..local
-                    };
-                    bodies.push(Body {
-                        link,
-                        local,
-                        solid: match &geometry.geometry {
-                            Geometry::Mesh { mesh, .. } => mesh.clone().map(Form::Mesh),
-                            Geometry::Box { size } => Some(Form::Box(size / 2.0)),
-                            Geometry::Cylinder { radius, length } => Some(Form::Cylinder {
-                                half_length: length / 2.0,
-                                radius: *radius,
-                            }),
-                            _ => None,
-                        }
-                        .map(|form| Solid {
-                            pose: chain.pose_in_frame(link, &geometry.origin),
-                            form,
-                        }),
-                        held: None,
-                    });
-                }
-            }
-        }
+        let bodies = link_bodies(&chain);
         let mut scene = Self {
             chain,
             bodies,
@@ -823,6 +850,65 @@ impl PlanningScene {
         Some(removed)
     }
 
+    /// Move joints that are not on the chain, such as those of fingers. Objects
+    /// that are held stay where they are in the hand.
+    pub fn move_others(
+        &mut self,
+        model: &RobotModel,
+        joints: &[(&str, f64)],
+    ) -> RoboticsResult<()> {
+        self.chain.move_others(model, joints)?;
+        let mut bodies = link_bodies(&self.chain);
+        bodies.extend(self.bodies.drain(..).filter(|b| b.held.is_some()));
+        self.bodies = bodies;
+        self.levers = self.bodies.iter().map(|b| self.levers_of(b)).collect();
+        self.update_pairs();
+        Ok(())
+    }
+
+    /// How far the bodies of the arm are from where they are in `other`, the
+    /// same scene with other joints moved: the largest distance.
+    pub(crate) fn moved_from(&self, other: &Self) -> f64 {
+        let each = self.bodies.iter().zip(&other.bodies);
+        each.map(|(a, b)| a.moved_from(b)).fold(0.0, f64::max)
+    }
+
+    /// The links whose bodies are elsewhere than in `other`, likewise, with
+    /// their distances from an object at `q`, up to `enough`.
+    pub(crate) fn moved_links_near(
+        &self,
+        other: &Self,
+        object: &str,
+        q: &[f64],
+        enough: f64,
+    ) -> Vec<(&str, f64)> {
+        let Some(k) = self.objects.iter().position(|o| o.name == object) else {
+            return Vec::new();
+        };
+        let need = Need {
+            enough,
+            ..Need::EXACT
+        };
+        let mut near: Vec<(&str, f64)> = Vec::new();
+        let placed = self.world_bodies(q);
+        for ((body, before), at) in self.bodies.iter().zip(&other.bodies).zip(&placed) {
+            if body.moved_from(before) < 1e-9 {
+                continue;
+            }
+            let distance = at.distance(&self.placed_objects[k], need);
+            match near.iter_mut().find(|(name, _)| *name == body.owner) {
+                Some(link) => link.1 = link.1.min(distance),
+                None => near.push((&body.owner, distance)),
+            }
+        }
+        near
+    }
+
+    /// Whether every pair at `q` is further apart than the padding and `margin`.
+    pub(crate) fn has_clearance(&self, q: &[f64], margin: f64) -> bool {
+        self.is_clear(q, margin, &mut Workspace::default())
+    }
+
     /// Attach a world object to a link, where it is at `q`: from then on it
     /// moves with the link. Links that may touch it, such as the fingers, are
     /// those for which [`Self::allow_object_collision`] was called.
@@ -849,6 +935,7 @@ impl PlanningScene {
             local,
             solid,
             held: Some(self.held.len()),
+            owner: object.name.clone(),
         };
         self.levers.push(self.levers_of(&body));
         self.bodies.push(body);

@@ -7,6 +7,7 @@
 //! mesh without touching the surface counts as touching.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use nalgebra::{Matrix3, Vector3};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
@@ -24,14 +25,19 @@ const PROVEN: f64 = 0.6;
 
 type Triangle = [Vector3<f64>; 3];
 
+/// The ends of the core and the radius.
+type Capsule = (Vector3<f64>, Vector3<f64>, f64);
+
 /// Triangles of a surface, in metres.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Mesh {
     triangles: Vec<Triangle>,
     /// Tree over the triangles, the root first.
     nodes: Vec<Node>,
     hull: Hull,
     convex: bool,
+    /// See [`Mesh::capsule`]; worked out once.
+    capsule: OnceLock<Capsule>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +121,13 @@ fn invalid(what: impl Into<String>) -> RoboticsError {
     RoboticsError::InvalidParameter(what.into())
 }
 
+impl PartialEq for Mesh {
+    /// All else follows from the triangles.
+    fn eq(&self, other: &Self) -> bool {
+        self.triangles == other.triangles
+    }
+}
+
 impl Mesh {
     /// Mesh of the given triangles \[m\]. Those without an area are left out.
     pub fn new(triangles: Vec<[Vector3<f64>; 3]>) -> RoboticsResult<Self> {
@@ -149,6 +162,7 @@ impl Mesh {
             nodes,
             hull,
             convex,
+            capsule: OnceLock::new(),
         })
     }
 
@@ -259,7 +273,11 @@ impl Mesh {
     }
 
     /// A thin capsule around the mesh: the ends of its core and its radius.
-    pub(crate) fn capsule(&self) -> (Vector3<f64>, Vector3<f64>, f64) {
+    pub(crate) fn capsule(&self) -> Capsule {
+        *self.capsule.get_or_init(|| self.thin_capsule())
+    }
+
+    fn thin_capsule(&self) -> Capsule {
         let n = self.corners().len() as f64;
         let mean = self.corners().iter().sum::<Vector3<f64>>() / n;
         let spread: Matrix3<f64> = self
@@ -285,9 +303,8 @@ impl Mesh {
             // Rounding must not leave a corner outside.
             (end(-1.0), end(1.0), radius + 1e-9)
         };
-        let volume = |(a, b, radius): &(Vector3<f64>, Vector3<f64>, f64)| {
-            radius * radius * ((a - b).norm() + radius * 4.0 / 3.0)
-        };
+        let volume =
+            |(a, b, radius): &Capsule| radius * radius * ((a - b).norm() + radius * 4.0 / 3.0);
         axes.map(around)
             .min_by(|a, b| volume(a).total_cmp(&volume(b)))
             .expect("six axes")

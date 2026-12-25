@@ -49,10 +49,10 @@ def times(a, b):
     return [a[k] + moved[k] for k in range(3)] + quat(turn, b[3:])
 
 
-def along(name, planner, frame, z, distances):
+def along(name, planner, frame, z, distances, tool=TOOL):
     stage = stages.MoveRelative(name, planner)
     stage.group = ARM
-    stage.ik_frame = stamped(TOOL, [0, 0, 0, 0, 0, 0, 1])
+    stage.ik_frame = stamped(tool, [0, 0, 0, 0, 0, 0, 1])
     stage.min_distance, stage.max_distance = distances
     direction = Vector3Stamped()
     direction.header.frame_id = frame

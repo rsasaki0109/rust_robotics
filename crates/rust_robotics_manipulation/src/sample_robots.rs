@@ -63,3 +63,25 @@ pub const ARM6_URDF: &str = r#"<?xml version="1.0"?>
   </joint>
 </robot>
 "#;
+
+/// The arm of [`ARM6_URDF`] with a hand of two fingers that slide along the x
+/// axis of the tool. The joint `finger` opens them from 0 to 4.5 cm each, and
+/// `finger_too` follows it.
+pub fn arm6_with_fingers() -> String {
+    let palm = r#"<origin xyz="0 0 0.02"/><geometry><box size="0.1 0.04 0.04"/></geometry>"#;
+    let closed = r#"<origin xyz="0 0 0.04"/><geometry><box size="0.1 0.04 0.08"/></geometry>"#;
+    let finger = |name: &str, joint: &str, way: i32, mimic: &str| {
+        format!(
+            r#"  <link name="{name}"><collision><origin xyz="{} 0 0.075"/><geometry><box size="0.01 0.02 0.07"/></geometry></collision></link>
+  <joint name="{joint}" type="prismatic"><parent link="gripper"/><child link="{name}"/>
+    <axis xyz="{way} 0 0"/><limit lower="0" upper="0.045" velocity="0.2" effort="20"/>{mimic}</joint>
+"#,
+            0.005 * f64::from(way)
+        )
+    };
+    let left = finger("left_finger", "finger", 1, "");
+    let mimic = r#"<mimic joint="finger"/>"#;
+    let right = finger("right_finger", "finger_too", -1, mimic);
+    let end = format!("{left}{right}</robot>");
+    ARM6_URDF.replace(closed, palm).replace("</robot>", &end)
+}
