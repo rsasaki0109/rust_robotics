@@ -49,6 +49,29 @@ Pause, replay, and share your experiment. No installation or account required.
 [Course editor](docs/assets/drone-editor.mp4) ·
 [Flight photograph](docs/assets/drone-photo-wide.png)
 
+## When a plan fails, it says why
+
+"Planning failed" is where hours go with robot arms. Here you ask why, and get the
+reason together with changes that have already been tried:
+
+```text
+The goal cannot be reached without touching something. In all 2 postures found there is contact, between 'gripper' and 'table' (2).
+  Any of these helps, as was tried:
+  - move the goal by 11.3 mm along +z
+  - allow 'gripper' and 'table' to touch, if they are meant to
+  - take away 'table', without which there is a path
+```
+
+In 160 plans spoiled on purpose it named the reason every time and had a suggestion
+that works for 159. MoveIt 2, given the same plans, named it for 56, all of them wrong
+starts or joint values, and found a path for 6; for a goal in a table, too far away or in
+millimetres it says the same sentence after the 5 s it is given ([how this was measured](docs/moveit_parity.md#when-a-plan-fails)).
+
+```bash
+cargo run --release -p rust_robotics --example headless_arm_explain \
+  --features manipulation
+```
+
 ## Quick Start
 
 Clone the repository and launch the native playground:

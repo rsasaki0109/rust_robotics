@@ -49,6 +49,7 @@ cargo run --release -p rust_robotics --example headless_arm_task --features mani
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation       # メッシュの腕・物の衝突判定 (引数に URDF を渡せる)
 cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation  # カメラの点群を障害物として避ける (OctoMap 相当)
 cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation        # 操縦桿やカメラの指示をその場で追う (MoveIt Servo 相当)
+cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation      # 計画が失敗した理由と、試して確かめた直し方
 cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity       # Nav2/MoveIt 同一問題ベンチ (scripts/parity/README.md)
 
 # Visualization (gnuplot必要)

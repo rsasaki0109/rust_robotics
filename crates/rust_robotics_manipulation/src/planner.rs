@@ -10,6 +10,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::{PlanningScene, MOTION_MARGIN};
+use crate::explain::state_problems;
 use crate::ik::{solve_ik_filtered, IkConfig};
 use crate::robot_model::KinematicChain;
 
@@ -335,11 +336,25 @@ impl<'a> RrtConnect<'a> {
             )));
         }
         if !self.scene.is_state_valid(goal) {
-            return Err(RoboticsError::PlanningError(
-                "goal state is invalid".to_string(),
-            ));
+            return Err(self.invalid("goal", goal));
         }
         self.plan_to_any(start, vec![goal.to_vec()], Vec::new, deadline)
+    }
+
+    /// Plan to one of several valid states.
+    pub(crate) fn plan_to_states(
+        &self,
+        start: &[f64],
+        goals: Vec<Vec<f64>>,
+    ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
+        let deadline = Deadline::after(self.config.max_time);
+        self.check_start(start)?;
+        self.plan_to_any(start, goals, Vec::new, deadline)
+    }
+
+    fn invalid(&self, which: &str, q: &[f64]) -> RoboticsError {
+        let why = state_problems(self.scene, q);
+        RoboticsError::PlanningError(format!("{which} state is invalid: {why}"))
     }
 
     /// Plan to one of several valid goals, the first that a straight motion
@@ -495,7 +510,7 @@ impl<'a> RrtConnect<'a> {
         let first = goals(0..some);
         if first.is_empty() {
             return Err(RoboticsError::PlanningError(
-                "no collision-free IK solution for the target".to_string(),
+                "no collision-free IK solution for the target; `explain` says why".to_string(),
             ));
         }
         let more = || goals(some..some + MORE_CANDIDATES);
@@ -510,9 +525,7 @@ impl<'a> RrtConnect<'a> {
             )));
         }
         if !self.scene.is_state_valid(start) {
-            return Err(RoboticsError::PlanningError(
-                "start state is invalid".to_string(),
-            ));
+            return Err(self.invalid("start", start));
         }
         Ok(())
     }

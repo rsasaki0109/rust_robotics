@@ -58,6 +58,7 @@ jobs:
         cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
         cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation
         cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
         cargo run --release -p rust_robotics --example parity_benchmark --features "planning,control,manipulation" -- target/parity --problems 5 --queries 3 --repeats 1 --runs 1
         cargo run -p rust_robotics --example headless_mission_recovery --features "planning,localization,control"
         cargo run -p rust_robotics --example headless_factor_graph_stack --no-default-features --features slam

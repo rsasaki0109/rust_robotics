@@ -24,7 +24,8 @@
 //! 20 m piece of this PGM map, chosen by the seed, instead of a generated
 //! office), `--servo` (only the servo tasks, as many as
 //! `--queries`; for `compare` as well), `--tasks` (likewise those for a hand
-//! with fingers, which need the Panda as `--robot`). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! with fingers, which need the Panda as `--robot`), `--failures` (likewise
+//! motions that cannot be planned, and whether the reason is told). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -55,6 +56,8 @@ use serde_json::{json, Value};
 
 #[path = "parity_support/control.rs"]
 mod control;
+#[path = "parity_support/failures.rs"]
+mod failures;
 #[path = "parity_support/navigation.rs"]
 mod navigation;
 #[path = "parity_support/pick_place.rs"]
@@ -78,6 +81,7 @@ struct Options {
     seed: u64,
     only_servo: bool,
     only_tasks: bool,
+    only_failures: bool,
     runs: usize,
     map: Option<PathBuf>,
     /// Arm to plan for.
@@ -95,6 +99,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         seed: 0,
         only_servo: false,
         only_tasks: false,
+        only_failures: false,
         runs: 12,
         map: None,
         upright: None,
@@ -158,6 +163,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             }
             "--servo" => options.only_servo = true,
             "--tasks" => options.only_tasks = true,
+            "--failures" => options.only_failures = true,
             "--jerk" => {
                 let jerk = args.get(i + 1).ok_or("--jerk needs a number")?;
                 options.robot.jerk = Some(jerk.parse()?);
@@ -816,6 +822,16 @@ impl Robot {
     /// The arm scene shared with MoveIt: no padding, base bolted to the floor,
     /// collision matrix sampled with a fixed seed (exported as the SRDF).
     fn scene(&self) -> Result<PlanningScene> {
+        let mut scene = self.bare_scene()?;
+        for link in bolted(&scene) {
+            scene.allow_object_collision(&link, "floor")?;
+        }
+        scene.generate_collision_matrix(10_000, 0.95, 1);
+        Ok(scene)
+    }
+
+    /// The same with nothing allowed to touch.
+    fn bare_scene(&self) -> Result<PlanningScene> {
         let model = match &self.urdf {
             Some(file) => RobotModel::from_urdf_file(file, &[&self.packages])?,
             None => RobotModel::from_urdf_str(ARM6_URDF)?,
@@ -840,10 +856,6 @@ impl Robot {
             let seen = Shape::Voxels(self.seen(size)?.into());
             scene.add_object(WorldObject::new("seen", seen, Isometry3::identity()));
         }
-        for link in bolted(&scene) {
-            scene.allow_object_collision(&link, "floor")?;
-        }
-        scene.generate_collision_matrix(10_000, 0.95, 1);
         Ok(scene)
     }
 }
@@ -1364,6 +1376,10 @@ fn export(options: &Options) -> Result<()> {
             options.seed,
         );
     }
+    if options.only_failures {
+        export_moveit(&options.dir, options)?;
+        return failures::export(&options.dir, &options.robot, options.queries, options.seed);
+    }
     if options.only_servo {
         return servo::export(&options.dir, &options.robot, options.queries, options.seed);
     }
@@ -1405,6 +1421,10 @@ fn compare(options: &Options) -> Result<()> {
     let dir = &options.dir;
     if options.only_tasks {
         println!("{}", tasks::compare(dir)?);
+        return Ok(());
+    }
+    if options.only_failures {
+        println!("{}", failures::compare(dir)?);
         return Ok(());
     }
     if options.only_servo {

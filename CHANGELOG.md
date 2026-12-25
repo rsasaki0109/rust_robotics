@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Reasons for arm plans that fail: `explain` says what is wrong in numbers, with
+  the names of joints, links and objects, and suggests changes that it has tried.
+  The errors of `RrtConnect` for invalid states say what is wrong with them.
+  Example `headless_arm_explain`, compared with what MoveIt says in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
 - Tasks of any steps for arms: `task::Task` plans lists of moves, straight
   motions, grasps, releases and choices between them, with fingers that open and
   close until they touch (`Gripper`, `PlanningScene::move_others`), and can

@@ -12,6 +12,7 @@ every result with the same code.
 | 2d. Pick and place | same as 2b, plus `ros-jazzy-moveit-task-constructor-core` | `python3 scripts/parity/moveit_pick_place.py target/parity --ik-time 0.005` |
 | 2e. Servo | same as 2b, plus `ros-jazzy-moveit-servo` | build `servo_harness`, then `python3 scripts/parity/moveit_servo.py target/parity`, see the top of that script |
 | 2f. Tasks with fingers | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --ik-time 0.01` |
+| 2g. Plans that fail | same as 2b | `python3 scripts/parity/moveit_failures.py target/parity` |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if
@@ -27,6 +28,9 @@ checks 5000 random states, and `compare` counts where the two disagree.
 `--tasks` in steps 1 and 3 leaves out everything but the tasks of step 2f. They need an
 arm with fingers: `--robot /opt/ros/jazzy/share/moveit_resources_panda_description/urdf/panda.urdf
 --chain panda_link0,panda_hand`.
+
+`--failures` leaves out everything but the plans that fail, of step 2g; the full export does
+not have them.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export.

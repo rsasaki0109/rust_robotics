@@ -118,6 +118,38 @@ pub fn solve_ik_filtered(
     )))
 }
 
+/// The state whose tool pose is nearest to `target` among those that descending
+/// from several states leads to, even if that is far from it.
+pub(crate) fn nearest_state(
+    chain: &KinematicChain,
+    target: &Isometry3<f64>,
+    seed: &[f64],
+    config: &IkConfig,
+) -> Vec<f64> {
+    let mut rng = StdRng::seed_from_u64(config.seed);
+    let mut start = seed.to_vec();
+    chain.clamp_to_limits(&mut start);
+    let mut best = (start.clone(), f64::INFINITY);
+    for _ in 0..=config.max_restarts {
+        // At the edge of what can be reached it only creeps on.
+        let (mut q, mut before) = (start, f64::INFINITY);
+        for _ in 0..50 {
+            let (next, _, position, rotation) = descend(chain, target, q, config);
+            q = next;
+            let error = position + if config.position_only { 0.0 } else { rotation };
+            if error < best.1 {
+                best = (q.clone(), error);
+            }
+            if error > before - 1e-7 {
+                break;
+            }
+            before = error;
+        }
+        start = chain.random_state(&mut rng);
+    }
+    best.0
+}
+
 /// [`solve_ik_filtered`] accepting any solution.
 pub fn solve_ik(
     chain: &KinematicChain,

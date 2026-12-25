@@ -18,11 +18,15 @@
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
 //! | MoveIt Servo | [`servo::Servo`] |
 //! | Task Constructor | [`task::Task`], and [`pick_place::PickPlace`] |
+//!
+//! When a plan fails, [`explain`](explain::explain) says why and what helps,
+//! which MoveIt leaves to the user.
 
 pub mod cartesian;
 pub mod collision;
 pub mod constrained;
 mod convex;
+pub mod explain;
 pub mod ik;
 pub mod mesh;
 pub mod pick_place;
@@ -36,6 +40,7 @@ pub mod voxels;
 
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
+pub use explain::{explain, ExplainConfig, Explanation, Fix, Goal, Problem, Reason};
 pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};

@@ -30,6 +30,9 @@ cargo run --release -p rust_robotics --example headless_arm_point_cloud --featur
 # Follow commands moment by moment, as from a joystick or a camera
 cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
 
+# Five plans that fail: why, and what helps
+cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -491,6 +494,62 @@ second instead of 10, and its Butterworth filter, which is its default:
   brakes at once, which may be too late. It stops in front of obstacles and does not
   slide along them. A limited jerk adds a delay (`Servo::delay`). It keeps 1 mm away
   from everything on top of the padding.
+
+## When a plan fails
+
+`explain::explain` looks for everything that keeps a path from being found and says
+it in numbers, with the names of joints, links and objects: a state beyond a limit or
+in contact, a goal out of reach, one that the tool cannot turn to, one where every
+posture touches something, no way between start and goal, pairs that always touch.
+Each suggestion that comes with it was tried first: with it a path was found. For a
+state, the suggestion is a valid one near by.
+
+```text
+The goal cannot be reached without touching something. In all 2 postures found there is contact, between 'gripper' and 'table' (2).
+  Any of these helps, as was tried:
+  - move the goal by 11.3 mm along +z
+  - allow 'gripper' and 'table' to touch, if they are meant to
+  - take away 'table', without which there is a path
+```
+
+For the comparison, plans that work are spoiled in one known way each. MoveIt gets the
+same cases, and everything it says counts: the error code and the log at its default
+level. A reason counts as told if the text names it, such as the joint and its limit, a
+pair that touches, or that the goal is too far. 20 cases of each kind, on the example
+arm and the Panda, not used to develop this (`--failures --queries 100 --seed 5`):
+
+| What is wrong | MoveIt tells | **ours** tells | **ours**: a suggestion works | Time, MoveIt / ours (median, Panda) |
+|---|---|---|---|---|
+| Start beyond a joint limit | 20 | 20 | 20 | 1 / 37 ms |
+| Start in contact | 18 | 20 | 19 | 1 / 48 ms |
+| Goal joints in degrees | 18, 2 planned | 20 | 20 | 42 / 58 ms |
+| Goal inside the table | 0, 3 planned | **20** | 20 | 5050 / 232 ms |
+| Goal out of reach | 0 | **20** | 20 | 5058 / 221 ms |
+| Goal in millimetres | 0 | **20** | 20 | 5029 / 45 ms |
+| Orientation that cannot be had | 0, 1 planned | **20** | 20 | 5061 / 130 ms |
+| Wall and ceiling in the way | 0 | **20** | 20 | 5002 / 1080 ms |
+
+- **What MoveIt says well:** what is wrong with the start, and joint goals beyond the
+  limits. For the four kinds of pose goals that fail it says the same after the 5 s it is
+  given, whichever it is: "Unable to sample any valid states for goal tree" (75 of the 76
+  that it did not plan; the other one failed at the soft limits below).
+- **All 249 suggestions helped** when tried by a planner with other random numbers. In
+  one case, a start inside the floor, none was found.
+- **Planned by MoveIt all the same:** four pose goals 0.4 to 3 mm away from ones that work,
+  which its tolerance lets pass (1 mm, 0.6 degrees), and two joint goals in degrees;
+  where those plans end was not looked at. A base that touches the floor it stands on is a problem
+  here (told in 20 of 20 cases), but not in MoveIt, which does not check it. Of 20
+  plans with nothing wrong, none was found fault with here.
+- **Where the 2 starts in contact went:** MoveIt told of a joint limit instead, as it keeps
+  to the narrower soft limits of the Panda.
+- **Limits:** the cases are made up, one thing wrong in each, and the words to look
+  for were chosen by us. That there is no way is never proven: it means that none was
+  found. MoveIt has tools of its own for a closer look, such as RViz; they are not
+  counted. Path constraints and tasks are not explained yet, though a `Task` names the step
+  that failed.
+
+`headless_arm_explain` shows five of them. To repeat the comparison see step 2g in
+[scripts/parity/README.md](../scripts/parity/README.md).
 
 ## Next steps
 
