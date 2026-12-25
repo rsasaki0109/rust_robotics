@@ -14,6 +14,7 @@ use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
 use rust_robotics::manipulation::explain::{explain, Explanation, Fix, Goal};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
+use rust_robotics::manipulation::PlanRecord;
 use serde_json::{json, Value};
 
 use super::{arm_queries, bolted, median, results_files, write, Result, Robot};
@@ -399,6 +400,10 @@ pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> 
                              "walls": walls, "words": case.words}),
         );
         let now = case.scene(&scene, &strict);
+        // To look at in the playground, without the reasons.
+        let record = PlanRecord::new(&now, &case.start, case.goal(), Default::default());
+        std::fs::create_dir_all(&dir)?;
+        record.write(std::fs::File::create(dir.join(format!("plan_{id}.rrarm")))?)?;
         let t = Instant::now();
         let why = explain(&now, &case.start, case.goal(), &Default::default())?;
         let time = t.elapsed().as_secs_f64() * 1e3;

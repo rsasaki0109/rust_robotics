@@ -4,6 +4,9 @@
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
 //! ```
+//!
+//! With `-- FOLDER` it also writes them to files, to look at in the playground:
+//! <https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan>
 
 use std::error::Error;
 use std::f64::consts::PI;
@@ -14,7 +17,7 @@ use rust_robotics::manipulation::explain::{explain, Fix, Goal};
 use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::sample_robots::ARM6_URDF;
-use rust_robotics::manipulation::{PlanningScene, RobotModel, Shape, WorldObject};
+use rust_robotics::manipulation::{PlanRecord, PlanningScene, RobotModel, Shape, WorldObject};
 
 const HOME: [f64; 6] = [0.0, 0.3, 1.2, 0.0, 1.0, 0.0];
 
@@ -53,6 +56,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         let why = explain(&scene, &start, Goal::Tool(&goal), &Default::default())?;
         let took = clock.elapsed().as_secs_f64() * 1e3;
         println!("{why}\n");
+        if let Some(folder) = std::env::args().nth(1) {
+            let path = format!("{folder}/{}.rrarm", name.replace(' ', "_"));
+            let mut record = PlanRecord::new(&scene, &start, Goal::Tool(&goal), Default::default());
+            record.why = Some(why.clone());
+            std::fs::create_dir_all(folder)?;
+            record.write(std::fs::File::create(&path)?)?;
+            println!("Written to {path}.\n");
+        }
 
         let (mut start, mut goal) = (start.to_vec(), goal);
         for problem in &why.problems {

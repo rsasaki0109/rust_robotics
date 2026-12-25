@@ -31,7 +31,7 @@ use crate::convex::Need;
 use crate::mesh::Nearest;
 
 /// Column, row and layer of a voxel.
-type Cell = [i16; 3];
+pub(crate) type Cell = [i16; 3];
 
 /// Voxels that are looked at together.
 const BLOCK: usize = 4;
@@ -40,7 +40,7 @@ const BLOCK: usize = 4;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Voxels {
     size: f64,
-    cells: Vec<Cell>,
+    pub(crate) cells: Vec<Cell>,
     /// Lowest and highest cell of the parts of `cells`: first of all of them,
     /// then those of its first half and all parts of that, then those of its
     /// second half, see [`split`].
@@ -108,7 +108,7 @@ impl Voxels {
         Ok(Self::new(cells, size))
     }
 
-    fn new(mut cells: Vec<Cell>, size: f64) -> Self {
+    pub(crate) fn new(mut cells: Vec<Cell>, size: f64) -> Self {
         cells.sort_unstable();
         cells.dedup();
         cells.shrink_to_fit();

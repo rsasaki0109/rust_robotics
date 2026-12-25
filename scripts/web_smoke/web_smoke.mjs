@@ -27,6 +27,7 @@ import { checkDwaLab } from './dwa_lab.mjs';
 import { checkExplorationLab } from './exploration_lab.mjs';
 import { checkMappingLab } from './mapping_lab.mjs';
 import { checkDriveReplay } from './drive_replay.mjs';
+import { checkPlanReplay } from './plan_replay.mjs';
 import { checkTimeLab } from './time_lab.mjs';
 import { checkManualDesktop, checkManualPhone } from './drone_manual.mjs';
 import { checkEditorDesktop, checkEditorPhone } from './drone_editor.mjs';
@@ -101,6 +102,8 @@ const slowReplay = await slowReplayFixture(docs);
 const cases = [
   { name: 'drive-replay', query: 'tab=replay&replay_sample=door&replay_at=3', driveReplay: true },
   { name: 'drive-replay-phone', query: 'tab=replay&replay_sample=door&replay_at=3', driveReplay: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
+  { name: 'plan-replay', query: 'tab=plan&plan_sample=far', planReplay: true },
+  { name: 'plan-replay-phone', query: 'tab=plan&plan_sample=far', planReplay: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true },
   { name: 'dwa-lab-phone', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab-compact', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 900, height: 700 } },
@@ -257,6 +260,14 @@ for (const test of cases.filter(({ name }) => only.test(name))) {
       const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
       problems.push(`${test.name}: ${error.stack ?? error.message}`);
       problems.push(`Replay: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('replay'))))}`);
+    }
+  }
+  if (test.planReplay) {
+    try { await checkPlanReplay(page, base, shots, Boolean(test.touch)); }
+    catch (error) {
+      const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
+      problems.push(`${test.name}: ${error.stack ?? error.message}`);
+      problems.push(`Plan: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('plan'))))}`);
     }
   }
   if (test.explorationLab) {

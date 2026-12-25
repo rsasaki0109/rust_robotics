@@ -414,6 +414,22 @@ pub fn explain(
     })
 }
 
+/// Allow two links or objects to touch.
+pub(crate) fn allow(scene: &mut PlanningScene, first: &str, second: &str) {
+    let names = scene.chain().link_names();
+    let is_link = |name: &str| names.iter().any(|n| n == name);
+    let allowed = match (is_link(first), is_link(second)) {
+        (true, true) => scene.allow_link_collision(first, second),
+        (true, false) => scene.allow_object_collision(first, second),
+        (false, true) => scene.allow_object_collision(second, first),
+        (false, false) => {
+            scene.allow_objects_touching(first, second);
+            Ok(())
+        }
+    };
+    debug_assert!(allowed.is_ok(), "the names come from the scene");
+}
+
 struct Search<'a> {
     /// With the first fix of each problem so far.
     scene: PlanningScene,
@@ -473,28 +489,13 @@ impl Search<'_> {
         let pairs: Vec<_> = pairs.into_keys().collect();
         let mut scene = self.scene.clone();
         for (first, second) in &pairs {
-            self.allow(&mut scene, first, second);
+            allow(&mut scene, first, second);
         }
         self.scene = scene;
         self.problems.push(Problem {
             reason: Reason::AlwaysTouch(pairs.clone()),
             fixes: vec![Fix::AllowPairs(pairs)],
         });
-    }
-
-    fn allow(&self, scene: &mut PlanningScene, first: &str, second: &str) {
-        let names = scene.chain().link_names();
-        let is_link = |name: &str| names.iter().any(|n| n == name);
-        let allowed = match (is_link(first), is_link(second)) {
-            (true, true) => scene.allow_link_collision(first, second),
-            (true, false) => scene.allow_object_collision(first, second),
-            (false, true) => scene.allow_object_collision(second, first),
-            (false, false) => {
-                scene.allow_objects_touching(first, second);
-                Ok(())
-            }
-        };
-        debug_assert!(allowed.is_ok(), "the names come from the scene");
     }
 
     /// The nearest valid state to `q` that was found, by trying further and
@@ -739,7 +740,7 @@ impl Search<'_> {
         let mut fixes = self.goals_near(goal, None);
         for (first, second, _) in &pairs {
             let mut scene = self.scene.clone();
-            self.allow(&mut scene, first, second);
+            allow(&mut scene, first, second);
             if self.works(&scene, &self.postures(&scene, goal, self.config.postures)) {
                 fixes.push(Fix::AllowContact(first.clone(), second.clone()));
             }

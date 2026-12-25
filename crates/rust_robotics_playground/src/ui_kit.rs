@@ -246,6 +246,8 @@ mod tests {
             include_str!("grid_planners.rs"),
             include_str!("localization.rs"),
             include_str!("parking.rs"),
+            include_str!("plan_replay.rs"),
+            include_str!("plan_replay/view.rs"),
             include_str!("pushing.rs"),
             include_str!("sampling.rs"),
             include_str!("slam.rs"),

@@ -291,12 +291,12 @@ struct Placed {
 
 /// Something the robot holds.
 #[derive(Debug, Clone, PartialEq)]
-struct Held {
-    name: String,
-    shape: Shape,
-    link: usize,
+pub(crate) struct Held {
+    pub(crate) name: String,
+    pub(crate) shape: Shape,
+    pub(crate) link: usize,
     /// Pose in the coordinates of the link.
-    grip: Isometry3<f64>,
+    pub(crate) grip: Isometry3<f64>,
 }
 
 /// Clearance beyond the padding below which a motion counts as touching.
@@ -650,6 +650,18 @@ pub struct PlanningScene {
     pair_levers: Vec<Vec<f64>>,
 }
 
+/// See [`PlanningScene::parts`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Parts {
+    pub(crate) chain: KinematicChain,
+    pub(crate) objects: Vec<WorldObject>,
+    pub(crate) held: Vec<Held>,
+    pub(crate) allowed_links: Vec<((usize, usize), DisableReason)>,
+    pub(crate) allowed_objects: Vec<(usize, String)>,
+    pub(crate) allowed_between: Vec<(String, String)>,
+    pub(crate) padding: f64,
+}
+
 /// Memory for checking one state after the other.
 #[derive(Default)]
 struct Workspace {
@@ -925,21 +937,7 @@ impl PlanningScene {
             RoboticsError::InvalidParameter(format!("no object '{name}' in the scene"))
         })?;
         let grip = self.chain.link_poses(q)[link].inverse() * object.pose;
-        let mut local = enclose(&object.shape, &grip);
-        for end in [&mut local.a, &mut local.b] {
-            *end = self.chain.in_frame(link, &end.coords).into();
-        }
-        let solid = solid_of(&object.shape, self.chain.pose_in_frame(link, &grip));
-        let body = Body {
-            link,
-            local,
-            solid,
-            held: Some(self.held.len()),
-            owner: object.name.clone(),
-        };
-        self.levers.push(self.levers_of(&body));
-        self.bodies.push(body);
-        self.held.push(Held {
+        self.hold(Held {
             name: object.name,
             shape: object.shape,
             link,
@@ -947,6 +945,64 @@ impl PlanningScene {
         });
         self.update_pairs();
         Ok(())
+    }
+
+    fn hold(&mut self, held: Held) {
+        let link = held.link;
+        let mut local = enclose(&held.shape, &held.grip);
+        for end in [&mut local.a, &mut local.b] {
+            *end = self.chain.in_frame(link, &end.coords).into();
+        }
+        let body = Body {
+            link,
+            local,
+            solid: solid_of(&held.shape, self.chain.pose_in_frame(link, &held.grip)),
+            held: Some(self.held.len()),
+            owner: held.name.clone(),
+        };
+        self.levers.push(self.levers_of(&body));
+        self.bodies.push(body);
+        self.held.push(held);
+    }
+
+    /// The objects that the robot holds, where they are at `q`.
+    pub fn held_objects(&self, q: &[f64]) -> Vec<WorldObject> {
+        let links = self.chain.link_poses(q);
+        let each = self.held.iter();
+        each.map(|h| WorldObject::new(h.name.clone(), h.shape.clone(), links[h.link] * h.grip))
+            .collect()
+    }
+
+    /// All that the rest follows from.
+    pub(crate) fn parts(&self) -> Parts {
+        fn sorted<T: Ord + Clone>(set: &HashSet<T>) -> Vec<T> {
+            let mut all: Vec<T> = set.iter().cloned().collect();
+            all.sort_unstable();
+            all
+        }
+        Parts {
+            chain: self.chain.clone(),
+            objects: self.objects.clone(),
+            held: self.held.clone(),
+            allowed_links: self.allowed_reasons.clone(),
+            allowed_objects: sorted(&self.allowed_objects),
+            allowed_between: sorted(&self.allowed_between),
+            padding: self.padding,
+        }
+    }
+
+    pub(crate) fn from_parts(parts: Parts) -> Self {
+        let mut scene = Self::new(parts.chain);
+        scene.objects = parts.objects;
+        parts.held.into_iter().for_each(|held| scene.hold(held));
+        for ((a, b), reason) in parts.allowed_links {
+            scene.allow_pair(a, b, reason);
+        }
+        scene.allowed_objects = parts.allowed_objects.into_iter().collect();
+        scene.allowed_between = parts.allowed_between.into_iter().collect();
+        scene.padding = parts.padding;
+        scene.update_pairs();
+        scene
     }
 
     /// Leave a held object in the world, where it is at `q`.

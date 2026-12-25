@@ -548,7 +548,37 @@ arm and the Panda, not used to develop this (`--failures --queries 100 --seed 5`
   counted. Path constraints and tasks are not explained yet, though a `Task` names the step
   that failed.
 
-`headless_arm_explain` shows five of them. To repeat the comparison see step 2g in
+### Looking at it in the browser
+
+A `PlanRecord` holds all that a plan depends on: the chain with its shapes, the scene with
+held objects and allowed contacts, start, goal, and the parameters of the planner.
+
+```rust
+let record = PlanRecord::new(&scene, &start, Goal::Tool(&goal), ExplainConfig::default());
+record.explained()?.write(File::create("plan.rrarm")?)?;
+```
+
+[Plan Replay](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan) in the
+playground opens such a file, by dialog or dropped on the page, and so does
+`cargo run --release -p rust_robotics_playground -- plan.rrarm`. It shows the arm in 3D at
+the start and in each posture at the goal, what touches there in red, where the goal is and
+where it would work, and the joints between their limits. Try it plans again with a
+suggestion and moves the arm along the path. Seven failing plans are built in. The page runs the same Rust code; the file is not
+sent anywhere, and needs neither the URDF nor its meshes. In Rust, `PlanRecord::read`,
+`plan` and `fixed` do the same.
+
+80 plans, 8 of each of ten kinds, good ones among them
+(`parity_benchmark export --failures --queries 80 --seed 11`, which also writes the
+files), were explained in Chromium with the very same text as natively, in 0.1 s
+each (median) and 0.9 s at most. That was the example arm; robots with large meshes were not timed.
+
+- **Limits:** a file is for the same version of the library. Constrained plans, `Task`s and
+  two arms cannot be recorded yet. The limit of time (`max_time`) is left out when a file is planned again, as it
+  would mean something else on another computer. The arm moves at an even pace there, not
+  as it would with TOPP-RA. If no path was found for want of iterations or of a way, the
+  page stands still while it searches; with the reasons in the file, as above, it need not.
+
+`headless_arm_explain` shows five of them, and writes them to files with `-- FOLDER`. To repeat the comparison see step 2g in
 [scripts/parity/README.md](../scripts/parity/README.md).
 
 ## Next steps

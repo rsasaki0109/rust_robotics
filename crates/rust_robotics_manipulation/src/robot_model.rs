@@ -528,18 +528,18 @@ pub struct ChainJoint {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Segment {
-    origin: Isometry3<f64>,
+pub(crate) struct Segment {
+    pub(crate) origin: Isometry3<f64>,
     /// Index into `joints`, or `None` for a fixed joint.
-    joint: Option<usize>,
+    pub(crate) joint: Option<usize>,
     /// Fixed transform from the previous [`Frame`] to the one of this joint.
-    fixed: Frame,
+    pub(crate) fixed: Frame,
     /// Whether that does not turn, as is common.
-    straight: bool,
+    pub(crate) straight: bool,
     /// The axis in the frame of this joint: which coordinate, and its sign.
-    along: (usize, f64),
+    pub(crate) along: (usize, f64),
     /// Turns that axis onto the one of the joint.
-    align: Matrix3<f64>,
+    pub(crate) align: Matrix3<f64>,
 }
 
 /// Pose of a chain link, if need be turned about its origin so that the axis
@@ -548,7 +548,7 @@ struct Segment {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Frame {
     /// Columns of the rotation.
-    axes: [Vector3<f64>; 3],
+    pub(crate) axes: [Vector3<f64>; 3],
     pub(crate) origin: Vector3<f64>,
 }
 
@@ -635,21 +635,21 @@ impl Frame {
 /// planning frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KinematicChain {
-    link_names: Vec<String>,
-    segments: Vec<Segment>,
-    joints: Vec<ChainJoint>,
+    pub(crate) link_names: Vec<String>,
+    pub(crate) segments: Vec<Segment>,
+    pub(crate) joints: Vec<ChainJoint>,
     /// Collision geometry per chain link (index into `link_names`), in that
     /// link's frame, including the links that it carries.
-    link_geometry: Vec<Vec<CollisionGeometry>>,
+    pub(crate) link_geometry: Vec<Vec<CollisionGeometry>>,
     /// Links that are not on the chain, with the chain link that carries them.
-    carried: Vec<(String, usize)>,
+    pub(crate) carried: Vec<(String, usize)>,
     /// Per chain link, the names of those that `link_geometry` is from.
-    shaped: Vec<Vec<String>>,
+    pub(crate) shaped: Vec<Vec<String>>,
     /// The link of each shape in `link_geometry`.
-    owners: Vec<Vec<String>>,
+    pub(crate) owners: Vec<Vec<String>>,
     /// Where joints that are not on the chain were put.
-    others: Vec<(String, f64)>,
-    tool_offset: Isometry3<f64>,
+    pub(crate) others: Vec<(String, f64)>,
+    pub(crate) tool_offset: Isometry3<f64>,
 }
 
 impl KinematicChain {

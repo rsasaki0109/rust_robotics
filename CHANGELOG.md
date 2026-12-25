@@ -71,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The errors of `RrtConnect` for invalid states say what is wrong with them.
   Example `headless_arm_explain`, compared with what MoveIt says in
   [docs/moveit_parity.md](docs/moveit_parity.md).
+- Recordings of arm plans: `PlanRecord` writes robot, scene, start, goal and
+  parameters of a plan to a file, with the reasons if it failed, and plans it again, also
+  with a suggestion followed. `PlanningScene::held_objects` for viewers.
+- Plan Replay in the playground: open such a file in the browser and see in 3D
+  how the arm stands, what touches and why there is no path. Seven failing plans
+  are built in; suggestions can be tried in all.
 - Tasks of any steps for arms: `task::Task` plans lists of moves, straight
   motions, grasps, releases and choices between them, with fingers that open and
   close until they touch (`Gripper`, `PlanningScene::move_others`), and can

@@ -732,6 +732,13 @@ const playTiles = [
     link: "playground/?tab=arm&arm_view=compare&arm_cmp_case=straight&arm_cmp_frame=120"
   },
   {
+    id: "plan", topic: "interaction",
+    title: "Plan replay",
+    text: "Why does the arm find no path? See in 3D what touches at the goal, read the reason, and try what is suggested. Or open your own recorded plan.",
+    image: "assets/playground/plan-replay.png",
+    link: "playground/?tab=plan&plan_sample=table"
+  },
+  {
     id: "pushing", topic: "interaction",
     title: "Box pushing",
     text: "Aim a push, change friction, and discover when a box turns or slides. Try MPPI delivery, too.",

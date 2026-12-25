@@ -2,14 +2,15 @@
 //! back and forth in time, with the reasons why it got nowhere. Recordings come
 //! from `rust_robotics::navigation::record`; some failures are made here.
 
-mod open;
 mod timeline;
 mod view;
 mod world;
 
 use rust_robotics::navigation::explain::Fix;
 
-use open::Opened;
+#[cfg(target_arch = "wasm32")]
+use crate::files;
+use crate::files::Opened;
 use timeline::{kind, Timeline};
 use world::{Case, Sample};
 
@@ -35,7 +36,7 @@ pub struct DriveReplayDemo {
     show_trail: bool,
     view: view::View,
     #[cfg(target_arch = "wasm32")]
-    picker: open::Picker,
+    picker: files::Picker,
     /// Centres of widgets, for tests in the browser.
     places: Vec<(String, egui::Pos2)>,
 }
@@ -57,10 +58,15 @@ impl Default for DriveReplayDemo {
             show_trail: true,
             view: view::View::default(),
             #[cfg(target_arch = "wasm32")]
-            picker: open::Picker::default(),
+            picker: files::Picker::default(),
             places: vec![],
         }
     }
+}
+
+/// Whether this is a recorded drive, of whatever version.
+pub fn is_drive(file: &[u8]) -> bool {
+    file.starts_with(b"RRNAV")
 }
 
 impl DriveReplayDemo {
@@ -117,21 +123,10 @@ impl DriveReplayDemo {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_path(&mut self, path: &std::path::Path) {
-        self.open(open::read(path));
-    }
-
-    /// Files dropped anywhere on the page, or chosen. True if there was one.
-    pub fn take_files(&mut self, ctx: &egui::Context) -> bool {
-        let file = open::dropped(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let file = file.or_else(|| self.picker.take());
-        let came = file.is_some();
-        if let Some(file) = file {
-            self.open(file);
-        }
-        came
+    /// The file that was chosen, if one was.
+    #[cfg(target_arch = "wasm32")]
+    pub fn picked(&mut self) -> Option<Opened> {
+        self.picker.take()
     }
 
     fn attempt(&mut self, case: &Case, fix: &Fix) {

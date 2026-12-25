@@ -20,7 +20,8 @@
 //! | Task Constructor | [`task::Task`], and [`pick_place::PickPlace`] |
 //!
 //! When a plan fails, [`explain`](explain::explain) says why and what helps,
-//! which MoveIt leaves to the user.
+//! which MoveIt leaves to the user. A [`record::PlanRecord`] keeps such a plan
+//! in a file, to look into it elsewhere.
 
 pub mod cartesian;
 pub mod collision;
@@ -31,6 +32,7 @@ pub mod ik;
 pub mod mesh;
 pub mod pick_place;
 pub mod planner;
+pub mod record;
 pub mod robot_model;
 pub mod sample_robots;
 pub mod servo;
@@ -45,6 +47,7 @@ pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
+pub use record::{PlanRecord, RecordedGoal};
 pub use robot_model::{KinematicChain, RobotModel};
 pub use servo::{Servo, ServoCommand, ServoConfig, ServoStatus, ServoStep};
 pub use task::{

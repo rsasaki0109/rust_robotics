@@ -16,7 +16,7 @@ publish = false
 # gzipped WASM than all four. Native builds keep them (eframe below).
 egui = { version = "0.31", default-features = false }
 epaint_default_fonts = "0.31"
-rust_robotics = { path = "../rust_robotics", default-features = false, features = ["planning", "control"] }
+rust_robotics = { path = "../rust_robotics", default-features = false, features = ["planning", "control", "manipulation"] }
 rust_robotics_planning = { workspace = true }
 rust_robotics_localization = { workspace = true }
 rust_robotics_slam = { workspace = true }
