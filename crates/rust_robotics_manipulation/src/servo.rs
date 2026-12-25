@@ -12,18 +12,22 @@
 //! brings it further, along the obstacle or around it with the elbow, and
 //! keeps its orientation, see [`ServoConfig::slide`].
 //!
+//! If the arm carries a [`Load`](crate::Load), that feels no more than it may,
+//! when the arm brakes for an obstacle too.
+//!
 //! That nothing is touched holds for a scene that stays as it is. If something
 //! new appears on the way, the arm brakes at once.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use nalgebra::{DMatrix, DVector, Isometry3, Matrix3, Vector3, Vector6};
+use nalgebra::{DMatrix, DVector, Isometry3, Matrix3, Point3, Vector3, Vector6};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
 use crate::constrained::{Bound, ToolConstraint};
 use crate::ik::pose_error;
+use crate::load::Felt;
 use crate::robot_model::KinematicChain;
 
 /// Parameters of [`Servo`].
@@ -135,6 +139,8 @@ pub struct Servo {
     /// The velocities with which the arm comes to rest if nothing better
     /// turns up, checked together with the last step.
     brake: VecDeque<Vec<f64>>,
+    /// Where it was sent before that.
+    before: Vec<f64>,
     /// Whether there was nothing safe but braking in the last step.
     stuck: bool,
 }
@@ -167,12 +173,23 @@ const SHORT: f64 = 1.0;
 /// Share of the tolerance of a constraint to slide along.
 const INSIDE: f64 = 0.95;
 
+/// Share of the acceleration that a load may feel to go for, as it changes
+/// within a step.
+pub(crate) const EASY: f64 = 0.9;
+
+/// Share of that for going around a bend at a steady speed: the rest is for
+/// braking there.
+const BEND: f64 = 0.7;
+
 /// Below this share of the speed asked for the arm counts as stopped, not as
 /// sliding.
 const CREEPING: f64 = 0.02;
 
 /// How often it is looked at where the arm would go instead.
 const CUTS: usize = 4;
+
+/// Where to be after each period, and how fast.
+pub(crate) type Path = [(Vec<f64>, Vec<f64>)];
 
 /// What a velocity is for.
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +211,21 @@ fn scaled(v: &[f64], by: f64) -> Vec<f64> {
 fn between(a: &[f64], b: &[f64], share: f64) -> Vec<f64> {
     let both = a.iter().zip(b);
     both.map(|(a, b)| a + (b - a) * share).collect()
+}
+
+/// The lowest and the highest `s` with `|a + s b| <= most`, if there is one.
+/// Any, if `b` is nothing.
+fn within(a: &Vector3<f64>, b: &Vector3<f64>, most: f64) -> Option<(f64, f64)> {
+    let (square, along) = (b.norm_squared(), a.dot(b));
+    let over = a.norm_squared() - most * most;
+    if square < 1e-18 {
+        return (over <= 0.0).then_some((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    let root = along * along - square * over;
+    (root >= 0.0).then(|| {
+        let root = root.sqrt();
+        ((-along - root) / square, (-along + root) / square)
+    })
 }
 
 /// Where `q` gets in some time in which the velocity goes from `v` to `next`.
@@ -239,6 +271,7 @@ impl Servo {
             config,
             states: std::iter::repeat(rest.clone()).take(steps).collect(),
             sent: rest,
+            before: q.to_vec(),
             brake: VecDeque::new(),
             stuck: false,
         })
@@ -274,18 +307,34 @@ impl Servo {
         self.states.back().expect("there is always one")
     }
 
-    /// Number of steps to brake from `v`.
-    fn braking(&self, chain: &KinematicChain, v: &[f64]) -> f64 {
+    /// What a load feels at `q` when the joints move like this, and the
+    /// acceleration to go for.
+    fn felt(&self, chain: &KinematicChain, q: &[f64], v: &[f64]) -> Option<(Felt, f64)> {
+        let load = chain.load()?;
+        Some((Felt::new(chain, load, q, v), EASY * load.acceleration))
+    }
+
+    /// Number of steps to brake from `v` at `q`.
+    fn braking(&self, chain: &KinematicChain, q: &[f64], v: &[f64]) -> f64 {
         let time = v.iter().zip(chain.joints());
         let time = time.map(|(v, j)| v.abs() / j.max_acceleration);
-        let steps = time.fold(0.0, f64::max) / self.config.period;
+        let mut time = time.fold(0.0, f64::max);
+        if let Some((felt, most)) = self.felt(chain, q, v) {
+            let speed = felt.speed(v);
+            if let Some((_, rate)) = within(&felt.swing, &-speed, most) {
+                time = time.max(1.0 / rate.max(0.1 * most / speed.norm()));
+            } else if speed != Vector3::zeros() {
+                time = time.max(speed.norm() / (0.1 * most));
+            }
+        }
+        let steps = time / self.config.period;
         (steps - 1e-6).ceil().max(0.0)
     }
 
     /// The velocity that comes next when braking. All joints come to rest at
     /// the same time, on a straight line.
-    fn braked(&self, chain: &KinematicChain, v: &[f64]) -> Vec<f64> {
-        let steps = self.braking(chain, v);
+    fn braked(&self, chain: &KinematicChain, q: &[f64], v: &[f64]) -> Vec<f64> {
+        let steps = self.braking(chain, q, v);
         scaled(v, if steps > 1.0 { 1.0 - 1.0 / steps } else { 0.0 })
     }
 
@@ -303,9 +352,9 @@ impl Servo {
         let (mut q, mut v) = (self.after(v), v.to_vec());
         let mut plan = Vec::new();
         let mut twist = None;
-        let most = 2 * self.braking(chain, &v) as usize;
+        let most = 2 * self.braking(chain, &q, &v) as usize;
         while v.iter().any(|&v| v != 0.0) {
-            let steps = self.braking(chain, &v);
+            let steps = self.braking(chain, &q, &v);
             let slower = (straight && steps > 1.0 && plan.len() < most).then(|| {
                 let ahead = moved(&q, &v, &v, period / 2.0);
                 let jacobian = chain.jacobian(&ahead);
@@ -317,19 +366,60 @@ impl Servo {
                     square[(k, k)] += 1e-9;
                 }
                 let wanted = jacobian.transpose() * square.cholesky()?.solve(&*twist);
-                let (slow, fast) = self.reachable(chain, &v, wanted.as_slice())?;
+                let (slow, fast) = self.reachable(chain, &q, &v, wanted.as_slice())?;
                 // No less than half as quickly as it could.
                 let now = v.iter().zip(wanted.iter()).map(|(v, w)| v * w).sum::<f64>()
                     / wanted.norm_squared().max(f64::MIN_POSITIVE);
                 (slow <= fast && slow <= now * (1.0 - 0.5 / steps))
                     .then(|| scaled(wanted.as_slice(), slow))
             });
-            let next = slower.flatten().unwrap_or_else(|| self.braked(chain, &v));
+            let next = slower
+                .flatten()
+                .unwrap_or_else(|| self.braked(chain, &q, &v));
             q = moved(&q, &v, &next, period);
             plan.push(next.clone());
             v = next;
         }
         plan
+    }
+
+    /// The same on a path, of which `at` is the place after that period. None if
+    /// that is not a way to a stop.
+    fn plan_along(
+        &self,
+        chain: &KinematicChain,
+        v: &[f64],
+        (path, at): (&Path, usize),
+    ) -> Option<Vec<Vec<f64>>> {
+        let period = self.config.period;
+        let (mut q, mut v) = (self.after(v), v.to_vec());
+        let speed = |place: f64| {
+            let place = place.min((path.len() - 1) as f64);
+            let k = (place as usize).min(path.len().saturating_sub(2));
+            let next = &path[(k + 1).min(path.len() - 1)].1;
+            between(&path[k].1, next, place - k as f64)
+        };
+        // How fast it goes, compared to the path.
+        let now = speed(at as f64);
+        let square = now.iter().map(|v| v * v).sum::<f64>();
+        let along = now.iter().zip(&v).map(|(a, b)| a * b).sum::<f64>();
+        let mut share = (along / square.max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+        let mut place = at as f64;
+        let mut plan = Vec::new();
+        while v.iter().any(|&v| v != 0.0) {
+            if plan.len() > path.len() {
+                return None;
+            }
+            let wanted = speed(place + share);
+            let (slow, _) = self.reachable(chain, &q, &v, &wanted)?;
+            let next = scaled(&wanted, slow);
+            place += (share + slow) / 2.0;
+            share = slow;
+            q = moved(&q, &v, &next, period);
+            plan.push(next.clone());
+            v = next;
+        }
+        Some(plan)
     }
 
     /// Where the motors would be sent from now on, if the velocity became `v`
@@ -404,7 +494,7 @@ impl Servo {
             return (joints, false);
         }
         let left = ((size - self.config.singular) / loss - self.config.period).max(0.0);
-        let braking = self.braking(chain, &joints) * self.config.period;
+        let braking = self.braking(chain, q, &joints) * self.config.period;
         let speed = (2.0 * left / braking).sqrt().min(1.0);
         let speed = 1.0 - needed * (1.0 - speed);
         (scaled(&joints, speed), speed < 1.0)
@@ -430,6 +520,14 @@ impl Servo {
             let speed = (step * step + 2.0 * push * far.abs()).sqrt() - step;
             if speed > 0.0 {
                 time = time.max(far.abs() / speed);
+            }
+        }
+        if let Some((felt, most)) = self.felt(chain, q, v) {
+            let step = most * period;
+            let far = felt.speed(&joints).norm();
+            let speed = (step * step + 2.0 * most * far).sqrt() - step;
+            if speed > 0.0 {
+                time = time.max(far / speed);
             }
         }
         (scaled(&joints, 1.0 / time), singular)
@@ -465,6 +563,24 @@ impl Servo {
         };
         let most = usage(&way[0]).max(1.0 - 1e-9) + 1e-9;
         way[1..].iter().all(|q| usage(q) <= most)
+    }
+
+    /// Whether a load feels no more than it may on `way`, from the last step
+    /// that was made to the rest at the end.
+    fn keeps_load(&self, chain: &KinematicChain, way: &[Vec<f64>]) -> bool {
+        let Some(load) = chain.load() else {
+            return true;
+        };
+        let place = |q: &Vec<f64>| (chain.forward_kinematics(q) * Point3::from(load.at)).coords;
+        let most = load.acceleration * self.config.period.powi(2);
+        let mut two = (place(&self.before), place(&way[0]));
+        let rest = way.last();
+        way[1..].iter().chain(rest).all(|q| {
+            let next = place(q);
+            let change = next - two.1 * 2.0 + two.0;
+            two = (two.1, next);
+            change.norm() <= most
+        })
     }
 
     /// What the velocity of the joints has to be for the tool not to break a
@@ -512,7 +628,7 @@ impl Servo {
         }
         let (q, before) = self.now();
         // The way to a stop is as long as that at full speed for this time.
-        let time = (1.0 + self.braking(chain, wanted) / 2.0) * self.config.period;
+        let time = (1.0 + self.braking(chain, q, wanted) / 2.0) * self.config.period;
         let least = scene.padding() + MARGIN + BESIDE;
         // Rows and least values of what the velocity times them has to be.
         let mut rows: Vec<(DVector<f64>, f64)> = Vec::new();
@@ -608,16 +724,26 @@ impl Servo {
 
     /// By how many times too much the velocity would have to change in one
     /// period to become `next`.
-    fn effort(&self, chain: &KinematicChain, v: &[f64], next: &[f64]) -> f64 {
+    fn effort(&self, chain: &KinematicChain, q: &[f64], v: &[f64], next: &[f64]) -> f64 {
+        let felt = self.felt(chain, q, v).map_or(0.0, |(felt, most)| {
+            let change: Vec<f64> = next.iter().zip(v).map(|(w, v)| w - v).collect();
+            felt.speed(&change).norm() / (most - felt.swing.norm()).max(0.1 * most)
+        });
         let change = v.iter().zip(next).zip(chain.joints());
         let change = change.map(|((v, w), j)| (w - v).abs() / j.max_acceleration);
-        change.fold(0.0, f64::max) / self.config.period
+        change.fold(felt, f64::max) / self.config.period
     }
 
     /// The lowest and the highest share of `wanted` that can be reached from
     /// `v` in one period, if there is one: the way of the tool comes first,
     /// then its speed.
-    fn reachable(&self, chain: &KinematicChain, v: &[f64], wanted: &[f64]) -> Option<(f64, f64)> {
+    fn reachable(
+        &self,
+        chain: &KinematicChain,
+        q: &[f64],
+        v: &[f64],
+        wanted: &[f64],
+    ) -> Option<(f64, f64)> {
         let (mut low, mut high) = (0.0_f64, 1.0_f64);
         for ((v, w), joint) in v.iter().zip(wanted).zip(chain.joints()) {
             let most = joint.max_acceleration * self.config.period;
@@ -629,12 +755,18 @@ impl Servo {
                 return None;
             }
         }
+        if let Some((felt, most)) = self.felt(chain, q, v) {
+            let period = self.config.period;
+            let left = felt.swing - felt.speed(v) / period;
+            let ends = within(&left, &(felt.speed(wanted) / period), most)?;
+            (low, high) = (low.max(ends.0), high.min(ends.1));
+        }
         (low <= high).then_some((low, high))
     }
 
     /// The share of `wanted` that is closest to being reached.
-    fn closest(&self, chain: &KinematicChain, v: &[f64], wanted: &[f64]) -> f64 {
-        let effort = |share: f64| self.effort(chain, v, &scaled(wanted, share));
+    fn closest(&self, chain: &KinematicChain, q: &[f64], v: &[f64], wanted: &[f64]) -> f64 {
+        let effort = |share: f64| self.effort(chain, q, v, &scaled(wanted, share));
         // Falls and then rises.
         let (mut low, mut high) = (0.0, 1.0);
         for _ in 0..30 {
@@ -650,7 +782,7 @@ impl Servo {
 
     /// Slows down the joints that would run into a limit.
     fn stopped_at_limits(&self, chain: &KinematicChain, v: &[f64]) -> Vec<f64> {
-        let time = (self.braking(chain, v) + 2.0) * self.config.period;
+        let time = (self.braking(chain, &self.now().0, v) + 2.0) * self.config.period;
         let q = self.now().0.iter().zip(chain.joints());
         let v = v.iter().zip(q);
         v.map(|(v, (q, joint))| match joint.continuous {
@@ -713,7 +845,7 @@ impl Servo {
             ServoCommand::Joints(_) => Kind::Joints,
             _ => Kind::Tool,
         };
-        self.go(scene, &wanted, kind, [at_limit, singular])
+        self.go(scene, &wanted, kind, None, [at_limit, singular])
     }
 
     /// Take a step along a path, given by where the arm should be after each
@@ -722,7 +854,7 @@ impl Servo {
     pub(crate) fn step_along(
         &mut self,
         scene: &PlanningScene,
-        path: &[(Vec<f64>, Vec<f64>)],
+        path: &Path,
         at: &mut usize,
     ) -> RoboticsResult<ServoStep> {
         /// Share of what it is off the path that is made up for in each step.
@@ -747,7 +879,8 @@ impl Servo {
         let wanted: Vec<f64> = wanted
             .map(|(v, (to, there))| v + BACK * (to - there) / period)
             .collect();
-        self.go(scene, &wanted, Kind::Path, [false; 2])
+        let next = (*at + 1).min(path.len() - 1);
+        self.go(scene, &wanted, Kind::Path, Some((path, next)), [false; 2])
     }
 
     /// Move on by one period with a velocity as close to `wanted` as it can be.
@@ -756,12 +889,20 @@ impl Servo {
         scene: &PlanningScene,
         wanted: &[f64],
         kind: Kind,
+        path: Option<(&Path, usize)>,
         [at_limit, singular]: [bool; 2],
     ) -> RoboticsResult<ServoStep> {
         let chain = scene.chain();
         let dof = wanted.len();
-        let v = self.now().1.clone();
+        let (q, v) = self.now().clone();
         let mut wanted = limited(chain, wanted);
+        // What a bend makes a load feel goes with the square of the speed. Paths
+        // are timed for that.
+        let felt = self.felt(chain, &q, &wanted);
+        if let Some((felt, most)) = felt.filter(|_| kind != Kind::Path) {
+            let much = felt.swing.norm() / (BEND * most);
+            wanted = scaled(&wanted, 1.0 / much.max(1.0).sqrt());
+        }
         // A part of the time is for this, the rest for checking.
         let start = Instant::now();
         let time = Duration::try_from_secs_f64(self.config.time_limit).ok();
@@ -785,21 +926,22 @@ impl Servo {
                 let most = most.map(|j| j.max_acceleration * self.config.period);
                 let both = v.iter().zip(&wanted).zip(most);
                 let next = both.map(|((v, w), most)| v + (w - v).clamp(-most, most));
-                next.collect()
+                let next: Vec<f64> = next.collect();
+                between(&v, &next, 1.0 / self.effort(chain, &q, &v, &next).max(1.0))
             }
-            _ => match self.reachable(chain, &v, &wanted) {
+            _ => match self.reachable(chain, &q, &v, &wanted) {
                 Some((_, fast)) => scaled(&wanted, fast),
                 None => {
                     // As far as possible towards the closest.
-                    let near = scaled(&wanted, self.closest(chain, &v, &wanted));
-                    let share = 1.0 / self.effort(chain, &v, &near).max(1.0);
+                    let near = scaled(&wanted, self.closest(chain, &q, &v, &wanted));
+                    let share = 1.0 / self.effort(chain, &q, &v, &near).max(1.0);
                     let both = v.iter().zip(&near);
                     both.map(|(v, w)| v + (w - v) * share).collect()
                 }
             },
         };
         let straight = matches!(kind, Kind::Tool | Kind::Stop);
-        let (next, status) = self.safe(scene, &target, straight, [until(0.7), until(1.0)]);
+        let (next, status) = self.safe(scene, &target, straight, path, [until(0.7), until(1.0)]);
         let status = match status {
             ServoStatus::Following if at_limit => ServoStatus::Blocked,
             ServoStatus::Following if slid.is_some() => slid.unwrap_or(status),
@@ -826,7 +968,8 @@ impl Servo {
             velocities,
             status,
         };
-        self.sent = (step.positions.clone(), step.velocities.clone());
+        let sent = (step.positions.clone(), step.velocities.clone());
+        self.before = std::mem::replace(&mut self.sent, sent).0;
         Ok(step)
     }
 
@@ -837,6 +980,7 @@ impl Servo {
         scene: &PlanningScene,
         target: &[f64],
         straight: bool,
+        path: Option<(&Path, usize)>,
         [first, last]: [Option<Instant>; 2],
     ) -> (Vec<f64>, ServoStatus) {
         let chain = scene.chain();
@@ -846,10 +990,13 @@ impl Servo {
             return (braked, ServoStatus::Following);
         }
         let safe = |servo: &Self, v: &[f64], until: Option<Instant>| {
-            let plan = servo.plan(chain, v, straight);
+            let along = path.and_then(|path| servo.plan_along(chain, v, path));
+            let plan = along.unwrap_or_else(|| servo.plan(chain, v, straight));
             let way = servo.way(v, &plan);
-            (servo.keeps_constraints(chain, &way) && scene.is_way_clear(&way, MARGIN, until))
-                .then_some(plan)
+            (servo.keeps_constraints(chain, &way)
+                && servo.keeps_load(chain, &way)
+                && scene.is_way_clear(&way, MARGIN, until))
+            .then_some(plan)
         };
         if let Some(plan) = safe(self, target, first) {
             self.brake = plan.into();
@@ -915,7 +1062,7 @@ impl Servo {
             (far <= ESCAPE).then_some((v, plan, way))
         });
         let (v, plan, way) = short?;
-        if !self.keeps_constraints(chain, &way) {
+        if !(self.keeps_constraints(chain, &way) && self.keeps_load(chain, &way)) {
             return None;
         }
         let away = way.iter().skip(1).all(|q| {
@@ -1002,6 +1149,7 @@ fn average(states: &[Vec<f64>]) -> Vec<f64> {
 pub(crate) mod tests {
     use super::*;
     use crate::collision::{Shape, WorldObject};
+    use crate::load::Load;
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;
     use rand::rngs::StdRng;
@@ -1061,6 +1209,13 @@ pub(crate) mod tests {
         next: &ServoStep,
         last: &mut Vec<f64>,
     ) {
+        if let Some(load) = scene.chain().load() {
+            let place =
+                |q: &[f64]| (scene.chain().forward_kinematics(q) * Point3::from(load.at)).coords;
+            let change = place(&next.positions) - place(before.positions()) * 2.0;
+            let felt = (change + place(&before.before)).norm() / 1e-4;
+            assert!(felt <= load.acceleration * (1.0 + 1e-6), "{felt}");
+        }
         let before = (before.positions().to_vec(), before.velocities().to_vec());
         for (j, joint) in scene.chain().joints().iter().enumerate() {
             let moved = next.positions[j] - before.0[j];
@@ -1234,6 +1389,67 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_load_feels_no_more_than_it_may() {
+        let at = Vector3::new(0.05, 0.0, 0.1);
+        for (jerk, acceleration) in [(f64::INFINITY, 0.5), (f64::INFINITY, 2.0), (40.0, 1.0)] {
+            let mut scene = scene(jerk);
+            scene.set_load(Some(Load { at, acceleration })).unwrap();
+            let mut servo = start(&scene);
+            let mut last = vec![0.0; 6];
+            // To the divider and back, as fast as it goes.
+            let mut pose = scene.chain().forward_kinematics(&DOWN);
+            for y in [0.15, -0.15] {
+                pose.translation.vector.y += y;
+                let command = ServoCommand::Pose(pose);
+                for _ in 0..400 {
+                    step(&mut servo, &scene, &command, &mut last);
+                }
+                let there = scene.chain().forward_kinematics(servo.positions());
+                let off = (there.translation.vector - pose.translation.vector).norm();
+                assert!(y > 0.0 || off < 1e-3, "{off}");
+            }
+            // Whatever it is told.
+            let mut rng = StdRng::seed_from_u64(8);
+            for _ in 0..60 {
+                let joints = (0..6).map(|_| rng.random_range(-3.0..3.0)).collect();
+                let turn = Vector3::from_fn(|_, _| rng.random_range(-3.0..3.0));
+                let commands = [
+                    ServoCommand::Joints(joints),
+                    ServoCommand::ToolTwist {
+                        linear: turn * 0.3,
+                        angular: turn,
+                    },
+                    ServoCommand::Stop,
+                ];
+                for command in &commands {
+                    for _ in 0..12 {
+                        step(&mut servo, &scene, command, &mut last);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_costs_no_more_time_than_it_has_to() {
+        let mut scene = scene(f64::INFINITY);
+        let acceleration = 0.5;
+        let at = Vector3::zeros();
+        scene.set_load(Some(Load { at, acceleration })).unwrap();
+        let mut servo = start(&scene);
+        let mut goal = scene.chain().forward_kinematics(&DOWN);
+        goal.translation.vector.x -= 0.1;
+        let steps = (1..1000).find(|_| {
+            servo.step(&scene, &ServoCommand::Pose(goal)).unwrap();
+            let there = scene.chain().forward_kinematics(servo.positions());
+            (there.translation.vector - goal.translation.vector).norm() < 1e-3
+        });
+        // As fast as possible it takes 2 sqrt(0.1 / 0.5) s.
+        let time = steps.unwrap() as f64 * 0.01;
+        assert!(time < 1.2 * 0.894, "{time}");
     }
 
     #[test]

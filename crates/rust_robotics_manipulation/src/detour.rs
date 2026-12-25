@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nalgebra::{DMatrix, DVector, Isometry3};
 use rand::rngs::StdRng;
@@ -28,8 +28,9 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::collision::PlanningScene;
 use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 use crate::ik::{pose_error, IkConfig};
+use crate::load::Load;
 use crate::planner::{RrtConnect, RrtConnectConfig};
-use crate::servo::{nearest, Servo, ServoCommand, ServoStatus, ServoStep, MARGIN};
+use crate::servo::{nearest, Servo, ServoCommand, ServoStatus, ServoStep, EASY, MARGIN};
 use crate::time_parameterization::{
     parameterize_checked, parameterize_for_chain, TimeParameterizationConfig,
 };
@@ -58,6 +59,10 @@ pub struct DetourConfig {
     /// Share of the limits on speeds and accelerations to use on a detour, which
     /// leaves some for getting back onto it.
     pub scaling: f64,
+    /// Once there is a way, others are looked for as long as this share of the
+    /// time that the quickest one takes, which then is taken. 0 for the first
+    /// one.
+    pub search: f64,
     /// Plan in a thread of its own while the arm waits. Turn it off where there
     /// are no threads, as in a browser: [`PoseServo::step`] takes as long as
     /// the plan then.
@@ -82,6 +87,7 @@ impl Default for DetourConfig {
             ik: IkConfig::default(),
             goal_candidates: 4,
             scaling: 0.95,
+            search: 0.05,
             background: true,
         }
     }
@@ -225,6 +231,9 @@ fn shortest_off(
     None
 }
 
+/// How many others are looked for at most.
+const MOST: u64 = 100;
+
 /// A way around for an arm at rest at `q`.
 fn find(
     scene: &PlanningScene,
@@ -237,6 +246,12 @@ fn find(
     let mut scene = scene.clone();
     // The servo takes care of the jerk.
     scene.set_jerk_limits(&vec![f64::INFINITY; q.len()]).ok()?;
+    // Nor would it follow a path that takes all that the load may feel.
+    let load = scene.chain().load().map(|load| Load {
+        acceleration: EASY * load.acceleration,
+        ..*load
+    });
+    scene.set_load(load).ok()?;
     // It takes no step closer than this.
     let padding = scene.padding();
     let least = padding + MARGIN;
@@ -252,24 +267,50 @@ fn find(
         scene.set_padding(least + 0.9 * room);
         let tight = constraints.iter().map(|c| c.tightened(*share)).collect();
         let keeping = config.constrained.clone();
-        let keeping = ConstrainedRrtConnect::new(&scene, tight, keeping).ok()?;
+        let mut keeping = ConstrainedRrtConnect::new(&scene, tight, keeping).ok()?;
         // An arm that cannot go on is as close as it may be: back off first.
         let start = backed_off(&near, q, least, *room, &keeping, config.planner.seed)?;
         let first = [q.to_vec(), start.clone()];
         let first = parameterize_for_chain(scene.chain(), &first, &timing).ok()?;
-        let path = if constraints.is_empty() {
-            let planner = RrtConnect::new(&scene, config.planner.clone()).ok()?;
-            planner.plan_to_pose(&start, goal, &config.ik, config.goal_candidates)
-        } else {
-            keeping.plan_to_pose(&start, goal, &config.ik, 3 * config.goal_candidates)
-        };
-        let (path, _) = path.ok()?;
         near.set_padding(least + 0.2 * room);
-        let valid = |path: &[Vec<f64>]| {
-            let mut ways = path.windows(2);
-            ways.all(|w| keeping.keeps_constraints(&w[0], &w[1])) && near.is_path_valid(path)
+        let mut planner = config.planner.clone();
+        let mut plan = |again: u64, left: Option<Duration>| {
+            let time = |most: Option<Duration>| match (most, left) {
+                (Some(most), Some(left)) => Some(most.min(left)),
+                (most, left) => most.or(left),
+            };
+            let path = if constraints.is_empty() {
+                planner.seed = config.planner.seed.wrapping_add(again);
+                planner.max_time = time(config.planner.max_time);
+                let planner = RrtConnect::new(&scene, planner.clone()).ok()?;
+                planner.plan_to_pose(&start, goal, &config.ik, config.goal_candidates)
+            } else {
+                keeping.config.seed = config.constrained.seed.wrapping_add(again);
+                keeping.config.max_time = time(config.constrained.max_time);
+                keeping.plan_to_pose(&start, goal, &config.ik, 3 * config.goal_candidates)
+            };
+            let (path, _) = path.ok()?;
+            let valid = |path: &[Vec<f64>]| {
+                let mut ways = path.windows(2);
+                ways.all(|w| keeping.keeps_constraints(&w[0], &w[1])) && near.is_path_valid(path)
+            };
+            let timed = parameterize_checked(scene.chain(), &path, &timing, valid);
+            Some(timed.ok()?.0)
         };
-        let (then, _) = parameterize_checked(scene.chain(), &path, &timing, valid).ok()?;
+        let mut then = plan(0, None)?;
+        let begin = Instant::now();
+        for again in 1..=MOST {
+            let time = Duration::try_from_secs_f64(config.search * then.duration());
+            let left = time.ok()?.saturating_sub(begin.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            if let Some(other) = plan(again, Some(left)) {
+                if other.duration() < then.duration() {
+                    then = other;
+                }
+            }
+        }
         // The second one starts where the first one ends.
         let positions = first
             .positions
@@ -286,7 +327,10 @@ fn find(
 impl PoseServo {
     pub fn new(servo: Servo, config: DetourConfig) -> RoboticsResult<Self> {
         let positive = [config.patience, config.retry, config.scaling];
-        if !positive.iter().all(|v| v.is_finite() && *v > 0.0) || config.scaling > 1.0 {
+        if !positive.iter().all(|v| v.is_finite() && *v > 0.0)
+            || config.scaling > 1.0
+            || !(0.0..=1.0).contains(&config.search)
+        {
             return Err(RoboticsError::InvalidParameter(
                 "detours need positive times and a scaling of 1 or less".to_string(),
             ));
@@ -519,6 +563,8 @@ mod tests {
         const TILT: f64 = 0.05;
         for jerk in [f64::INFINITY, 40.0] {
             let mut scene = scene(jerk);
+            let cup = Load::resting(nalgebra::Vector3::z() * 0.1, 0.25, TILT).unwrap();
+            scene.set_load(Some(cup)).unwrap();
             let from = scene.chain().forward_kinematics(&DOWN);
             let upright = ToolConstraint::keep_upright(&from, TILT);
             let goal = behind(&scene);

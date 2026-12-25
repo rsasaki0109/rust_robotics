@@ -30,6 +30,9 @@ cargo run --release -p rust_robotics --example headless_arm_point_cloud --featur
 # Follow commands moment by moment, as from a joystick or a camera
 cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
 
+# Carry a tray no faster than what lies on it can stand
+cargo run --release -p rust_robotics --example headless_arm_load --features manipulation
+
 # Five plans that fail: why, and what helps
 cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
 
@@ -67,6 +70,7 @@ the target.
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
 | Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
 | Servoing (MoveIt Servo) | `servo::Servo`, `detour::PoseServo` | done: joint and tool velocities, poses; slides along obstacles; keeps constraints on the tool; plans a way around when stuck; no messages or controllers around it |
+| No counterpart: loads that slip or spill | `load::Load`, `set_load` | done for timing and servoing; one load per arm, no sloshing |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -570,19 +574,19 @@ develop this):
 | Arm | Servo | Arrived, way free | Arrived, object in the way | Touching | Worst tilt | Tilted by more than 3° |
 |---|---|---|---|---|---|---|
 | Example arm | **ours, with detours** | **20/20** | **20/20** | **0** | 2.5° | **0** |
-| | ours, free to tilt | **20/20** | **20/20** | **0** | 135° | 11 |
+| | ours, free to tilt | **20/20** | **20/20** | **0** | 75° | 11 |
 | | ours, without detours | **20/20** | 5/20 | **0** | 1.2° | **0** |
 | | MoveIt, as in its example | 15/20 | 0/20 | 14 | 6.0° | 4 |
 | | MoveIt, 100 checks/s | 15/20 | 0/20 | 12 | 5.8° | 2 |
 | | MoveIt, Butterworth | 19/20 | 0/20 | 2 | **0.6°** | **0** |
-| Panda | **ours, with detours** | **20/20** | **20/20** | **0** | 2.6° | **0** |
+| Panda | **ours, with detours** | **20/20** | **20/20** | **0** | 2.5° | **0** |
 | | ours, free to tilt | **20/20** | **20/20** | **0** | 131° | 9 |
 | | ours, without detours | **20/20** | 11/20 | **0** | **1.5°** | **0** |
 | | MoveIt, as in its example | 13/20 | 0/20 | 16 | 15.8° | 4 |
 | | MoveIt, 100 checks/s | 15/20 | 0/20 | 14 | 15.8° | 4 |
 | | MoveIt, Butterworth | 18/20 | 1/20 | 1 | 16.6° | 5 |
-| Fanuc | **ours, with detours** | **20/20** | **19/20** | **0** | 2.6° | **0** |
-| | ours, free to tilt | **20/20** | 19/20 | **0** | 137° | 17 |
+| Fanuc | **ours, with detours** | **20/20** | **19/20** | **0** | 2.5° | **0** |
+| | ours, free to tilt | **20/20** | 19/20 | **0** | 130° | 17 |
 | | ours, without detours | **20/20** | 1/20 | **0** | 1.3° | **0** |
 | | MoveIt, as in its example | **20/20** | 0/20 | 11 | 0.9° | **0** |
 | | MoveIt, 100 checks/s | **20/20** | 0/20 | 6 | 0.9° | **0** |
@@ -590,8 +594,59 @@ develop this):
 
 - **Keeping upright costs nothing here:** as many arrive as when free to tilt, in the
   median within 0.03 s of the same time. The one that is missing is the same for both.
-- **Only the angle is kept.** How fast a cup speeds up, which spills it as well, is up to
-  the limits on accelerations and jerk.
+- **Only the angle is kept.** A cup also spills if it speeds up too fast, see below.
+
+### Loads that slip or spill
+
+Something on a tray slips, a cup spills and a tall part tips over when the force that they
+feel, gravity and what comes from speeding up together, leans too far over from the
+upright of the tool. `set_load` of a chain or a scene takes a `Load`: where it is on the
+tool, and how much it may be accelerated. `Load::resting` works that out from the angle it
+can stand, such as `friction.atan()`, less what the tool may tilt. It then holds for
+
+- **all that is timed for that arm** (`parameterize_for_chain`, planners, `Task`s): the
+  acceleration of the load is one more limit in TOPP-RA, next to those of the joints,
+- **`Servo` and `PoseServo`**, whatever they are told: a step is taken only if the load
+  can stand the whole way to a stop too, so that braking for an obstacle spills nothing.
+
+`headless_arm_load` carries a tray over a wall, 25 tasks, with friction 0.25 (14°) and
+joints that accelerate by 10–15 rad/s²:
+
+| Timing | Mean time | Slips |
+|---|---|---|
+| As fast as the joints go | 1.54 s | 25/25 |
+| Slowed down as a whole, by one factor for all tasks | 2.79 s | 0/25 |
+| Slowed down as a whole, by the least that does for each task | 2.42 s | 0/25 |
+| **With a `Load`** | **2.12 s** | **0/25** |
+
+With an arm that speeds up by 3–6 rad/s² only, there is little to gain: 2.52 s instead of
+2.55 s.
+
+The targets of the comparison above again, with something that stands 10 cm above the tool
+and stays there up to 15°. The recordings of MoveIt Servo are the same as above; it has no
+such limit and was not told. What it feels is worked out from the positions sent. For MoveIt each number is the best of its three settings:
+
+| Arm | Servo | Arrived, way free | Arrived, object in the way | Leaning by more than 15° | Worst lean |
+|---|---|---|---|---|---|
+| Example arm | **ours, for a load** | **20/20** | **20/20** | **0/40** | 12.3° |
+| | ours, without | **20/20** | **20/20** | 8/40 | 26.7° |
+| | MoveIt | 19/20 | 0/20 | 37/40 | 90.7° |
+| Panda | **ours, for a load** | **20/20** | **20/20** | **0/40** | 12.3° |
+| | ours, without | **20/20** | **20/20** | 13/40 | 26.3° |
+| | MoveIt | 18/20 | 1/20 | 35/40 | 86.6° |
+| Fanuc | **ours, for a load** | **20/20** | 16/20 | **0/40** | 12.4° |
+| | ours, without | **20/20** | **19/20** | 35/40 | 90.5° |
+| | MoveIt | **20/20** | 0/20 | 40/40 | 100.4° |
+
+- **It costs time where the way around is long:** three of the four Fanuc tasks that are
+  missing were still on their way when the 6 s were over. For the fourth no way is found
+  without a load either. Of the ways that `PoseServo` finds it takes the quickest, and
+  looks for others for as long as 5 % of the time that this takes (`DetourConfig::search`).
+- **MoveIt's numbers have to do with its accelerations**, up to 40 times the limits, which it
+  does not check while servoing. On a real arm the controller would smooth them.
+- **What is worked out:** a rigid part, or a liquid at rest in the cup. A liquid swings; how
+  much is not modelled, so leave it room and limit the jerk. There is one load per arm, taken
+  for a point, and its weight does not count.
 
 ## When a plan fails
 
@@ -751,4 +806,4 @@ files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Two arms: handing over, and tasks for both at once.
-3. Limits on how fast what the tool carries may speed up.
+3. Liquids that swing.

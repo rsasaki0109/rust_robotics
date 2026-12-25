@@ -15,6 +15,7 @@
 //! | Path constraints (orientation, position) | [`constrained::ConstrainedRrtConnect`] |
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
 //! | Ruckig jerk-limited smoothing | [`time_parameterization::parameterize_smooth`] |
+//! | No counterpart: loads that slip or spill | [`load::Load`] |
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
 //! | MoveIt Servo | [`servo::Servo`], and [`detour::PoseServo`], which plans a way around |
 //! | Task Constructor | [`task::Task`], and [`pick_place::PickPlace`] |
@@ -31,6 +32,7 @@ mod convex;
 pub mod detour;
 pub mod explain;
 pub mod ik;
+pub mod load;
 pub mod mesh;
 pub mod pick_place;
 pub mod planner;
@@ -48,6 +50,7 @@ pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolCo
 pub use detour::{DetourConfig, PoseServo, Progress};
 pub use explain::{explain, ExplainConfig, Explanation, Fix, Goal, Problem, Reason};
 pub use ik::{solve_ik, IkConfig, IkSolution};
+pub use load::Load;
 pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};

@@ -228,7 +228,7 @@ impl Default for ConstrainedRrtConnectConfig {
 pub struct ConstrainedRrtConnect<'a> {
     scene: &'a PlanningScene,
     constraints: Vec<ToolConstraint>,
-    config: ConstrainedRrtConnectConfig,
+    pub(crate) config: ConstrainedRrtConnectConfig,
     /// Per joint, bounds on how far one unit of it moves the tool centre
     /// point \[m\] and turns the tool \[rad\].
     levers: Vec<(f64, f64)>,

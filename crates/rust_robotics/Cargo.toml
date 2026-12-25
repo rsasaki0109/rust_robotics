@@ -286,6 +286,11 @@ path = "examples/headless_arm_task_explain.rs"
 required-features = ["manipulation"]
 
 [[example]]
+name = "headless_arm_load"
+path = "examples/headless_arm_load.rs"
+required-features = ["manipulation"]
+
+[[example]]
 name = "headless_arm_servo"
 path = "examples/headless_arm_servo.rs"
 required-features = ["manipulation"]

@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nalgebra::{
-    Isometry3, Matrix3, Matrix6xX, Rotation3, Translation3, Unit, UnitQuaternion, Vector3, Vector6,
+    Isometry3, Matrix3, Matrix3xX, Matrix6xX, Rotation3, Translation3, Unit, UnitQuaternion,
+    Vector3, Vector6,
 };
 use rand::Rng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
+use crate::load::Load;
 use crate::mesh::Mesh;
 
 /// Collision or visual shape, in the frame given by its origin.
@@ -650,6 +652,7 @@ pub struct KinematicChain {
     /// Where joints that are not on the chain were put.
     pub(crate) others: Vec<(String, f64)>,
     pub(crate) tool_offset: Isometry3<f64>,
+    pub(crate) load: Option<Load>,
 }
 
 impl KinematicChain {
@@ -799,6 +802,7 @@ impl KinematicChain {
             owners,
             others: others.iter().map(|&(n, v)| (n.to_string(), v)).collect(),
             tool_offset: Isometry3::identity(),
+            load: None,
         })
     }
 
@@ -880,6 +884,19 @@ impl KinematicChain {
             joint.max_jerk = j;
         }
         Ok(())
+    }
+
+    /// Carry something that must neither slip nor spill, or nothing.
+    pub fn set_load(&mut self, load: Option<Load>) -> RoboticsResult<()> {
+        if let Some(load) = &load {
+            load.validate()?;
+        }
+        self.load = load;
+        Ok(())
+    }
+
+    pub fn load(&self) -> Option<&Load> {
+        self.load.as_ref()
     }
 
     /// Override velocity limits, one per joint.
@@ -1086,6 +1103,19 @@ impl KinematicChain {
         let mut frames = Vec::with_capacity(self.link_names.len());
         self.frames(q, &mut frames);
         self.tool_pose(&frames)
+    }
+
+    /// The linear part of the [Jacobian](Self::jacobian) for a point in the
+    /// tool frame.
+    pub(crate) fn jacobian_at(&self, q: &[f64], at: &Vector3<f64>) -> Matrix3xX<f64> {
+        let mut frames = Vec::with_capacity(self.link_names.len());
+        self.frames(q, &mut frames);
+        let tip = (self.tool_pose(&frames) * nalgebra::Point3::from(*at)).coords;
+        let mut jacobian = Matrix3xX::zeros(self.dof());
+        for (i, column) in self.jacobian_columns(&frames, tip).enumerate() {
+            jacobian.set_column(i, &column.fixed_rows::<3>(0));
+        }
+        jacobian
     }
 
     /// Geometric Jacobian of the tool centre point in the base frame: rows

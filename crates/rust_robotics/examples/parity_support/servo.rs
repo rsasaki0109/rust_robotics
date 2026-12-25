@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
@@ -16,6 +16,7 @@ use rust_robotics::manipulation::collision::PlanningScene;
 use rust_robotics::manipulation::constrained::ToolConstraint;
 use rust_robotics::manipulation::detour::{DetourConfig, PoseServo};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
+use rust_robotics::manipulation::load::Load;
 use rust_robotics::manipulation::robot_model::KinematicChain;
 use rust_robotics::manipulation::servo::{Servo, ServoCommand, ServoConfig};
 use serde_json::{json, Value};
@@ -32,6 +33,11 @@ const GOAL_STEPS: usize = 600;
 /// An arm has arrived if it is this close \[m\] and turned by no more than that
 /// \[rad\].
 const ARRIVED: (f64, f64) = (0.005, 0.02);
+
+/// What the tool carries upright stands this high above it \[m\], and stays there
+/// as long as what it feels leans over by no more than that \[rad\].
+const HEIGHT: f64 = 0.1;
+const LEAN: f64 = 15.0 * std::f64::consts::PI / 180.0;
 
 struct Task {
     start: Vec<f64>,
@@ -183,6 +189,11 @@ fn follow(
     Ok(json!({"id": id, "positions": positions, "times_us": times, "status": status}))
 }
 
+/// Where something is on this tool that stands on it, in its frame.
+fn above(tool: &Isometry3<f64>) -> Vector3<f64> {
+    tool.rotation.inverse() * Vector3::z() * HEIGHT
+}
+
 /// Gets to a target, with detours.
 fn follow_around(
     scene: &PlanningScene,
@@ -190,9 +201,15 @@ fn follow_around(
     start: &[f64],
     goal: &Isometry3<f64>,
     steps: usize,
-    tilt: Option<f64>,
+    (tilt, lean): (Option<f64>, Option<f64>),
 ) -> Result<Value> {
     let config = config(scene, start, tilt);
+    let mut scene = scene.clone();
+    if let Some(lean) = lean {
+        let at = above(&scene.chain().forward_kinematics(start));
+        scene.set_load(Some(Load::resting(at, lean, tilt.unwrap_or(0.0))?))?;
+    }
+    let scene = &scene;
     let servo = Servo::new(scene.chain(), start, config)?;
     let mut servo = PoseServo::new(servo, DetourConfig::default())?;
     let (mut positions, mut times, mut status) = (vec![start.to_vec()], vec![], vec![]);
@@ -253,18 +270,23 @@ fn write_all(
     let around: Vec<_> = around.collect();
     let kept = [
         (
-            tilt,
+            (tilt, None),
             "results_rust_detours.json",
             "RustRobotics Servo with detours",
         ),
         (
-            None,
+            (tilt, Some(LEAN)),
+            "results_rust_detours_load.json",
+            "RustRobotics Servo with detours, for a load",
+        ),
+        (
+            (None, None),
             "results_rust_detours_free.json",
             "RustRobotics Servo with detours, free to tilt",
         ),
     ];
-    let kept = kept.iter().take(1 + usize::from(tilt.is_some()));
-    for (tilt, file, name) in kept.filter(|_| !around.is_empty()) {
+    let kept = kept.iter().take(1 + 2 * usize::from(tilt.is_some()));
+    for (kept, file, name) in kept.filter(|_| !around.is_empty()) {
         // Some at a time, as they mostly wait.
         let mut results = Vec::new();
         for some in around.chunks(4) {
@@ -273,7 +295,7 @@ fn write_all(
                     .iter()
                     .map(|&(id, start, goal)| {
                         let run = move || {
-                            follow_around(scene, id, start, goal, steps.0, *tilt)
+                            follow_around(scene, id, start, goal, steps.0, *kept)
                                 .map_err(|e| e.to_string())
                         };
                         threads.spawn(run)
@@ -299,6 +321,7 @@ fn write_all(
         &dir.join("tasks.json"),
         serde_json::to_string(&json!({
             "period": PERIOD, "joint_names": names, "robot": robot.to_json(), "tasks": listed, "tilt": tilt,
+            "lean": tilt.map(|_| LEAN),
         }))?,
     )
 }
@@ -377,6 +400,19 @@ fn peak(chain: &KinematicChain, path: &[Vec<f64>]) -> f64 {
     worst
 }
 
+/// The most that something on the tool feels itself lean over \[rad\], from
+/// where it is at each step.
+fn lean(chain: &KinematicChain, path: &[Vec<f64>]) -> f64 {
+    let at = above(&chain.forward_kinematics(&path[0]));
+    let tools: Vec<_> = path.iter().map(|q| chain.forward_kinematics(q)).collect();
+    let three = tools.windows(3).map(|w| {
+        let place = |k: usize| (w[k] * Point3::from(at)).coords;
+        let acceleration = (place(2) - place(1) * 2.0 + place(0)) / (PERIOD * PERIOD);
+        Load::lean(&(w[1].rotation * at), &acceleration)
+    });
+    three.fold(0.0, f64::max)
+}
+
 fn numbers(v: &Value) -> Vec<f64> {
     let v = v.as_array().into_iter().flatten();
     v.filter_map(Value::as_f64).collect()
@@ -391,7 +427,7 @@ fn compare_goals(dir: &Path) -> Result<String> {
     let chain = scene.chain();
     let tasks = spec["tasks"].as_array().cloned().unwrap_or_default();
     let mut report = format!(
-        "## Servo to a target ({} tasks)\n\n| Servo | Arrived, straight way free | Arrived, blocked | Distance left if blocked, median / mean [mm] | Time to arrive, median [s] | Touching | Beyond a joint limit | Peak a/a_max | Worst tilt [deg] | Tilted too far |\n|---|---|---|---|---|---|---|---|---|---|\n",
+        "## Servo to a target ({} tasks)\n\n| Servo | Arrived, straight way free | Arrived, blocked | Distance left if blocked, median / mean [mm] | Time to arrive, median [s] | Touching | Beyond a joint limit | Peak a/a_max | Worst tilt [deg] | Tilted too far | Worst lean of a load [deg] | Load leaning too far |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n",
         tasks.len()
     );
     for file in results_files(dir)? {
@@ -400,6 +436,7 @@ fn compare_goals(dir: &Path) -> Result<String> {
         let (mut left, mut times) = (vec![], vec![]);
         let (mut touching, mut beyond, mut worst) = (0, 0, 0.0f64);
         let (mut tilted, mut spilled) = (0.0f64, 0);
+        let (mut leant, mut moved) = (0.0f64, 0);
         for r in data["results"].as_array().into_iter().flatten() {
             let task = &tasks[r["id"].as_u64().unwrap_or(0) as usize];
             let path = r["positions"].as_array().into_iter().flatten();
@@ -440,9 +477,14 @@ fn compare_goals(dir: &Path) -> Result<String> {
                 tilted = tilted.max(tilt);
                 spilled += usize::from(tilt > 1.001 * most);
             }
+            if let Some(most) = spec["lean"].as_f64() {
+                let lean = lean(chain, &path);
+                leant = leant.max(lean);
+                moved += usize::from(lean > 1.001 * most);
+            }
         }
         report.push_str(&format!(
-            "| {} | {}/{} | {}/{} | {:.0} / {:.0} | {:.2} | {touching} | {beyond} | {worst:.2} | {:.1} | {spilled} |\n",
+            "| {} | {}/{} | {}/{} | {:.0} / {:.0} | {:.2} | {touching} | {beyond} | {worst:.2} | {:.1} | {spilled} | {:.1} | {moved} |\n",
             data["planner"].as_str().unwrap_or("?"),
             arrived[0],
             all[0],
@@ -452,6 +494,7 @@ fn compare_goals(dir: &Path) -> Result<String> {
             mean(&left),
             median(&times),
             tilted.to_degrees(),
+            leant.to_degrees(),
         ));
     }
     report.push('\n');

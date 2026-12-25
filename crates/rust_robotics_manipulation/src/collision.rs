@@ -20,6 +20,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::convex::{self, Need};
+use crate::load::Load;
 use crate::mesh::Mesh;
 use crate::robot_model::{Frame, Geometry, KinematicChain, RobotModel};
 use crate::voxels::Voxels;
@@ -896,6 +897,11 @@ impl PlanningScene {
     /// See [`KinematicChain::set_jerk_limits`].
     pub fn set_jerk_limits(&mut self, limits: &[f64]) -> RoboticsResult<()> {
         self.chain.set_jerk_limits(limits)
+    }
+
+    /// See [`KinematicChain::set_load`].
+    pub fn set_load(&mut self, load: Option<Load>) -> RoboticsResult<()> {
+        self.chain.set_load(load)
     }
 
     pub fn objects(&self) -> &[WorldObject] {

@@ -104,6 +104,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and goes on servoing.
 - `ServoConfig::constraints`: what the tool keeps to whatever the command, such as
   not to tilt a cup or to stay in a box, also on the detours of `PoseServo`.
+- `Load`: a limit on how much something on the tool may be accelerated, so that it does
+  not slip off a tray or spill (`set_load` of `KinematicChain` and `PlanningScene`).
+  It holds for all timing of an arm's motions and for `Servo`, up to where that stops,
+  and only slows down what has to be slower. Example `headless_arm_load`.
+- `DetourConfig::search`: `PoseServo` looks for a quicker way around for a moment once
+  it has one.
 - Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
   and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
   gradually from rest and back to it, and motions take little longer

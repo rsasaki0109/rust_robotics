@@ -16,6 +16,7 @@
 use nalgebra::DVector;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
+use crate::load::Felt;
 use crate::robot_model::KinematicChain;
 
 /// Parameters of [`parameterize`].
@@ -254,12 +255,23 @@ impl Admissible {
 struct Limits<'a> {
     v_max: &'a [f64],
     a_max: &'a [f64],
+    /// The arm, if it carries something, and how much of that limit to use.
+    loaded: Option<(&'a KinematicChain, f64)>,
     set: Admissible,
     bands: &'a mut Vec<(f64, f64)>,
 }
 
+/// A limit on the size of an acceleration is taken for one along so many lines
+/// in the plane of the motion.
+const LINES: usize = 8;
+
 impl<'a> Limits<'a> {
-    fn new(v_max: &'a [f64], a_max: &'a [f64], bands: &'a mut Vec<(f64, f64)>) -> Self {
+    fn new(
+        v_max: &'a [f64],
+        a_max: &'a [f64],
+        loaded: Option<(&'a KinematicChain, f64)>,
+        bands: &'a mut Vec<(f64, f64)>,
+    ) -> Self {
         let set = Admissible {
             x_max: f64::INFINITY,
             flat: f64::INFINITY,
@@ -268,15 +280,16 @@ impl<'a> Limits<'a> {
         Self {
             v_max,
             a_max,
+            loaded,
             set,
             bands,
         }
     }
 
-    /// `|a u + b x| <= a_max` for joint `j`.
-    fn acceleration(&mut self, j: usize, a: f64, b: f64) {
+    /// `|a u + b x| <= most`.
+    fn acceleration(&mut self, most: f64, a: f64, b: f64) {
         if a.abs() > 1e-12 {
-            let size = self.a_max[j] / a.abs();
+            let size = most / a.abs();
             if b == 0.0 {
                 self.set.flat = self.set.flat.min(size);
             } else {
@@ -284,7 +297,37 @@ impl<'a> Limits<'a> {
                 self.set.bands.1 += 1;
             }
         } else if b.abs() > 1e-12 {
-            self.set.x_max = self.set.x_max.min(self.a_max[j] / b.abs());
+            self.set.x_max = self.set.x_max.min(most / b.abs());
+        }
+    }
+
+    /// Limits for what the tool carries at `s`, with the speed there that the
+    /// acceleration leads to from `ds` before.
+    fn load(&mut self, piece: &Piece, s: f64, ds: f64) {
+        let Some((chain, share)) = self.loaded else {
+            return;
+        };
+        let Some(load) = chain.load() else {
+            return;
+        };
+        let dof = self.a_max.len();
+        let (mut q, mut dq, mut ddq) = (vec![0.0; dof], vec![0.0; dof], vec![0.0; dof]);
+        piece.eval(s, |j, p, first, second| {
+            (q[j], dq[j], ddq[j]) = (p, first, second);
+        });
+        // How the load moves along the path, and how that changes.
+        let felt = Felt::new(chain, load, &q, &dq);
+        let second = felt.swing + felt.speed(&ddq);
+        let first = felt.speed(&dq) + second * (2.0 * ds);
+        let along = first.try_normalize(1e-9).unwrap_or_default();
+        let across = (second - along * second.dot(&along)).try_normalize(1e-9);
+        let across = across.unwrap_or_default();
+        let step = std::f64::consts::PI / LINES as f64;
+        let most = share * load.acceleration * (step / 2.0).cos();
+        for k in 0..LINES {
+            let (sin, cos) = (k as f64 * step).sin_cos();
+            let line = along * cos + across * sin;
+            self.acceleration(most, line.dot(&first), line.dot(&second));
         }
     }
 
@@ -294,8 +337,9 @@ impl<'a> Limits<'a> {
             if dq.abs() > 1e-12 {
                 self.set.x_max = self.set.x_max.min((self.v_max[j] / dq).powi(2));
             }
-            self.acceleration(j, dq, ddq);
+            self.acceleration(self.a_max[j], dq, ddq);
         });
+        self.load(piece, s, 0.0);
     }
 
     /// Acceleration limits at the next grid point, `ds` ahead, with the speed
@@ -304,8 +348,9 @@ impl<'a> Limits<'a> {
     fn ahead(&mut self, piece: &Piece, s: f64, ds: f64) {
         // a(s+ds) = dq u + ddq (x + 2 ds u) = (dq + 2 ds ddq) u + ddq x
         piece.eval(s, |j, _, dq, ddq| {
-            self.acceleration(j, dq + 2.0 * ds * ddq, ddq)
+            self.acceleration(self.a_max[j], dq + 2.0 * ds * ddq, ddq)
         });
+        self.load(piece, s, ds);
     }
 }
 
@@ -317,7 +362,14 @@ pub fn parameterize(
     max_acceleration: &[f64],
     config: &TimeParameterizationConfig,
 ) -> RoboticsResult<JointTrajectory> {
-    time(waypoints, max_velocity, max_acceleration, config, false)
+    time(
+        waypoints,
+        max_velocity,
+        max_acceleration,
+        None,
+        config,
+        false,
+    )
 }
 
 /// [`parameterize`]. With `even`, it takes up to a sample longer so that the
@@ -326,6 +378,7 @@ fn time(
     waypoints: &[Vec<f64>],
     max_velocity: &[f64],
     max_acceleration: &[f64],
+    loaded: Option<(&KinematicChain, f64)>,
     config: &TimeParameterizationConfig,
     even: bool,
 ) -> RoboticsResult<JointTrajectory> {
@@ -363,6 +416,8 @@ fn time(
         .map(|a| a * config.acceleration_scaling)
         .collect();
 
+    let loaded = loaded.filter(|(chain, _)| chain.load().is_some());
+
     let mut points: Vec<DVector<f64>> = Vec::with_capacity(waypoints.len());
     for w in waypoints {
         let p = DVector::from_column_slice(w);
@@ -397,10 +452,10 @@ fn time(
         let step = piece.length() / count as f64;
         for k in 0..count {
             // Along a line the limits stay the same.
-            if k >= 2 && matches!(piece, Piece::Line { .. }) {
+            if k >= 2 && loaded.is_none() && matches!(piece, Piece::Line { .. }) {
                 sets.push(sets[sets.len() - 1]);
             } else {
-                let mut limits = Limits::new(&v_max, &a_max, &mut bands);
+                let mut limits = Limits::new(&v_max, &a_max, loaded, &mut bands);
                 limits.here(piece, k as f64 * step);
                 if k == 0 && p > 0 {
                     let before = &path.pieces[p - 1];
@@ -566,17 +621,50 @@ pub fn parameterize_smooth(
     max_jerk: &[f64],
     config: &TimeParameterizationConfig,
 ) -> RoboticsResult<JointTrajectory> {
+    smooth_all(
+        waypoints,
+        max_velocity,
+        max_acceleration,
+        max_jerk,
+        None,
+        config,
+    )
+}
+
+/// [`parameterize_smooth`], for the load of this arm too.
+fn smooth_all(
+    waypoints: &[Vec<f64>],
+    max_velocity: &[f64],
+    max_acceleration: &[f64],
+    max_jerk: &[f64],
+    loaded: Option<(&KinematicChain, f64)>,
+    config: &TimeParameterizationConfig,
+) -> RoboticsResult<JointTrajectory> {
     if max_jerk.len() != max_velocity.len() || max_jerk.iter().any(|&j| j.is_nan() || j <= 0.0) {
         return Err(RoboticsError::InvalidParameter(
             "need one positive jerk limit per joint".to_string(),
         ));
     }
     if config.max_deviation > 0.0 || waypoints.len() < 3 {
-        return smooth(waypoints, max_velocity, max_acceleration, max_jerk, config);
+        return smooth(
+            waypoints,
+            max_velocity,
+            max_acceleration,
+            max_jerk,
+            loaded,
+            config,
+        );
     }
     let mut whole = JointTrajectory::default();
     for ends in waypoints.windows(2) {
-        let part = smooth(ends, max_velocity, max_acceleration, max_jerk, config)?;
+        let part = smooth(
+            ends,
+            max_velocity,
+            max_acceleration,
+            max_jerk,
+            loaded,
+            config,
+        )?;
         let start = whole.duration();
         // It begins as the one before has ended, except for the acceleration.
         for list in [
@@ -600,6 +688,7 @@ fn smooth(
     max_velocity: &[f64],
     max_acceleration: &[f64],
     max_jerk: &[f64],
+    loaded: Option<(&KinematicChain, f64)>,
     config: &TimeParameterizationConfig,
 ) -> RoboticsResult<JointTrajectory> {
     let period = config.sample_period;
@@ -609,7 +698,14 @@ fn smooth(
             acceleration_scaling: config.acceleration_scaling * push,
             ..config.clone()
         };
-        time(waypoints, max_velocity, max_acceleration, &config, true)
+        time(
+            waypoints,
+            max_velocity,
+            max_acceleration,
+            loaded,
+            &config,
+            true,
+        )
     };
     let fastest = attempt(1.0, 1.0)?;
     if fastest.len() < 2 {
@@ -658,7 +754,8 @@ fn smooth(
 const STEP: f64 = 0.7;
 
 /// [`parameterize`] with the chain's joint limits, or [`parameterize_smooth`]
-/// if it has any on the jerk.
+/// if it has any on the jerk. What it [carries](KinematicChain::set_load) is
+/// taken care of as well.
 pub fn parameterize_for_chain(
     chain: &KinematicChain,
     waypoints: &[Vec<f64>],
@@ -667,10 +764,27 @@ pub fn parameterize_for_chain(
     let v: Vec<f64> = chain.joints().iter().map(|j| j.max_velocity).collect();
     let a: Vec<f64> = chain.joints().iter().map(|j| j.max_acceleration).collect();
     let jerk: Vec<f64> = chain.joints().iter().map(|j| j.max_jerk).collect();
-    match jerk.iter().any(|j| j.is_finite()) {
-        true => parameterize_smooth(waypoints, &v, &a, &jerk, config),
-        false => parameterize(waypoints, &v, &a, config),
+    let timed = |share: f64| match jerk.iter().any(|j| j.is_finite()) {
+        true => smooth_all(waypoints, &v, &a, &jerk, Some((chain, share)), config),
+        false => time(waypoints, &v, &a, Some((chain, share)), config, false),
+    };
+    let most = config.acceleration_scaling;
+    if chain.load().is_none() {
+        return timed(most);
     }
+    // Between grid points, and by smoothing the joints, it may get a bit more.
+    let mut share = 0.995 * most;
+    for _ in 0..20 {
+        let trajectory = timed(share)?;
+        let over = load_ratio(&trajectory, chain) / most;
+        if over <= 1.0 {
+            return Ok(trajectory);
+        }
+        share *= (0.995 / over).max(0.5);
+    }
+    Err(RoboticsError::PlanningError(
+        "found no timing that is gentle enough for the load".to_string(),
+    ))
 }
 
 /// [`parameterize_for_chain`], then check the trajectory against `scene`
@@ -762,6 +876,21 @@ pub fn jerk_ratio(trajectory: &JointTrajectory, max_jerk: &[f64]) -> f64 {
         }
     }
     worst
+}
+
+/// Largest ratio of the acceleration of what the arm
+/// [carries](KinematicChain::set_load) to its limit, 0 without a load.
+pub fn load_ratio(trajectory: &JointTrajectory, chain: &KinematicChain) -> f64 {
+    let Some(load) = chain.load() else {
+        return 0.0;
+    };
+    let motion = trajectory.velocities.iter().zip(&trajectory.accelerations);
+    let all = trajectory.positions.iter().zip(motion);
+    let each = all.map(|(q, (v, a))| {
+        let felt = Felt::new(chain, load, q, v);
+        (felt.swing + felt.speed(a)).norm() / load.acceleration
+    });
+    each.fold(0.0, f64::max)
 }
 
 /// Largest ratio of |velocity| / limit and |acceleration| / limit over all

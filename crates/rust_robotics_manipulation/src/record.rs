@@ -45,6 +45,7 @@ use crate::explain::{
     allow, explain, BeyondLimit, ExplainConfig, Explanation, Fix, Goal, Problem, Reason,
 };
 use crate::ik::{nearest_state, IkConfig};
+use crate::load::Load;
 use crate::mesh::Mesh;
 use crate::planner::{ik_goals, PlanStats, RrtConnect, RrtConnectConfig};
 use crate::robot_model::{
@@ -232,19 +233,22 @@ impl PlanRecord {
         self.goal.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
+        put_load(&self.scene, &mut bytes);
         seal(MAGIC, bytes, to)
     }
 
     /// Fails if this is not a record of this version, or not a whole one.
     pub fn read(from: impl Read) -> RoboticsResult<Self> {
         let record = unseal(MAGIC, from, |from| {
-            Ok(Self {
+            let mut record = Self {
                 scene: scene_from(from)?,
                 start: Code::get(from)?,
                 goal: Code::get(from)?,
                 config: Code::get(from)?,
                 why: Code::get(from)?,
-            })
+            };
+            get_load(&mut record.scene, from)?;
+            Ok(record)
         })?;
         let dof = record.scene.chain().dof();
         let goal = match &record.goal {
@@ -383,6 +387,7 @@ impl TaskRecord {
         self.steps.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
+        put_load(&self.scene, &mut bytes);
         seal(TASK_MAGIC, bytes, to)
     }
 
@@ -394,14 +399,16 @@ impl TaskRecord {
     /// Fails if this is not a record of this version, or not a whole one.
     pub fn read(from: impl Read) -> RoboticsResult<Self> {
         let record = unseal(TASK_MAGIC, from, |from| {
-            Ok(Self {
+            let mut record = Self {
                 scene: scene_from(from)?,
                 start: Code::get(from)?,
                 gripper: Code::get(from)?,
                 steps: Code::get(from)?,
                 config: Code::get(from)?,
                 why: Code::get(from)?,
-            })
+            };
+            get_load(&mut record.scene, from)?;
+            Ok(record)
         })?;
         if record.start.len() != record.scene.chain().dof() {
             return Err(invalid("the states are not of this robot"));
@@ -409,6 +416,21 @@ impl TaskRecord {
         // The steps make sense.
         record.task()?;
         Ok(record)
+    }
+}
+
+/// What the arm carries comes last, and only if there is something: files from
+/// before that end there.
+fn put_load(scene: &PlanningScene, to: &mut Vec<u8>) {
+    if let Some(load) = scene.chain().load() {
+        load.put(to);
+    }
+}
+
+fn get_load(scene: &mut PlanningScene, from: &mut &[u8]) -> io::Result<()> {
+    match from.is_empty() {
+        true => Ok(()),
+        false => scene.set_load(Some(Code::get(from)?)).map_err(|_| broken()),
     }
 }
 
@@ -502,17 +524,21 @@ macro_rules! numbers {
     )*};
 }
 
-/// Structs field by field. All have to be listed, or it does not compile.
+/// Structs field by field. All have to be listed, or it does not compile, after a
+/// semicolon those that are written elsewhere.
 macro_rules! structs {
-    ($($t:ident { $($field:ident),* $(,)? })*) => {$(
+    ($($t:ident { $($field:ident),* $(,)? $(; $($later:ident),* $(,)?)? })*) => {$(
         impl Code for $t {
             fn put(&self, to: &mut Vec<u8>) {
-                let Self { $($field),* } = self;
+                let Self { $($field,)* $($($later: _,)*)? } = self;
                 $($field.put(to);)*
             }
 
             fn get(from: &mut &[u8]) -> io::Result<Self> {
-                Ok(Self { $($field: Code::get(from)?),* })
+                Ok(Self {
+                    $($field: Code::get(from)?,)*
+                    $($($later: Default::default(),)*)?
+                })
             }
         }
     )*};
@@ -744,8 +770,10 @@ structs! {
         chain, objects, held, allowed_links, allowed_objects, allowed_between, padding,
     }
     KinematicChain {
-        link_names, segments, joints, link_geometry, carried, shaped, owners, others, tool_offset,
+        link_names, segments, joints, link_geometry, carried, shaped, owners, others, tool_offset;
+        load,
     }
+    Load { at, acceleration }
     Segment { origin, joint, fixed, straight, along, align }
     Frame { axes, origin }
     ChainJoint {
@@ -1032,6 +1060,27 @@ mod tests {
             }
             assert!(record.fixed(why, why.problems.len(), 0).is_err());
         }
+    }
+
+    #[test]
+    fn a_load_comes_back_and_files_without_stay_the_same() {
+        let goal = down(0.45, 0.25, 0.3);
+        let record = |scene: &PlanningScene| {
+            PlanRecord::new(scene, &HOME, Goal::Tool(&goal), Default::default())
+        };
+        let mut scene = scene();
+        let bytes = |record: &PlanRecord| {
+            let mut file = Vec::new();
+            record.write(&mut file).unwrap();
+            file.len()
+        };
+        let before = bytes(&record(&scene));
+        assert_eq!(again(&record(&scene)).scene.chain().load(), None);
+        let load = Load::resting(Vector3::new(0.0, 0.1, 0.2), 0.3, 0.05).unwrap();
+        scene.set_load(Some(load)).unwrap();
+        // Four numbers more.
+        assert_eq!(bytes(&record(&scene)), before + 32);
+        assert_eq!(again(&record(&scene)).scene.chain().load(), Some(&load));
     }
 
     #[test]
