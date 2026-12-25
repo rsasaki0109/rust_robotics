@@ -175,6 +175,26 @@ export async function checkYourArm(page, shots, touch) {
     await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfArguments === 'size:=short');
     d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
     assert.equal(d.urdfArm, 'l0 -> l6, 6 joints');
+
+    // Settings made for MoveIt are added to it.
+    const moveit = join(folder, 'arm_moveit_config');
+    await mkdir(join(moveit, 'config'), { recursive: true });
+    await writeFile(join(moveit, 'package.xml'), '<package><name>arm_moveit_config</name></package>');
+    const joints = [...urdf().matchAll(/<joint name="([^"]+)" type="revolute"/g)].map((m) => m[1]);
+    assert.equal(joints.length, 6);
+    await writeFile(join(moveit, 'config', 'arm.srdf'), `<robot name="my_arm">
+      <group name="six"><chain base_link="l0" tip_link="l6"/></group>
+      <group_state name="bent" group="six">${joints.map((j) => `<joint name="${j}" value="0.3"/>`).join('')}</group_state></robot>`);
+    await dropped(page, [moveit]);
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfGroup === 'six');
+    d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
+    assert.equal(d.urdfPoses, 'bent');
+    assert.equal(d.urdfArguments, 'size:=short', 'as it was chosen');
+    const goal = d.urdfGoal;
+    await press(page, 'pose_bent', touch);
+    await page.waitForFunction((old) => document.querySelector('canvas').dataset.urdfGoal !== old, goal);
+    await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
+    await shot('moveit');
   } finally {
     await rm(folder, { recursive: true });
   }

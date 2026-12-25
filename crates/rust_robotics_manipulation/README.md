@@ -6,6 +6,8 @@ of what MoveIt provides for a single arm:
 - URDF parsing (links, joints, limits, collision geometry with STL, OBJ and
   DAE meshes)
 - xacro files made into a URDF without ROS or Python (`xacro::from_file`)
+- `*_moveit_config` packages read as they are: groups, poses, limits and ignored
+  pairs of links (`ArmSetup::from_moveit`)
 - setting up an arm from its URDF alone: `ArmSetup` finds the arm, its tool, the
   meshes and the links that never touch, and lists what is wrong with the file
 - kinematic chains: forward kinematics and the geometric Jacobian

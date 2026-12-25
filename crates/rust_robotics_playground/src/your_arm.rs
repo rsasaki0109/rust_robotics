@@ -10,6 +10,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rust_robotics::manipulation::explain::{ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
+use rust_robotics::manipulation::moveit::{self, MoveItError, MoveItFiles};
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::sample_robots::{arm6_with_fingers, ARM6_URDF};
 use rust_robotics::manipulation::setup::{
@@ -183,6 +184,10 @@ fn argument_ui(
     (done && argument.value != before).then(|| (argument.name.clone(), argument.value.clone()))
 }
 
+fn is_srdf(path: &str) -> bool {
+    moveit::is_srdf(std::path::Path::new(path))
+}
+
 fn angles(pose: &Isometry3<f64>) -> [f64; 3] {
     let (roll, pitch, yaw) = pose.rotation.euler_angles();
     [roll, pitch, yaw].map(f64::to_degrees)
@@ -212,6 +217,10 @@ pub struct YourArmDemo {
     guessed: Vec<String>,
     /// Packages that it names and that are not there.
     lacking: Vec<String>,
+    /// The settings that were made for MoveIt, if there are any for this robot.
+    moveit: Option<MoveItFiles>,
+    /// The group in them that was chosen.
+    group: Option<String>,
     /// First and last link that were chosen.
     links: Option<(String, String)>,
     setup: Option<ArmSetup>,
@@ -252,6 +261,8 @@ impl Default for YourArmDemo {
             arguments: Vec::new(),
             guessed: Vec::new(),
             lacking: Vec::new(),
+            moveit: None,
+            group: None,
             links: None,
             setup: None,
             took: Duration::ZERO,
@@ -307,6 +318,7 @@ impl YourArmDemo {
         self.robot = robot;
         self.urdf = self.robot.clone();
         self.links = None;
+        (self.moveit, self.group) = (None, None);
         self.given.clear();
         self.arguments.clear();
         self.guessed.clear();
@@ -350,6 +362,10 @@ impl YourArmDemo {
         let came = std::mem::take(&mut self.came);
         let mut parts = came.iter().flat_map(|(path, _)| path.split('/'));
         let needed = parts.any(|part| self.lacking.iter().any(|l| l == part));
+        // Settings for MoveIt go with the robot that is shown.
+        let settings = came.iter().any(|(path, _)| is_srdf(path));
+        let shown = self.sample.is_none() && !self.robot.is_empty();
+        let needed = needed || settings && shown;
         if needed || self.lacks_meshes() {
             let mut files = self.files.clone();
             for (path, _) in &came {
@@ -371,7 +387,7 @@ impl YourArmDemo {
         let robots = ["urdf", "xacro"];
         if !came
             .iter()
-            .any(|(path, _)| robots.contains(&&ending(path)[..]))
+            .any(|(path, _)| robots.contains(&&ending(path)[..]) || is_srdf(path))
         {
             self.step = Step::Idle;
             let why = match self.lacks_meshes() {
@@ -409,7 +425,7 @@ impl YourArmDemo {
         let mut parts = BTreeSet::new();
         for path in self.handles.keys() {
             let is_xacro = ending(path) == "xacro";
-            if !is_xacro && ending(path) != "urdf" {
+            if is_srdf(path) || !is_xacro && ending(path) != "urdf" {
                 continue;
             }
             let mut failed = false;
@@ -446,6 +462,41 @@ impl YourArmDemo {
         self.robots = robots.into_iter().map(|r| r.4).collect();
         let first = self.robots.first().cloned().unwrap_or_default();
         self.choose_robot(first);
+    }
+
+    /// Looks for settings that were made for MoveIt: those for the robot, or for any
+    /// if it is not known yet.
+    fn find_moveit(&mut self) -> Option<MoveItError> {
+        // Those of the packages, and else of the folders.
+        let mut roots = BTreeSet::new();
+        for path in self.handles.keys().filter(|path| is_srdf(path)) {
+            let mut up = std::path::Path::new(path).ancestors().skip(1);
+            let near = up.clone().next();
+            let package = up.find(|dir| {
+                let file = dir.join("package.xml");
+                self.handles.contains_key(&*file.to_string_lossy())
+            });
+            roots.extend(package.or(near).map(std::path::Path::to_path_buf));
+        }
+        let known = !self.robot.is_empty();
+        let robot = known.then_some(std::path::Path::new(&self.robot));
+        let mut best: Option<MoveItFiles> = None;
+        let mut failed: Option<MoveItError> = None;
+        for root in roots {
+            match moveit::find_in_files(&self.files, &root, robot, &self.given) {
+                Ok(found) if best.as_ref().map_or(true, |b| b.fits < found.fits) => {
+                    best = Some(found);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        // They are for another robot.
+        const ENOUGH: f64 = 0.6;
+        self.moveit = best.filter(|b| b.fits >= ENOUGH);
+        failed.filter(|_| self.moveit.is_none())
     }
 
     /// Makes the URDF if the robot is a xacro file; whether there is one.
@@ -536,13 +587,39 @@ impl YourArmDemo {
                 }
                 ctx.request_repaint();
                 let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
-                let texts = ["urdf", "xacro", "yaml", "yml"];
+                let texts = ["urdf", "xacro", "srdf", "yaml", "yml", "setup_assistant"];
                 let is_text = |p: &str| texts.contains(&&ending(p)[..]);
                 if self.ask(ctx, |p| is_text(p) || name(p) == "package.xml") {
                     return;
                 }
                 if self.robot.is_empty() {
+                    // What the settings are for goes before what is found.
+                    let failed = self.find_moveit();
+                    let found = self.moveit.take();
                     self.find_robots();
+                    if let Some(found) = found {
+                        let robot = found.urdf.to_string_lossy().into_owned();
+                        self.robots.retain(|r| *r != robot);
+                        self.robots.insert(0, robot.clone());
+                        self.choose_robot(robot);
+                    } else if let (Some(e), true) = (failed, self.robot.is_empty()) {
+                        self.lacking.clone_from(&e.missing_packages);
+                        self.error = Some(match e.missing_packages.is_empty() {
+                            true => e.to_string(),
+                            false => format!("{e}. Drop its folder as well: it is added."),
+                        });
+                        self.replay.clear(String::new(), "");
+                        self.step = Step::Idle;
+                        return;
+                    }
+                }
+                self.find_moveit();
+                if let Some(moveit) = &self.moveit {
+                    for (name, value) in &moveit.xacro_arguments {
+                        if self.given.iter().all(|(n, _)| n != name) {
+                            self.given.push((name.clone(), value.clone()));
+                        }
+                    }
                 }
                 if !self.make_urdf() {
                     self.replay.clear(String::new(), "");
@@ -573,7 +650,15 @@ impl YourArmDemo {
         let config = SetupConfig {
             base,
             tip,
+            group: self.group.clone(),
             ..Default::default()
+        };
+        let config = match &self.moveit {
+            Some(moveit) => SetupConfig {
+                xacro_arguments: self.given.clone(),
+                ..moveit.config(&config)
+            },
+            None => config,
         };
         let begin = web_time::Instant::now();
         let setup = ArmSetup::from_files(&self.files, &self.urdf, &config);
@@ -799,7 +884,7 @@ impl YourArmDemo {
         let _ = ctx;
         hint(
             ui,
-            "Or drop them anywhere here: a .urdf or .xacro with the folder that it is in, or a .zip of it. They stay on your computer.",
+            "Or drop them anywhere here: a .urdf or .xacro with the folder that it is in, or a .zip of it. With a *_moveit_config next to it, its groups, poses and limits are used. They stay on your computer.",
         );
         ui.horizontal_wrapped(|ui| {
             hint(ui, "Or try");
@@ -905,7 +990,39 @@ impl YourArmDemo {
             arm.tip
         ));
         let mut chosen = None;
-        if setup.arms.len() > 1 {
+        let mut group = None;
+        if let Some(moveit) = setup.moveit.as_ref().filter(|_| self.moveit.is_some()) {
+            let srdf = self.moveit.as_ref().map(|m| m.srdf.display().to_string());
+            let limits = self.moveit.as_ref().and_then(|m| m.joint_limits.as_ref());
+            let name = srdf.unwrap_or_default();
+            let name = name.rsplit('/').next().unwrap_or_default();
+            hint(
+                ui,
+                &format!(
+                    "With the settings made for MoveIt: {name}{}",
+                    if limits.is_some() {
+                        " and joint_limits.yaml"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            if moveit.arms.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    hint(ui, "Groups:");
+                    for (name, _) in &moveit.arms {
+                        let is_it = moveit.group.as_ref() == Some(name);
+                        let chip = ui.selectable_label(is_it, name);
+                        self.replay.place(format!("group_{name}"), &chip);
+                        if chip.clicked() {
+                            group = Some(name.clone());
+                        }
+                    }
+                });
+            }
+        }
+        let grouped = setup.moveit.as_ref().is_some_and(|m| !m.arms.is_empty());
+        if setup.arms.len() > 1 && !grouped {
             ui.horizontal_wrapped(|ui| {
                 hint(ui, "Arms:");
                 for (k, other) in setup.arms.iter().enumerate() {
@@ -945,6 +1062,11 @@ impl YourArmDemo {
                     }
                 });
         }
+        if group.is_some() {
+            self.drop_setup();
+            self.group = group;
+            self.step = Step::SetUp { waited: false };
+        }
         if let Some(links) = chosen {
             self.drop_setup();
             self.links = Some(links);
@@ -966,6 +1088,22 @@ impl YourArmDemo {
                 wants_plan = true;
             }
         });
+        let known = self.setup.as_ref().and_then(|s| s.moveit.as_ref());
+        let poses = known.map_or(Vec::new(), |m| m.states.clone());
+        if !poses.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                hint(ui, "To the pose:");
+                for (name, q) in poses {
+                    let button = ui.button(&name);
+                    self.replay.place(format!("pose_{name}"), &button);
+                    if button.clicked() {
+                        self.aim = self.setup.as_ref().map(|s| Aim::at(&s.scene, q));
+                        self.look();
+                        wants_plan = true;
+                    }
+                }
+            });
+        }
         let mut boxed = self.obstacle.is_some();
         let toggle = ui.checkbox(&mut boxed, "A box in the way");
         self.replay.place("box", &toggle);
@@ -1158,6 +1296,15 @@ impl YourArmDemo {
         let given = self.arguments.iter();
         let given: Vec<_> = given.map(|a| format!("{}:={}", a.name, a.value)).collect();
         set("arguments", given.join(" "));
+        let moveit = self.moveit.as_ref();
+        let srdf = moveit.map(|m| m.srdf.display().to_string());
+        set("srdf", srdf.unwrap_or_default());
+        let known = self.setup.as_ref().and_then(|s| s.moveit.as_ref());
+        let group = known.and_then(|m| m.group.clone());
+        set("group", group.unwrap_or_default());
+        let poses = known.iter().flat_map(|m| &m.states);
+        let poses: Vec<_> = poses.map(|(name, _)| &name[..]).collect();
+        set("poses", poses.join(" "));
         set("robots", self.robots.len().to_string());
         set("took", self.took.as_millis().to_string());
         let trial = self.trial.as_ref();
@@ -1384,6 +1531,62 @@ mod tests {
         assert_eq!(turn(&demo), 90f64.to_radians());
         let model = &demo.setup.as_ref().unwrap().model;
         assert!(model.links.iter().any(|l| l.name == "hand") && model.name == "mine");
+    }
+
+    #[test]
+    fn takes_the_settings_made_for_moveit() {
+        let file = |path: &str, text: &str| (path.to_owned(), bytes(text));
+        let settings = || {
+            vec![
+                file("arm_moveit_config/package.xml", "<package><name>arm_moveit_config</name><exec_depend>arm_description</exec_depend></package>"),
+                file("arm_moveit_config/config/arm.srdf", r#"<robot name="arm6"><group name="all"><chain base_link="base_link" tip_link="tool0"/></group>
+                    <group name="some"><chain base_link="base_link" tip_link="link4"/></group>
+                    <group_state name="up" group="all"><joint name="shoulder_pan" value="0"/><joint name="shoulder_lift" value="0.1"/><joint name="elbow" value="0.2"/><joint name="wrist_1" value="0"/><joint name="wrist_2" value="0.1"/><joint name="wrist_3" value="0"/></group_state></robot>"#),
+                file("arm_moveit_config/config/joint_limits.yaml", "joint_limits:\n  shoulder_pan: {has_acceleration_limits: true, max_acceleration: 1}"),
+            ]
+        };
+        let robot = || {
+            vec![
+                file(
+                    "arm_description/package.xml",
+                    "<package><name>arm_description</name></package>",
+                ),
+                file("arm_description/urdf/arm.urdf", ARM6_URDF),
+            ]
+        };
+        let check = |demo: &YourArmDemo| {
+            assert_eq!(demo.error, None);
+            let setup = demo.setup.as_ref().unwrap();
+            let known = setup.moveit.as_ref().unwrap();
+            assert_eq!(known.group.as_deref(), Some("all"));
+            assert_eq!(known.states[0].0, "up");
+            assert_eq!(setup.scene.chain().joints()[0].max_acceleration, 1.0);
+            assert!(path(demo));
+        };
+        // The settings first, the robot first, and both at once.
+        let mut demo = YourArmDemo::default();
+        demo.open(settings());
+        screen(&mut demo, SIZE);
+        let error = demo.error.clone().unwrap();
+        assert!(error.contains("arm_description"), "{error}");
+        demo.open(robot());
+        screen(&mut demo, SIZE);
+        check(&demo);
+        let mut demo = YourArmDemo::default();
+        demo.open(robot());
+        screen(&mut demo, SIZE);
+        assert!(demo.setup.as_ref().unwrap().moveit.is_none());
+        demo.open(settings());
+        screen(&mut demo, [320.0, 740.0]);
+        check(&demo);
+        demo.open(robot().into_iter().chain(settings()).collect());
+        screen(&mut demo, SIZE);
+        check(&demo);
+        demo.group = Some("some".into());
+        demo.drop_setup();
+        demo.step = Step::SetUp { waited: false };
+        screen(&mut demo, SIZE);
+        assert!(demo.setup.as_ref().unwrap().home.len() < 6);
     }
 
     #[test]

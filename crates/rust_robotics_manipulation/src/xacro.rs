@@ -158,6 +158,85 @@ pub fn from_files(
     expand(None, path.as_ref(), &packages, arguments)
 }
 
+/// What a YAML file of settings has.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Setting {
+    Text(String),
+    Number(f64),
+    Bool(bool),
+    Map(Vec<(String, Setting)>),
+    /// Lists and nothing at all.
+    Other,
+}
+
+impl Setting {
+    pub fn get(&self, name: &str) -> Option<&Setting> {
+        let Self::Map(all) = self else { return None };
+        all.iter().find(|(n, _)| n == name).map(|(_, value)| value)
+    }
+
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    fn new(value: &Value) -> Self {
+        match value {
+            Value::Bool(value) => Self::Bool(*value),
+            Value::Int(value) => Self::Number(*value as f64),
+            Value::Float(value) => Self::Number(*value),
+            Value::Str(text) => Self::Text(text.to_string()),
+            Value::Dict(all) => {
+                let each = all.iter();
+                Self::Map(each.map(|(k, v)| (k.text(), Self::new(v))).collect())
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(crate) fn settings(text: &str) -> Result<Setting, String> {
+    struct Nothing;
+    impl Names for Nothing {
+        fn get(&self, _: &str) -> Outcome<Option<Value>> {
+            Ok(None)
+        }
+
+        fn member(&self, _: usize, _: &str) -> Outcome<Option<Value>> {
+            Ok(None)
+        }
+
+        fn call(&self, _: &str, _: &[Value]) -> Outcome<Option<Value>> {
+            Ok(None)
+        }
+    }
+    yaml::parse(text, &Nothing).map(|value| Setting::new(&value))
+}
+
+/// Takes the closest choice where the value of an argument makes no sense and it was
+/// not given.
+pub(crate) fn expand_closest(
+    path: &Path,
+    packages: &Packages,
+    given: &[(String, String)],
+) -> Result<Xacro, Box<XacroError>> {
+    const TRIES: usize = 4;
+    let mut all = given.to_vec();
+    for _ in 0..TRIES {
+        let error = match expand(None, path, packages, &all) {
+            Err(error) => error,
+            made => return made,
+        };
+        match error.closest_choice() {
+            Some((name, value)) if all.iter().all(|(n, _)| *n != name) => all.push((name, value)),
+            _ => return Err(error),
+        }
+    }
+    expand(None, path, packages, &all)
+}
+
 /// Whether this is still to be made into a URDF. Traces of xacro in comments and
 /// in the settings of simulators do no harm.
 pub fn is_xacro(text: &str) -> bool {

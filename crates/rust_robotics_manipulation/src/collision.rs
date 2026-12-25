@@ -10,7 +10,7 @@
 //! Objects can be attached to a link ([`PlanningScene::attach_object`]) and
 //! then move with it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use web_time::Instant;
 
@@ -1248,30 +1248,50 @@ impl PlanningScene {
     pub fn allow_from_srdf(&mut self, srdf: &str) -> RoboticsResult<usize> {
         let doc = roxmltree::Document::parse(srdf)
             .map_err(|e| RoboticsError::InvalidParameter(format!("invalid SRDF XML: {e}")))?;
-        let mut pairs = HashSet::new();
+        let mut pairs = Vec::new();
         for node in doc.descendants() {
             if node.has_tag_name("disable_collisions") {
                 if let (Some(a), Some(b)) = (node.attribute("link1"), node.attribute("link2")) {
-                    pairs.extend([(a, b), (b, a)]);
+                    pairs.push((a, b, ""));
                 }
             }
+        }
+        let before = self.allowed_links.len();
+        for (a, b, _) in self.pairs_with_all(&pairs) {
+            self.allow_pair(a, b, DisableReason::User);
+        }
+        self.update_pairs();
+        Ok(self.allowed_links.len() - before)
+    }
+
+    /// The links of the chain of which all that they carry is in these pairs,
+    /// with the reasons that are given there.
+    pub(crate) fn pairs_with_all<'a>(
+        &self,
+        named: &[(&'a str, &'a str, &'a str)],
+    ) -> Vec<(usize, usize, BTreeSet<&'a str>)> {
+        let mut pairs: HashMap<(&str, &str), &'a str> = HashMap::new();
+        for &(a, b, reason) in named {
+            pairs.extend([((a, b), reason), ((b, a), reason)]);
         }
         let links = self.chain.link_names().len();
         let shaped: Vec<_> = (0..links)
             .map(|k| self.chain.shaped_links(k).to_vec())
             .collect();
-        let before = self.allowed_links.len();
+        let mut found = Vec::new();
         for a in 0..links {
             for b in a + 1..links {
-                let disabled = |x: &String| shaped[b].iter().all(|y| pairs.contains(&(&**x, &**y)));
-                if !shaped[b].is_empty() && !shaped[a].is_empty() && shaped[a].iter().all(disabled)
-                {
-                    self.allow_pair(a, b, DisableReason::User);
+                let each = shaped[a]
+                    .iter()
+                    .flat_map(|x| shaped[b].iter().map(move |y| (&**x, &**y)));
+                let reasons = each.map(|pair| pairs.get(&pair).copied());
+                match reasons.collect::<Option<BTreeSet<_>>>() {
+                    Some(reasons) if !reasons.is_empty() => found.push((a, b, reasons)),
+                    _ => {}
                 }
             }
         }
-        self.update_pairs();
-        Ok(self.allowed_links.len() - before)
+        found
     }
 
     /// Link pairs whose collisions are ignored, with the reason.
@@ -1846,10 +1866,15 @@ impl PlanningScene {
         .collect()
     }
 
-    /// Whether some state was found in which these links come this close, going
+    /// A state in which these links come this close, if one was found going
     /// from random ones to where they are ever closer. That finds the few states
     /// that [`Self::sampled_pairs`] does not come by.
-    pub(crate) fn can_come_close(&self, links: (usize, usize), close: f64, seed: u64) -> bool {
+    pub(crate) fn state_where_close(
+        &self,
+        links: (usize, usize),
+        close: f64,
+        seed: u64,
+    ) -> Option<Vec<f64>> {
         const STARTS: usize = 20;
         const STEPS: usize = 100;
         let of = |link: usize| {
@@ -1875,13 +1900,13 @@ impl PlanningScene {
             each.fold(f64::INFINITY, f64::min)
         };
         let mut rng = StdRng::seed_from_u64(seed);
-        (0..STARTS).any(|_| {
+        (0..STARTS).find_map(|_| {
             let mut q = self.chain.random_state(&mut rng);
             let mut least = distance(&q, f64::INFINITY);
             let mut step = 0.3;
             for _ in 0..STEPS {
                 if least <= close {
-                    return true;
+                    return Some(q);
                 }
                 let mut next = q.clone();
                 for &k in &joints {
@@ -1896,7 +1921,7 @@ impl PlanningScene {
                     step *= 0.93;
                 }
             }
-            least <= close
+            (least <= close).then_some(q)
         })
     }
 

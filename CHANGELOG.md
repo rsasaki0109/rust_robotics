@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Settings made for MoveIt: `rr-arm`, `ArmSetup::from_moveit` and Your Arm in the
+  playground take over the groups, named poses, ignored pairs of links and joint
+  limits of a `*_moveit_config`, and say which of the pairs that it calls `Never`
+  do touch. In programs also `moveit::Srdf` and `moveit::Limits`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#settings-made-for-moveit).
 - Xacro files without ROS and Python: `rr-arm`, `ArmSetup` and Your Arm in the
   playground read them as they are, and `rr-arm FILE --urdf OUT` only converts.
   It says which values an argument can have. In programs: `xacro::from_file`,

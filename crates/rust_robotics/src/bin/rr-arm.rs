@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics::manipulation::explain::{explain, ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::IkConfig;
+use rust_robotics::manipulation::moveit;
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
-use rust_robotics::manipulation::setup::{ArmSetup, SetupConfig, Severity};
+use rust_robotics::manipulation::setup::{ArmSetup, Finding, SetupConfig, Severity};
 use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
 use rust_robotics::manipulation::xacro::{self, Argument};
 use rust_robotics::manipulation::{PlanRecord, Shape, WorldObject};
@@ -23,17 +24,22 @@ Sets up an arm from its URDF file and tries it out.
 Usage: rr-arm FILE [NAME:=VALUE ...] [OPTIONS]
 
 FILE is a URDF, or a xacro file with its arguments. That needs neither ROS nor
-the program xacro.
+the program xacro. It can also be the folder of a *_moveit_config, or an SRDF file
+in one: then the groups, poses, limits and pairs of links in it are used.
 
 Options:
   --packages FOLDER    where the packages with the meshes are, if they are not
                        found around the file or in $AMENT_PREFIX_PATH
+  --moveit FOLDER      settings made for MoveIt, where FILE is the robot
+  --group NAME         group of the SRDF to use as the arm
   --base LINK          first link of the arm
   --tip LINK           link to move
   --box X,Y,Z,SX,SY,SZ an obstacle: its middle and its size [m]
   --to X,Y,Z[,R,P,Y]   plan from the home state to this place of the tool
                        [m, rad], as seen from the base; without angles, the
                        tool keeps its orientation
+  --to NAME            plan to this pose of the SRDF
+  --from NAME          start there, and not at home
   --urdf OUT           only write the URDF that a xacro file makes, - for here
   --save FOLDER        write a program to start from (main.rs), an SRDF and the
                        plan (plan.rrarm, to look at in the playground)
@@ -43,13 +49,21 @@ Ends with 1 if something is wrong that makes plans useless, or if there is no wa
 to the place asked for.
 ";
 
+/// Where to go.
+enum To {
+    Place(Vector3<f64>, Option<Vector3<f64>>),
+    Pose(String),
+}
+
 #[derive(Default)]
 struct Options {
     file: PathBuf,
     urdf: Option<PathBuf>,
     setup: SetupConfig,
     boxes: Vec<[f64; 6]>,
-    to: Option<(Vector3<f64>, Option<Vector3<f64>>)>,
+    moveit: Option<PathBuf>,
+    from: Option<String>,
+    to: Option<To>,
     save: Option<PathBuf>,
     tries: usize,
 }
@@ -80,6 +94,9 @@ fn options() -> Result<Option<Options>> {
             "--packages" => options.setup.package_dirs.push(value()?.into()),
             "--base" => options.setup.base = Some(value()?),
             "--tip" => options.setup.tip = Some(value()?),
+            "--moveit" => options.moveit = Some(value()?.into()),
+            "--group" => options.setup.group = Some(value()?),
+            "--from" => options.from = Some(value()?),
             "--urdf" => options.urdf = Some(value()?.into()),
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
@@ -92,10 +109,17 @@ fn options() -> Result<Option<Options>> {
                 options.boxes.push(numbers);
             }
             "--to" => {
-                options.to = Some(match numbers(&value()?)?[..] {
-                    [x, y, z] => (Vector3::new(x, y, z), None),
-                    [x, y, z, a, b, c] => (Vector3::new(x, y, z), Some(Vector3::new(a, b, c))),
-                    _ => return Err("--to needs three or six numbers".into()),
+                let value = value()?;
+                let named = value.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                options.to = Some(match named {
+                    true => To::Pose(value),
+                    false => match numbers(&value)?[..] {
+                        [x, y, z] => To::Place(Vector3::new(x, y, z), None),
+                        [x, y, z, a, b, c] => {
+                            To::Place(Vector3::new(x, y, z), Some(Vector3::new(a, b, c)))
+                        }
+                        _ => return Err("--to needs three or six numbers, or a name".into()),
+                    },
                 });
             }
             _ if word.starts_with('-') && !word.contains(":=") => {
@@ -129,6 +153,36 @@ fn asked(arguments: &[Argument]) -> String {
     lines
 }
 
+/// Finds the files of a package that was made for MoveIt, and uses them.
+fn use_moveit(options: &mut Options) -> Result<()> {
+    let file = &options.file;
+    let is_one = file.is_dir() || moveit::is_srdf(file);
+    let (path, urdf) = match &options.moveit {
+        Some(path) => (path, Some(file.as_path())),
+        None if is_one => (file, None),
+        None => return Ok(()),
+    };
+    if options.moveit.is_some() && is_one {
+        return Err("with --moveit, FILE has to be the URDF or the xacro file".into());
+    }
+    let setup = &options.setup;
+    let found = moveit::find(path, urdf, &setup.xacro_arguments, &setup.package_dirs);
+    let found = found.map_err(|e| match e.missing_packages.is_empty() {
+        true => e.to_string(),
+        false => format!("{e}. Give the folder that it is in with --packages"),
+    })?;
+    println!("Uses the settings made for MoveIt:");
+    println!("  robot   {}", found.urdf.display());
+    println!("  SRDF    {}", found.srdf.display());
+    match &found.joint_limits {
+        Some(limits) => println!("  limits  {}", limits.display()),
+        None => println!("  limits  only those of the robot, as there is no joint_limits.yaml"),
+    }
+    options.setup = found.config(setup);
+    options.file = found.urdf;
+    Ok(())
+}
+
 /// The URDF, made from a xacro file if need be.
 fn read(options: &Options) -> Result<(String, bool)> {
     let file = &options.file;
@@ -155,7 +209,10 @@ fn read(options: &Options) -> Result<(String, bool)> {
         let mut all = made.arguments;
         let (shown, more): (Vec<_>, Vec<_>) =
             all.drain(..).partition(|a| given(a) || a.choices.len() > 1);
-        println!("Made from xacro with{}", asked(&shown));
+        match shown.is_empty() {
+            true => println!("Made from xacro"),
+            false => println!("Made from xacro with{}", asked(&shown)),
+        }
         if !more.is_empty() {
             let names: Vec<_> = more.iter().map(|a| &a.name[..]).collect();
             println!("  and as it comes: {}", names.join(", "));
@@ -174,6 +231,15 @@ fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f6
     let (roll, pitch, yaw) = goal.rotation.euler_angles();
     let at = goal.translation.vector;
     let mut config = String::new();
+    for (name, path) in [
+        ("srdf", &options.setup.srdf),
+        ("joint_limits", &options.setup.joint_limits),
+    ] {
+        if let Some(path) = path {
+            let path = path.canonicalize().unwrap_or(path.clone());
+            let _ = write!(config, "\n        {name}: Some({path:?}.into()),");
+        }
+    }
     if !options.setup.xacro_arguments.is_empty() {
         config.push_str("\n        xacro_arguments: vec![");
         for (name, value) in &options.setup.xacro_arguments {
@@ -193,10 +259,28 @@ fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f6
             b[3] / 2.0, b[4] / 2.0, b[5] / 2.0, b[0], b[1], b[2]
         );
     }
-    let joints = setup.scene.chain().joints().iter();
-    let accelerations: Vec<_> = joints
-        .map(|j| format!("{:.3}", j.max_acceleration))
-        .collect();
+    let group = setup.moveit.as_ref().and_then(|m| m.group.as_ref());
+    let (base, tip) = (&setup.arm.base, &setup.arm.tip);
+    let _ = match group {
+        Some(group) => write!(config, "\n        group: Some({group:?}.into()),"),
+        None => write!(
+            config,
+            "\n        base: Some({base:?}.into()),\n        tip: Some({tip:?}.into()),"
+        ),
+    };
+    let assumed = |f: &Finding| matches!(f, Finding::Accelerations(_));
+    let mut limits = String::new();
+    if setup.findings.iter().any(assumed) {
+        let joints = setup.scene.chain().joints().iter();
+        let all: Vec<_> = joints
+            .map(|j| format!("{:.3}", j.max_acceleration))
+            .collect();
+        limits = format!(
+            "    // Assumed, as a URDF does not say: put in those of your arm.\n    setup\n        .scene\n        .set_acceleration_limits(&[{}])?;\n",
+            all.join(", ")
+        );
+    }
+    let changed = !limits.is_empty() || !boxes.is_empty();
     format!(
         r#"// Made by rr-arm. In Cargo.toml:
 //   rust_robotics = {{ git = "https://github.com/rsasaki0109/rust_robotics" }}
@@ -208,18 +292,12 @@ use rust_robotics::manipulation::{{IkConfig, RrtConnect, RrtConnectConfig{object
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {{
     let config = SetupConfig {{{config}
-        base: Some({base:?}.into()),
-        tip: Some({tip:?}.into()),
         ..Default::default()
     }};
-    let mut setup = ArmSetup::from_urdf_file({urdf:?}, &config)?;
-    // Assumed, as a URDF does not say: put in those of your arm.
-    setup
-        .scene
-        .set_acceleration_limits(&[{accelerations}])?;
-{boxes}
+    let {mutable}setup = ArmSetup::from_urdf_file({urdf:?}, &config)?;
+{limits}{boxes}
     // Joints: {joints}
-    let start = setup.home.clone();
+    let start = {start};
     let goal = Isometry3::from_parts(
         Translation3::new({x:.4}, {y:.4}, {z:.4}),
         UnitQuaternion::from_euler_angles({roll:.4}, {pitch:.4}, {yaw:.4}),
@@ -230,7 +308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
     }};
     let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;
     let (path, _) = planner.plan_to_pose(&start, &goal, &ik, 8)?;
-    let (trajectory, _) = parameterize_collision_free(&setup.scene, &path, &Default::default())?;
+    let (trajectory, _) = parameterize_collision_free(&setup.scene, &path, &setup.timing())?;
     for (time, q) in trajectory.times.iter().zip(&trajectory.positions) {{
         println!("{{time:.3}} {{q:?}}");
     }}
@@ -247,9 +325,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
         } else {
             ", Shape, WorldObject"
         },
-        base = setup.arm.base,
-        tip = setup.arm.tip,
-        accelerations = accelerations.join(", "),
+        mutable = if changed { "mut " } else { "" },
+        start = match &options.from {
+            Some(name) => format!("setup.state({name:?}).ok_or(\"no such pose\")?.to_vec()"),
+            None => "setup.home.clone()".to_string(),
+        },
         joints = setup.arm.joints.join(", "),
         x = at.x,
         y = at.y,
@@ -283,7 +363,9 @@ fn run(options: &Options) -> Result<bool> {
     if !setup.arm.hand.is_empty() {
         println!("  hand   {}", setup.arm.hand.join(", "));
     }
-    for other in setup.arms.iter().filter(|a| **a != setup.arm) {
+    // Those of an SRDF have names.
+    let others = setup.arms.iter().filter(|_| options.setup.srdf.is_none());
+    for other in others.filter(|a| **a != setup.arm) {
         println!("  other  --base {} --tip {}", other.base, other.tip);
     }
     let checked = |k: &usize| !chain.shaped_links(*k).is_empty();
@@ -294,6 +376,22 @@ fn run(options: &Options) -> Result<bool> {
         setup.scene.disabled_pairs().len()
     );
     println!("  home   {}", list(&setup.home));
+    if let Some(moveit) = &setup.moveit {
+        if let Some(group) = &moveit.group {
+            println!("  group  {group}");
+        }
+        let names = moveit.arms.iter().map(|(name, _)| &name[..]);
+        let more: Vec<_> = names
+            .filter(|n| Some(*n) != moveit.group.as_deref())
+            .collect();
+        if !more.is_empty() {
+            println!("  other  --group {}", more.join(" or --group "));
+        }
+        let poses: Vec<_> = moveit.states.iter().map(|(name, _)| &name[..]).collect();
+        if !poses.is_empty() {
+            println!("  poses  {}", poses.join(", "));
+        }
+    }
 
     let mut fine = true;
     for finding in &setup.findings {
@@ -315,11 +413,33 @@ fn run(options: &Options) -> Result<bool> {
         let object = WorldObject::new(format!("box{k}"), shape, at);
         setup.scene.add_object(object);
     }
-    let from = chain.forward_kinematics(&setup.home);
-    let goal = match options.to {
-        Some((at, angles)) => {
+    let state = |name: &str| {
+        let known = setup.state(name).map(<[f64]>::to_vec);
+        known.ok_or_else(|| {
+            let all = setup.moveit.iter().flat_map(|m| &m.states);
+            let all: Vec<_> = all.map(|(name, _)| &name[..]).collect();
+            match all.is_empty() {
+                true => format!("there is no pose '{name}': no SRDF file has any for this arm"),
+                false => format!("there is no pose '{name}', only {}", all.join(", ")),
+            }
+        })
+    };
+    let start = match &options.from {
+        Some(name) => state(name)?,
+        None => setup.home.clone(),
+    };
+    let from = chain.forward_kinematics(&start);
+    let mut pose = None;
+    let goal = match &options.to {
+        Some(To::Pose(name)) => {
+            let q = state(name)?;
+            let goal = chain.forward_kinematics(&q);
+            pose = Some(q);
+            goal
+        }
+        Some(To::Place(at, angles)) => {
             let turned = angles.map(|a| UnitQuaternion::from_euler_angles(a.x, a.y, a.z));
-            Isometry3::from_parts(Translation3::from(at), turned.unwrap_or(from.rotation))
+            Isometry3::from_parts(Translation3::from(*at), turned.unwrap_or(from.rotation))
         }
         None => from,
     };
@@ -330,11 +450,12 @@ fn run(options: &Options) -> Result<bool> {
     if options.to.is_some() {
         let begin = Instant::now();
         let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;
-        let path = planner.plan_to_pose(&setup.home, &goal, &ik, 8);
+        let path = match &pose {
+            Some(q) => planner.plan(&start, q).map(|p| p.0),
+            None => planner.plan_to_pose(&start, &goal, &ik, 8).map(|p| p.0),
+        };
         let timed = path
-            .and_then(|(path, _)| {
-                parameterize_collision_free(&setup.scene, &path, &Default::default())
-            })
+            .and_then(|path| parameterize_collision_free(&setup.scene, &path, &setup.timing()))
             .map(|(trajectory, _)| trajectory);
         let took = begin.elapsed().as_secs_f64() * 1e3;
         match timed {
@@ -350,7 +471,8 @@ fn run(options: &Options) -> Result<bool> {
                     ik: ik.clone(),
                     ..Default::default()
                 };
-                let why = explain(&setup.scene, &setup.home, Goal::Tool(&goal), &config)?;
+                let goal = pose.as_deref().map_or(Goal::Tool(&goal), Goal::Joints);
+                let why = explain(&setup.scene, &start, goal, &config)?;
                 println!("{why}");
             }
         }
@@ -370,7 +492,7 @@ fn run(options: &Options) -> Result<bool> {
             ik,
             ..Default::default()
         };
-        let record = PlanRecord::new(&setup.scene, &setup.home, Goal::Tool(&goal), config);
+        let record = PlanRecord::new(&setup.scene, &start, Goal::Tool(&goal), config);
         record.write(std::fs::File::create(folder.join("plan.rrarm"))?)?;
         println!(
             "Wrote main.rs, robot.srdf and plan.rrarm to {}. To look at the arm, open plan.rrarm under Plan Replay at <https://rsasaki0109.github.io/rust_robotics/>",
@@ -392,7 +514,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&options) {
+    let mut options = options;
+    match use_moveit(&mut options).and_then(|()| run(&options)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {

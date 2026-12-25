@@ -11,6 +11,7 @@
 //! | `PlanningScene`, ACM, Setup Assistant collision matrix | [`collision::PlanningScene`] |
 //! | Setup Assistant | [`setup::ArmSetup`] |
 //! | The program `xacro` | [`xacro`] |
+//! | `*_moveit_config` packages | [`moveit`] |
 //! | Mesh collision (FCL) | [`mesh::Mesh`] |
 //! | Octomap and its updater for point clouds | [`voxels::VoxelMap`] |
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
@@ -38,6 +39,7 @@ mod files;
 pub mod ik;
 pub mod load;
 pub mod mesh;
+pub mod moveit;
 pub mod pick_place;
 pub mod planner;
 pub mod record;

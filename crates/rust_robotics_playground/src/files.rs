@@ -26,11 +26,15 @@ pub fn ending(path: &str) -> String {
 
 /// Whether a robot description has files like this one that matter here.
 pub fn of_robot(path: &str) -> bool {
+    // Where the files of a robot are, in packages for MoveIt.
+    let path = path
+        .strip_suffix("/.setup_assistant")
+        .map_or(path, |_| "a.yaml");
     let hidden = path
         .split('/')
         .any(|part| part.starts_with('.') && part != "..");
     let endings = [
-        "urdf", "xacro", "xml", "yaml", "yml", "stl", "obj", "dae", "zip",
+        "urdf", "xacro", "srdf", "xml", "yaml", "yml", "stl", "obj", "dae", "zip",
     ];
     !hidden && endings.contains(&&ending(path)[..])
 }
@@ -164,10 +168,10 @@ mod web {
 
     // The File System API of browsers hands out folders through callbacks only.
     #[wasm_bindgen(inline_js = r#"
-const ENDINGS = /\.(urdf|xacro|xml|ya?ml|stl|obj|dae|zip)$/i;
+const ENDINGS = /\.(urdf|xacro|srdf|xml|ya?ml|stl|obj|dae|zip)$/i;
 const SKIPPED = new Set(['node_modules', 'build', 'log']);
 const MOST = 20000;
-const wanted = (path) => ENDINGS.test(path) && !/(^|\/)\.[^.]/.test(path);
+const wanted = (path) => /(^|\/)[^.][^/]*\/\.setup_assistant$/.test(path) || ENDINGS.test(path) && !/(^|\/)\.[^.]/.test(path);
 async function walk(entry, all) {
   if (all.length >= MOST) return;
   if (entry.isFile) {

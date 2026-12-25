@@ -36,9 +36,10 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::collision::{DisableReason, PlanningScene};
 use crate::files::{Packages, Source};
 use crate::ik::{solve_ik, IkConfig};
+use crate::moveit::{self, GroupState, Limits, MoveItSettings, Srdf};
 use crate::planner::{RrtConnect, RrtConnectConfig};
-use crate::robot_model::{Geometry, Joint, JointType, RobotModel};
-use crate::time_parameterization::parameterize_collision_free;
+use crate::robot_model::{Geometry, Joint, JointType, KinematicChain, RobotModel};
+use crate::time_parameterization::{parameterize_collision_free, TimeParameterizationConfig};
 use crate::xacro;
 
 pub use crate::files::Files;
@@ -55,6 +56,14 @@ pub struct SetupConfig {
     /// where there is none.
     pub base: Option<String>,
     pub tip: Option<String>,
+    /// An SRDF file: its groups are the arms, its named poses are known, and the
+    /// links that it says so of are not checked against each other. [`moveit::find`]
+    /// finds it in a package made for MoveIt.
+    pub srdf: Option<PathBuf>,
+    /// The group in it to use; the best one if there is none.
+    pub group: Option<String>,
+    /// A `joint_limits.yaml` of MoveIt, which goes before the limits of the URDF.
+    pub joint_limits: Option<PathBuf>,
     /// Random states to work out which links can touch.
     pub samples: usize,
     pub seed: u64,
@@ -69,6 +78,9 @@ impl Default for SetupConfig {
             xacro_arguments: Vec::new(),
             base: None,
             tip: None,
+            srdf: None,
+            group: None,
+            joint_limits: None,
             samples: 5_000,
             seed: 1,
             visuals: true,
@@ -127,8 +139,9 @@ pub enum Finding {
     },
     /// The joint may not move at any speed.
     NoVelocity(String),
-    /// A URDF has no limits on accelerations; these were assumed.
-    Accelerations(Vec<f64>),
+    /// A URDF has no limits on accelerations; these were assumed for these
+    /// joints.
+    Accelerations(Vec<(String, f64)>),
     /// The arm has fewer than six joints, so that not every tool pose is
     /// within reach.
     FewJoints(usize),
@@ -153,6 +166,36 @@ pub enum Finding {
     },
     /// No state was found in which nothing touches.
     NeverFree,
+    /// The SRDF says that these never touch, but they do, such as in this state.
+    /// They are checked.
+    NotNever {
+        first: String,
+        second: String,
+        /// Of all states; may be 0 as a rare state was looked for.
+        share: f64,
+        state: Vec<f64>,
+    },
+    /// The SRDF ignores that these touch, which they do only in this share of all
+    /// states: where they do, no plan goes around it.
+    Ignored {
+        first: String,
+        second: String,
+        reason: String,
+        share: f64,
+    },
+    /// No group of the SRDF is an arm, for these reasons: one that was found in the
+    /// robot is used.
+    NoGroup(Vec<String>),
+    /// The SRDF names these links and joints, which the robot does not have.
+    NotThere(Vec<String>),
+    /// These joints may go further than the URDF lets them, as the limits for
+    /// MoveIt say so.
+    Wider(Vec<String>),
+    /// This pose of the SRDF is of no use, for that reason.
+    BadPose { name: String, why: String },
+    /// The settings for MoveIt make it move at these shares of its velocity and
+    /// acceleration.
+    Slowed { velocity: f64, acceleration: f64 },
 }
 
 impl Finding {
@@ -167,10 +210,17 @@ impl Finding {
             | Self::OnlyVisible(_)
             | Self::Stuck(_)
             | Self::TouchAtZero { .. }
+            | Self::NotNever { .. }
+            | Self::Wider(_)
+            | Self::NoGroup(_)
+            | Self::BadPose { .. }
             | Self::RarelyFree { .. } => Severity::Warning,
             Self::VisualsUsed(_)
             | Self::Accelerations(_)
             | Self::FewJoints(_)
+            | Self::Ignored { .. }
+            | Self::NotThere(_)
+            | Self::Slowed { .. }
             | Self::AlwaysTouch { .. } => Severity::Note,
         }
     }
@@ -232,11 +282,11 @@ impl fmt::Display for Finding {
                 "{joint} has a velocity limit of 0: set it, or plans take for ever"
             ),
             Self::Accelerations(limits) => {
-                let limits: Vec<_> = limits.iter().map(|a| format!("{a:.1}")).collect();
+                let limits = limits.iter().map(|(joint, a)| format!("{joint} {a:.1}"));
                 write!(
                     f,
-                    "a URDF has no acceleration limits; assumed {} rad/s^2, twice the velocity limits. Put in those of the arm with set_acceleration_limits",
-                    limits.join(", ")
+                    "nothing says how fast these may accelerate; assumed twice their velocity limits: {} rad/s^2. Put in those of the arm with set_acceleration_limits or a joint_limits.yaml",
+                    limits.collect::<Vec<_>>().join(", ")
                 )
             }
             Self::FewJoints(dof) => write!(
@@ -260,6 +310,48 @@ impl fmt::Display for Finding {
                 write!(f, "{pairs}. Call allow_link_collision for those that do not touch on the real arm")
             }
             Self::NeverFree => write!(f, "found no state in which nothing touches"),
+            Self::NotNever { first, second, share, state } => {
+                let state: Vec<_> = state.iter().map(|q| format!("{q:.3}")).collect();
+                let often = match *share > 0.0 {
+                    true => format!("in {} of all states", percent(*share)),
+                    false => "in rare states".to_string(),
+                };
+                write!(
+                    f,
+                    "{first} and {second} do touch, {often}, such as at {}, although the SRDF says never, so MoveIt does not see it: checked here. If they do not touch on the real arm, call allow_link_collision",
+                    state.join(", ")
+                )
+            }
+            Self::Ignored { first, second, reason, share } => write!(
+                f,
+                "{first} and {second} are not checked, as the SRDF says ({reason}), but touch in {} of all states",
+                percent(*share)
+            ),
+            Self::NoGroup(why) => write!(
+                f,
+                "no group of the SRDF is an arm ({}): one that was found in the robot is used",
+                match why.is_empty() {
+                    true => "there is none".to_string(),
+                    false => listed(why),
+                }
+            ),
+            Self::NotThere(names) => write!(
+                f,
+                "the SRDF names what the robot does not have, which is left out: {}",
+                listed(names)
+            ),
+            Self::Wider(joints) => write!(
+                f,
+                "{} may go further than in the URDF, as the joint limits for MoveIt say",
+                listed(joints)
+            ),
+            Self::BadPose { name, why } => write!(f, "the pose '{name}' is of no use: {why}"),
+            Self::Slowed { velocity, acceleration } => write!(
+                f,
+                "moves at {} of its velocity and {} of its acceleration limits, as the settings for MoveIt say. ArmSetup::timing has that",
+                percent(*velocity),
+                percent(*acceleration)
+            ),
         }
     }
 }
@@ -313,6 +405,8 @@ pub struct ArmSetup {
     pub home: Vec<f64>,
     /// The worst first.
     pub findings: Vec<Finding>,
+    /// What is known from an SRDF and joint limits, if there were any.
+    pub moveit: Option<MoveItSettings>,
 }
 
 fn invalid(what: impl Into<String>) -> RoboticsError {
@@ -576,6 +670,32 @@ impl ArmSetup {
         Self::new(&files.text(&urdf)?, urdf.as_ref(), &packages, config)
     }
 
+    /// Reads the settings that were made for MoveIt: `path` is the folder of a
+    /// `*_moveit_config`, or an SRDF file in one. The robot is found from there, see
+    /// [`moveit::find`].
+    pub fn from_moveit(path: impl AsRef<Path>, config: &SetupConfig) -> RoboticsResult<Self> {
+        let arguments = &config.xacro_arguments;
+        let files = moveit::find(path, None, arguments, &config.package_dirs)?;
+        Self::from_urdf_file(&files.urdf, &files.config(config))
+    }
+
+    /// A pose of the SRDF.
+    pub fn state(&self, name: &str) -> Option<&[f64]> {
+        let mut all = self.moveit.iter().flat_map(|m| &m.states);
+        all.find(|(n, _)| n == name).map(|(_, q)| &q[..])
+    }
+
+    /// How fast to move: as in MoveIt if its settings say so, else as fast as the
+    /// limits let it.
+    pub fn timing(&self) -> TimeParameterizationConfig {
+        let settings = self.moveit.as_ref();
+        TimeParameterizationConfig {
+            velocity_scaling: settings.map_or(1.0, |m| m.velocity_scaling),
+            acceleration_scaling: settings.map_or(1.0, |m| m.acceleration_scaling),
+            ..Default::default()
+        }
+    }
+
     fn new(
         urdf: &str,
         path: &Path,
@@ -593,7 +713,35 @@ impl ArmSetup {
         let missing = model.load_some_meshes(|name| packages.source.read(&packages.find(name)?));
         shrink(&mut model, &mut findings)?;
 
-        let arms = find_arms(&model);
+        let mut limits = Limits::default();
+        if let Some(path) = &config.joint_limits {
+            let text = packages.source.read(path)?;
+            limits = Limits::parse(&String::from_utf8_lossy(&text))
+                .map_err(|e| invalid(format!("'{}': {e}", path.display())))?;
+            let wider = limits.apply(&mut model);
+            if !wider.is_empty() {
+                findings.push(Finding::Wider(wider));
+            }
+        }
+        let mut srdf = None;
+        if let Some(path) = &config.srdf {
+            let around = Packages::new(path, &config.package_dirs, packages.source);
+            srdf = Some(moveit::read_srdf(path, &around, &config.xacro_arguments)?);
+        }
+
+        let mut arms = find_arms(&model);
+        let mut settings = srdf.as_ref().map(|srdf| settings(srdf, &model));
+        if let Some(settings) = &mut settings {
+            let named = config.base.is_some() || config.tip.is_some();
+            arms = choose_group(settings, &arms, config.group.as_deref(), named)?;
+            if settings.arms.is_empty() {
+                let why = settings.others.iter();
+                let why = why.map(|(name, why)| format!("not {name}, as {why}"));
+                findings.push(Finding::NoGroup(why.collect()));
+            }
+        } else if config.group.is_some() {
+            return Err(invalid("a group needs the SRDF file that it is in"));
+        }
         let first = arms.first();
         let named = |name: &Option<String>, found: Option<&String>| {
             name.as_ref().or(found).cloned().ok_or_else(|| {
@@ -676,15 +824,67 @@ impl ArmSetup {
                 findings.push(Finding::NoVelocity(name.clone()));
             }
         }
-        let assumed = chain.joints().iter().map(|j| j.max_acceleration);
-        findings.push(Finding::Accelerations(assumed.collect()));
+        let mut chain = chain;
+        let given = |get: fn(&moveit::Limit) -> Option<f64>| {
+            let joints = chain.joints().iter();
+            joints.map(|j| get(&limits.of(&j.name))).collect::<Vec<_>>()
+        };
+        let accelerations = given(|l| l.max_acceleration);
+        let jerks = given(|l| l.max_jerk);
+        let joints = || chain.joints().iter().zip(&accelerations);
+        let assumed = joints().filter(|(_, given)| given.is_none());
+        let assumed: Vec<_> = assumed
+            .map(|(j, _)| (j.name.clone(), j.max_acceleration))
+            .collect();
+        if !assumed.is_empty() {
+            findings.push(Finding::Accelerations(assumed));
+        }
+        let all: Vec<f64> = joints()
+            .map(|(j, given)| given.unwrap_or(j.max_acceleration))
+            .collect();
+        chain.set_acceleration_limits(&all)?;
+        if jerks.iter().any(Option::is_some) {
+            let all = jerks.iter().map(|j| j.unwrap_or(f64::INFINITY));
+            chain.set_jerk_limits(&all.collect::<Vec<_>>())?;
+        }
+        let scaling = limits.velocity_scaling.or(limits.acceleration_scaling);
+        if scaling.is_some_and(|_| settings.is_none()) {
+            settings = Some(MoveItSettings::default());
+        }
+        if let Some(settings) = &mut settings {
+            settings.velocity_scaling = limits.velocity_scaling.unwrap_or(1.0);
+            settings.acceleration_scaling = limits.acceleration_scaling.unwrap_or(1.0);
+            let (velocity, acceleration) =
+                (settings.velocity_scaling, settings.acceleration_scaling);
+            if velocity.min(acceleration) < 1.0 {
+                findings.push(Finding::Slowed {
+                    velocity,
+                    acceleration,
+                });
+            }
+        }
         if chain.dof() < 6 {
             findings.push(Finding::FewJoints(chain.dof()));
         }
 
         let mut scene = PlanningScene::new(chain);
-        let touching = check_pairs(&mut scene, config, &mut findings);
-        let home = home(&scene, config, touching, &mut findings);
+        let touching = check_pairs(&mut scene, config, srdf.as_ref(), &mut findings);
+        let mut home = home(&scene, config, touching, &mut findings);
+        if let (Some(settings), Some(srdf)) = (&mut settings, &srdf) {
+            let missing = srdf.not_in(&model);
+            if !missing.is_empty() {
+                findings.push(Finding::NotThere(missing));
+            }
+            settings.states = named_states(srdf, settings, &scene, &mut findings);
+            let named = |name: &str| {
+                let mut all = settings.states.iter();
+                all.find(|(n, _)| n.eq_ignore_ascii_case(name))
+            };
+            let start = ["home", "ready"].into_iter().find_map(named);
+            if let Some((_, state)) = start {
+                home.clone_from(state);
+            }
+        }
         findings.sort_by_key(|f| std::cmp::Reverse(f.severity()));
         Ok(Self {
             model,
@@ -693,6 +893,7 @@ impl ArmSetup {
             scene,
             home,
             findings,
+            moveit: settings,
         })
     }
 
@@ -715,6 +916,7 @@ impl ArmSetup {
             ..Default::default()
         };
         let planner = RrtConnect::new(&self.scene, config)?;
+        let timing = self.timing();
         let (mut solving, mut planning) = (Vec::new(), Vec::new());
         let start = Instant::now();
         for _ in 0..count {
@@ -732,9 +934,8 @@ impl ArmSetup {
             trial.reached += usize::from(found.is_ok());
             let begin = Instant::now();
             let path = planner.plan_to_pose(&self.home, &pose, &ik, 8);
-            let timed = path.and_then(|(path, _)| {
-                parameterize_collision_free(&self.scene, &path, &Default::default())
-            });
+            let timed =
+                path.and_then(|(path, _)| parameterize_collision_free(&self.scene, &path, &timing));
             planning.push(begin.elapsed());
             trial.plans += 1;
             trial.planned += usize::from(timed.is_ok());
@@ -787,6 +988,130 @@ impl ArmSetup {
     }
 }
 
+/// The groups of an SRDF, by whether they are an arm of this robot.
+fn settings(srdf: &Srdf, model: &RobotModel) -> MoveItSettings {
+    let mut settings = MoveItSettings::default();
+    for group in &srdf.groups {
+        let name = group.name.clone();
+        match srdf.arm(group, model) {
+            Ok(arm) => settings.arms.push((name, arm)),
+            Err(why) => settings.others.push((name, why)),
+        }
+    }
+    settings
+}
+
+/// The arms of the groups, with the one to use first. `found` are those that the
+/// robot seems to have.
+fn choose_group(
+    settings: &mut MoveItSettings,
+    found: &[Arm],
+    wanted: Option<&str>,
+    by_links: bool,
+) -> RoboticsResult<Vec<Arm>> {
+    let all = &settings.arms;
+    let listed = || {
+        let arms = all.iter().map(|(name, _)| name.clone());
+        let others = settings.others.iter();
+        let others = others.map(|(name, why)| format!("not {name}, as {why}"));
+        arms.chain(others).collect::<Vec<_>>().join(", ")
+    };
+    let chosen =
+        match wanted {
+            Some(wanted) => {
+                let chosen = all.iter().position(|(name, _)| name == wanted);
+                Some(chosen.ok_or_else(|| {
+                    invalid(format!(
+                        "no arm is the group '{wanted}'; there is {}",
+                        listed()
+                    ))
+                })?)
+            }
+            None if by_links || all.is_empty() && !found.is_empty() => None,
+            None => {
+                // One that is an arm goes before one with a torso as well.
+                let is_found = |arm: &Arm| found.iter().any(|f| f.joints == arm.joints);
+                let best = (0..all.len()).rev();
+                let best = best.max_by_key(|&k| (is_found(&all[k].1), all[k].1.joints.len()));
+                Some(best.ok_or_else(|| {
+                    invalid(format!("no group of the SRDF is an arm: {}", listed()))
+                })?)
+            }
+        };
+    if all.is_empty() {
+        return Ok(found.to_vec());
+    }
+    let mut arms: Vec<Arm> = all.iter().map(|(_, arm)| arm.clone()).collect();
+    if let Some(chosen) = chosen {
+        settings.group = Some(all[chosen].0.clone());
+        arms.swap(0, chosen);
+        arms[1..].sort_by_key(|arm| all.iter().position(|(_, a)| a == arm));
+    }
+    Ok(arms)
+}
+
+/// The joints of the arm in a pose, or those that it leaves out.
+fn pose_of(state: &GroupState, chain: &KinematicChain) -> Result<Vec<f64>, Vec<String>> {
+    let value = |name: &str| state.joints.iter().find(|(n, _)| n == name);
+    let joints = chain.joints().iter();
+    let missing = joints.clone().filter(|j| value(&j.name).is_none());
+    let missing: Vec<String> = missing.map(|j| j.name.clone()).collect();
+    match missing.is_empty() {
+        true => Ok(joints.filter_map(|j| Some(value(&j.name)?.1)).collect()),
+        false => Err(missing),
+    }
+}
+
+/// The poses of the SRDF that the arm can be in.
+fn named_states(
+    srdf: &Srdf,
+    settings: &MoveItSettings,
+    scene: &PlanningScene,
+    findings: &mut Vec<Finding>,
+) -> Vec<(String, Vec<f64>)> {
+    let joints = scene.chain().joints();
+    let mut states: Vec<(String, Vec<f64>)> = Vec::new();
+    for state in &srdf.states {
+        let own = settings.group.as_ref() == Some(&state.group);
+        let bad = |why: String| Finding::BadPose {
+            name: state.name.clone(),
+            why,
+        };
+        let q = match pose_of(state, scene.chain()) {
+            Ok(q) => q,
+            Err(missing) => {
+                // One of another group is no mistake.
+                if own {
+                    findings.push(bad(format!("it leaves out {}", listed(&missing))));
+                }
+                continue;
+            }
+        };
+        if states.iter().any(|(name, _)| *name == state.name) {
+            continue;
+        }
+        let beyond = joints.iter().zip(&q).find(|(j, &q)| {
+            const ROUNDED: f64 = 1e-3;
+            !j.continuous && (q < j.lower - ROUNDED || q > j.upper + ROUNDED)
+        });
+        if let Some((joint, q)) = beyond {
+            findings.push(bad(format!(
+                "{} is at {q}, but goes from {} to {}",
+                joint.name, joint.lower, joint.upper
+            )));
+            continue;
+        }
+        let mut q = q;
+        scene.chain().clamp_to_limits(&mut q);
+        if let Some(touch) = scene.contacts(&q).first() {
+            findings.push(bad(format!("{} touches {}", touch.first, touch.second)));
+            continue;
+        }
+        states.push((state.name.clone(), q));
+    }
+    states
+}
+
 /// Two links, and in which share of all states they touch.
 type Touching = (String, String, f64);
 
@@ -795,6 +1120,7 @@ type Touching = (String, String, f64);
 fn check_pairs(
     scene: &mut PlanningScene,
     config: &SetupConfig,
+    srdf: Option<&Srdf>,
     findings: &mut Vec<Finding>,
 ) -> Vec<Touching> {
     /// Links that touch in more of all states do so by design.
@@ -812,10 +1138,69 @@ fn check_pairs(
         let shaped = chain.shaped_links(k).first();
         shaped.unwrap_or(&chain.link_names()[k]).clone()
     };
+    let named = srdf.map_or(Vec::new(), |srdf| {
+        let each = srdf.disabled.iter();
+        let all: Vec<_> = each.map(|(a, b, why)| (&a[..], &b[..], &why[..])).collect();
+        scene.pairs_with_all(&all)
+    });
+    // Whoever named a pose has been there: what touches in it does not on the real
+    // arm, if the SRDF says so as well.
+    let mut in_poses = Vec::new();
+    for state in srdf.iter().flat_map(|srdf| &srdf.states) {
+        if let Ok(mut q) = pose_of(state, scene.chain()) {
+            scene.chain().clamp_to_limits(&mut q);
+            let touches = scene.contacts(&q).into_iter();
+            in_poses.extend(touches.map(|touch| (touch.first, touch.second)));
+        }
+    }
+    let known = |scene: &PlanningScene, a: usize, b: usize| {
+        let of = |link: usize, name: &String| scene.chain().shaped_links(link).contains(name);
+        let mut all = in_poses.iter();
+        all.any(|(x, y)| of(a, x) && of(b, y) || of(a, y) && of(b, x))
+    };
     for pair in scene.sampled_pairs(config.samples, CLOSE, config.seed) {
         let (a, b) = pair.links;
         let share = pair.hits as f64 / config.samples.max(1) as f64;
         let (first, second) = (name(scene, a), name(scene, b));
+        if let Some((.., reasons)) = named.iter().find(|n| (n.0, n.1) == (a, b)) {
+            // The one that says most about the links goes first.
+            let of = |reason: &str| reasons.contains(reason);
+            let reason = match () {
+                () if share >= ALWAYS || of("User") => DisableReason::User,
+                () if of("Default") => DisableReason::Default,
+                () if of("Adjacent") => DisableReason::Adjacent,
+                () if reasons.iter().all(|r| *r == "Never") => DisableReason::Never,
+                () => DisableReason::User,
+            };
+            // Whoever wrote it did not mean that, but found no such state.
+            let touch = || match pair.close {
+                true => scene.state_where_close((a, b), 0.0, config.seed),
+                false => None,
+            };
+            if reason != DisableReason::Never || known(scene, a, b) {
+                if pair.hits > 0 && share < ALWAYS {
+                    findings.push(Finding::Ignored {
+                        first,
+                        second,
+                        reason: format!("{reason:?}"),
+                        share,
+                    });
+                }
+            } else if let Some(state) = touch() {
+                if share > 0.0 {
+                    touching.push((first.clone(), second.clone(), share));
+                }
+                findings.push(Finding::NotNever {
+                    first,
+                    second,
+                    share,
+                    state,
+                });
+                continue;
+            }
+            allowed.push((a, b, reason));
+            continue;
+        }
         if share >= ALWAYS {
             allowed.push((a, b, DisableReason::Default));
             findings.push(Finding::AlwaysTouch {
@@ -834,7 +1219,11 @@ fn check_pairs(
                 second,
                 share,
             });
-        } else if !pair.close && !scene.can_come_close((a, b), NEARLY, config.seed) {
+        } else if !pair.close
+            && scene
+                .state_where_close((a, b), NEARLY, config.seed)
+                .is_none()
+        {
             allowed.push((a, b, DisableReason::Never));
         }
     }

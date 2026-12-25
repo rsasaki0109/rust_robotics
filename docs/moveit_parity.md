@@ -61,8 +61,9 @@ the target.
 | FK, Jacobian | `forward_kinematics`, `link_poses`, `jacobian` | done |
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
 | `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes, voxels |
-| Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
+| Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is read as well, see [settings made for MoveIt](#settings-made-for-moveit) |
 | The program `xacro` | `xacro::from_file`, or `rr-arm` with a xacro file | done, see [xacro without ROS](#xacro-without-ros) |
+| `*_moveit_config` packages | `ArmSetup::from_moveit`, or `rr-arm` with the folder | done: groups, poses, pairs of links and joint limits, see [settings made for MoveIt](#settings-made-for-moveit) |
 | Setup Assistant as a whole | `setup::ArmSetup`, command `rr-arm`, and [in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) | done without questions: arm, tool, matrix and home state are worked out; writes an SRDF, no launch files or controllers |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
@@ -311,8 +312,42 @@ arms, and robots with two arms.
   can be dropped afterwards. 19 folders with robots, most of them from the lists above, opened with
   the arm moving 2.8 s after the drop (median) in Chromium, without a graphics card; 18 took less
   than 5 s and the Romeo 15 s, as it is slow to plan for. In programs: `ArmSetup::from_files`.
-- **Limits:** acceleration limits and grasps are not in a URDF and stay up to you. Nothing was tried
+- **Limits:** acceleration limits and grasps are not in a URDF and stay up to you, unless there are
+  [settings made for MoveIt](#settings-made-for-moveit). Nothing was tried
   on a real arm.
+
+### Settings made for MoveIt
+
+Whoever has a `*_moveit_config` need not set the arm up again:
+
+```text
+$ rr-arm moveit_resources_panda_moveit_config --to extended
+  group  panda_arm
+  poses  ready, extended
+WARNING: panda_link2 and panda_link6 do touch, in less than 1 % of all states, such as at 2.814,
+  0.701, 1.452, ..., although the SRDF says never, so MoveIt does not see it: checked here. ...
+```
+
+- **What is taken over:** the groups as arms (`--group`), named poses (`--from`, `--to`), links that
+  are not checked against each other, limits on positions, velocities, accelerations and jerks, and
+  the default scaling factors: with `ArmSetup::timing`, as `rr-arm` uses it, the arm moves as fast as
+  before. The robot is found from what the Setup Assistant noted down, or by the names in the SRDF; `rr-arm robot.urdf --moveit FOLDER` names it.
+- **What is not:** planners, solvers, controllers and sensors, which are settings of MoveIt's plugins.
+  Groups that branch, such as an arm with its fingers, are no arm here.
+- **What is checked:** poses beyond the limits or in collision, names that the robot does not have,
+  and pairs of links that the SRDF calls `Never`. The Setup Assistant writes that if they did not
+  touch in its random states, and from then on MoveIt lets them go through each other.
+- **What came of it:** 86 combinations of a robot and its settings, from 16 packages for UR, KUKA,
+  Elite, Kinova, Franka and others. For 27 of them the package with the robot was not there. The other 59 were set up in 0.2 s
+  (median, at most 4.2 s), and 1765 of 1770 random motions were planned. The joints of the group were those
+  that MoveIt 2.12 finds in all 59.
+- **In 13 of the 59, links touch that are called `Never`:** 9 KUKA Agilus, the Panda, alone and as a pair,
+  and 2 OpenMANIPULATOR-Y; 19 pairs in all. MoveIt's own collision check, told to look at
+  these pairs, says the same in each of the 19 states. Link 4 and 6 of a KR 7 R900 touch in 15 % of all states. That is so with the
+  shapes in those packages; whether the real arms touch was not tried. If a named pose has them
+  touch, the SRDF is believed, as somebody has been there.
+- **In the browser**, drop the `*_moveit_config` together with the robot's folder, or one after the other. 12
+  such pairs opened within 1.7 to 7.2 s. There are buttons for groups and poses.
 
 ### Xacro without ROS
 

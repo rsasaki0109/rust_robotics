@@ -98,3 +98,65 @@ fn makes_the_urdf_from_xacro_itself() {
     assert!(folder.join("out/robot.urdf").is_file());
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn takes_the_settings_made_for_moveit() {
+    let folder = folder("moveit");
+    let write = |path: &str, text: &str| {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let joints = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow",
+        "wrist_1",
+        "wrist_2",
+        "wrist_3",
+    ];
+    let pose = |name: &str, q: f64| {
+        let joints = joints.map(|j| format!("<joint name='{j}' value='{q}'/>"));
+        let joints = joints.concat();
+        format!("<group_state name='{name}' group='six'>{joints}</group_state>")
+    };
+    write("arm_description/urdf/arm.urdf", ARM6_URDF);
+    write(
+        "arm_moveit_config/package.xml",
+        "<package><name>arm_moveit_config</name><exec_depend>arm_description</exec_depend></package>",
+    );
+    write(
+        "arm_moveit_config/config/arm.srdf",
+        &format!(
+            "<robot name='arm'><group name='six'><chain base_link='base_link' tip_link='tool0'/></group>{}{}</robot>",
+            pose("home", 0.1),
+            pose("bent", 0.3)
+        ),
+    );
+    write(
+        "arm_moveit_config/config/joint_limits.yaml",
+        "default_velocity_scaling_factor: 0.1\ndefault_acceleration_scaling_factor: 0.1",
+    );
+    let (code, said) = run(
+        &folder,
+        &["arm_moveit_config", "--to", "bent", "--save", "out"],
+    );
+    assert_eq!(code, Some(0), "{said}");
+    for text in [
+        "group  six",
+        "poses  home, bent",
+        "moves at 10 %",
+        "Planned in",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let program = std::fs::read_to_string(folder.join("out/main.rs")).unwrap();
+    assert!(program.contains("arm.srdf") && program.contains(r#"group: Some("six".into())"#));
+    let given = ["arm_description/urdf/arm.urdf", "--moveit"];
+    let (code, said) = run(&folder, &[given[0], given[1], "arm_moveit_config"]);
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said) = run(&folder, &["arm_moveit_config", "--to", "nowhere"]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("only home, bent"), "{said}");
+    std::fs::remove_dir_all(folder).unwrap();
+}

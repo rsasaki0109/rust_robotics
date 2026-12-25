@@ -69,6 +69,12 @@ Xacro files work as they are, without ROS and without Python:
 that are there. On 328 real cases it made exactly what the original `xacro` makes
 ([how it compares](docs/moveit_parity.md#xacro-without-ros)).
 
+Coming from MoveIt? Give it your `*_moveit_config`: `rr-arm ur_moveit_config ur_type:=ur10e --to up`.
+Groups, poses, limits and ignored pairs of links are taken over, and checked: in 13 of 59
+published settings, among them those of the Panda, links that are said to never touch do, which MoveIt then
+does not see. MoveIt's own collision check confirms all 19 pairs
+([details](docs/moveit_parity.md#settings-made-for-moveit)).
+
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
 and the same happens in the browser. Drag the tool, and the arm plans its way there. The files stay on
 your computer.
