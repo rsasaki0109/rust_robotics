@@ -16,6 +16,8 @@ use rust_robotics::manipulation::time_parameterization::parameterize_collision_f
 use rust_robotics::manipulation::xacro::{self, Argument};
 use rust_robotics::manipulation::{PlanRecord, Shape, WorldObject};
 
+mod check;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const HELP: &str = "\
@@ -41,6 +43,10 @@ Options:
   --to NAME            plan to this pose of the SRDF
   --from NAME          start there, and not at home
   --urdf OUT           only write the URDF that a xacro file makes, - for here
+  --check              only say what is wrong with the robot and its settings for
+                       MoveIt, of all robots that the folder is for, and end with
+                       1 if there are errors, or with 2 if one could not be read
+  --strict             the same, and end with 1 if there are warnings as well
   --fix-srdf FOLDER    look at all links that the SRDF calls Never, and write its
                        files there again without the lines for those that do
                        touch, so that MoveIt checks them
@@ -53,12 +59,13 @@ to the place asked for.
 ";
 
 /// Where to go.
+#[derive(Clone)]
 enum To {
     Place(Vector3<f64>, Option<Vector3<f64>>),
     Pose(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options {
     file: PathBuf,
     urdf: Option<PathBuf>,
@@ -68,6 +75,8 @@ struct Options {
     /// What was found there.
     found: Option<moveit::MoveItFiles>,
     fix: Option<PathBuf>,
+    check: bool,
+    strict: bool,
     from: Option<String>,
     to: Option<To>,
     save: Option<PathBuf>,
@@ -104,6 +113,8 @@ fn options() -> Result<Option<Options>> {
             "--group" => options.setup.group = Some(value()?),
             "--from" => options.from = Some(value()?),
             "--urdf" => options.urdf = Some(value()?.into()),
+            "--check" => options.check = true,
+            "--strict" => (options.check, options.strict) = (true, true),
             "--fix-srdf" => options.fix = Some(value()?.into()),
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
@@ -599,7 +610,11 @@ fn main() -> ExitCode {
         }
     };
     let mut options = options;
-    match use_moveit(&mut options).and_then(|()| run(&options)) {
+    let done = match options.check {
+        true => check::check(&options, options.strict),
+        false => use_moveit(&mut options).and_then(|()| run(&options)),
+    };
+    match done {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {

@@ -190,3 +190,87 @@ fn takes_the_settings_made_for_moveit() {
     assert_eq!(run(&folder, &[robot, "--fix-srdf", "fixed"]).0, Some(2));
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// The program with the example of the action, once as on a computer and once as on
+/// GitHub.
+#[test]
+fn checks_as_the_action_does() {
+    let folder = folder("check");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actions/check-moveit/example");
+    let srdf = "arm_moveit_config/config/arm.srdf";
+    for file in [
+        srdf,
+        "arm_moveit_config/package.xml",
+        "arm_description/package.xml",
+        "arm_description/urdf/arm.urdf",
+    ] {
+        let to = folder.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(example.join(file), to).unwrap();
+    }
+    let check = |arguments: &[&str], github: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+        command.args(arguments).current_dir(&folder);
+        for name in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+            command.env_remove(name);
+        }
+        if github {
+            command.env("GITHUB_ACTIONS", "true");
+            command.env("GITHUB_WORKSPACE", &folder);
+            command.env("GITHUB_STEP_SUMMARY", folder.join("summary.md"));
+        }
+        let output = command.output().unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(said).unwrap())
+    };
+    let config = "arm_moveit_config";
+    let (code, said) = check(&[config, "--check", "--fix-srdf", "fixed"], false);
+    assert_eq!(code, Some(1), "{said}");
+    let place = format!("{srdf}:14: error: The SRDF says never, but shoulder and wrist do touch");
+    assert!(said.contains(&place), "{said}");
+    assert!(!said.contains("::error"), "{said}");
+    let (code, said) = check(&[config, "--check"], true);
+    assert_eq!(code, Some(1), "{said}");
+    let mark = format!("\n::error file={srdf},line=14,title=rr-arm::The SRDF says never");
+    assert!(said.contains(&mark), "{said}");
+    let summary = std::fs::read_to_string(folder.join("summary.md")).unwrap();
+    assert!(
+        summary.contains(&format!("| error | `{srdf}:14` | ")),
+        "{summary}"
+    );
+
+    // Whoever knows better can say so.
+    let text = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    let write = |text: &str| std::fs::write(folder.join(srdf), text).unwrap();
+    write(&text.replace("Never", "User"));
+    assert_eq!(check(&[config, "--check"], false).0, Some(0));
+    let fixed = std::fs::read_to_string(folder.join("fixed").join(srdf)).unwrap();
+    write(&fixed);
+    assert_eq!(check(&[config, "--strict"], false).0, Some(0));
+
+    // Folded up, which MoveIt refuses.
+    let folded = fixed.replace(r#"joint2" value="0""#, r#"joint2" value="2.9181""#);
+    write(&folded.replace(r#"joint3" value="0""#, r#"joint3" value="1.9797""#));
+    let (code, said) = check(&[config, "--check"], false);
+    assert_eq!(code, Some(0), "{said}");
+    let place = format!("{srdf}:6: warning: the pose 'straight'");
+    assert!(said.contains(&place), "{said}");
+    assert_eq!(check(&[config, "--strict"], false).0, Some(1));
+
+    // Another for a robot that is not there.
+    let other = fixed.replace("shoulder", "a").replace("elbow", "b");
+    let other = other.replace("wrist", "c").replace("base", "d");
+    std::fs::write(folder.join("arm_moveit_config/config/b.srdf"), other).unwrap();
+    let (code, said) = check(&[config, "--check"], false);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains("Not looked at") && said.contains("config/b.srdf"),
+        "{said}"
+    );
+
+    std::fs::remove_dir_all(folder.join("arm_description")).unwrap();
+    let (code, said) = check(&[config, "--check"], true);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("::error file=arm_moveit_config,title=rr-arm::could not be checked"));
+    std::fs::remove_dir_all(folder).unwrap();
+}

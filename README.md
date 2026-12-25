@@ -76,7 +76,13 @@ Groups, poses, limits and ignored pairs of links are taken over, and checked.
 `rr-arm YOUR_moveit_config --fix-srdf fixed` finds those that do touch and writes the files without these
 lines. In 13 of 59 published combinations of a robot and its settings, among them the Panda and 9 KUKA
 Agilus, MoveIt took states for good in which the robot touches itself. With the files written here it
-finds them ([details](docs/moveit_parity.md#an-srdf-that-misses-collisions)).
+finds them ([details](docs/moveit_parity.md#an-srdf-that-misses-collisions)). To have that looked at whenever
+your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/README.md):
+
+```yaml
+- uses: actions/checkout@v4
+- uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+```
 
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
 and the same happens in the browser. Drag the tool, and the arm plans its way there. The files stay on

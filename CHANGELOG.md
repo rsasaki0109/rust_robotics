@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- [`actions/check-moveit`](actions/check-moveit/README.md), a GitHub Action that
+  checks the MoveIt configurations of a repository without ROS and marks the lines
+  that are wrong, and `rr-arm --check` and `--strict` for other CI.
 - `rr-arm --fix-srdf FOLDER`, `ArmSetup::overlooked` and `MoveItFiles::without`, and a
   button under Your Arm: finds the links anywhere on a robot that an SRDF calls
   `Never` and that do touch, and writes its files, xacro as well, without those

@@ -376,6 +376,9 @@ Wrote fixed/kuka_kr_moveit_config/urdf/kr7_r900_3.srdf
 - **Tried with MoveIt:** it read the files as they were and as they were written, and was asked for
   all 27 states. Before, it found nothing wrong with those 14, and afterwards it did with all 26 that were
   changed. No pose with a name is refused that was not before.
+- **At every change:** a [GitHub Action](../actions/check-moveit/README.md) does that for whoever keeps a
+  robot on GitHub, without ROS, and marks the lines. It calls `rr-arm FOLDER --check`, which ends with 1 if
+  something is wrong and works on any other CI as well.
 - **Limits:** that is so with the shapes in those packages; whether the real arms touch was not tried.
   A pair of which nothing was found may still touch in some rare state.
 - **In programs:** `ArmSetup::overlooked` and `MoveItFiles::without`. In the browser: *Correct the SRDF for

@@ -57,7 +57,7 @@ serde_json = "1"
 
 [[bin]]
 name = "rr-arm"
-path = "src/bin/rr-arm.rs"
+path = "src/bin/rr-arm/main.rs"
 required-features = ["manipulation"]
 
 [[example]]
