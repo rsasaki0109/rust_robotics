@@ -60,7 +60,7 @@ pub use planner::{RrtConnect, RrtConnectConfig};
 pub use record::{PlanRecord, RecordedGoal, TaskRecord};
 pub use robot_model::{KinematicChain, RobotModel};
 pub use servo::{Servo, ServoCommand, ServoConfig, ServoStatus, ServoStep};
-pub use setup::{ArmSetup, SetupConfig};
+pub use setup::{ArmSetup, Files, SetupConfig};
 pub use task::{
     pick, put, Action, Direction, Gripper, Step, Straight, Target, Task, TaskConfig, TaskPlan,
 };

@@ -3471,6 +3471,7 @@ dependencies = [
  "rand",
  "roxmltree",
  "rust_robotics_core",
+ "web-time 1.1.0",
 ]
 
 [[package]]
@@ -3523,6 +3524,7 @@ dependencies = [
  "epaint_default_fonts",
  "getrandom 0.3.4",
  "js-sys",
+ "miniz_oxide",
  "nalgebra",
  "rand",
  "rand_distr",

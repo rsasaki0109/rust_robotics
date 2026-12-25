@@ -732,6 +732,13 @@ const playTiles = [
     link: "playground/?tab=arm&arm_view=compare&arm_cmp_case=straight&arm_cmp_frame=120"
   },
   {
+    id: "urdf", topic: "interaction",
+    title: "Your arm",
+    text: "Drop the folder with the URDF of your robot. See what is wrong with it, drag the tool anywhere, and watch the arm plan its way. Nothing to install, and nothing is sent.",
+    image: "assets/playground/your-arm.png",
+    link: "playground/?tab=urdf&urdf_sample=arm&urdf_box=1"
+  },
+  {
     id: "plan", topic: "interaction",
     title: "Plan replay",
     text: "Why does the arm find no path? See in 3D what touches at the goal, read the reason, and try what is suggested. Or see why a part cannot be picked and placed, or open your own recorded plan.",

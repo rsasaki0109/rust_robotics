@@ -1,0 +1,155 @@
+// An arm from the folder of its URDF: chosen, dropped, and put together.
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const state = (page) => page.locator('canvas').evaluate((c) => Object.fromEntries(
+  Object.entries(c.dataset).filter(([key]) => /^(plan|urdf)/.test(key))));
+
+async function ready(page, robot) {
+  await page.waitForFunction((robot) => {
+    const d = document.querySelector('canvas')?.dataset;
+    return d?.urdfReady === '1' && d.urdfRobot === robot
+      && d.planWorking === '0' && d.planWaypoints !== undefined && d.planShow === 'path';
+  }, robot, { timeout: 60000 });
+  return state(page);
+}
+
+// On phones the controls are below the scene.
+async function press(page, name, touch) {
+  const { width, height } = page.viewportSize();
+  const place = async () => JSON.parse((await state(page)).planActions)[name];
+  for (let i = 0; i < 40; i++) {
+    const p = await place();
+    if (p && p[1] > 60 && p[1] < height - 20) {
+      // Not while the page still glides.
+      await page.waitForTimeout(150);
+      if ((await place())?.[1] !== p[1]) continue;
+      if (touch) await page.touchscreen.tap(...p); else await page.mouse.click(...p);
+      return;
+    }
+    // Not over the scene, where scrolling zooms.
+    await page.mouse.move(touch ? width / 2 : 150, height - 30);
+    await page.mouse.wheel(0, p && p[1] <= 60 ? -150 : 150);
+    await page.waitForTimeout(300);
+  }
+  throw Error(`arm control unreachable: ${name}`);
+}
+
+// Six joints, one after the other; the third link is a mesh.
+function urdf() {
+  const link = (k) => {
+    const shape = k === 2
+      ? '<mesh filename="package://my_arm/meshes/link2.obj"/>'
+      : '<cylinder radius="0.03" length="0.08"/>';
+    return `<link name="l${k}"><collision><origin xyz="0 0 0.05"/><geometry>${shape}</geometry></collision></link>`;
+  };
+  const joint = (k) => `<joint name="j${k}" type="revolute"><parent link="l${k}"/><child link="l${k + 1}"/>
+    <origin xyz="0 0 0.15"/><axis xyz="${k % 2 ? '0 1 0' : '0 0 1'}"/>
+    <limit lower="-2" upper="2" velocity="2" effort="9"/></joint>`;
+  const each = (n, f) => Array.from({ length: n }, (_, k) => f(k)).join('\n');
+  return `<robot name="my_arm">${each(7, link)}${each(6, joint)}</robot>`;
+}
+const mesh = 'v -0.03 -0.03 -0.04\nv 0.03 -0.03 -0.04\nv 0 0.03 -0.04\nv 0 0 0.05\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n';
+
+async function dropped(page, paths) {
+  // As from the desktop: the only way to a folder.
+  const cdp = await page.context().newCDPSession(page);
+  const { width, height } = page.viewportSize();
+  const data = { items: [], files: paths, dragOperationsMask: 1 };
+  for (const type of ['dragEnter', 'dragOver', 'drop']) {
+    await cdp.send('Input.dispatchDragEvent', { type, x: width * 0.6, y: height * 0.5, data });
+  }
+  await cdp.detach();
+}
+
+export async function checkYourArm(page, shots, touch) {
+  const shot = async (name) => {
+    if (shots) await page.screenshot({ path: join(shots, `your-arm${touch ? '-phone' : ''}-${name}.png`) });
+  };
+  let d = await ready(page, 'arm.urdf');
+  assert.equal(d.urdfArm, 'base_link -> tool0, 6 joints');
+  assert.equal(d.urdfFindings, '');
+  assert(Number(d.planWaypoints) >= 2, 'it moves at once');
+  await page.waitForTimeout(600);
+  await shot('sample');
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.planPlaying === '0', null, { timeout: 60000 });
+
+  // Drag the tool, and send it there.
+  await press(page, 'goal', touch);
+  await page.waitForTimeout(300);
+  const before = (await state(page)).urdfGoal;
+  if (!touch) {
+    const [x, y] = JSON.parse((await state(page)).urdfTool);
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 20, y + 45, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForFunction((goal) => document.querySelector('canvas').dataset.urdfGoal !== goal, before);
+    assert.equal((await state(page)).planWaypoints, '0', 'not planned yet');
+    await press(page, 'plan', touch);
+    await ready(page, 'arm.urdf');
+  }
+  await press(page, 'box', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.planWorking === '1');
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.planWorking === '0', null, { timeout: 60000 });
+  assert(Number((await state(page)).planWaypoints) >= 2, 'past the box');
+  await page.waitForTimeout(400);
+  await shot('box');
+  await press(page, 'trial', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfTrial.endsWith('/50'), null, { timeout: 60000 });
+  assert(parseInt((await state(page)).urdfTrial, 10) >= 45);
+  const saving = page.waitForEvent('download');
+  await press(page, 'srdf', touch);
+  assert.equal((await saving).suggestedFilename(), 'robot.srdf');
+
+  // What is wrong with a file.
+  await press(page, 'mistakes', touch);
+  d = await ready(page, 'mistakes.urdf');
+  assert.match(d.urdfFindings, /1 mesh was not read, so link2 goes through things/);
+  assert.match(d.urdfFindings, /must be degrees/);
+  await page.waitForTimeout(300);
+  await shot('mistakes');
+
+  const folder = await mkdtemp(join(tmpdir(), 'your-arm-'));
+  try {
+    const robot = join(folder, 'my_arm');
+    await mkdir(join(robot, 'urdf'), { recursive: true });
+    await mkdir(join(robot, 'meshes'));
+    await mkdir(join(folder, 'alone'));
+    await writeFile(join(robot, 'package.xml'), '<package><name>my_arm</name></package>');
+    await writeFile(join(robot, 'urdf', 'my_arm.urdf'), urdf());
+    await writeFile(join(robot, 'meshes', 'link2.obj'), mesh);
+    await writeFile(join(folder, 'alone', 'robot.urdf'), urdf());
+
+    if (touch) {
+      // Phones have no folders to choose: the files alone.
+      const choosing = page.waitForEvent('filechooser');
+      await press(page, 'files', touch);
+      await (await choosing).setFiles([join(robot, 'urdf', 'my_arm.urdf'), join(robot, 'meshes', 'link2.obj')]);
+      d = await ready(page, 'my_arm.urdf');
+      assert.equal(d.urdfFindings, '');
+      return;
+    }
+    const choosing = page.waitForEvent('filechooser');
+    await press(page, 'folder', touch);
+    await (await choosing).setFiles(robot);
+    d = await ready(page, 'my_arm/urdf/my_arm.urdf');
+    assert.equal(d.urdfFindings, '');
+    assert.equal(d.urdfArm, 'l0 -> l6, 6 joints');
+
+    // The URDF first, and then the folder with what it lacks.
+    await dropped(page, [join(folder, 'alone', 'robot.urdf')]);
+    d = await ready(page, 'robot.urdf');
+    assert.match(d.urdfFindings, /1 mesh was not read, so l2 goes/);
+    await dropped(page, [join(robot, 'meshes')]);
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfFindings === '', null, { timeout: 60000 });
+    d = await ready(page, 'robot.urdf');
+    assert.equal(d.urdfError, '');
+    await page.waitForTimeout(300);
+    await shot('folder');
+  } finally {
+    await rm(folder, { recursive: true });
+  }
+}

@@ -257,6 +257,7 @@ mod tests {
             include_str!("slam/exploration/view.rs"),
             include_str!("slam_drive.rs"),
             include_str!("ui_kit.rs"),
+            include_str!("your_arm.rs"),
         ] {
             for line in source.lines() {
                 if line.trim_start().starts_with("//") {

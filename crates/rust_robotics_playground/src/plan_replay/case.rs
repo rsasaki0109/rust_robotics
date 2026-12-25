@@ -1,6 +1,7 @@
 //! What there is to see of a record: states of the arm, each in the scene as
 //! it is by then, the reasons, and the motion if there is one.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nalgebra::{Isometry3, Translation3};
@@ -94,7 +95,12 @@ pub struct Case {
     /// Postures at the goal, or ways to do the step that fails. Never empty.
     pub goals: Vec<Still>,
     pub path: Option<Path>,
+    /// What touches in the state asked for last.
+    touched: RefCell<Option<Touched>>,
 }
+
+/// Stage and state, and the names of what touches.
+type Touched = (usize, Vec<f64>, Vec<(String, String)>);
 
 /// States with the time at each, and the stage from then on.
 pub struct Path {
@@ -144,14 +150,58 @@ impl Path {
 }
 
 impl Case {
+    #[cfg(test)]
     pub fn new(record: Record) -> Result<Self, String> {
+        Self::after(record, None)
+    }
+
+    /// Takes what is the same from the one shown before.
+    pub fn after(record: Record, before: Option<&Self>) -> Result<Self, String> {
         match record {
-            Record::Plan(record) => Self::of_plan(record),
+            Record::Plan(record) => Self::of_plan(record, before),
             Record::Task(record) => Self::of_task(record),
         }
     }
 
-    fn of_plan(record: PlanRecord) -> Result<Self, String> {
+    /// Only the goal, in a state that reaches it, before there is a plan.
+    pub fn preview(record: PlanRecord, before: Option<&Self>) -> Self {
+        let still = |q: Vec<f64>, text: &str| Still {
+            stage: 0,
+            q,
+            goal: None,
+            better: None,
+            text: text.to_owned(),
+            touching: None,
+        };
+        let goal = still(record.start.clone(), "goal");
+        Self {
+            id: next_id(),
+            touched: RefCell::default(),
+            goals: vec![goal],
+            start: still(record.start.clone(), "start"),
+            stages: vec![Stage {
+                bodies: Bodies::new(&record.scene, before.map(|b| &b.stages[0])),
+                scene: record.scene.clone(),
+            }],
+            why: None,
+            path: None,
+            record: Record::Plan(record),
+        }
+    }
+
+    /// Whether nothing was planned yet.
+    pub fn is_preview(&self) -> bool {
+        self.why.is_none() && self.path.is_none()
+    }
+
+    /// Shows another goal of a preview.
+    pub fn show_goal(&mut self, q: Vec<f64>, goal: Isometry3<f64>, text: String) {
+        self.id = next_id();
+        let still = &mut self.goals[0];
+        (still.q, still.goal, still.text) = (q, Some(goal), text);
+    }
+
+    fn of_plan(record: PlanRecord, before: Option<&Self>) -> Result<Self, String> {
         let known = record.why.clone().filter(|why| !why.problems.is_empty());
         let (why, path) = match known {
             Some(why) => (Some(why), None),
@@ -199,10 +249,11 @@ impl Case {
         });
         Ok(Self {
             id: next_id(),
+            touched: RefCell::default(),
             goals: goals.collect(),
             start: still(record.start.clone(), "start".to_owned()),
             stages: vec![Stage {
-                bodies: Bodies::new(&record.scene, None),
+                bodies: Bodies::new(&record.scene, before.map(|b| &b.stages[0])),
                 scene: record.scene.clone(),
             }],
             why: why.map(Why::Plan),
@@ -270,6 +321,7 @@ impl Case {
         }
         Ok(Self {
             id: next_id(),
+            touched: RefCell::default(),
             goals,
             start,
             stages,
@@ -319,6 +371,13 @@ impl Case {
         if let Some(known) = &still.touching {
             return known.clone();
         }
+        // The same is asked for several times in each picture.
+        let mut last = self.touched.borrow_mut();
+        if let Some((stage, q, pairs)) = &*last {
+            if (*stage, q) == (still.stage, &still.q) {
+                return pairs.clone();
+            }
+        }
         let mut scene = self.stages[still.stage].scene.clone();
         scene.set_padding(scene.padding() + ROOM);
         let contacts = scene.contacts(&still.q).into_iter();
@@ -326,6 +385,7 @@ impl Case {
         // A link can have several shapes.
         let mut seen = std::collections::HashSet::new();
         pairs.retain(|p| seen.insert(p.clone()));
+        *last = Some((still.stage, still.q.clone(), pairs.clone()));
         pairs
     }
 

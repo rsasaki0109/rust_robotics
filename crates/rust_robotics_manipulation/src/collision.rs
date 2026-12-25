@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 use nalgebra::{Isometry3, Point3, Translation3, Vector3};
 use rand::rngs::StdRng;
@@ -1363,24 +1363,13 @@ impl PlanningScene {
         space.bodies
     }
 
-    /// Visit every checked pair with its distance; stop when `visit` returns
-    /// `false`.
-    fn for_each_pair(&self, q: &[f64], mut visit: impl FnMut(&str, &str, f64) -> bool) {
-        let bodies = self.world_bodies(q);
-        let links = self.link_pairs.iter().all(|&(i, j)| {
-            let distance = bodies[i].distance(&bodies[j], Need::EXACT);
-            visit(self.body_name(i), self.body_name(j), distance)
-        });
-        if !links {
-            return;
+    /// Names of the two of a pair.
+    fn pair_names(&self, pair: usize) -> (&str, &str) {
+        if let Some(&(i, j)) = self.link_pairs.get(pair) {
+            return (self.body_name(i), self.body_name(j));
         }
-        for &(i, k) in &self.object_pairs {
-            let object = &self.objects[k];
-            let distance = bodies[i].distance(&self.placed_objects[k], Need::EXACT);
-            if !visit(self.body_name(i), &object.name, distance) {
-                return;
-            }
-        }
+        let (i, k) = self.object_pairs[pair - self.link_pairs.len()];
+        (self.body_name(i), &self.objects[k].name)
     }
 
     /// Whether `q` is within joint limits and free of collisions.
@@ -1391,17 +1380,26 @@ impl PlanningScene {
     /// All pairs closer than the padding at `q`.
     pub fn contacts(&self, q: &[f64]) -> Vec<Contact> {
         let mut contacts = Vec::new();
-        let padding = self.padding;
-        self.for_each_pair(q, |first, second, distance| {
-            if distance <= padding {
+        let bodies = self.world_bodies(q);
+        // The distance matters only where it is within the padding.
+        let need = Need {
+            enough: self.padding + MOTION_MARGIN,
+            ..Need::EXACT
+        };
+        for pair in 0..self.pairs() {
+            if self.pair_gap(&bodies, pair) > self.padding {
+                continue;
+            }
+            let distance = self.pair_distance(&bodies, pair, need);
+            if distance <= self.padding {
+                let (first, second) = self.pair_names(pair);
                 contacts.push(Contact {
                     first: first.to_string(),
                     second: second.to_string(),
                     distance,
                 });
             }
-            true
-        });
+        }
         contacts
     }
 

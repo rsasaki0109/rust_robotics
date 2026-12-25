@@ -43,6 +43,13 @@ impl Camera {
         self.target += (up * by.y - right * by.x) * scale;
     }
 
+    /// How far something at `at` goes that is moved by this much on the screen.
+    pub fn drag(&self, at: &Point, by: Vec2, height: f32) -> Point {
+        let [right, up, forward] = self.axes();
+        let away = (at - self.target).dot(&forward) + self.distance;
+        (right * by.x - up * by.y) * (FIELD * away.max(NEAR) / height)
+    }
+
     /// How points come to be in a picture of this size.
     pub fn eye(&self, size: Vec2) -> Eye {
         let axes = self.axes();

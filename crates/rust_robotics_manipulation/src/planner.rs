@@ -2,7 +2,8 @@
 //! shortcut smoothing, MoveIt's default OMPL pipeline. Pose goals are
 //! turned into joint goals with IK, keeping only collision-free solutions.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use nalgebra::Isometry3;
 use rand::rngs::StdRng;

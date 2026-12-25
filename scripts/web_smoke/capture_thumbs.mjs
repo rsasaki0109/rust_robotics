@@ -57,6 +57,7 @@ const shots = [
   { name: 'pushing', query: 'tab=pushing', wait: 600 },
   { name: 'admm', query: 'tab=admm', wait: 2600 },
   { name: 'plan-replay', query: 'tab=plan&plan_sample=table', wait: 4000, size: [1280, 720], scale: 2 },
+  { name: 'your-arm', query: 'tab=urdf&urdf_sample=arm&urdf_box=1', wait: 1200, size: [1280, 720], scale: 2 },
   { name: 'drone', query: 'tab=drone&frame=30&playing=0&camera=chase&cinema=1', wait: 500, size: [1280, 760] },
 ];
 

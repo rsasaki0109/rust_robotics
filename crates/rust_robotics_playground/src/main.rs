@@ -20,6 +20,8 @@ mod slam;
 mod slam_drive;
 mod slam_nav;
 mod ui_kit;
+mod your_arm;
+mod zip;
 
 use app::PlaygroundApp;
 

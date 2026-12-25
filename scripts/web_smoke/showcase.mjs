@@ -6,9 +6,9 @@ const topics = [
   { id: 'planning', label: 'Planning', count: 3, tab: 'parking' },
   { id: 'perception', label: 'Localization & SLAM', count: 2, tab: 'slam' },
   { id: 'control', label: 'Control', count: 4, tab: 'mppi' },
-  { id: 'interaction', label: 'Manipulation & flight', count: 4, tab: 'arm' },
+  { id: 'interaction', label: 'Manipulation & flight', count: 5, tab: 'arm' },
 ];
-const ids = ['grid', 'sampling', 'parking', 'localization', 'slam', 'arena', 'replay', 'mppi', 'admm', 'arm', 'plan', 'pushing', 'drone'];
+const ids = ['grid', 'sampling', 'parking', 'localization', 'slam', 'arena', 'replay', 'mppi', 'admm', 'arm', 'urdf', 'plan', 'pushing', 'drone'];
 
 async function fits(page) {
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'showcase overflows horizontally');
@@ -145,7 +145,7 @@ export async function checkShowcase(page, home, shots, name) {
   await page.reload({ waitUntil: 'load' });
   await page.locator('[data-experiment-filter="interaction"][aria-pressed="true"]').waitFor();
   await page.locator('[data-experiment-filter="all"]').click();
-  assert.equal(await page.locator('.tile').count(), 13);
+  assert.equal(await page.locator('.tile').count(), 14);
   assert.equal(new URL(page.url()).searchParams.has('topic'), false);
   for (const link of await page.locator('.tile').all()) {
     const target = new URL(await link.getAttribute('href'), home);
@@ -173,7 +173,7 @@ export async function checkShowcase(page, home, shots, name) {
 
   await page.goto(`${home}?topic=unknown`, { waitUntil: 'load' });
   await page.locator('[data-experiment-filter="all"][aria-pressed="true"]').waitFor();
-  assert.equal(await page.locator('.tile').count(), 13);
+  assert.equal(await page.locator('.tile').count(), 14);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollBehavior), 'auto');
   await fits(page);

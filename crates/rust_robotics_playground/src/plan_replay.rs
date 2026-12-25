@@ -3,16 +3,17 @@
 //! of many steps, at the step that fails. Records come from
 //! `rust_robotics::manipulation::record`; some failures are made here.
 
-mod case;
+pub mod case;
 mod raster;
 mod sample;
 mod solid;
-mod view;
+pub mod view;
 
 #[cfg(target_arch = "wasm32")]
 use crate::files;
 use crate::files::Opened;
 use case::{Attempt, Case, Path, Record};
+use rust_robotics::manipulation::PlanRecord;
 use sample::Sample;
 
 /// Whether this is a recorded plan or task, of whatever version.
@@ -22,7 +23,7 @@ pub fn is_plan(file: &[u8]) -> bool {
 
 /// Which state of the arm is shown.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Show {
+pub enum Show {
     Start,
     Goal(usize),
     Path,
@@ -38,16 +39,18 @@ pub struct PlanReplayDemo {
     sample: Option<Sample>,
     /// What this plan is.
     title: String,
-    case: Option<Case>,
+    pub case: Option<Case>,
+    /// Why there is no case, if it is not an error.
+    waiting: &'static str,
     next: Option<Next>,
     /// The plan that failed, while one with a suggestion is shown.
     failed: Option<(String, Record)>,
     error: Option<String>,
-    show: Show,
-    playing: bool,
+    pub show: Show,
+    pub playing: bool,
     /// Time on the path \[s\].
     clock: f64,
-    view: view::View,
+    pub view: view::View,
     #[cfg(target_arch = "wasm32")]
     picker: files::Picker,
     /// Centres of widgets, for tests in the browser.
@@ -60,6 +63,7 @@ impl Default for PlanReplayDemo {
             sample: Some(Sample::Table),
             title: Sample::Table.label().to_owned(),
             case: None,
+            waiting: "Looking for the reasons…",
             next: None,
             failed: None,
             error: None,
@@ -75,6 +79,55 @@ impl Default for PlanReplayDemo {
 }
 
 impl PlanReplayDemo {
+    /// Without a plan, for another tab that has some to show.
+    pub fn empty() -> Self {
+        Self {
+            sample: None,
+            ..Default::default()
+        }
+    }
+
+    /// Nothing to see for now.
+    pub fn clear(&mut self, title: String, waiting: &'static str) {
+        self.wait(waiting);
+        self.title = title;
+        self.view.reset();
+    }
+
+    pub fn wait(&mut self, waiting: &'static str) {
+        self.waiting = waiting;
+        (self.case, self.next, self.failed, self.error) = (None, None, None, None);
+    }
+
+    /// Whether a plan is being made.
+    pub fn is_busy(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Whether the plan failed, or did before a suggestion was followed.
+    pub fn has_reasons(&self) -> bool {
+        self.failed.is_some() || self.case.as_ref().is_some_and(Case::fails)
+    }
+
+    /// The state that is shown.
+    pub fn still(&self) -> Option<case::Still> {
+        let case = self.case.as_ref()?;
+        Some(case.state(self.show, self.clock))
+    }
+
+    /// Plans and shows how that goes.
+    pub fn start(&mut self, title: String, record: PlanRecord) {
+        self.failed = None;
+        self.begin(title, Record::Plan(record));
+    }
+
+    /// Shows what comes before a plan.
+    pub fn preview(&mut self, case: Case) {
+        (self.next, self.failed, self.error) = (None, None, None);
+        (self.show, self.playing) = (Show::Goal(0), false);
+        self.case = Some(case);
+    }
+
     pub fn share_query(&self) -> String {
         // A file is not shared: only its owner has it.
         let sample = self.sample.unwrap_or(Sample::Table).slug();
@@ -154,7 +207,10 @@ impl PlanReplayDemo {
             }
             Some(_) => {
                 let next = self.next.take();
-                match next.and_then(|n| n.record.and_then(Case::new).into()) {
+                match next.map(|n| {
+                    let before = self.case.as_ref();
+                    n.record.and_then(|record| Case::after(record, before))
+                }) {
                     Some(Ok(case)) => {
                         self.show = case.first_view();
                         (self.clock, self.playing) = (0.0, self.show == Show::Path);
@@ -175,7 +231,7 @@ impl PlanReplayDemo {
         }
     }
 
-    fn place(&mut self, name: impl Into<String>, response: &egui::Response) {
+    pub fn place(&mut self, name: impl Into<String>, response: &egui::Response) {
         self.places.push((name.into(), response.rect.center()));
     }
 
@@ -234,7 +290,7 @@ impl PlanReplayDemo {
         );
     }
 
-    fn why(&mut self, ui: &mut egui::Ui) {
+    pub fn why(&mut self, ui: &mut egui::Ui) {
         crate::ui_kit::section(ui, "WHY IT FAILS");
         if self.next.is_some() {
             crate::ui_kit::hint(ui, "Looking into it…");

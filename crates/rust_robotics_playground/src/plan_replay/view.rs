@@ -36,8 +36,8 @@ type Solid = Rc<Vec<Triangle>>;
 
 /// Shapes of a scene as triangles.
 pub struct Bodies {
-    /// By link, in its frame.
-    links: Vec<Solid>,
+    /// By link, in its frame: while something moves, and when all is still.
+    links: Vec<[Solid; 2]>,
     held: Vec<Solid>,
     objects: Vec<Solid>,
     /// Length of the arm when stretched \[m\].
@@ -57,7 +57,10 @@ impl Bodies {
             let each = shapes
                 .iter()
                 .map(|s| solid::moved(&solid::of_geometry(&s.geometry), &s.origin));
-            Rc::new(each.flatten().collect())
+            let all: Vec<Triangle> = each.flatten().collect();
+            let fine = solid::coarse(&all, 20_000, [400.0, 100.0]);
+            let quick = solid::coarse(&fine, 2_500, [80.0, 32.0]);
+            [quick, fine].map(Rc::new)
         };
         let object = |o: &rust_robotics::manipulation::WorldObject| {
             let same = before.and_then(|b| {
@@ -90,16 +93,29 @@ struct Drawn {
     show: Show,
     camera: Camera,
     size: [usize; 2],
+    fine: bool,
 }
 
 #[derive(Default)]
 pub struct View {
     /// None: all is in sight.
     camera: Option<Camera>,
+    /// The goal can be dragged. By how much it was in this frame \[m\].
+    pub movable: bool,
+    pub moved: Option<Vector3<f64>>,
+    grabbed: bool,
+    /// Where the goal is on the page.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub shown: Option<Pos2>,
     drawn: Option<(Drawn, egui::TextureHandle)>,
 }
 
 impl View {
+    /// All is in sight again.
+    pub fn reset(&mut self) {
+        self.camera = None;
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn yaw(&self) -> f32 {
         self.camera.map_or(0.0, |c| c.yaw)
@@ -112,18 +128,19 @@ pub fn touching(case: &Case, still: &Still) -> Vec<String> {
     each.map(|(a, b)| format!("{a} touches {b}")).collect()
 }
 
-fn reach(case: &Case) -> f32 {
+pub fn reach(case: &Case) -> f32 {
     case.stages[0].bodies.reach
 }
 
 /// Links and named held objects where they are in a state.
 type InPlace = (Vec<Vec<Triangle>>, Vec<(String, Vec<Triangle>)>);
 
-fn in_place(case: &Case, still: &Still) -> InPlace {
+fn in_place(case: &Case, still: &Still, fine: bool) -> InPlace {
     let Stage { scene, bodies } = &case.stages[still.stage];
     let q = &still.q;
     let poses = scene.chain().link_poses(q);
-    let links = bodies.links.iter().zip(&poses);
+    let links = bodies.links.iter().map(|l| &l[usize::from(fine)]);
+    let links = links.zip(&poses);
     let held = scene.held_objects(q);
     let held = held.iter().zip(&bodies.held);
     (
@@ -143,9 +160,17 @@ fn overview(case: &Case, size: Vec2) -> Camera {
     let mut points: Vec<Point> = Vec::new();
     let first = &case.goals[0];
     for still in [&case.start, first] {
-        let (links, held) = in_place(case, still);
+        let (links, held) = in_place(case, still, false);
         points.extend(links.iter().flatten().flatten());
         points.extend(held.iter().flat_map(|h| &h.1).flatten());
+    }
+    if let Some(path) = &case.path {
+        // The way of the tool, or it would leave the picture.
+        for k in 0..=20 {
+            let (stage, q) = path.at(path.end() * f64::from(k) / 20.0);
+            let tool = case.stages[stage].scene.chain().forward_kinematics(&q);
+            points.push(tool.translation.vector.cast());
+        }
     }
     for pose in [first.goal, first.better] {
         points.extend(near(case, pose).map(|p| p.translation.vector.cast::<f32>()));
@@ -220,6 +245,7 @@ fn picture(
     show: Show,
     camera: &Camera,
     size: [usize; 2],
+    fine: bool,
 ) -> egui::ColorImage {
     let eye = camera.eye(Vec2::new(size[0] as f32, size[1] as f32));
     let width = (size[1] as f32 / 330.0).max(1.0);
@@ -244,7 +270,7 @@ fn picture(
     }
 
     let arm = |layer: &mut Layer, still: &Still, marked: bool| {
-        let (links, held) = in_place(case, still);
+        let (links, held) = in_place(case, still, fine);
         let names = scene.chain().link_names();
         let shaped = links.iter().zip(names).filter(|(link, _)| !link.is_empty());
         for (k, (link, name)) in shaped.enumerate() {
@@ -303,7 +329,18 @@ fn picture(
 #[cfg(test)]
 pub fn picture_of(case: &Case, show: Show, size: [usize; 2]) -> egui::ColorImage {
     let camera = overview(case, Vec2::new(size[0] as f32, size[1] as f32));
-    picture(case, &case.state(show, 0.0), show, &camera, size)
+    picture(case, &case.state(show, 0.0), show, &camera, size, true)
+}
+
+/// For a picture of a path that is moving, and of how many triangles.
+#[cfg(test)]
+pub fn time_to_draw(case: &Case, size: [usize; 2]) -> (std::time::Duration, usize) {
+    let camera = overview(case, Vec2::new(size[0] as f32, size[1] as f32));
+    let clock = web_time::Instant::now();
+    let still = case.state(Show::Path, 0.5);
+    picture(case, &still, Show::Path, &camera, size, false);
+    let links = case.stages[0].bodies.links.iter();
+    (clock.elapsed(), links.map(|l| l[0].len()).sum())
 }
 
 impl PlanReplayDemo {
@@ -312,20 +349,20 @@ impl PlanReplayDemo {
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let Some(case) = &self.case else {
             ui.painter_at(rect).rect_filled(rect, 6.0, BACKGROUND);
-            let text = "Looking for the reasons…";
-            let text = self.error.as_deref().unwrap_or(text);
+            let text = self.error.as_deref().unwrap_or(self.waiting);
             crate::ui_kit::overlay_text(ui, rect, text);
             return;
         };
         let still = case.state(self.show, self.clock);
 
-        let moves = self.turn(ui, rect, &response);
+        let moves = self.pull(ui, rect, &response) || self.turn(ui, rect, &response);
         let Some(case) = &self.case else { return };
         let camera = *self
             .view
             .camera
             .get_or_insert_with(|| overview(case, rect.size()));
-        let most = PIXELS[usize::from(!moves && !self.playing)];
+        let fine = !moves && !self.playing;
+        let most = PIXELS[usize::from(fine)];
         if moves {
             // Once more when it is still.
             ui.ctx().request_repaint();
@@ -340,11 +377,12 @@ impl PlanReplayDemo {
             show: self.show,
             camera,
             size,
+            fine,
         };
         let texture = match self.view.drawn.take() {
             Some((drawn, texture)) if drawn == wanted => texture,
             old => {
-                let image = picture(case, &still, self.show, &camera, size);
+                let image = picture(case, &still, self.show, &camera, size, fine);
                 let options = egui::TextureOptions::LINEAR;
                 match old {
                     Some((_, mut texture)) => {
@@ -378,6 +416,40 @@ impl PlanReplayDemo {
                 (TRAIL, "way of the tool"),
             ],
         );
+    }
+
+    /// Takes the goal along; whether it is held.
+    fn pull(&mut self, ui: &egui::Ui, rect: Rect, response: &egui::Response) -> bool {
+        /// Around the goal \[points\].
+        const NEAR: f32 = 34.0;
+        let view = &mut self.view;
+        view.moved = None;
+        let (true, Some(camera), Some(case)) = (view.movable, view.camera, &self.case) else {
+            return false;
+        };
+        let goal = &case.goals[0];
+        let tool = || case.stages[0].scene.chain().forward_kinematics(&goal.q);
+        let at: Point = goal.goal.unwrap_or_else(tool).translation.vector.cast();
+        let shown = camera.eye(rect.size()).place(&at);
+        let shown = shown.map(|at| rect.min + at.to_vec2());
+        view.shown = shown;
+        let over = |p: Option<Pos2>| {
+            let away = p.zip(shown).map(|(p, at)| p.distance(at));
+            away.is_some_and(|away| away < NEAR)
+        };
+        let primary = egui::PointerButton::Primary;
+        if response.drag_started_by(primary) {
+            view.grabbed = over(ui.input(|i| i.pointer.press_origin()));
+        }
+        view.grabbed &= response.dragged_by(primary);
+        if view.grabbed || over(response.hover_pos()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+        if view.grabbed && response.drag_delta() != Vec2::ZERO {
+            let by = camera.drag(&at, response.drag_delta(), rect.height());
+            view.moved = Some(by.cast());
+        }
+        view.grabbed
     }
 
     /// Turns the camera; whether it moved.
@@ -533,10 +605,6 @@ impl PlanReplayDemo {
 fn labels(ui: &egui::Ui, rect: Rect, case: &Case, still: &Still, camera: &Camera) {
     let eye = camera.eye(rect.size());
     let mut texts: Vec<(Point, String, Color32)> = Vec::new();
-    let (links, held) = in_place(case, still);
-    let names = case.stages[still.stage].scene.chain().link_names();
-    let named = names.iter().map(|n| &n[..]).zip(&links);
-    let bodies: Vec<_> = named.chain(held.iter().map(|h| (&h.0[..], &h.1))).collect();
     let mut by_body: Vec<(String, Vec<String>)> = Vec::new();
     for (first, second) in case.touching(still) {
         match by_body.iter_mut().find(|b| b.0 == first) {
@@ -544,6 +612,13 @@ fn labels(ui: &egui::Ui, rect: Rect, case: &Case, still: &Still, camera: &Camera
             None => by_body.push((first, vec![second])),
         }
     }
+    let (links, held) = match by_body.is_empty() {
+        true => Default::default(),
+        false => in_place(case, still, false),
+    };
+    let names = case.stages[still.stage].scene.chain().link_names();
+    let named = names.iter().map(|n| &n[..]).zip(&links);
+    let bodies: Vec<_> = named.chain(held.iter().map(|h| (&h.0[..], &h.1))).collect();
     for (first, seconds) in by_body.iter().take(4) {
         let body = bodies.iter().find(|b| b.0 == first);
         let Some((_, body)) = body.filter(|b| !b.1.is_empty()) else {

@@ -43,7 +43,7 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録した走行 (navigator_node の NAVIGATOR_RECORD) をそのまま再現
-cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ)
+cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF とそのフォルダ・.zip は Your Arm タブ)
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
 cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
@@ -93,7 +93,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - GitHub Actions: `.github/workflows/ci.yml`
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
-- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ 13 ケース, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
+- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ 14 ケース, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
 - Clippy/doc/fmtは `-D warnings` でエラー扱い
 
 ## 注意事項

@@ -19,7 +19,8 @@
 //! new appears on the way, the arm brakes at once.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use nalgebra::{DMatrix, DVector, Isometry3, Matrix3, Point3, Vector3, Vector6};
 use rust_robotics_core::{RoboticsError, RoboticsResult};

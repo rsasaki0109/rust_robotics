@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Your Arm in the playground: drop the folder with a URDF and its meshes on the
+  page, or a .zip of it, and `ArmSetup` runs in the browser. It shows the arm,
+  what is wrong with the file, and plans to wherever the tool is dragged.
+  In programs: `Files` and `ArmSetup::from_files`, which need no disk.
 - `rr-arm`, a command that needs nothing but the URDF of an arm: it finds the
   joints, the tool and the meshes, works out which links need no collision check
   and where to start from, says what is wrong with the file, tries random goals

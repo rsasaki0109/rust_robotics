@@ -62,7 +62,7 @@ the target.
 | KDL / TRAC-IK plugin | `ik::solve_ik`, `solve_ik_filtered` | done: LM damped least squares + random restarts |
 | `PlanningScene`, world objects, ACM | `collision::PlanningScene` | done: spheres, capsules, boxes, meshes, voxels |
 | Setup Assistant collision matrix (`Adjacent` / `Default` / `Never`), `disable_collisions` of an SRDF | `generate_collision_matrix`, `allow_from_srdf` | done; the rest of an SRDF is not read |
-| Setup Assistant as a whole | `setup::ArmSetup`, command `rr-arm` | done without questions: arm, tool, matrix and home state are worked out; writes an SRDF, no launch files or controllers |
+| Setup Assistant as a whole | `setup::ArmSetup`, command `rr-arm`, and [in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) | done without questions: arm, tool, matrix and home state are worked out; writes an SRDF, no launch files or controllers |
 | Collision padding | `set_padding` | done |
 | OMPL RRTConnect + path simplification | `planner::RrtConnect` (+ shortcutting) | done |
 | Pose goals via IK | `RrtConnect::plan_to_pose` | done; tries the closest solutions first, then all found at once |
@@ -303,7 +303,15 @@ arms, and robots with two arms.
 - **Motions that fail** are mostly those of a few arms: 5 of 13 on the arm of a Hextilt drone, and
   5 of 30 on each of the two OpenMANIPULATOR-Y. A plan is given 2 s; that their goals cannot be
   reached from the home state is likely, but was not proven.
-- **Limits:** a xacro file needs the program `xacro`. Acceleration limits and grasps are not in a
+- **In the browser**, [Your Arm](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf)
+  does the same with a folder that is dropped on the page, or a .zip. It shows the arm in 3D with
+  the list of what is wrong, plans to wherever the tool is dragged, says why when there is no way,
+  and saves the SRDF and the plan. Nothing is sent anywhere. If the meshes are missing, their folder
+  can be dropped afterwards. 19 folders with robots, most of them from the lists above, opened with
+  the arm moving 2.8 s after the drop (median) in Chromium, without a graphics card; 18 took less
+  than 5 s and the Romeo 15 s, as it is slow to plan for. In programs: `ArmSetup::from_files`.
+- **Limits:** a xacro file needs the program `xacro`, so the browser cannot open one: it says how to
+  make the URDF. Acceleration limits and grasps are not in a
   URDF and stay up to you. Nothing was tried on a real arm.
 
 ## Limited jerk

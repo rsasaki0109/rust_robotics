@@ -14,6 +14,7 @@ use crate::plan_replay::PlanReplayDemo;
 use crate::pushing::PushingDemo;
 use crate::sampling::SamplingDemo;
 use crate::slam::SlamDemo;
+use crate::your_arm::YourArmDemo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaygroundTab {
@@ -30,6 +31,7 @@ enum PlaygroundTab {
     DroneRace,
     DriveReplay,
     PlanReplay,
+    YourArm,
 }
 
 pub struct PlaygroundApp {
@@ -47,6 +49,7 @@ pub struct PlaygroundApp {
     drone_race_demo: DroneRaceDemo,
     drive_replay_demo: DriveReplayDemo,
     plan_replay_demo: PlanReplayDemo,
+    your_arm_demo: YourArmDemo,
     share_status: Option<&'static str>,
     onboarding_step: Option<u8>,
     recent_experiments: Vec<Experiment>,
@@ -90,6 +93,10 @@ impl PlaygroundApp {
         drive_replay_demo.apply_share_query(&query);
         let mut plan_replay_demo = PlanReplayDemo::default();
         plan_replay_demo.apply_share_query(&query);
+        let mut your_arm_demo = YourArmDemo::default();
+        your_arm_demo.apply_share_query(&query);
+        #[cfg(target_arch = "wasm32")]
+        crate::files::listen(&cc.egui_ctx);
         crate::engagement::track("playground_loaded");
         if !query.is_empty() {
             crate::engagement::track("shared_experiment_opened");
@@ -110,6 +117,7 @@ impl PlaygroundApp {
             drone_race_demo,
             drive_replay_demo,
             plan_replay_demo,
+            your_arm_demo,
             share_status: None,
             onboarding_step: (!crate::engagement::onboarding_complete() && query.is_empty())
                 .then_some(0),
@@ -122,13 +130,24 @@ impl PlaygroundApp {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = std::env::args_os().nth(1) {
-            app.open(crate::files::read(path.as_ref()));
+            let path = std::path::Path::new(&path);
+            match crate::files::around(path) {
+                Some(folder) => app.open_robot(folder),
+                None => app.open(crate::files::read(path)),
+            }
         }
         app
     }
 
     /// Shows a recording in the tab it is for.
     fn open(&mut self, file: crate::files::Opened) {
+        let file = match file {
+            Ok((name, bytes)) if crate::files::of_robot(&name) => {
+                let handle = crate::files::Handle::Bytes(bytes.into());
+                return self.open_robot(vec![(name, handle)]);
+            }
+            other => other,
+        };
         let tab = match &file {
             Ok((_, bytes)) if crate::plan_replay::is_plan(bytes) => PlaygroundTab::PlanReplay,
             Ok((_, bytes)) if crate::drive_replay::is_drive(bytes) => PlaygroundTab::DriveReplay,
@@ -143,8 +162,17 @@ impl PlaygroundApp {
         self.select_tab(tab);
     }
 
+    /// Shows an arm from the files of its description.
+    fn open_robot(&mut self, folder: crate::files::Folder) {
+        self.your_arm_demo.open(folder);
+        self.select_tab(PlaygroundTab::YourArm);
+    }
+
     /// Files dropped anywhere on the page, or chosen.
     fn take_files(&mut self, ctx: &egui::Context) {
+        if let Some(folder) = crate::files::folder(ctx) {
+            return self.open_robot(folder);
+        }
         let file = crate::files::dropped(ctx);
         #[cfg(target_arch = "wasm32")]
         let file = file
@@ -170,6 +198,7 @@ impl PlaygroundApp {
             PlaygroundTab::DroneRace => "Drone Race",
             PlaygroundTab::DriveReplay => "Drive Replay",
             PlaygroundTab::PlanReplay => "Plan Replay",
+            PlaygroundTab::YourArm => "Your Arm",
         }
     }
 
@@ -188,6 +217,7 @@ impl PlaygroundApp {
             PlaygroundTab::DroneRace => self.drone_race_demo.share_query(),
             PlaygroundTab::DriveReplay => self.drive_replay_demo.share_query(),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.share_query(),
+            PlaygroundTab::YourArm => self.your_arm_demo.share_query(),
         }
     }
 
@@ -214,6 +244,7 @@ impl PlaygroundApp {
         self.arm_demo.apply_share_query(query);
         self.drive_replay_demo.apply_share_query(query);
         self.plan_replay_demo.apply_share_query(query);
+        self.your_arm_demo.apply_share_query(query);
         self.share_status = None;
     }
 
@@ -333,6 +364,9 @@ impl PlaygroundApp {
             PlaygroundTab::PlanReplay => {
                 "Why does the arm find no path? Open a recorded plan, see what touches, try what helps."
             }
+            PlaygroundTab::YourArm => {
+                "Drop the folder with the URDF of your robot: see what is wrong with it, and let the arm plan."
+            }
         }
     }
 }
@@ -353,12 +387,13 @@ impl PlaygroundTab {
             "drone" => Some(Self::DroneRace),
             "replay" => Some(Self::DriveReplay),
             "plan" => Some(Self::PlanReplay),
+            "urdf" => Some(Self::YourArm),
             _ => None,
         }
     }
 }
 
-const TABS: [PlaygroundTab; 13] = [
+const TABS: [PlaygroundTab; 14] = [
     PlaygroundTab::GridPlanners,
     PlaygroundTab::Sampling,
     PlaygroundTab::Parking,
@@ -372,6 +407,7 @@ const TABS: [PlaygroundTab; 13] = [
     PlaygroundTab::DroneRace,
     PlaygroundTab::DriveReplay,
     PlaygroundTab::PlanReplay,
+    PlaygroundTab::YourArm,
 ];
 
 /// Below this width \[points\] the controls move below the scene (phones).
@@ -396,6 +432,7 @@ impl PlaygroundApp {
             PlaygroundTab::DroneRace => self.drone_race_demo.controls(ctx, ui),
             PlaygroundTab::DriveReplay => self.drive_replay_demo.controls(ctx, ui),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.controls(ctx, ui),
+            PlaygroundTab::YourArm => self.your_arm_demo.controls(ctx, ui),
         }
     }
 
@@ -414,6 +451,7 @@ impl PlaygroundApp {
             PlaygroundTab::DroneRace => self.drone_race_demo.scene(ctx, ui),
             PlaygroundTab::DriveReplay => self.drive_replay_demo.scene(ctx, ui),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.scene(ctx, ui),
+            PlaygroundTab::YourArm => self.your_arm_demo.scene_ui(ctx, ui),
         }
     }
 

@@ -18,7 +18,8 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use nalgebra::{DMatrix, DVector, Isometry3};
 use rand::rngs::StdRng;
