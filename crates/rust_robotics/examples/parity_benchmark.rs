@@ -19,6 +19,7 @@
 //! `--robot URDF`, `--packages FOLDER`, `--chain BASE,TIP` (another arm for the
 //! MoveIt queries, with its meshes), `--scale S` (size of the table scene) and
 //! `--voxels SIZE` (the table as two depth cameras see it, not as boxes),
+//! `--jerk K` (limits on the jerk, K times those on the acceleration),
 //! `--runs N` (closed-loop runs per kind, default 12), `--map FILE` (use a
 //! 20 m piece of this PGM map, chosen by the seed, instead of a generated
 //! office). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
@@ -143,6 +144,11 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--voxels" => {
                 let size = args.get(i + 1).ok_or("--voxels needs a size")?;
                 options.robot.voxels = Some(size.parse()?);
+                i += 1;
+            }
+            "--jerk" => {
+                let jerk = args.get(i + 1).ok_or("--jerk needs a number")?;
+                options.robot.jerk = Some(jerk.parse()?);
                 i += 1;
             }
             "--map" => {
@@ -706,6 +712,8 @@ struct Robot {
     scale: f64,
     /// Size of the voxels if the table is only known from cameras \[m\].
     voxels: Option<f64>,
+    /// Limit on the jerk of each joint over that on its acceleration \[1/s\].
+    jerk: Option<f64>,
 }
 
 impl Default for Robot {
@@ -717,6 +725,7 @@ impl Default for Robot {
             tip: "tool0".into(),
             scale: 1.0,
             voxels: None,
+            jerk: None,
         }
     }
 }
@@ -724,7 +733,7 @@ impl Default for Robot {
 impl Robot {
     fn to_json(&self) -> Value {
         json!({"urdf": self.urdf, "packages": self.packages, "base": self.base,
-               "tip": self.tip, "scale": self.scale, "voxels": self.voxels})
+               "tip": self.tip, "scale": self.scale, "voxels": self.voxels, "jerk": self.jerk})
     }
 
     fn from_json(value: &Value) -> Self {
@@ -736,6 +745,7 @@ impl Robot {
             tip: text("tip"),
             scale: value["scale"].as_f64().unwrap_or(1.0),
             voxels: value["voxels"].as_f64(),
+            jerk: value["jerk"].as_f64(),
         }
     }
 
@@ -798,7 +808,13 @@ impl Robot {
             Some(file) => RobotModel::from_urdf_file(file, &[&self.packages])?,
             None => RobotModel::from_urdf_str(ARM6_URDF)?,
         };
-        let mut scene = PlanningScene::new(model.chain(&self.base, &self.tip)?);
+        let mut chain = model.chain(&self.base, &self.tip)?;
+        if let Some(jerk) = self.jerk {
+            let joints = chain.joints().iter();
+            let limits: Vec<f64> = joints.map(|j| j.max_acceleration * jerk).collect();
+            chain.set_jerk_limits(&limits)?;
+        }
+        let mut scene = PlanningScene::new(chain);
         for (name, half, at) in self.objects() {
             scene.add_object(WorldObject::new(
                 name,
@@ -979,6 +995,12 @@ fn export_moveit(dir: &Path, options: &Options) -> Result<()> {
             "  {}:\n    has_velocity_limits: true\n    max_velocity: {:?}\n    has_acceleration_limits: true\n    max_acceleration: {:?}\n",
             j.name, j.max_velocity, j.max_acceleration
         ));
+        if j.max_jerk.is_finite() {
+            limits.push_str(&format!(
+                "    has_jerk_limits: true\n    max_jerk: {:?}\n",
+                j.max_jerk
+            ));
+        }
     }
     write(&dir.join("joint_limits.yaml"), limits)?;
 
@@ -1175,6 +1197,10 @@ struct ArmScore {
     tilts: Vec<f64>,
     worst_v_ratio: f64,
     worst_a_ratio: f64,
+    /// Largest jerk between two samples over its limit.
+    jerks: Vec<f64>,
+    /// Largest acceleration in the first or last sample over its limit.
+    jolts: Vec<f64>,
 }
 
 fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
@@ -1187,6 +1213,7 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
     let n = query_list.len();
     let v_max: Vec<f64> = chain.joints().iter().map(|j| j.max_velocity).collect();
     let a_max: Vec<f64> = chain.joints().iter().map(|j| j.max_acceleration).collect();
+    let j_max: Vec<f64> = chain.joints().iter().map(|j| j.max_jerk).collect();
     let rows = |v: &Value| -> Vec<Vec<f64>> {
         v.as_array()
             .into_iter()
@@ -1215,6 +1242,8 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
             tilts: vec![f64::NAN; n],
             worst_v_ratio: 0.0,
             worst_a_ratio: 0.0,
+            jerks: vec![f64::NAN; n],
+            jolts: vec![f64::NAN; n],
         };
         for r in data["results"].as_array().into_iter().flatten() {
             let id = r["id"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -1242,6 +1271,27 @@ fn score_moveit(dir: &Path) -> Result<Vec<ArmScore>> {
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::NAN);
             score.lengths[id] = path_length(&positions);
+            let times: Vec<f64> = r["times"]
+                .as_array()
+                .map(|t| t.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            let accelerations = rows(&r["accelerations"]);
+            if times.len() == accelerations.len()
+                && accelerations.iter().all(|a| a.len() == chain.dof())
+            {
+                let mut worst = 0.0f64;
+                for k in 1..times.len() {
+                    let change = accelerations[k].iter().zip(&accelerations[k - 1]);
+                    for ((new, old), most) in change.zip(&j_max) {
+                        let jerk = (new - old).abs() / (times[k] - times[k - 1]);
+                        worst = worst.max(jerk / most);
+                    }
+                }
+                score.jerks[id] = worst;
+                let ends = accelerations.iter().take(1).chain(accelerations.last());
+                let ends = ends.flat_map(|a| a.iter().zip(&a_max));
+                score.jolts[id] = ends.map(|(a, most)| a.abs() / most).fold(0.0, f64::max);
+            }
             // Clearance along the trajectory, with straight joint motions
             // between samples checked every 0.01 rad.
             let mut worst = f64::INFINITY;
@@ -1387,6 +1437,18 @@ fn compare(dir: &Path) -> Result<()> {
             ));
         }
         report.push_str(&compare_states(&dir.join("moveit"))?);
+        if arm.iter().any(|s| s.jerks.iter().any(|&j| j > 0.0)) {
+            report.push_str("\n| Planner | Peak jerk between samples over its limit | Trajectories more than 1 % beyond | Peak a/a_max in the first or last sample |\n|---|---|---|---|\n");
+            for s in &arm {
+                let worst = s.jerks.iter().copied().fold(0.0, f64::max);
+                let jolt = s.jolts.iter().copied().fold(0.0, f64::max);
+                let beyond = s.jerks.iter().filter(|j| **j > 1.01).count();
+                report.push_str(&format!(
+                    "| {} | {worst:.2} | {beyond} | {jolt:.2} |\n",
+                    s.planner
+                ));
+            }
+        }
         let queries = fs::read_to_string(dir.join("moveit/queries.json"))?;
         let queries: Value = serde_json::from_str(&queries)?;
         if let Some(tolerance) = queries["upright_tolerance"].as_f64() {

@@ -735,6 +735,11 @@ impl PlanningScene {
         &self.chain
     }
 
+    /// See [`KinematicChain::set_jerk_limits`].
+    pub fn set_jerk_limits(&mut self, limits: &[f64]) -> RoboticsResult<()> {
+        self.chain.set_jerk_limits(limits)
+    }
+
     pub fn objects(&self) -> &[WorldObject] {
         &self.objects
     }

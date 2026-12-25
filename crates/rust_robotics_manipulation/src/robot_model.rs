@@ -516,6 +516,9 @@ pub struct ChainJoint {
     /// Not in URDF; MoveIt reads it from `joint_limits.yaml`. Defaults to
     /// twice the velocity limit.
     pub max_acceleration: f64,
+    /// Largest change of the acceleration per second, not in URDF either.
+    /// Infinite unless it is set, and then not limited.
+    pub max_jerk: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -701,6 +704,7 @@ impl KinematicChain {
                         upper,
                         max_velocity: limits.velocity.abs().max(1e-6),
                         max_acceleration: 2.0 * limits.velocity.abs().max(1e-6),
+                        max_jerk: f64::INFINITY,
                     });
                     Some(joints.len() - 1)
                 }
@@ -799,6 +803,20 @@ impl KinematicChain {
         }
         for (joint, &a) in self.joints.iter_mut().zip(limits) {
             joint.max_acceleration = a;
+        }
+        Ok(())
+    }
+
+    /// Limit the jerk, one value per joint \[rad/s^3 or m/s^3\]: how fast
+    /// accelerations may change. Infinity for no limit.
+    pub fn set_jerk_limits(&mut self, limits: &[f64]) -> RoboticsResult<()> {
+        if limits.len() != self.joints.len() || limits.iter().any(|&j| j.is_nan() || j <= 0.0) {
+            return Err(RoboticsError::InvalidParameter(
+                "need one positive jerk limit per joint".to_string(),
+            ));
+        }
+        for (joint, &j) in self.joints.iter_mut().zip(limits) {
+            joint.max_jerk = j;
         }
         Ok(())
     }

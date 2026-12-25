@@ -53,7 +53,8 @@ the target.
 | Pick and place of the MoveIt Task Constructor | `pick_place::PickPlace`, `box_grasps` | done for a fixed order of stages; no freely composed tasks, no finger motions |
 | Mesh collision (FCL) | `mesh::Mesh` | done, exact for hollow shapes too |
 | Octomap and its updater for point clouds | `voxels::VoxelMap`, `Shape::Voxels` | done: points in, voxels out; no depth images, no reading of octomap files |
-| Ruckig jerk-limited smoothing, servoing (MoveIt Servo) | — | todo |
+| Ruckig jerk-limited smoothing | `time_parameterization::parameterize_smooth`, `set_jerk_limits` | done, for whole trajectories |
+| Servoing (MoveIt Servo) | — | todo |
 | Path constraints (orientation, position) | `constrained::ConstrainedRrtConnect` | done; one axis or the whole orientation, position box; no joint or visibility constraints |
 | Planning request adapters | — | todo |
 
@@ -226,6 +227,42 @@ solved a query if one of its attempts did, ours only if the first did.
 - **Limits:** no DAE files, and something wholly inside a mesh whose surface has
   gaps may not be noticed.
 
+## Limited jerk
+
+The fastest trajectory switches accelerations at once, which makes real arms shake.
+`set_jerk_limits` limits how fast they may change. `parameterize_smooth` then
+averages the fastest trajectory over a moving window just wide enough. An average
+exceeds neither the speeds nor the accelerations that go into it, so those limits
+hold as before. The motion takes as much longer as the window is wide; lower speeds
+and accelerations allow a narrower one, so the best mix is searched for. From rest
+to rest along a line that comes within 5 % of the theoretical optimum. Corners are
+cut a little more, so the result is checked for collisions and constraints, and
+made gentler if it fails.
+
+The comparison above with limits on the jerk of ten times those on the acceleration
+(`--jerk 10`; accelerations take 0.1 s to build up), MoveIt with its Ruckig
+smoothing, 30 queries per arm not used to develop this (`--seed 600`):
+
+| | Solved, ours | MoveIt 2 | Plan time, ours | MoveIt 2, if in time | Motion, ours | MoveIt 2 | Beyond the jerk limit, ours | MoveIt 2 |
+|---|---|---|---|---|---|---|---|---|
+| Panda (7 joints) | 30/30 | 29/30 | **1.8 ms** | 32.5 ms | 1.62 s | 2.10 s | 0 | 9 |
+| UR5e | 30/30 | 29/30 | **2.0 ms** | 39.5 ms | 1.52 s | 2.54 s | 0 | 13 |
+| UR10 | 30/30 | 29/30 | **2.1 ms** | 31.5 ms | 1.48 s | 2.77 s | 0 | 13 |
+| Fanuc | 30/30 | 30/30 | **3.2 ms** | 30.0 ms | 1.26 s | 1.38 s | 0 | 17 |
+
+- **Beyond the limit** counts trajectories whose acceleration changes by more than
+  1 % too much from one sample to the next, up to twice as fast as allowed for MoveIt.
+- **Start and end:** not counted there, MoveIt's trajectories set off and stop at up to
+  full acceleration at once. Ours build it up from zero, and down again.
+- **Per query** ours is 15 times faster (median) and faster in 114 of the 117 that
+  both solved, attempts out of time (0 to 43 %) not counted. Without limits on the
+  jerk it is about three times quicker still.
+- **Touching:** none of our trajectories, two of MoveIt's.
+- **With the tool kept upright** (development seed 0) as many queries were solved
+  as without limits, and motions take 1.96 instead of 1.85 s.
+- **Limits:** starts and ends at rest only. MoveIt's trajectories have a sample
+  every 0.1 s and ours every 0.01 s; what happens in between is not scored.
+
 ## Obstacles from point clouds
 
 What stands around the arm need not be described: `VoxelMap` gathers the points of
@@ -348,5 +385,4 @@ grasps, distances and symmetric final poses. 120 tasks not used to develop this
 
 1. Extend the parity benchmark to more scenes and to MoveIt's other planners.
 2. Pick and place with finger motions, handing over, and stages in any order.
-3. Jerk-limited smoothing and a servo loop that reuses the IK and
-   collision checker.
+3. A servo loop that reuses the IK and collision checker.

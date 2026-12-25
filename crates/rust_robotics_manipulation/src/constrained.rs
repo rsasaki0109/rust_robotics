@@ -627,6 +627,7 @@ mod tests {
     use crate::collision::{Shape, WorldObject};
     use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;
+    use crate::time_parameterization::jerk_ratio;
     use nalgebra::Translation3;
     use std::f64::consts::PI;
 
@@ -715,13 +716,17 @@ mod tests {
 
     #[test]
     fn carries_a_cup_over_a_wall_without_tilting_it() {
-        let scene = scene();
+        let mut scene = scene();
+        let jerk = vec![20.0; scene.chain().dof()];
         let mut goal = DOWN;
         goal[0] = 0.8;
         assert!(scene.is_state_valid(&DOWN), "{:?}", scene.contacts(&DOWN));
         assert!(!scene.is_motion_valid(&DOWN, &goal));
         let cup = ToolConstraint::keep_upright(&scene.chain().forward_kinematics(&DOWN), 0.05);
-        for seed in 0..5 {
+        for seed in 0..6 {
+            if seed == 3 {
+                scene.set_jerk_limits(&jerk).unwrap();
+            }
             let config = ConstrainedRrtConnectConfig {
                 seed,
                 ..Default::default()
@@ -736,6 +741,7 @@ mod tests {
             let (trajectory, _) = planner
                 .parameterize(&path, &TimeParameterizationConfig::default())
                 .unwrap();
+            assert_eq!(jerk_ratio(&trajectory, &jerk) <= 1.0 + 1e-6, seed >= 3);
             for w in trajectory.positions.windows(2) {
                 for t in [0.0, 0.5, 1.0] {
                     let q = lerp(&w[0], &w[1], t);

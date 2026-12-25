@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
+  and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
+  gradually from rest and back to it, and motions take little longer
+  ([docs/moveit_parity.md](docs/moveit_parity.md)). `ChainJoint` has a new field
+  `max_jerk`, infinite by default.
 - Point clouds as obstacles for arms: `VoxelMap` gathers scans in voxels and
   forgets what later ones see through, `Shape::Voxels` puts them into a
   `PlanningScene`, and `PlanningScene::sort_points` leaves out the arm and known

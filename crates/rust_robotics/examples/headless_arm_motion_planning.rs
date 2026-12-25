@@ -20,7 +20,7 @@ use rust_robotics::manipulation::planner::{path_length, RrtConnect, RrtConnectCo
 use rust_robotics::manipulation::robot_model::RobotModel;
 use rust_robotics::manipulation::sample_robots::ARM6_URDF;
 use rust_robotics::manipulation::time_parameterization::{
-    limit_ratios, parameterize_collision_free, TimeParameterizationConfig,
+    jerk_ratio, limit_ratios, parameterize_collision_free, TimeParameterizationConfig,
 };
 
 fn ms(t: Instant) -> f64 {
@@ -133,6 +133,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let reached = chain.forward_kinematics(trajectory.positions.last().unwrap());
     let reach_error = (reached.translation.vector - pre_grasp.translation.vector).norm();
+
+    // The same with limits on the jerk, for motors and gears that need them.
+    let jerk: Vec<f64> = a_max.iter().map(|a| 10.0 * a).collect();
+    scene.set_jerk_limits(&jerk)?;
+    let t = Instant::now();
+    let (smooth, _) = parameterize_collision_free(&scene, &path, &config)?;
+    let smooth_ms = ms(t);
+    let jerk_peak = jerk_ratio(&smooth, &jerk);
+    println!(
+        "with limited jerk: duration {:.3} s, peak |j|/j_max {jerk_peak:.3} ({smooth_ms:.2} ms)",
+        smooth.duration()
+    );
+    let touching = smooth
+        .positions
+        .iter()
+        .any(|q| scene.min_distance(q) <= 0.0);
+    if jerk_peak > 1.0 + 1e-6 || touching {
+        return Err("the smooth trajectory breaks a limit".into());
+    }
 
     // Cartesian approach: straight down 10 cm; the gripper may touch the part.
     scene.allow_object_collision("gripper", "part")?;

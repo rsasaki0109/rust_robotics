@@ -10,6 +10,8 @@
 //! backward pass computes the controllable sets in closed form and a greedy
 //! forward pass picks the fastest admissible profile. The result is
 //! time-optimal up to the path discretization.
+//!
+//! Where the jerk is limited too, see [`parameterize_smooth`].
 
 use nalgebra::DVector;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
@@ -315,6 +317,18 @@ pub fn parameterize(
     max_acceleration: &[f64],
     config: &TimeParameterizationConfig,
 ) -> RoboticsResult<JointTrajectory> {
+    time(waypoints, max_velocity, max_acceleration, config, false)
+}
+
+/// [`parameterize`]. With `even`, it takes up to a sample longer so that the
+/// last sample is a whole period after the one before.
+fn time(
+    waypoints: &[Vec<f64>],
+    max_velocity: &[f64],
+    max_acceleration: &[f64],
+    config: &TimeParameterizationConfig,
+    even: bool,
+) -> RoboticsResult<JointTrajectory> {
     let Some(first) = waypoints.first() else {
         return Err(RoboticsError::InvalidParameter("no waypoints".to_string()));
     };
@@ -438,11 +452,15 @@ pub fn parameterize(
     // Sample at a fixed period.
     let duration = times[n];
     let samples = (duration / config.sample_period).ceil() as usize;
+    let slower = match even {
+        true => samples as f64 * config.sample_period / duration,
+        false => 1.0,
+    };
     let mut trajectory = JointTrajectory::default();
     // The step, its piece and the grid point where that begins.
     let (mut k, mut p, mut first) = (0, 0, 0);
     for i in 0..=samples {
-        let t = (i as f64 * config.sample_period).min(duration);
+        let t = (i as f64 * config.sample_period / slower).min(duration);
         while k + 1 < n && times[k + 1] <= t {
             k += 1;
         }
@@ -454,7 +472,8 @@ pub fn parameterize(
         let sdot0 = xs[k].sqrt();
         let u = us[k];
         let s = (k - first) as f64 * ds[k] + (sdot0 * tau + 0.5 * u * tau * tau).min(ds[k]);
-        let sdot = (sdot0 + u * tau).max(0.0);
+        let sdot = (sdot0 + u * tau).max(0.0) / slower;
+        let u = u / (slower * slower);
         let mut position = vec![0.0; dof];
         let mut velocity = vec![0.0; dof];
         let mut acceleration = vec![0.0; dof];
@@ -463,7 +482,7 @@ pub fn parameterize(
             velocity[j] = dq * sdot;
             acceleration[j] = dq * u + ddq * (sdot * sdot);
         });
-        trajectory.times.push(t);
+        trajectory.times.push(t * slower);
         trajectory.positions.push(position);
         trajectory.velocities.push(velocity);
         trajectory.accelerations.push(acceleration);
@@ -478,7 +497,168 @@ pub fn parameterize(
     Ok(trajectory)
 }
 
-/// [`parameterize`] with the chain's joint limits.
+/// The average of the last `count` samples at each moment, as if it had rested
+/// before the first and after the last one. Neither velocities nor
+/// accelerations get larger by that, and it ends where it did.
+fn averaged(from: &JointTrajectory, count: usize, period: f64) -> JointTrajectory {
+    let last = from.len() - 1;
+    let samples = last + count;
+    let average = |values: &[Vec<f64>], before: &[f64], after: &[f64]| {
+        let mut sum: Vec<f64> = before.iter().map(|v| v * count as f64).collect();
+        let at = |k: usize| values[..last].get(k).map_or(after, |v| v);
+        let next = |k: usize| {
+            let old = k.checked_sub(count).map_or(before, at);
+            for ((sum, new), old) in sum.iter_mut().zip(at(k)).zip(old) {
+                *sum += new - old;
+            }
+            sum.iter().map(|v| v / count as f64).collect()
+        };
+        (0..samples).map(next).collect::<Vec<Vec<f64>>>()
+    };
+    let rest = vec![0.0; from.positions[0].len()];
+    let mut smooth = JointTrajectory {
+        times: (0..samples).map(|k| k as f64 * period).collect(),
+        positions: average(&from.positions, &from.positions[0], &from.positions[last]),
+        velocities: average(&from.velocities, &rest, &rest),
+        accelerations: average(&from.accelerations, &rest, &rest),
+    };
+    // Without what rounding adds up to.
+    smooth.positions[samples - 1].clone_from(&from.positions[last]);
+    smooth.velocities[samples - 1].clone_from(&rest);
+    smooth.accelerations[samples - 1] = rest;
+    smooth
+}
+
+/// Over how many samples [`averaged`] has to go to keep the limits, if that is
+/// fewer than `below`.
+fn window(from: &JointTrajectory, max_jerk: &[f64], period: f64, below: usize) -> Option<usize> {
+    let accelerations = &from.accelerations;
+    let last = from.len() - 1;
+    let rest = vec![0.0; max_jerk.len()];
+    let at = |k: usize| accelerations[..last].get(k).unwrap_or(&rest);
+    (1..below).find(|&count| {
+        let most = count as f64 * period;
+        (0..last + count).all(|k| {
+            let old = k.checked_sub(count).map_or(&rest, at);
+            let change = at(k).iter().zip(old).zip(max_jerk);
+            change.fold(true, |fits, ((new, old), jerk)| {
+                fits & ((new - old).abs() <= jerk * most)
+            })
+        })
+    })
+}
+
+/// [`parameterize`] with limits on the jerk as well, so that accelerations
+/// change gradually: between two samples by no more than `max_jerk` times
+/// their period, the start from and the return to rest included.
+///
+/// Averaging the fastest trajectory over a moving window does that, and keeps
+/// the other limits as they are. The window makes it that much longer and may
+/// be shorter if accelerations or speeds are lower, so those are varied to
+/// find the shortest sum. The average cuts corners a little: a joint with
+/// acceleration `a` is off by up to `a * w^2 / 24` for a window of `w` seconds.
+/// With no `max_deviation` it stops at each corner and stays on the straight
+/// lines between the waypoints.
+pub fn parameterize_smooth(
+    waypoints: &[Vec<f64>],
+    max_velocity: &[f64],
+    max_acceleration: &[f64],
+    max_jerk: &[f64],
+    config: &TimeParameterizationConfig,
+) -> RoboticsResult<JointTrajectory> {
+    if max_jerk.len() != max_velocity.len() || max_jerk.iter().any(|&j| j.is_nan() || j <= 0.0) {
+        return Err(RoboticsError::InvalidParameter(
+            "need one positive jerk limit per joint".to_string(),
+        ));
+    }
+    if config.max_deviation > 0.0 || waypoints.len() < 3 {
+        return smooth(waypoints, max_velocity, max_acceleration, max_jerk, config);
+    }
+    let mut whole = JointTrajectory::default();
+    for ends in waypoints.windows(2) {
+        let part = smooth(ends, max_velocity, max_acceleration, max_jerk, config)?;
+        let start = whole.duration();
+        // It begins as the one before has ended, except for the acceleration.
+        for list in [
+            &mut whole.positions,
+            &mut whole.velocities,
+            &mut whole.accelerations,
+        ] {
+            list.pop();
+        }
+        whole.times.pop();
+        whole.times.extend(part.times.iter().map(|t| start + t));
+        whole.positions.extend(part.positions);
+        whole.velocities.extend(part.velocities);
+        whole.accelerations.extend(part.accelerations);
+    }
+    Ok(whole)
+}
+
+fn smooth(
+    waypoints: &[Vec<f64>],
+    max_velocity: &[f64],
+    max_acceleration: &[f64],
+    max_jerk: &[f64],
+    config: &TimeParameterizationConfig,
+) -> RoboticsResult<JointTrajectory> {
+    let period = config.sample_period;
+    let attempt = |speed: f64, push: f64| {
+        let config = TimeParameterizationConfig {
+            velocity_scaling: config.velocity_scaling * speed,
+            acceleration_scaling: config.acceleration_scaling * push,
+            ..config.clone()
+        };
+        time(waypoints, max_velocity, max_acceleration, &config, true)
+    };
+    let fastest = attempt(1.0, 1.0)?;
+    if fastest.len() < 2 {
+        return Ok(fastest);
+    }
+    // Lowering the limit on speed changes nothing before it is reached.
+    let limits: Vec<f64> = max_velocity
+        .iter()
+        .map(|v| v * config.velocity_scaling)
+        .collect();
+    let (reached, _) = limit_ratios(&fastest, &limits, max_acceleration);
+    let count = window(&fastest, max_jerk, period, usize::MAX).expect("wide enough at some point");
+    let mut best = (fastest.len() + count, fastest, count);
+    let mut at = (reached.min(1.0), 1.0);
+    let mut step = STEP;
+    while step < 0.97 {
+        let before = best.0;
+        for (speed, push) in [
+            (1.0, step),
+            (step, 1.0),
+            (1.0, 1.0 / step),
+            (1.0 / step, 1.0),
+        ] {
+            loop {
+                let next = (at.0 * speed, at.1 * push);
+                if next.0 > 1.0 || next.1 > 1.0 {
+                    break;
+                }
+                let timed = attempt(next.0, next.1)?;
+                let below = best.0.saturating_sub(timed.len());
+                let Some(count) = window(&timed, max_jerk, period, below) else {
+                    break;
+                };
+                best = (timed.len() + count, timed, count);
+                at = next;
+            }
+        }
+        if best.0 == before {
+            step = step.sqrt();
+        }
+    }
+    Ok(averaged(&best.1, best.2, period))
+}
+
+/// By how much [`smooth`] varies the limits at first.
+const STEP: f64 = 0.7;
+
+/// [`parameterize`] with the chain's joint limits, or [`parameterize_smooth`]
+/// if it has any on the jerk.
 pub fn parameterize_for_chain(
     chain: &KinematicChain,
     waypoints: &[Vec<f64>],
@@ -486,7 +666,11 @@ pub fn parameterize_for_chain(
 ) -> RoboticsResult<JointTrajectory> {
     let v: Vec<f64> = chain.joints().iter().map(|j| j.max_velocity).collect();
     let a: Vec<f64> = chain.joints().iter().map(|j| j.max_acceleration).collect();
-    parameterize(waypoints, &v, &a, config)
+    let jerk: Vec<f64> = chain.joints().iter().map(|j| j.max_jerk).collect();
+    match jerk.iter().any(|j| j.is_finite()) {
+        true => parameterize_smooth(waypoints, &v, &a, &jerk, config),
+        false => parameterize(waypoints, &v, &a, config),
+    }
 }
 
 /// [`parameterize_for_chain`], then check the trajectory against `scene`
@@ -496,6 +680,8 @@ pub fn parameterize_for_chain(
 /// path re-timed; with no deviation the trajectory stops at each corner
 /// and follows the waypoint segments exactly, so it is returned unchecked:
 /// the waypoints must come from a planner that validated the segments.
+/// If the jerk is limited, accelerations are lowered along with the
+/// deviation, as the average then stays closer to the path.
 /// Returns the trajectory and the deviation used.
 pub fn parameterize_collision_free(
     scene: &crate::collision::PlanningScene,
@@ -520,10 +706,13 @@ pub(crate) fn parameterize_checked(
     config: &TimeParameterizationConfig,
     valid: impl Fn(&[Vec<f64>]) -> bool,
 ) -> RoboticsResult<(JointTrajectory, f64)> {
+    let smooth = chain.joints().iter().any(|j| j.max_jerk.is_finite());
     let mut deviation = config.max_deviation;
+    let mut acceleration_scaling = config.acceleration_scaling;
     loop {
         let attempt = TimeParameterizationConfig {
             max_deviation: deviation,
+            acceleration_scaling,
             ..config.clone()
         };
         let trajectory = parameterize_for_chain(chain, waypoints, &attempt)?;
@@ -541,7 +730,38 @@ pub(crate) fn parameterize_checked(
         } else {
             deviation / 2.0
         };
+        if smooth {
+            // At the corners it stops anyway.
+            acceleration_scaling = match deviation > 0.0 {
+                true => 0.75 * acceleration_scaling,
+                false => config.acceleration_scaling,
+            };
+        }
     }
+}
+
+/// Largest ratio of |jerk| / limit: the change of the acceleration from one
+/// sample to the next, from and to rest at the ends, over the time between.
+pub fn jerk_ratio(trajectory: &JointTrajectory, max_jerk: &[f64]) -> f64 {
+    let mut worst: f64 = 0.0;
+    let (times, all) = (&trajectory.times, &trajectory.accelerations);
+    let mut check = |new: &[f64], old: Option<&[f64]>, dt: f64| {
+        for (j, limit) in max_jerk.iter().enumerate() {
+            let change = new[j] - old.map_or(0.0, |old| old[j]);
+            worst = worst.max(change.abs() / dt / limit);
+        }
+    };
+    for k in 1..times.len() {
+        let dt = times[k] - times[k - 1];
+        check(&all[k], Some(&all[k - 1]), dt);
+        if k == 1 {
+            check(&all[0], None, dt);
+        }
+        if k + 1 == times.len() {
+            check(&all[k], None, dt);
+        }
+    }
+    worst
 }
 
 /// Largest ratio of |velocity| / limit and |acceleration| / limit over all
@@ -697,5 +917,89 @@ mod tests {
         )
         .unwrap();
         assert!((back.duration() - 4.0).abs() < 1e-2, "{}", back.duration());
+    }
+
+    fn check_smooth(points: &[Vec<f64>], v: &[f64], a: &[f64], j: &[f64], deviation: f64) -> f64 {
+        let config = TimeParameterizationConfig {
+            max_deviation: deviation,
+            ..TimeParameterizationConfig::default()
+        };
+        let traj = parameterize_smooth(points, v, a, j, &config).unwrap();
+        let (vr, ar) = limit_ratios(&traj, v, a);
+        let jr = jerk_ratio(&traj, j);
+        assert!(vr <= 1.0 + 1e-6 && ar <= 1.005, "{vr} {ar}");
+        assert!(jr <= 1.0 + 1e-6, "{jr}");
+        assert_eq!(traj.positions[0], points[0]);
+        assert_eq!(traj.positions.last(), points.last());
+        // What it says about velocities and accelerations is what it does.
+        for k in 1..traj.len() {
+            let dt = traj.times[k] - traj.times[k - 1];
+            assert!((dt - 0.01).abs() < 1e-9);
+            for i in 0..v.len() {
+                let mean = |of: &[Vec<f64>]| (of[k][i] + of[k - 1][i]) / 2.0 * dt;
+                let moved = traj.positions[k][i] - traj.positions[k - 1][i];
+                assert!((moved - mean(&traj.velocities)).abs() < 1e-4 * a[i]);
+                let faster = traj.velocities[k][i] - traj.velocities[k - 1][i];
+                let off = (faster - mean(&traj.accelerations)).abs();
+                // Accelerations that jump within a sample count half too much.
+                let most = (2.1 * j[i] * dt).min(1.1 * a[i]) * dt + 1e-6;
+                assert!(off < most, "{k} of {}: {off} {most}", traj.len());
+            }
+        }
+        traj.duration()
+    }
+
+    #[test]
+    fn smooth_line_is_near_the_optimum() {
+        let line = |to: f64| vec![vec![0.0], vec![to]];
+        // Only the jerk matters: (32 d / j)^(1/3).
+        let time = check_smooth(&line(0.5), &[10.0], &[100.0], &[16.0], 0.05);
+        assert!((1.0..1.05).contains(&time), "{time}");
+        // Acceleration and speed reach their limits: d / v + v / a + a / j.
+        let time = check_smooth(&line(4.0), &[1.0], &[2.0], &[10.0], 0.05);
+        assert!((4.69..4.75).contains(&time), "{time}");
+        // Practically no limit.
+        let time = check_smooth(&line(4.0), &[1.0], &[2.0], &[1e6], 0.05);
+        assert!((4.5..4.52).contains(&time), "{time}");
+    }
+
+    #[test]
+    fn smooth_path_keeps_its_limits() {
+        let (v, a, j) = ([1.0, 0.5], [2.0, 1.0], [8.0, 20.0]);
+        let blended = check_smooth(&square(), &v, &a, &j, 0.05);
+        let rough = parameterize(&square(), &v, &a, &TimeParameterizationConfig::default());
+        let rough = rough.unwrap().duration();
+        assert!(
+            blended > rough && blended < rough + 1.0,
+            "{rough} {blended}"
+        );
+        assert!(blended < check_smooth(&square(), &v, &a, &j, 0.0));
+        let nowhere = [vec![0.3, 0.1], vec![0.3, 0.1]];
+        let config = TimeParameterizationConfig::default();
+        let none = parameterize_smooth(&nowhere, &v, &a, &j, &config).unwrap();
+        assert_eq!(none.len(), 1);
+        assert!(parameterize_smooth(&square(), &v, &a, &[1.0, 0.0], &config).is_err());
+        assert!(parameterize_smooth(&square(), &v, &a, &[1.0], &config).is_err());
+    }
+
+    #[test]
+    fn stops_keep_a_smooth_path_on_its_lines() {
+        let config = TimeParameterizationConfig {
+            max_deviation: 0.0,
+            ..TimeParameterizationConfig::default()
+        };
+        let limits = [1.0, 1.0];
+        let traj = parameterize_smooth(&square(), &limits, &limits, &[5.0, 5.0], &config).unwrap();
+        for q in &traj.positions {
+            let off = [q[1].abs(), (q[0] - 1.0).abs(), (q[1] - 1.0).abs()];
+            assert!(off.iter().any(|d| *d < 1e-9), "{q:?}");
+        }
+        for corner in square() {
+            assert!(traj.positions.contains(&corner));
+        }
+        assert!(traj
+            .times
+            .windows(2)
+            .all(|t| (t[1] - t[0] - 0.01).abs() < 1e-9));
     }
 }

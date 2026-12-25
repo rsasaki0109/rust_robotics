@@ -42,9 +42,10 @@ def config_dict(moveit_dir, planner, constrained_space=False):
     kinematics = yaml.safe_load(read(os.path.join(moveit_dir, "kinematics.yaml")))
     # ROS parameters are strictly typed: "2" in YAML is an integer.
     for limits in joint_limits.get("joint_limits", {}).values():
-        for key in ("max_velocity", "max_acceleration"):
+        for key in ("max_velocity", "max_acceleration", "max_jerk"):
             if key in limits:
                 limits[key] = float(limits[key])
+    jerk = any(limits.get("has_jerk_limits") for limits in joint_limits.get("joint_limits", {}).values())
     return {
         "robot_description": read(os.path.join(moveit_dir, "arm6.urdf")),
         "robot_description_semantic": read(os.path.join(moveit_dir, "arm6.srdf")),
@@ -70,6 +71,7 @@ def config_dict(moveit_dir, planner, constrained_space=False):
             ],
             "response_adapters": [
                 "default_planning_response_adapters/AddTimeOptimalParameterization",
+                *(["default_planning_response_adapters/AddRuckigTrajectorySmoothing"] if jerk else []),
                 "default_planning_response_adapters/ValidateSolution",
             ],
             "start_state_max_bounds_error": 0.1,

@@ -14,6 +14,7 @@
 //! | OMPL RRTConnect + path simplification | [`planner::RrtConnect`] |
 //! | Path constraints (orientation, position) | [`constrained::ConstrainedRrtConnect`] |
 //! | Time-optimal trajectory generation | [`time_parameterization::parameterize`] |
+//! | Ruckig jerk-limited smoothing | [`time_parameterization::parameterize_smooth`] |
 //! | `computeCartesianPath` | [`cartesian::compute_cartesian_path`] |
 //! | Task Constructor's pick and place | [`pick_place::PickPlace`] |
 
@@ -37,5 +38,7 @@ pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
 pub use robot_model::{KinematicChain, RobotModel};
-pub use time_parameterization::{parameterize, JointTrajectory, TimeParameterizationConfig};
+pub use time_parameterization::{
+    parameterize, parameterize_smooth, JointTrajectory, TimeParameterizationConfig,
+};
 pub use voxels::{VoxelMap, VoxelMapConfig, Voxels};
