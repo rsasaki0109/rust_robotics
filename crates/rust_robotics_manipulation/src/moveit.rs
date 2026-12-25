@@ -14,9 +14,12 @@ use std::path::{Path, PathBuf};
 
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
+pub use crate::collision::Overlooked;
 use crate::files::{Files, Packages, Source};
 use crate::robot_model::{Joint, JointLimits, JointType, RobotModel};
 use crate::setup::{Arm, SetupConfig};
+use crate::srdf_fix;
+pub use crate::srdf_fix::{FixedFile, FixedSrdf};
 use crate::xacro::{self, Setting};
 
 fn invalid(what: impl Into<String>) -> RoboticsError {
@@ -419,11 +422,41 @@ impl MoveItFiles {
             ..config.clone()
         }
     }
+
+    /// The files of the package without the lines that let these links go through
+    /// each other, see [`ArmSetup::overlooked`](crate::ArmSetup::overlooked). For
+    /// those who go on with MoveIt. Nothing is written.
+    pub fn without(
+        &self,
+        overlooked: &[Overlooked],
+        package_dirs: &[PathBuf],
+    ) -> RoboticsResult<FixedSrdf> {
+        let arguments = &self.xacro_arguments;
+        srdf_fix::fix_from(
+            &self.srdf,
+            package_dirs,
+            Source::Disk,
+            arguments,
+            overlooked,
+        )
+    }
+
+    /// The same with files in memory.
+    pub fn without_in_files(
+        &self,
+        overlooked: &[Overlooked],
+        files: &Files,
+    ) -> RoboticsResult<FixedSrdf> {
+        let arguments = &self.xacro_arguments;
+        srdf_fix::fix_from(&self.srdf, &[], Source::Files(files), arguments, overlooked)
+    }
 }
 
 /// What an arm has from its SRDF and its joint limits.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MoveItSettings {
+    /// All that the file says.
+    pub srdf: Srdf,
     /// The group that is the arm, unless its links were chosen otherwise.
     pub group: Option<String>,
     /// All groups that are an arm.
@@ -533,13 +566,22 @@ pub(crate) fn read_srdf(
     packages: &Packages,
     arguments: &[(String, String)],
 ) -> RoboticsResult<Srdf> {
-    let text = packages.source.read(path)?;
-    let mut text =
-        String::from_utf8(text).map_err(|_| invalid(format!("'{}' is no text", path.display())))?;
+    Srdf::parse(&read_srdf_text(path, packages, arguments)?.0)
+}
+
+/// The text that it comes to, and the files that it is made of.
+pub(crate) fn read_srdf_text(
+    path: &Path,
+    packages: &Packages,
+    arguments: &[(String, String)],
+) -> RoboticsResult<(String, Vec<PathBuf>)> {
     if path.extension().is_some_and(|e| e == "xacro") {
-        text = xacro::expand(Some(&text), path, packages, arguments)?.urdf;
+        let made = xacro::expand(None, path, packages, arguments)?;
+        return Ok((made.urdf, made.files));
     }
-    Srdf::parse(&text)
+    let text = String::from_utf8(packages.read(path)?)
+        .map_err(|_| invalid(format!("'{}' is no text", path.display())))?;
+    Ok((text, vec![path.to_path_buf()]))
 }
 
 fn find_in(
@@ -1054,5 +1096,139 @@ joint_limits:
         };
         let error = set_up(&other).unwrap_err().to_string();
         assert!(error.contains("'legs'; there is arm"), "{error}");
+    }
+
+    /// Two arms with a line each for links that fold onto each other, and one for
+    /// links that stay apart, made with a macro from another file.
+    fn wrong_settings(files: &mut Files) -> Vec<(String, String)> {
+        let link = |name: &str, at: f64| {
+            format!("<link name='{name}'><collision><origin xyz='{at} 0 0'/><geometry><box size='0.3 0.05 0.05'/></geometry></collision></link>")
+        };
+        let joint = |name: &str, parent: &str, child: &str, xyz: &str| {
+            format!("<joint name='{name}' type='revolute'><parent link='{parent}'/><child link='{child}'/><origin xyz='{xyz}'/><axis xyz='0 0 1'/><limit lower='-3' upper='3' velocity='1' effort='1'/></joint>")
+        };
+        let mut urdf = "<robot name='two'><link name='world'/>".to_string();
+        for (k, side) in ["l_", "r_"].iter().enumerate() {
+            let of = |name: &str| format!("{side}{name}");
+            for (n, at) in [("a", 0.2), ("b", 0.2), ("c", 0.2)] {
+                urdf += &link(&of(n), at);
+            }
+            let far = format!("0 {} 0", 5 * k);
+            urdf += &joint(&of("j1"), "world", &of("a"), &far);
+            urdf += &joint(&of("j2"), &of("a"), &of("b"), "0.4 0 0");
+            urdf += &joint(&of("j3"), &of("b"), &of("c"), "0.4 0 0");
+        }
+        urdf += "</robot>";
+        files.add("two_description/two.urdf", Some(urdf.into_bytes()));
+        let xacro = "xmlns:xacro='http://www.ros.org/wiki/xacro'";
+        let half = format!(
+            "<robot {xacro}>\r\n<xacro:macro name='half' params='side'>
+  <group name='${{side}}arm'><chain base_link='world' tip_link='${{side}}c'/></group>
+  <disable_collisions link1='${{side}}a' link2='${{side}}b' reason='Adjacent'/>
+  <disable_collisions link1='${{side}}c' link2='${{side}}a'
+      reason='Never'/>  <!-- kept -->
+</xacro:macro></robot>"
+        );
+        files.add(
+            "two_moveit_config/config/half.xacro",
+            Some(half.into_bytes()),
+        );
+        let whole = format!(
+            "<robot name='two' {xacro}><xacro:include filename='half.xacro'/>
+<xacro:half side='l_'/><xacro:half side='r_'/>
+<disable_collisions link1='l_c' link2='r_c' reason='Never'/></robot>"
+        );
+        let at = "two_moveit_config/config/two.srdf.xacro";
+        files.add(at, Some(whole.into_bytes()));
+        let xml = XML("two_moveit_config", "two_description");
+        files.add("two_moveit_config/package.xml", Some(xml.into_bytes()));
+        [("l_c", "l_a"), ("r_c", "r_a")]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .to_vec()
+    }
+
+    #[test]
+    fn takes_out_the_lines_that_are_wrong() {
+        let mut files = Files::default();
+        let wrong = wrong_settings(&mut files);
+        let found = find_in_files(&files, "two_moveit_config", None, &[]).unwrap();
+        let config = found.config(&SetupConfig {
+            samples: 500,
+            ..Default::default()
+        });
+        // The other arm is looked at as well.
+        let arm = ArmSetup::from_files(&files, &found.urdf, &config).unwrap();
+        let overlooked = arm.overlooked(&config);
+        let sorted = |a: &str, b: &str| (a.min(b).to_string(), a.max(b).to_string());
+        let mut pairs: Vec<_> = (overlooked.iter())
+            .map(|o| sorted(&o.first, &o.second))
+            .collect();
+        pairs.sort();
+        let expected: Vec<_> = wrong.iter().map(|(a, b)| sorted(a, b)).collect();
+        assert_eq!(pairs, expected);
+        for pair in &overlooked {
+            assert!(pair.unseen && !pair.mostly() && pair.share > 0.0, "{pair}");
+            let state: Vec<_> = pair.state.iter().map(|(name, _)| &name[2..]).collect();
+            assert_eq!(state, ["j2", "j3"]);
+        }
+
+        // One line in the macro is for both, and all else stays.
+        let fixed = found.without_in_files(&overlooked, &files).unwrap();
+        assert!(!fixed.expanded && fixed.also.is_empty());
+        let [file] = &fixed.files[..] else {
+            panic!("{fixed:?}")
+        };
+        let half = Path::new("two_moveit_config/config/half.xacro");
+        assert_eq!((file.path.as_path(), file.original.as_path()), (half, half));
+        assert_eq!(file.lines, [5]);
+        let line = "<disable_collisions link1='${side}c' link2='${side}a'\n      reason='Never'/>";
+        let before = files.text(half).unwrap();
+        let after = before.replace(line, &format!("<!-- They do touch: {line} -->"));
+        assert_eq!(file.text, after);
+        files.add(half, Some(file.text.clone().into_bytes()));
+        let again = ArmSetup::from_files(&files, &found.urdf, &config).unwrap();
+        assert_eq!(again.overlooked(&config), []);
+
+        // With one of them only, the other comes along.
+        let mut files = Files::default();
+        wrong_settings(&mut files);
+        let fixed = found.without_in_files(&overlooked[..1], &files).unwrap();
+        assert_eq!(fixed.also.len(), 1);
+
+        // Lines that nobody can find in the file: what xacro makes is taken.
+        let hidden = files.text(half).unwrap().replace(
+            line,
+            "<xacro:property name='tag' value='disable_collisions'/><xacro:element xacro:name='${tag}' link1='${side}c' link2='${side}a' reason='Never'/>",
+        );
+        files.add(half, Some(hidden.into_bytes()));
+        let fixed = found.without_in_files(&overlooked, &files).unwrap();
+        assert!(fixed.expanded);
+        let file = &fixed.files[0];
+        assert_eq!(file.path, Path::new("two_moveit_config/config/two.srdf"));
+        let srdf = Srdf::parse(&file.text).unwrap();
+        assert_eq!((srdf.groups.len(), srdf.disabled.len()), (2, 3));
+        assert_eq!(
+            found.without_in_files(&[], &files).unwrap(),
+            FixedSrdf::default()
+        );
+    }
+
+    #[test]
+    fn a_pose_that_somebody_named_is_believed() {
+        let mut files = Files::default();
+        wrong_settings(&mut files);
+        let at = "two_moveit_config/config/two.srdf.xacro";
+        let pose = "<group_state name='folded' group='l_arm'><joint name='l_j1' value='0'/><joint name='l_j2' value='2.335'/><joint name='l_j3' value='2.173'/></group_state></robot>";
+        let text = files.text(at).unwrap().replace("</robot>", pose);
+        files.add(at, Some(text.into_bytes()));
+        let found = find_in_files(&files, "two_moveit_config", None, &[]).unwrap();
+        let config = found.config(&SetupConfig {
+            samples: 500,
+            ..Default::default()
+        });
+        let arm = ArmSetup::from_files(&files, &found.urdf, &config).unwrap();
+        let overlooked = arm.overlooked(&config);
+        assert_eq!(overlooked.len(), 1, "{overlooked:?}");
+        assert!(overlooked[0].first.starts_with("r_"));
     }
 }

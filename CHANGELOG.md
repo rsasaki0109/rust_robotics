@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- `rr-arm --fix-srdf FOLDER`, `ArmSetup::overlooked` and `MoveItFiles::without`, and a
+  button under Your Arm: finds the links anywhere on a robot that an SRDF calls
+  `Never` and that do touch, and writes its files, xacro as well, without those
+  lines, so that MoveIt checks them. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#an-srdf-that-misses-collisions).
 - Settings made for MoveIt: `rr-arm`, `ArmSetup::from_moveit` and Your Arm in the
   playground take over the groups, named poses, ignored pairs of links and joint
   limits of a `*_moveit_config`, and say which of the pairs that it calls `Never`

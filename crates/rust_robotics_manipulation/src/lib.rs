@@ -47,6 +47,7 @@ pub mod robot_model;
 pub mod sample_robots;
 pub mod servo;
 pub mod setup;
+mod srdf_fix;
 pub mod task;
 pub mod task_explain;
 pub mod time_parameterization;

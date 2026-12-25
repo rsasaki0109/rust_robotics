@@ -41,6 +41,9 @@ Options:
   --to NAME            plan to this pose of the SRDF
   --from NAME          start there, and not at home
   --urdf OUT           only write the URDF that a xacro file makes, - for here
+  --fix-srdf FOLDER    look at all links that the SRDF calls Never, and write its
+                       files there again without the lines for those that do
+                       touch, so that MoveIt checks them
   --save FOLDER        write a program to start from (main.rs), an SRDF and the
                        plan (plan.rrarm, to look at in the playground)
   --tries N            random goals to try for at most 10 s, 50 by default
@@ -62,6 +65,9 @@ struct Options {
     setup: SetupConfig,
     boxes: Vec<[f64; 6]>,
     moveit: Option<PathBuf>,
+    /// What was found there.
+    found: Option<moveit::MoveItFiles>,
+    fix: Option<PathBuf>,
     from: Option<String>,
     to: Option<To>,
     save: Option<PathBuf>,
@@ -98,6 +104,7 @@ fn options() -> Result<Option<Options>> {
             "--group" => options.setup.group = Some(value()?),
             "--from" => options.from = Some(value()?),
             "--urdf" => options.urdf = Some(value()?.into()),
+            "--fix-srdf" => options.fix = Some(value()?.into()),
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
             "--box" => {
@@ -160,6 +167,9 @@ fn use_moveit(options: &mut Options) -> Result<()> {
     let (path, urdf) = match &options.moveit {
         Some(path) => (path, Some(file.as_path())),
         None if is_one => (file, None),
+        None if options.fix.is_some() => {
+            return Err("--fix-srdf needs a *_moveit_config: name it, or add --moveit".into())
+        }
         None => return Ok(()),
     };
     if options.moveit.is_some() && is_one {
@@ -179,7 +189,8 @@ fn use_moveit(options: &mut Options) -> Result<()> {
         None => println!("  limits  only those of the robot, as there is no joint_limits.yaml"),
     }
     options.setup = found.config(setup);
-    options.file = found.urdf;
+    options.file.clone_from(&found.urdf);
+    options.found = Some(found);
     Ok(())
 }
 
@@ -338,6 +349,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
     )
 }
 
+/// Writes the files of the SRDF without the lines that are wrong.
+fn fix_srdf(folder: &Path, options: &Options, setup: &ArmSetup) -> Result<()> {
+    let Some(found) = &options.found else {
+        return Ok(());
+    };
+    let begin = Instant::now();
+    let mut overlooked = setup.overlooked(&options.setup);
+    let settings = setup.moveit.iter();
+    let disabled = settings.flat_map(|m| &m.srdf.disabled);
+    let never = disabled.filter(|(.., reason)| reason == "Never").count();
+    println!(
+        "Looked at the {never} pairs of links that the SRDF calls Never, in {:.1} s: {} touch",
+        begin.elapsed().as_secs_f64(),
+        overlooked.len()
+    );
+    for pair in &overlooked {
+        println!("  {pair}");
+        if pair.mostly() {
+            println!("    Left as it is, as hardly any motion would be left: look at their shapes");
+        }
+    }
+    overlooked.retain(|pair| !pair.mostly());
+    if overlooked.is_empty() {
+        println!("Nothing to write");
+        return Ok(());
+    }
+    let fixed = found.without(&overlooked, &options.setup.package_dirs)?;
+    if !fixed.also.is_empty() {
+        let also: Vec<_> = (fixed.also.iter())
+            .map(|(a, b)| format!("{a} and {b}"))
+            .collect();
+        println!(
+            "The same lines are for {}, which are checked from now on as well",
+            also.join(", ")
+        );
+    }
+    for file in &fixed.files {
+        let to = folder.join(&file.path);
+        if to.canonicalize().ok() == file.original.canonicalize().ok() {
+            return Err(format!(
+                "'{}' would be written over: give another folder to --fix-srdf",
+                to.display()
+            )
+            .into());
+        }
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&to, &file.text)?;
+        println!("Wrote {}", to.display());
+        let lines: Vec<_> = file.lines.iter().map(usize::to_string).collect();
+        let (line, are) = match lines.len() {
+            1 => ("line", "is"),
+            _ => ("lines", "are"),
+        };
+        let lines = lines.join(", ");
+        match fixed.expanded {
+            true => println!(
+                "  This is what xacro makes of {}, without {line} {lines}, as that is not written out in it: have MoveIt read this one",
+                file.original.display()
+            ),
+            false => println!(
+                "  to replace {}: {line} {lines} {are} a comment now, all else is as it was",
+                file.original.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn run(options: &Options) -> Result<bool> {
     let (urdf, made) = read(options)?;
     if let Some(out) = &options.urdf {
@@ -402,6 +483,9 @@ fn run(options: &Options) -> Result<bool> {
         };
         fine &= finding.severity() < Severity::Error;
         println!("{sign}: {finding}");
+    }
+    if let Some(folder) = &options.fix {
+        fix_srdf(folder, options, &setup)?;
     }
     let trial = setup.try_out(options.tries, Duration::from_secs(10), 1)?;
     println!("Tried out: {trial}");

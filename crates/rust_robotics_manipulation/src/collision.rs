@@ -25,6 +25,10 @@ use crate::mesh::Mesh;
 use crate::robot_model::{Follows, Frame, Geometry, KinematicChain, RobotModel};
 use crate::voxels::Voxels;
 
+mod never;
+pub(crate) use never::overlooked;
+pub use never::Overlooked;
+
 /// World object shape, centred on its pose.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
@@ -308,6 +312,23 @@ impl Solid {
 struct Placed {
     capsule: Capsule,
     solid: Option<Solid>,
+}
+
+impl Body {
+    fn placed(&self, frame: &Frame) -> Placed {
+        let solid = self.solid.as_ref();
+        Placed {
+            capsule: Capsule {
+                a: frame.transform(&self.local.a.coords).into(),
+                b: frame.transform(&self.local.b.coords).into(),
+                radius: self.local.radius,
+            },
+            solid: solid.map(|solid| Solid {
+                pose: frame.then(&solid.pose),
+                form: solid.form.clone(),
+            }),
+        }
+    }
 }
 
 /// Something the robot holds.
@@ -815,6 +836,39 @@ impl Body {
 }
 
 /// The bodies of the links and of what they carry.
+/// The shape itself, if it is not a capsule.
+fn form_of(geometry: &Geometry) -> Option<Form> {
+    match geometry {
+        Geometry::Mesh { mesh, .. } => mesh.clone().map(Form::Mesh),
+        Geometry::Box { size } => Some(Form::Box(size / 2.0)),
+        Geometry::Cylinder { radius, length } => Some(Form::Cylinder {
+            half_length: length / 2.0,
+            radius: *radius,
+        }),
+        _ => None,
+    }
+}
+
+/// Looks at parts of these states at the same time.
+fn in_threads<T: Send>(states: &[Vec<f64>], look: impl Fn(&[Vec<f64>]) -> T + Sync) -> Vec<T> {
+    // Not all systems have threads, and too few states are not worth them.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = states.len().div_ceil(threads).max(100);
+    if share >= states.len() {
+        return vec![look(states)];
+    }
+    let look = &look;
+    std::thread::scope(|scope| {
+        let parts = states.chunks(share);
+        let parts: Vec<_> = parts
+            .map(|part| (part, scope.spawn(move || look(part))))
+            .collect();
+        let each = parts.into_iter();
+        each.map(|(part, thread)| thread.join().unwrap_or_else(|_| look(part)))
+            .collect()
+    })
+}
+
 fn link_bodies(chain: &KinematicChain) -> Vec<Body> {
     let mut bodies = Vec::new();
     for link in 0..chain.link_names().len() {
@@ -830,16 +884,7 @@ fn link_bodies(chain: &KinematicChain) -> Vec<Body> {
                 bodies.push(Body {
                     link,
                     local,
-                    solid: match &geometry.geometry {
-                        Geometry::Mesh { mesh, .. } => mesh.clone().map(Form::Mesh),
-                        Geometry::Box { size } => Some(Form::Box(size / 2.0)),
-                        Geometry::Cylinder { radius, length } => Some(Form::Cylinder {
-                            half_length: length / 2.0,
-                            radius: *radius,
-                        }),
-                        _ => None,
-                    }
-                    .map(|form| Solid {
+                    solid: form_of(&geometry.geometry).map(|form| Solid {
                         pose: chain.pose_in_frame(link, &geometry.origin),
                         form,
                     }),
@@ -1360,20 +1405,7 @@ impl PlanningScene {
         self.chain.frames(q, &mut space.frames);
         space.bodies.clear();
         for body in &self.bodies {
-            let frame = &space.frames[body.link];
-            let capsule = Capsule {
-                a: frame.transform(&body.local.a.coords).into(),
-                b: frame.transform(&body.local.b.coords).into(),
-                radius: body.local.radius,
-            };
-            let solid = body.solid.as_ref();
-            space.bodies.push(Placed {
-                capsule,
-                solid: solid.map(|solid| Solid {
-                    pose: frame.then(&solid.pose),
-                    form: solid.form.clone(),
-                }),
-            });
+            space.bodies.push(body.placed(&space.frames[body.link]));
         }
     }
 
@@ -1833,28 +1865,12 @@ impl PlanningScene {
         let states: Vec<Vec<f64>> = (0..samples)
             .map(|_| self.chain.joints().iter().map(&mut any).collect())
             .collect();
-        // Not all systems have threads, and too few states are not worth them.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let share = samples.div_ceil(threads).max(100);
         let mut seen = vec![(0usize, false); pairs.len()];
-        let mut add = |part: Vec<(usize, bool)>| {
+        for part in in_threads(&states, count) {
             for ((hits, close), more) in seen.iter_mut().zip(part) {
                 *hits += more.0;
                 *close |= more.1;
             }
-        };
-        if share >= samples {
-            add(count(&states));
-        } else {
-            std::thread::scope(|scope| {
-                let parts = states.chunks(share);
-                let parts: Vec<_> = parts
-                    .map(|part| (part, scope.spawn(|| count(part))))
-                    .collect();
-                for (part, thread) in parts {
-                    add(thread.join().unwrap_or_else(|_| count(part)));
-                }
-            });
         }
         let each = pairs.keys().zip(seen).zip(at_zero);
         each.map(|((&links, (hits, close)), at_zero)| SampledPair {

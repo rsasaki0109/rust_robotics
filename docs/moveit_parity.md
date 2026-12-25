@@ -325,7 +325,7 @@ $ rr-arm moveit_resources_panda_moveit_config --to extended
   group  panda_arm
   poses  ready, extended
 WARNING: panda_link2 and panda_link6 do touch, in less than 1 % of all states, such as at 2.814,
-  0.701, 1.452, ..., although the SRDF says never, so MoveIt does not see it: checked here. ...
+  0.701, 1.452, ..., although the SRDF says never, so MoveIt does not check them: checked here. ...
 ```
 
 - **What is taken over:** the groups as arms (`--group`), named poses (`--from`, `--to`), links that
@@ -341,13 +341,45 @@ WARNING: panda_link2 and panda_link6 do touch, in less than 1 % of all states, s
   Elite, Kinova, Franka and others. For 27 of them the package with the robot was not there. The other 59 were set up in 0.2 s
   (median, at most 4.2 s), and 1765 of 1770 random motions were planned. The joints of the group were those
   that MoveIt 2.12 finds in all 59.
-- **In 13 of the 59, links touch that are called `Never`:** 9 KUKA Agilus, the Panda, alone and as a pair,
-  and 2 OpenMANIPULATOR-Y; 19 pairs in all. MoveIt's own collision check, told to look at
-  these pairs, says the same in each of the 19 states. Link 4 and 6 of a KR 7 R900 touch in 15 % of all states. That is so with the
-  shapes in those packages; whether the real arms touch was not tried. If a named pose has them
-  touch, the SRDF is believed, as somebody has been there.
+- **Links that touch although they are called `Never`:** see [below](#an-srdf-that-misses-collisions).
 - **In the browser**, drop the `*_moveit_config` together with the robot's folder, or one after the other. 12
   such pairs opened within 1.7 to 7.2 s. There are buttons for groups and poses.
+
+### An SRDF that misses collisions
+
+For those who go on with MoveIt, `--fix-srdf` writes the files of the SRDF again without the lines
+that are wrong:
+
+```text
+$ rr-arm kuka_kr_moveit_config/urdf/kr7_r900_3.srdf --fix-srdf fixed
+Looked at the 6 pairs of links that the SRDF calls Never, in 0.1 s: 1 touch
+  link_4 and link_6 do touch, in 15 % of all states, such as at joint_5=1.8744, joint_6=1.0715,
+  where MoveIt sees nothing wrong
+Wrote fixed/kuka_kr_moveit_config/urdf/kr7_r900_3.srdf
+  to replace .../kr7_r900_3.srdf: line 46 is a comment now, all else is as it was
+```
+
+- **What is looked at:** all pairs called `Never`, on the whole robot, so on the other arm and between
+  fingers as well: in 5000 random states, and on purpose for those that come close. Links that
+  touch in a pose with a name are left alone, as somebody has been there, and so are those that
+  touch in more than half of all states, where the shapes are to be looked at instead.
+- **What is written:** only the files that change, laid out as in their package, with those lines as a
+  comment. In a xacro file the line is found where it is written, even in a macro; the result is
+  made again and compared. If the line cannot be found, what xacro makes is written instead. Files
+  are never written over in place.
+- **What came of it:** the 59 combinations above call 514 pairs `Never`. 27 of them touch, in 15 of the
+  59. In 13 combinations there are states in which nothing else touches, so that MoveIt 2.12 takes a
+  robot that touches itself for a good one: 9 KUKA Agilus, the Panda, alone and as a pair, the OpenMANIPULATOR-Y
+  and the fingers of the Kinova Gen3 lite, 14 pairs in all. In the 12 others that were changed, MoveIt sees that something is
+  wrong by other links wherever we looked. The last one, the laser scanner of the TurtleBot3, is in the
+  arm in 92 % of all states and was left.
+- **Tried with MoveIt:** it read the files as they were and as they were written, and was asked for
+  all 27 states. Before, it found nothing wrong with those 14, and afterwards it did with all 26 that were
+  changed. No pose with a name is refused that was not before.
+- **Limits:** that is so with the shapes in those packages; whether the real arms touch was not tried.
+  A pair of which nothing was found may still touch in some rare state.
+- **In programs:** `ArmSetup::overlooked` and `MoveItFiles::without`. In the browser: *Correct the SRDF for
+  MoveIt* under [Your Arm](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf).
 
 ### Xacro without ROS
 

@@ -158,5 +158,35 @@ fn takes_the_settings_made_for_moveit() {
     let (code, said) = run(&folder, &["arm_moveit_config", "--to", "nowhere"]);
     assert_eq!(code, Some(2));
     assert!(said.contains("only home, bent"), "{said}");
+
+    // Its links fold onto each other, whatever the SRDF says.
+    let srdf = "arm_moveit_config/config/arm.srdf";
+    let text = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    let links = ["link1", "link2", "link3", "link4", "link5", "link6"];
+    let mut never = String::new();
+    for (k, a) in links.iter().enumerate() {
+        for b in links.iter().skip(k + 2) {
+            never += &format!("<disable_collisions link1='{a}' link2='{b}' reason='Never'/>\n");
+        }
+    }
+    let text = text.replace("</robot>", &format!("{never}</robot>"));
+    write(srdf, &text);
+    let (code, said) = run(&folder, &["arm_moveit_config", "--fix-srdf", "fixed"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Looked at the 10 pairs"), "{said}");
+    let fixed = std::fs::read_to_string(folder.join("fixed").join(srdf)).unwrap();
+    assert!(fixed.contains("<!-- They do touch: <disable_collisions"));
+    let as_before = fixed
+        .replace("<!-- They do touch: ", "")
+        .replace(" -->", "");
+    assert_eq!(as_before, text);
+    // Not in place of what was there.
+    let (code, said) = run(&folder, &["arm_moveit_config", "--fix-srdf", "."]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("would be written over"), "{said}");
+    let same = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    assert_eq!(same, text);
+    let robot = "arm_description/urdf/arm.urdf";
+    assert_eq!(run(&folder, &[robot, "--fix-srdf", "fixed"]).0, Some(2));
     std::fs::remove_dir_all(folder).unwrap();
 }

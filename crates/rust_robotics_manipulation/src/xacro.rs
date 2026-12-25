@@ -837,7 +837,7 @@ impl Machine<'_> {
     }
 
     fn text(&self, path: &Path) -> Outcome<String> {
-        let bytes = self.packages.source.read(path).map_err(|error| {
+        let bytes = self.packages.read(path).map_err(|error| {
             *self.unread.borrow_mut() = Some(match self.packages.source {
                 Source::Disk => path.to_path_buf(),
                 Source::Files(_) => plain(path),

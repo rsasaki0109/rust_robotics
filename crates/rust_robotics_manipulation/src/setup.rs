@@ -21,6 +21,7 @@
 //! # }
 //! ```
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
-use crate::collision::{DisableReason, PlanningScene};
+use crate::collision::{overlooked, DisableReason, Overlooked, PlanningScene};
 use crate::files::{Packages, Source};
 use crate::ik::{solve_ik, IkConfig};
 use crate::moveit::{self, GroupState, Limits, MoveItSettings, Srdf};
@@ -318,7 +319,7 @@ impl fmt::Display for Finding {
                 };
                 write!(
                     f,
-                    "{first} and {second} do touch, {often}, such as at {}, although the SRDF says never, so MoveIt does not see it: checked here. If they do not touch on the real arm, call allow_link_collision",
+                    "{first} and {second} do touch, {often}, such as at {}, although the SRDF says never, so MoveIt does not check them: checked here. If they do not touch on the real arm, call allow_link_collision",
                     state.join(", ")
                 )
             }
@@ -950,6 +951,49 @@ impl ArmSetup {
         Ok(trial)
     }
 
+    /// Links anywhere on the robot, on other arms and fingers as well, that touch
+    /// although the SRDF says never, so that MoveIt lets them go through each other.
+    /// [`MoveItFiles::without`](moveit::MoveItFiles::without) makes files that do not.
+    pub fn overlooked(&self, config: &SetupConfig) -> Vec<Overlooked> {
+        let Some(settings) = &self.moveit else {
+            return Vec::new();
+        };
+        let mut never: HashMap<(&str, &str), bool> = HashMap::new();
+        for (a, b, reason) in &settings.srdf.disabled {
+            let pair = if a < b {
+                (&a[..], &b[..])
+            } else {
+                (&b[..], &a[..])
+            };
+            *never.entry(pair).or_insert(true) &= reason == "Never";
+        }
+        let disabled: HashSet<_> = never.keys().copied().collect();
+        let mut never: Vec<_> = never.into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        never.sort_unstable();
+        let poses = settings.srdf.states.iter().map(|s| &s.joints[..]);
+        // What was found for the arm is found here as well.
+        let joints = self.scene.chain().joints();
+        let known = self.findings.iter().filter_map(|finding| match finding {
+            Finding::NotNever { state, .. } => {
+                let names = joints.iter().map(|j| j.name.clone());
+                Some(names.zip(state.iter().copied()).collect())
+            }
+            _ => None,
+        });
+        let (poses, known): (Vec<_>, Vec<_>) = (poses.collect(), known.collect());
+        let (samples, seed) = (config.samples, config.seed);
+        // MoveIt has no use for what links look like.
+        let mut model = self.model.clone();
+        for finding in &self.findings {
+            if let Finding::VisualsUsed(looks) = finding {
+                for link in model.links.iter_mut().filter(|l| looks.contains(&l.name)) {
+                    link.collisions.clear();
+                }
+            }
+        }
+        overlooked(&model, &never, &disabled, &poses, &known, samples, seed)
+    }
+
     /// What was found out, for programs that read an SRDF, such as MoveIt.
     pub fn to_srdf(&self) -> String {
         let escaped = |text: &str| {
@@ -990,7 +1034,10 @@ impl ArmSetup {
 
 /// The groups of an SRDF, by whether they are an arm of this robot.
 fn settings(srdf: &Srdf, model: &RobotModel) -> MoveItSettings {
-    let mut settings = MoveItSettings::default();
+    let mut settings = MoveItSettings {
+        srdf: srdf.clone(),
+        ..Default::default()
+    };
     for group in &srdf.groups {
         let name = group.name.clone();
         match srdf.arm(group, model) {

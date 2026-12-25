@@ -150,6 +150,8 @@ pub(crate) struct Packages<'a> {
     roots: Vec<(String, PathBuf)>,
     /// All around the file.
     around: Vec<PathBuf>,
+    /// Files that are taken to have other contents than they do.
+    pub edited: BTreeMap<PathBuf, String>,
 }
 
 impl<'a> Packages<'a> {
@@ -196,7 +198,19 @@ impl<'a> Packages<'a> {
             dirs,
             roots,
             around,
+            edited: BTreeMap::new(),
         }
+    }
+
+    pub fn read(&self, path: &Path) -> RoboticsResult<Vec<u8>> {
+        let known = match self.source {
+            Source::Disk => self.edited.get(path),
+            Source::Files(_) => self.edited.get(&plain(path)),
+        };
+        known.map_or_else(
+            || self.source.read(path),
+            |text| Ok(text.clone().into_bytes()),
+        )
     }
 
     /// The folder of a package.

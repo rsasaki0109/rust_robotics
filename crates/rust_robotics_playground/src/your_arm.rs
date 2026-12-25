@@ -1210,6 +1210,15 @@ impl YourArmDemo {
             if srdf.clicked() {
                 self.saved = Some(files::save("robot.srdf", setup.to_srdf().as_bytes()));
             }
+            if let (Some(moveit), Some(_)) = (&self.moveit, &setup.moveit) {
+                let fixed = ui.button("Correct the SRDF for MoveIt").on_hover_text(
+                    "Looks for links that it calls Never and that do touch, and saves its files without those lines",
+                );
+                self.replay.place("fix_srdf", &fixed);
+                if fixed.clicked() {
+                    self.saved = Some(corrected(setup, moveit, &self.files));
+                }
+            }
             let plan = ui.button("Save this plan");
             self.replay.place("save_plan", &plan);
             if plan.clicked() {
@@ -1328,6 +1337,34 @@ impl YourArmDemo {
         let bad: Vec<String> = bad.map(Finding::to_string).collect();
         set("findings", bad.join("\n"));
     }
+}
+
+/// Saves the files of the SRDF without the lines that are wrong, and says so.
+fn corrected(setup: &ArmSetup, moveit: &MoveItFiles, all: &Files) -> String {
+    let mut overlooked = setup.overlooked(&SetupConfig::default());
+    overlooked.retain(|pair| !pair.mostly());
+    if overlooked.is_empty() {
+        return "Nothing to correct: no links that it calls Never were found to touch".into();
+    }
+    let fixed = match moveit.without_in_files(&overlooked, all) {
+        Ok(fixed) => fixed,
+        Err(e) => return e.to_string(),
+    };
+    let mut said = Vec::new();
+    for file in &fixed.files {
+        let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let saved = files::save(&name, file.text.as_bytes());
+        said.push(match fixed.expanded {
+            true => format!("{saved}, to use instead of the xacro file"),
+            false => format!("{saved}, to replace {}", file.path.display()),
+        });
+    }
+    let pairs = overlooked
+        .iter()
+        .map(|o| format!("{} and {}", o.first, o.second));
+    let pairs: Vec<_> = pairs.collect();
+    said.push(format!("MoveIt then checks {}", pairs.join(", ")));
+    said.join(". ")
 }
 
 #[cfg(test)]

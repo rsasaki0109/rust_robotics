@@ -1,6 +1,6 @@
 // An arm from the folder of its URDF: chosen, dropped, and put together.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -47,7 +47,7 @@ function urdf() {
   };
   const joint = (k) => `<joint name="j${k}" type="revolute"><parent link="l${k}"/><child link="l${k + 1}"/>
     <origin xyz="0 0 0.15"/><axis xyz="${k % 2 ? '0 1 0' : '0 0 1'}"/>
-    <limit lower="-2" upper="2" velocity="2" effort="9"/></joint>`;
+    <limit lower="-2.8" upper="2.8" velocity="2" effort="9"/></joint>`;
   const each = (n, f) => Array.from({ length: n }, (_, k) => f(k)).join('\n');
   return `<robot name="my_arm">${each(7, link)}${each(6, joint)}</robot>`;
 }
@@ -184,7 +184,8 @@ export async function checkYourArm(page, shots, touch) {
     assert.equal(joints.length, 6);
     await writeFile(join(moveit, 'config', 'arm.srdf'), `<robot name="my_arm">
       <group name="six"><chain base_link="l0" tip_link="l6"/></group>
-      <group_state name="bent" group="six">${joints.map((j) => `<joint name="${j}" value="0.3"/>`).join('')}</group_state></robot>`);
+      <group_state name="bent" group="six">${joints.map((j) => `<joint name="${j}" value="0.3"/>`).join('')}</group_state>
+      ${[0, 1, 2, 3, 4].map((k) => `<disable_collisions link1="l${k}" link2="l6" reason="Never"/>`).join('\n')}</robot>`);
     await dropped(page, [moveit]);
     await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfGroup === 'six');
     d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
@@ -195,6 +196,14 @@ export async function checkYourArm(page, shots, touch) {
     await page.waitForFunction((old) => document.querySelector('canvas').dataset.urdfGoal !== old, goal);
     await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
     await shot('moveit');
+    const fixing = page.waitForEvent('download', { timeout: 60000 });
+    await press(page, 'fix_srdf', touch);
+    const fixed = await fixing;
+    assert.equal(fixed.suggestedFilename(), 'arm.srdf');
+    const srdf = await readFile(await fixed.path(), 'utf8');
+    assert.match(srdf, /<!-- They do touch: <disable_collisions link1="l\d" link2="l6" reason="Never"\/> -->/);
+    await page.waitForTimeout(300);
+    await shot('fixed');
   } finally {
     await rm(folder, { recursive: true });
   }
