@@ -199,13 +199,13 @@ impl fmt::Display for BeyondLimit {
     }
 }
 
-fn listed<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+pub(crate) fn listed<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|i| i.to_string()).collect();
     items.join(", ")
 }
 
 fn touching(contacts: &[Contact]) -> String {
-    listed(contacts.iter().map(|c| match c.distance > 0.0 {
+    let each = contacts.iter().map(|c| match c.distance > 0.0 {
         true => format!(
             "'{}' is {:.2} mm from '{}', which is too close",
             c.first,
@@ -213,7 +213,15 @@ fn touching(contacts: &[Contact]) -> String {
             c.second
         ),
         false => format!("'{}' touches '{}'", c.first, c.second),
-    }))
+    });
+    // A link can have several shapes.
+    let mut texts: Vec<String> = Vec::new();
+    for text in each {
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    listed(texts)
 }
 
 impl fmt::Display for Reason {
@@ -349,7 +357,7 @@ pub(crate) fn state_problems(scene: &PlanningScene, q: &[f64]) -> String {
     }
 }
 
-fn beyond_limits(scene: &PlanningScene, q: &[f64]) -> Vec<BeyondLimit> {
+pub(crate) fn beyond_limits(scene: &PlanningScene, q: &[f64]) -> Vec<BeyondLimit> {
     let each = q.iter().zip(scene.chain().joints());
     each.filter(|(&v, j)| !(v >= j.lower - 1e-9 && v <= j.upper + 1e-9))
         .map(|(&position, j)| BeyondLimit {

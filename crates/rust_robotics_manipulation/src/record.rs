@@ -35,20 +35,32 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nalgebra::{Isometry3, Matrix3, Quaternion, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Matrix3, Quaternion, Translation3, Unit, UnitQuaternion, Vector3};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
+use crate::cartesian::CartesianConfig;
 use crate::collision::{Contact, DisableReason, Held, Parts, PlanningScene, Shape, WorldObject};
+use crate::constrained::ConstrainedRrtConnectConfig;
 use crate::explain::{
     allow, explain, BeyondLimit, ExplainConfig, Explanation, Fix, Goal, Problem, Reason,
 };
 use crate::ik::{nearest_state, IkConfig};
 use crate::mesh::Mesh;
 use crate::planner::{ik_goals, PlanStats, RrtConnect, RrtConnectConfig};
-use crate::robot_model::{ChainJoint, CollisionGeometry, Frame, Geometry, KinematicChain, Segment};
+use crate::robot_model::{
+    ChainJoint, CollisionGeometry, Frame, Geometry, Joint, JointLimits, JointType, KinematicChain,
+    Link, Mimic, RobotModel, Segment,
+};
+use crate::task::{Action, Direction, Gripper, Step, Straight, Target, Task, TaskConfig, TaskPlan};
+use crate::task_explain::{
+    follow, move_fingers, Cause, Change, Obstacle, Seen, Sight, TaskExplanation, TaskFix,
+    TaskProblem,
+};
+use crate::time_parameterization::TimeParameterizationConfig;
 use crate::voxels::Voxels;
 
 const MAGIC: &[u8; 8] = b"RRARM\x00\x00\x01";
+const TASK_MAGIC: &[u8; 8] = b"RRTASK\x00\x01";
 
 /// A [`Goal`] that holds what it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,44 +225,27 @@ impl PlanRecord {
         vec![nearest(true)]
     }
 
-    pub fn write(&self, mut to: impl Write) -> RoboticsResult<()> {
+    pub fn write(&self, to: impl Write) -> RoboticsResult<()> {
         let mut bytes = Vec::new();
         self.scene.parts().put(&mut bytes);
         self.start.put(&mut bytes);
         self.goal.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
-        let mut all = MAGIC.to_vec();
-        checksum(&bytes).put(&mut all);
-        all.extend(bytes);
-        to.write_all(&all).map_err(RoboticsError::IoError)
+        seal(MAGIC, bytes, to)
     }
 
     /// Fails if this is not a record of this version, or not a whole one.
-    pub fn read(mut from: impl Read) -> RoboticsResult<Self> {
-        let mut all = Vec::new();
-        from.read_to_end(&mut all).map_err(RoboticsError::IoError)?;
-        let Some(mut bytes) = all.strip_prefix(MAGIC) else {
-            return Err(invalid("not a record of a plan, or of another version"));
-        };
-        let mut read = || -> io::Result<Self> {
-            if u64::get(&mut bytes)? != checksum(bytes) {
-                return Err(broken());
-            }
-            let from = &mut bytes;
-            let parts = Parts::get(from)?;
-            if !makes_sense(&parts) {
-                return Err(broken());
-            }
+    pub fn read(from: impl Read) -> RoboticsResult<Self> {
+        let record = unseal(MAGIC, from, |from| {
             Ok(Self {
-                scene: PlanningScene::from_parts(parts),
+                scene: scene_from(from)?,
                 start: Code::get(from)?,
                 goal: Code::get(from)?,
                 config: Code::get(from)?,
                 why: Code::get(from)?,
             })
-        };
-        let record = read().map_err(RoboticsError::IoError)?;
+        })?;
         let dof = record.scene.chain().dof();
         let goal = match &record.goal {
             RecordedGoal::Joints(q) => q.len(),
@@ -261,6 +256,192 @@ impl PlanRecord {
         }
         Ok(record)
     }
+}
+
+/// A [`Task`] as it was asked for, with all that it depends on: for tasks what
+/// a [`PlanRecord`] is for single motions.
+#[derive(Debug, Clone)]
+pub struct TaskRecord {
+    /// Before the first step.
+    pub scene: PlanningScene,
+    pub start: Vec<f64>,
+    pub gripper: Gripper,
+    pub steps: Vec<Step>,
+    pub config: TaskConfig,
+    /// What [`Task::explain`] said, if it was asked before writing.
+    pub why: Option<TaskExplanation>,
+}
+
+impl TaskRecord {
+    pub fn new(task: &Task<'_>, start: &[f64]) -> Self {
+        Self {
+            scene: task.scene.clone(),
+            start: start.to_vec(),
+            gripper: task.gripper.clone(),
+            steps: task.steps.clone(),
+            config: task.config.clone(),
+            why: None,
+        }
+    }
+
+    /// The task, without the limits of time: these mean something else on
+    /// another computer, while iterations are the same everywhere.
+    pub fn task(&self) -> RoboticsResult<Task<'_>> {
+        let mut config = self.config.clone();
+        config.rrt.max_time = None;
+        config.constrained.max_time = None;
+        Task::new(
+            &self.scene,
+            self.gripper.clone(),
+            self.steps.clone(),
+            config,
+        )
+    }
+
+    /// The same with the reasons, for whoever opens it. See [`Task::explain`].
+    pub fn explained(mut self) -> RoboticsResult<Self> {
+        let why = self.task()?.explain(&self.start)?;
+        self.why = Some(why);
+        Ok(self)
+    }
+
+    /// Changes the scene as an action of a plan does with the arm at `q`: moves
+    /// the fingers this share of their way, or takes or leaves an object. For
+    /// looking at a plan; what may touch is not changed.
+    pub fn act(
+        &self,
+        scene: &mut PlanningScene,
+        action: &Action,
+        share: f64,
+        q: &[f64],
+    ) -> RoboticsResult<()> {
+        match (action, &self.gripper.model) {
+            (Action::Fingers { from, to, .. }, Some(model)) => {
+                let each = from.iter().zip(to);
+                let there = each.map(|((name, a), (_, b))| (name.clone(), a + share * (b - a)));
+                move_fingers(scene, model, &there.collect())
+            }
+            (Action::Attach(object), _) => {
+                let hand = scene.chain().link_names().last().cloned();
+                scene.attach_object(object, &hand.unwrap_or_default(), q)
+            }
+            (Action::Detach(object), _) => scene.detach_object(object, q),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn plan(&self) -> RoboticsResult<TaskPlan> {
+        self.task()?.plan(&self.start)
+    }
+
+    /// The task with one suggestion followed, `why.problems[problem].fixes[fix]`,
+    /// and the first ones for the start and the other problems, as they were
+    /// tried. Fails if there is no such one.
+    pub fn fixed(&self, why: &TaskExplanation, problem: usize, fix: usize) -> RoboticsResult<Self> {
+        let chosen = why.problems.get(problem);
+        if chosen.and_then(|p| p.fixes.get(fix)).is_none() {
+            return Err(invalid("there is no such suggestion"));
+        }
+        let mut record = self.started(why);
+        for (k, problem_k) in why.problems.iter().enumerate() {
+            let one = if k == problem { fix } else { 0 };
+            if let Some(fix) = problem_k.fixes.get(one) {
+                follow(&mut record, fix);
+            }
+        }
+        Ok(record)
+    }
+
+    /// The task from a start that is fine, with the first suggestion for each
+    /// problem of the one it has.
+    pub fn started(&self, why: &TaskExplanation) -> Self {
+        let mut record = Self {
+            why: None,
+            ..self.clone()
+        };
+        record.follow_start(&why.start);
+        record
+    }
+
+    pub(crate) fn follow_start(&mut self, problems: &[Problem]) {
+        let goal = Goal::Joints(&self.start);
+        let config = ExplainConfig::default();
+        let mut plan = PlanRecord::new(&self.scene, &self.start, goal, config);
+        for problem in problems {
+            if let Some(fix) = problem.fixes.first() {
+                plan.follow(&problem.reason, fix);
+            }
+        }
+        (self.scene, self.start) = (plan.scene, plan.start);
+    }
+
+    pub fn write(&self, to: impl Write) -> RoboticsResult<()> {
+        let mut bytes = Vec::new();
+        self.scene.parts().put(&mut bytes);
+        self.start.put(&mut bytes);
+        self.gripper.put(&mut bytes);
+        self.steps.put(&mut bytes);
+        self.config.put(&mut bytes);
+        self.why.put(&mut bytes);
+        seal(TASK_MAGIC, bytes, to)
+    }
+
+    /// Whether a file starts like one of these.
+    pub fn is_one(file: &[u8]) -> bool {
+        file.starts_with(TASK_MAGIC)
+    }
+
+    /// Fails if this is not a record of this version, or not a whole one.
+    pub fn read(from: impl Read) -> RoboticsResult<Self> {
+        let record = unseal(TASK_MAGIC, from, |from| {
+            Ok(Self {
+                scene: scene_from(from)?,
+                start: Code::get(from)?,
+                gripper: Code::get(from)?,
+                steps: Code::get(from)?,
+                config: Code::get(from)?,
+                why: Code::get(from)?,
+            })
+        })?;
+        if record.start.len() != record.scene.chain().dof() {
+            return Err(invalid("the states are not of this robot"));
+        }
+        // The steps make sense.
+        record.task()?;
+        Ok(record)
+    }
+}
+
+fn scene_from(from: &mut &[u8]) -> io::Result<PlanningScene> {
+    let parts = Parts::get(from)?;
+    match makes_sense(&parts) {
+        true => Ok(PlanningScene::from_parts(parts)),
+        false => Err(broken()),
+    }
+}
+
+fn seal(magic: &[u8; 8], bytes: Vec<u8>, mut to: impl Write) -> RoboticsResult<()> {
+    let mut all = magic.to_vec();
+    checksum(&bytes).put(&mut all);
+    all.extend(bytes);
+    to.write_all(&all).map_err(RoboticsError::IoError)
+}
+
+fn unseal<T>(
+    magic: &[u8; 8],
+    mut from: impl Read,
+    read: impl FnOnce(&mut &[u8]) -> io::Result<T>,
+) -> RoboticsResult<T> {
+    let mut all = Vec::new();
+    from.read_to_end(&mut all).map_err(RoboticsError::IoError)?;
+    let Some(mut bytes) = all.strip_prefix(magic) else {
+        return Err(invalid("not such a record, or one of another version"));
+    };
+    let sum = u64::get(&mut bytes).map_err(RoboticsError::IoError)?;
+    if sum != checksum(bytes) {
+        return Err(RoboticsError::IoError(broken()));
+    }
+    read(&mut bytes).map_err(RoboticsError::IoError)
 }
 
 /// Whether everything that is counted is there.
@@ -463,6 +644,16 @@ impl Code for Vector3<f64> {
     }
 }
 
+impl Code for Unit<Vector3<f64>> {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.into_inner().put(to);
+    }
+
+    fn get(from: &mut &[u8]) -> io::Result<Self> {
+        <Vector3<f64> as Code>::get(from).map(Self::new_unchecked)
+    }
+}
+
 impl Code for Matrix3<f64> {
     fn put(&self, to: &mut Vec<u8>) {
         self.iter().for_each(|v| v.put(to));
@@ -515,6 +706,27 @@ impl Code for Arc<Mesh> {
     }
 }
 
+impl Code for Arc<RobotModel> {
+    fn put(&self, to: &mut Vec<u8>) {
+        let RobotModel {
+            name,
+            links,
+            joints,
+        } = &**self;
+        name.put(to);
+        links.put(to);
+        joints.put(to);
+    }
+
+    fn get(from: &mut &[u8]) -> io::Result<Self> {
+        Ok(Self::new(RobotModel {
+            name: Code::get(from)?,
+            links: Code::get(from)?,
+            joints: Code::get(from)?,
+        }))
+    }
+}
+
 impl Code for Arc<Voxels> {
     fn put(&self, to: &mut Vec<u8>) {
         self.size().put(to);
@@ -552,6 +764,29 @@ structs! {
     Problem { reason, fixes }
     BeyondLimit { joint, position, lower, upper }
     Contact { first, second, distance }
+    Gripper { model, links, open, closed, fingers }
+    Link { name, collisions }
+    Joint { name, joint_type, parent, child, origin, axis, limits, mimic }
+    JointLimits { lower, upper, velocity, effort }
+    Mimic { joint, multiplier, offset }
+    Straight { direction, length }
+    TaskConfig { postures, max_combinations, ik, cartesian, rrt, constrained, timing }
+    CartesianConfig {
+        eef_step, max_rotation_step, jump_threshold, relative_jump_threshold, ik,
+    }
+    ConstrainedRrtConnectConfig {
+        step, max_iterations, max_nodes, projection_iterations, shortcut_iterations, max_time,
+        seed,
+    }
+    TimeParameterizationConfig {
+        max_deviation, path_step, sample_period, velocity_scaling, acceleration_scaling,
+    }
+    TaskExplanation { start, problems, enough }
+    TaskProblem { causes, fixes }
+    Cause { at, name, obstacles }
+    Seen { obstacle, ways, sight }
+    Sight { q, fingers, placed, held, goal, touching }
+    TaskFix { at, change }
 }
 
 enums! {
@@ -601,6 +836,60 @@ enums! {
         7 Remove { 0: objects }
         8 MoreIterations { 0: iterations }
     }
+    JointType {
+        0 Revolute {}
+        1 Continuous {}
+        2 Prismatic {}
+        3 Fixed {}
+        4 Floating {}
+        5 Planar {}
+    }
+    Direction {
+        0 Tool { 0: way }
+        1 Base { 0: way }
+    }
+    Target {
+        0 Joints { 0: states }
+        1 Tool { 0: poses }
+        2 Grasp { object: object, grasps: grasps }
+        3 Place { poses: poses, on: on }
+    }
+    Step {
+        0 Move { to: target, arrive: arrive, keep_upright: keep_upright }
+        1 Straight { 0: way }
+        2 Fingers { 0: joints }
+        3 Grasp { 0: object }
+        4 Release {}
+        5 AnyOf { 0: lists }
+    }
+    Obstacle {
+        0 StillTouches { 0: pairs }
+        1 BeyondLimits { 0: joints }
+        2 Inside { 0: object, 1: others }
+        3 OutOfReach { short: short }
+        4 CannotTurnThatWay {}
+        5 Touches { 0: pairs }
+        6 StopsShort { reached: reached, least: least, pairs: pairs }
+        7 NotClear { 0: pairs }
+        8 FingersTouch { 0: pairs }
+        9 NoGrip { touching: touching, needed: needed }
+        10 NotUpright {}
+        11 NoWay {}
+        12 NoTargets {}
+    }
+    Change {
+        0 OpenFingers {}
+        1 BackOff { 0: way }
+        2 Length { 0: least, 1: most }
+        3 MoveTargets { 0: by }
+        4 TurnTargets { 0: by }
+        5 MoveGrasps { 0: by }
+        6 MoveObject { 0: object, 1: by }
+        7 Tilt { 0: by }
+        8 Allow { 0: first, 1: second }
+        9 Remove { 0: objects }
+        10 TryHarder { postures: postures, iterations: iterations }
+    }
 }
 
 #[cfg(test)]
@@ -608,7 +897,6 @@ mod tests {
     use nalgebra::Point3;
 
     use super::*;
-    use crate::robot_model::RobotModel;
     use crate::sample_robots::ARM6_URDF;
 
     const HOME: [f64; 6] = [0.0, 0.3, 1.2, 0.0, 1.0, 0.0];

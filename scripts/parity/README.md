@@ -14,6 +14,7 @@ every result with the same code.
 | 2f. Tasks with fingers | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --ik-time 0.01` |
 | 2g. Plans that fail | same as 2b | `python3 scripts/parity/moveit_failures.py target/parity` |
 | 2h. Drives that fail | 2a, plus `ros-jazzy-nav2-bringup` | `python3 scripts/parity/nav2_stranded.py target/parity` |
+| 2i. Tasks that fail | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --failed` |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if
@@ -32,6 +33,9 @@ arm with fingers: `--robot /opt/ros/jazzy/share/moveit_resources_panda_descripti
 
 `--failures` leaves out everything but the plans that fail, of step 2g; the full export does
 not have them.
+
+`--task-failures` likewise leaves out everything but the tasks that fail, of step 2i, with the same
+`--robot` and `--chain` as `--tasks`.
 
 `--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
 1 to 3 minutes for each, two at a time.

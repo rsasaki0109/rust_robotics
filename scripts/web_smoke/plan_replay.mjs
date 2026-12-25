@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const fixture = fileURLToPath(new URL('./fixtures/goal_in_table.rrarm', import.meta.url));
+const task = fileURLToPath(new URL('./fixtures/place_taken.rrtask', import.meta.url));
 const state = (page) => page.locator('canvas').evaluate((c) => Object.fromEntries(
   Object.entries(c.dataset).filter(([key]) => key.startsWith('plan'))));
 
@@ -82,12 +83,32 @@ export async function checkPlanReplay(page, base, shots, touch) {
     return d.planShow === 'start' && d.planTouching === '';
   });
 
+  // A task of many steps: why one of them fails, and all of them once it does not.
+  const third = page.waitForEvent('filechooser');
+  await press(page, 'open', touch);
+  await (await third).setFiles(task);
+  d = await ready(page, 'place_taken.rrtask');
+  assert.match(d.planWhy, /Step 5 fails: put the object down/);
+  assert.match(d.planWhy, /take away 'other'/);
+  assert.equal(d.planTouching, 'part touches other');
+  assert.match(d.planState, /^step 5, put the object down/);
+  await page.waitForTimeout(300);
+  await shot('task');
+  await press(page, 'try1', touch);
+  d = await ready(page, 'place_taken.rrtask (fixed)');
+  assert.equal(d.planWhy, '');
+  assert.equal(d.planShow, 'path');
+  await page.waitForFunction(() => /^step [3-8] of 8/.test(document.querySelector('canvas').dataset.planState), null, { timeout: 60000 });
+  await shot('task-path');
+  await press(page, 'back', touch);
+  await ready(page, 'place_taken.rrtask');
+
   // Something else says so, and the plan stays.
   const again = page.waitForEvent('filechooser');
   await press(page, 'open', touch);
   await (await again).setFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('not a plan at all') });
   await page.waitForFunction(() => document.querySelector('canvas').dataset.planError !== '');
-  assert.equal((await state(page)).planTitle, 'goal_in_table.rrarm');
+  assert.equal((await state(page)).planTitle, 'place_taken.rrtask');
   if (touch) return;
 
   // Dropped on another tab, it opens this one.

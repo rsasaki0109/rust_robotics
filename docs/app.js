@@ -734,7 +734,7 @@ const playTiles = [
   {
     id: "plan", topic: "interaction",
     title: "Plan replay",
-    text: "Why does the arm find no path? See in 3D what touches at the goal, read the reason, and try what is suggested. Or open your own recorded plan.",
+    text: "Why does the arm find no path? See in 3D what touches at the goal, read the reason, and try what is suggested. Or see why a part cannot be picked and placed, or open your own recorded plan.",
     image: "assets/playground/plan-replay.png",
     link: "playground/?tab=plan&plan_sample=table"
   },

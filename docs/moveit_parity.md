@@ -33,6 +33,9 @@ cargo run --release -p rust_robotics --example headless_arm_servo --features man
 # Five plans that fail: why, and what helps
 cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
 
+# Tasks that fail: which step, why, and what helps
+cargo run --release -p rust_robotics --example headless_arm_task_explain --features manipulation
+
 cargo bench -p rust_robotics_manipulation --bench manipulation
 ```
 
@@ -405,7 +408,8 @@ quickest first.
   situation is worked out once, however many ways lead to it. Without
   that, giving up on a task that cannot be done took up to 24 s instead of half a
   second.
-- **An error** names the step that no way was found for.
+- **An error** names the step that no way was found for, and `Task::explain` tells why, see
+  [below](#when-a-task-fails).
 
 The comparison uses the Panda with its meshes and its hand, on the same table and with
 the same grasps for both, through `scripts/parity/moveit_tasks.py`. In half of the
@@ -545,8 +549,66 @@ arm and the Panda, not used to develop this (`--failures --queries 100 --seed 5`
 - **Limits:** the cases are made up, one thing wrong in each, and the words to look
   for were chosen by us. That there is no way is never proven: it means that none was
   found. MoveIt has tools of its own for a closer look, such as RViz; they are not
-  counted. Path constraints and tasks are not explained yet, though a `Task` names the step
-  that failed.
+  counted. Path constraints on single motions are not explained yet; those of a `Task` are, see
+  the next section.
+
+### When a task fails
+
+`Task::explain` goes back to the step that the search got no further than, looks at every
+way to do it again, and counts what stops each: a grasp or place out of reach, one where
+something touches, an object that would be inside another, a straight motion without enough room,
+fingers that close on nothing, a start that is still in contact. Then it changes the task a little
+at a time, and tries what gets past that step on the whole task.
+
+```text
+Step 4 fails: move straight. Of 10 ways
+   10: there is room for 13.6 mm of a straight motion of at least 20.0 mm, then 'part' touches 'shelf'
+  Any of these helps, as was tried:
+  - ask for a straight motion of 6.8 to 10.8 mm in step 4
+  - have 'part' elsewhere at first, 2.0 mm along -x from there
+  - allow 'part' and 'shelf' to touch, if they are meant to
+  - take away 'shelf'
+With that there is a plan.
+```
+
+For the comparison, tasks of the Panda that work, a box carried across the divider, are spoiled
+in one known way each. The Task Constructor gets the same ones, built as in its own demo, and
+everything counts that can be read afterwards: its log and the comments of the failures that every
+stage keeps when introspection is on. 12 cases of each kind, not used to develop this
+(`--task-failures --queries 44 --seed 11`, `12` and `13`):
+
+| What is wrong | Task Constructor tells | **ours** tells | **ours**: a suggestion works | Time, Task Constructor / ours (median) |
+|---|---|---|---|---|
+| Fingers not opened first | 0, 11 planned | **12** | 12 | 0.5 / 1.1 s |
+| Grasps beside the part | 0, 12 planned | **12** | 12 | 0.5 / 1.3 s |
+| Place inside the table | 0, 10 planned | **12** | 12 | 0.6 / 0.7 s |
+| Start in contact | 0 | **12** | 12 | 0.01 / 0.1 s |
+| Part out of reach | 12 | 12 | 12 | 0.8 / 0.5 s |
+| Part between others | 12 | 12 | 12 | **0.01** / 2.1 s |
+| Shelf just above the part | 12 | 12 | 12 | 2.4 / 1.8 s |
+| Longer lift than possible | 12 | 12 | 12 | 6.3 / 2.5 s |
+| Place out of reach | 12 | 12 | 12 | 6.0 / 0.7 s |
+| Place taken | 12 | 12 | 12 | 1.6 / 1.1 s |
+
+- **What the Task Constructor says well:** for six of the ten kinds its stages tell what is
+  wrong, such as "no IK found", "eef in collision: block0 - panda_hand" or "min_distance not
+  reached". What it does not say is what to change. A start in contact it calls "in collision",
+  without what touches.
+- **Planned all the same:** 33 tasks that would not work. As its demo does, the fingers close
+  all the way with contacts allowed, so nobody notices that they hold nothing; and
+  the part may touch the table while it is put down, however deep.
+- **169 of 170 suggestions helped** when tried with other random numbers. With nothing wrong, 12 of
+  12 tasks were planned by both.
+- **Time** is that of finding the reasons and trying the changes, 5.3 s at most. The Task
+  Constructor only plans in its time.
+- **Limits:** the cases are made up, one thing wrong in each, and the words to look for were
+  chosen by us. The changes tried are of a few kinds (distances, lengths, turns, objects,
+  contacts, tilt, effort); a task that needs two of them at once at the same step gets none. For an
+  object too wide for any grasp it says only that there is nothing to try. "Take away" is not
+  suggested for what the parts stand on. RViz, which shows the Task Constructor's failures, is not counted.
+
+A failing plan also ends sooner now: if the lift was forgotten, so that a held part still
+touches the table, that took 10.7 s to give up on and takes 0.03 s.
 
 ### Looking at it in the browser
 
@@ -556,6 +618,8 @@ held objects and allowed contacts, start, goal, and the parameters of the planne
 ```rust
 let record = PlanRecord::new(&scene, &start, Goal::Tool(&goal), ExplainConfig::default());
 record.explained()?.write(File::create("plan.rrarm")?)?;
+// The same for a task.
+TaskRecord::new(&task, &start).explained()?.write(File::create("task.rrtask")?)?;
 ```
 
 [Plan Replay](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan) in the
@@ -563,7 +627,9 @@ playground opens such a file, by dialog or dropped on the page, and so does
 `cargo run --release -p rust_robotics_playground -- plan.rrarm`. It shows the arm in 3D at
 the start and in each posture at the goal, what touches there in red, where the goal is and
 where it would work, and the joints between their limits. Try it plans again with a
-suggestion and moves the arm along the path. Seven failing plans are built in. The page runs the same Rust code; the file is not
+suggestion and moves the arm along the path. Of a task it shows
+each thing that stops the failing step, with the fingers and objects where they are by then, and
+plays all steps once they work. Seven failing plans and five failing tasks are built in. The page runs the same Rust code; the file is not
 sent anywhere, and needs neither the URDF nor its meshes. In Rust, `PlanRecord::read`,
 `plan` and `fixed` do the same.
 
@@ -572,13 +638,19 @@ sent anywhere, and needs neither the URDF nor its meshes. In Rust, `PlanRecord::
 files), were explained in Chromium with the very same text as natively, in 0.1 s
 each (median) and 0.9 s at most. That was the example arm; robots with large meshes were not timed.
 
-- **Limits:** a file is for the same version of the library. Constrained plans, `Task`s and
+The 44 tasks of `--task-failures --seed 11` took 2 to 3 s each in Chromium (median, two at
+a time) and 7.4 s at most. 43 had
+the same text as natively. For one it suggested another direction to move the place in, as random
+searches part ways with the last digit of a sine.
+
+- **Limits:** a file is for the same version of the library. Constrained plans of single motions and
   two arms cannot be recorded yet. The limit of time (`max_time`) is left out when a file is planned again, as it
   would mean something else on another computer. The arm moves at an even pace there, not
   as it would with TOPP-RA. If no path was found for want of iterations or of a way, the
   page stands still while it searches; with the reasons in the file, as above, it need not.
 
-`headless_arm_explain` shows five of them, and writes them to files with `-- FOLDER`. To repeat the comparison see step 2g in
+`headless_arm_explain` shows five plans and `headless_arm_task_explain` 14 tasks, and both write them to
+files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 [scripts/parity/README.md](../scripts/parity/README.md).
 
 ## Next steps

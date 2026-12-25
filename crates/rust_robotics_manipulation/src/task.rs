@@ -49,19 +49,24 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 use crate::cartesian::{compute_cartesian_path, CartesianConfig};
 use crate::collision::{PlanningScene, Shape, WorldObject, MOTION_MARGIN};
 use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
-use crate::ik::IkConfig;
+use crate::explain::beyond_limits;
+use crate::ik::{nearest_state, solve_ik, IkConfig};
 use crate::planner::{ik_goals, max_norm, RrtConnect, RrtConnectConfig};
 use crate::robot_model::{JointType, RobotModel};
+use crate::task_explain::{Attempt, Obstacle, Sight};
 use crate::time_parameterization::{
     parameterize_collision_free, JointTrajectory, TimeParameterizationConfig,
 };
 
 /// Things closer to an object than the padding and this \[m\] count as what it
 /// stands on; it may reach as deep into them.
-const REST: f64 = 0.002;
+pub(crate) const REST: f64 = 0.002;
 
 /// Share of the iterations that the first try of each free motion gets.
-const FIRST_TRY: usize = 20;
+pub(crate) const FIRST_TRY: usize = 20;
+
+/// Most states from which a step that cannot be done is looked at again.
+const STATES: usize = 16;
 
 /// Fingers stop when they are this close to what they grasp \[m\].
 const TOUCH: f64 = 1e-4;
@@ -77,8 +82,8 @@ const SAME: f64 = 3e-5;
 /// Likewise for turns \[rad\].
 const SAME_TURN: f64 = 2e-4;
 
-type Path = Vec<Vec<f64>>;
-type Joints = Vec<(String, f64)>;
+pub(crate) type Path = Vec<Vec<f64>>;
+pub(crate) type Joints = Vec<(String, f64)>;
 
 fn invalid(what: impl Into<String>) -> RoboticsError {
     RoboticsError::InvalidParameter(what.into())
@@ -101,12 +106,12 @@ fn borrowed(joints: &Joints) -> Vec<(&str, f64)> {
 /// The hand at the end of the arm.
 #[derive(Debug, Clone)]
 pub struct Gripper {
-    model: Option<Arc<RobotModel>>,
-    links: Vec<String>,
-    open: Joints,
-    closed: Joints,
+    pub(crate) model: Option<Arc<RobotModel>>,
+    pub(crate) links: Vec<String>,
+    pub(crate) open: Joints,
+    pub(crate) closed: Joints,
     /// Fingers that have to touch an object to hold it.
-    fingers: usize,
+    pub(crate) fingers: usize,
 }
 
 impl Gripper {
@@ -266,7 +271,8 @@ impl Step {
         }
     }
 
-    fn name(&self) -> String {
+    /// What it does, in a few words.
+    pub fn name(&self) -> String {
         match self {
             Self::Move { to, .. } => match to {
                 Target::Joints(_) => "move to a state".to_string(),
@@ -413,10 +419,10 @@ impl TaskPlan {
 
 /// Planner for a list of steps in a planning scene.
 pub struct Task<'a> {
-    scene: &'a PlanningScene,
-    gripper: Gripper,
-    steps: Vec<Step>,
-    config: TaskConfig,
+    pub(crate) scene: &'a PlanningScene,
+    pub(crate) gripper: Gripper,
+    pub(crate) steps: Vec<Step>,
+    pub(crate) config: TaskConfig,
 }
 
 impl<'a> Task<'a> {
@@ -556,18 +562,7 @@ impl<'a> Task<'a> {
             ));
         }
         let search = Search::new(self, start)?;
-        let mut plans: Vec<TaskPlan> = Vec::new();
-        for part in [FIRST_TRY, 1] {
-            let mut tries = self.config.max_combinations;
-            while plans.len() < count {
-                match search.descend(&mut vec![0], part, &mut tries)? {
-                    Outcome::Done(plan) => plans.push(plan),
-                    // Take back the plans that were found, and look for more.
-                    Outcome::Failed(_) if search.take_back() => {}
-                    _ => break,
-                }
-            }
-        }
+        let mut plans = search.plans(count, &[FIRST_TRY, 1])?;
         if plans.is_empty() {
             return Err(RoboticsError::PlanningError(search.why()));
         }
@@ -578,26 +573,26 @@ impl<'a> Task<'a> {
 
 /// The object in the hand.
 #[derive(Clone)]
-struct Held {
-    item: WorldObject,
+pub(crate) struct Held {
+    pub(crate) item: WorldObject,
     /// Pose of the object relative to the tool.
     grip: Isometry3<f64>,
 }
 
 /// How things are after some steps.
 #[derive(Clone)]
-struct State {
+pub(crate) struct State {
     /// As seen by free motions with an empty hand.
-    clear: Arc<PlanningScene>,
+    pub(crate) clear: Arc<PlanningScene>,
     /// With what the hand holds, and with what it may touch.
-    now: Arc<PlanningScene>,
-    held: Option<Held>,
-    q: Vec<f64>,
+    pub(crate) now: Arc<PlanningScene>,
+    pub(crate) held: Option<Held>,
+    pub(crate) q: Vec<f64>,
 }
 
 impl State {
     /// The scene of free motions from here on.
-    fn free_scene(&self) -> &Arc<PlanningScene> {
+    pub(crate) fn free_scene(&self) -> &Arc<PlanningScene> {
         match self.held {
             Some(_) => &self.now,
             None => &self.clear,
@@ -689,7 +684,7 @@ impl Situation<'_> {
     }
 }
 
-struct Search<'a> {
+pub(crate) struct Search<'a> {
     task: &'a Task<'a>,
     nodes: RefCell<Vec<Node<'a>>>,
     /// What there is after a [`Step::Move`] and all that comes after it, from
@@ -699,10 +694,29 @@ struct Search<'a> {
     found: RefCell<Vec<Vec<usize>>>,
     /// The furthest step for which there was no way, and what it is.
     stuck: RefCell<(usize, String)>,
+    /// Why each way to do a step does not work, if that was asked for.
+    notes: RefCell<Option<Vec<Attempt>>>,
+}
+
+/// A straight motion that is not long enough.
+struct Cut {
+    states: Path,
+    /// How far it gets, if there is no contact on the way \[m\].
+    reached: f64,
+    /// The scene that it was looked at in, if that is another one.
+    scene: Option<Box<PlanningScene>>,
+}
+
+/// A step that cannot be done, with what is known about it.
+pub(crate) struct Stuck<'a> {
+    pub(crate) step: &'a Step,
+    /// States before it.
+    pub(crate) states: Vec<State>,
+    pub(crate) attempts: Vec<Attempt>,
 }
 
 /// What a step can lead to: the state, the free motion before, the parts after.
-struct Way {
+pub(crate) struct Way {
     choice: Option<usize>,
     state: State,
     free: Option<Free>,
@@ -725,7 +739,7 @@ impl Way {
 }
 
 impl<'a> Search<'a> {
-    fn new(task: &'a Task<'a>, start: &[f64]) -> RoboticsResult<Self> {
+    pub(crate) fn new(task: &'a Task<'a>, start: &[f64]) -> RoboticsResult<Self> {
         let scene = Arc::new(task.scene.clone());
         let held = match scene.attached_objects().next() {
             Some((name, _)) => {
@@ -761,7 +775,31 @@ impl<'a> Search<'a> {
             known: RefCell::default(),
             found: RefCell::default(),
             stuck: RefCell::new((0, "nothing to do".to_string())),
+            notes: RefCell::default(),
         })
+    }
+
+    /// The furthest step that it got stuck at.
+    pub(crate) fn furthest(&self) -> usize {
+        self.stuck.borrow().0
+    }
+
+    /// Up to `count` plans, in the order in which they are found, with these
+    /// parts of the iterations of each free motion, one after the other.
+    pub(crate) fn plans(&self, count: usize, parts: &[usize]) -> RoboticsResult<Vec<TaskPlan>> {
+        let mut plans: Vec<TaskPlan> = Vec::new();
+        for &part in parts {
+            let mut tries = self.task.config.max_combinations;
+            while plans.len() < count {
+                match self.descend(&mut vec![0], part, &mut tries)? {
+                    Outcome::Done(plan) => plans.push(plan),
+                    // Take back the plans that were found, and look for more.
+                    Outcome::Failed(_) if self.take_back() => {}
+                    _ => break,
+                }
+            }
+        }
+        Ok(plans)
     }
 
     fn why(&self) -> String {
@@ -946,7 +984,8 @@ impl<'a> Search<'a> {
         let mut situation = None;
         if matches!(step, Step::Move { .. }) {
             let scene = state.free_scene();
-            if !scene.is_state_valid(&state.q) {
+            // Without the room for a motion none leads away from here.
+            if !scene.is_motion_valid(&state.q, &state.q) {
                 self.blame(index, format!("in contact before: {}", step.name()));
                 self.nodes.borrow_mut()[node].children = Some(Vec::new());
                 return Ok(Vec::new());
@@ -1018,7 +1057,7 @@ impl<'a> Search<'a> {
         children
     }
 
-    fn ways(&self, step: &Step, state: &State) -> RoboticsResult<Vec<Way>> {
+    pub(crate) fn ways(&self, step: &Step, state: &State) -> RoboticsResult<Vec<Way>> {
         match step {
             Step::Move {
                 to,
@@ -1029,8 +1068,9 @@ impl<'a> Search<'a> {
             Step::Fingers(joints) => {
                 let hand = &self.task.gripper;
                 let moved = hand.moved(&state.now, &state.q, joints)?;
-                let Some((now, action)) = moved else {
-                    return Ok(Vec::new());
+                let (now, action) = match moved {
+                    Ok(moved) => moved,
+                    Err(there) => return Ok(self.fingers_touch(&there, &state.q)),
                 };
                 let state = State {
                     clear: Arc::new(hand.with(&state.clear, joints)?),
@@ -1073,13 +1113,22 @@ impl<'a> Search<'a> {
         q: &[f64],
         straight: &Straight,
         sign: f64,
-    ) -> Option<Path> {
+    ) -> Result<Path, Cut> {
         let (least, most) = straight.length;
         let tool = scene.chain().forward_kinematics(q);
         let target = straight.direction.from(&tool, sign * most);
         let config = &self.task.config.cartesian;
-        let path = compute_cartesian_path(scene, q, &[target], config).ok()?;
-        (path.fraction >= least / most && scene.is_path_valid(&path.states)).then_some(path.states)
+        let cut = |states, reached| Cut {
+            states,
+            reached,
+            scene: None,
+        };
+        let path = compute_cartesian_path(scene, q, &[target], config)
+            .map_err(|_| cut(vec![q.to_vec()], 0.0))?;
+        match path.fraction >= least / most && scene.is_path_valid(&path.states) {
+            true => Ok(path.states),
+            false => Err(cut(path.states, path.fraction * most)),
+        }
     }
 
     /// The same with an object in the hand at `item.pose` that may stand on
@@ -1094,28 +1143,233 @@ impl<'a> Search<'a> {
         q: &[f64],
         straight: &Straight,
         sign: f64,
-    ) -> Option<(PlanningScene, Path)> {
+    ) -> Result<(PlanningScene, Path), Cut> {
         let below = holding.objects_near(item, holding.padding() + REST);
         let mut resting = holding.clone();
         for other in &below {
             resting.allow_objects_touching(&item.name, other);
         }
-        let path = self.straight(&resting, q, straight, sign)?;
+        let path = self
+            .straight(&resting, q, straight, sign)
+            .map_err(|cut| Cut {
+                scene: self.is_asked().then(|| Box::new(resting.clone())),
+                ..cut
+            })?;
         let around = holding.objects().iter();
         let mut around = around.filter(|o| below.contains(&o.name));
         if item.shape.is_convex() && around.all(|o| o.shape.is_convex()) {
-            return Some((resting, path));
+            return Ok((resting, path));
         }
         let mut strict = holding.clone();
-        strict.detach_object(&item.name, q).ok()?;
+        let hand = strict.chain().link_names().last().cloned();
+        let taken = strict.detach_object(&item.name, q);
         strict.add_object(WorldObject {
             shape: smaller(&item.shape),
             ..item.clone()
         });
-        let hand = strict.chain().link_names().last()?.clone();
-        strict.attach_object(&item.name, &hand, q).ok()?;
+        let hand = hand.unwrap_or_default();
+        let held = taken.and_then(|()| strict.attach_object(&item.name, &hand, q));
         strict.set_padding(strict.padding().min(REST / 2.0));
-        strict.is_path_valid(&path).then_some((resting, path))
+        match held.is_ok() && strict.is_path_valid(&path) {
+            true => Ok((resting, path)),
+            false => {
+                let (_, most) = straight.length;
+                Err(Cut {
+                    states: path,
+                    reached: most,
+                    scene: Some(Box::new(strict)),
+                })
+            }
+        }
+    }
+
+    fn is_asked(&self) -> bool {
+        self.notes.borrow().is_some()
+    }
+
+    /// Writes down why something does not work and in which state that shows,
+    /// if that was asked for.
+    fn note(
+        &self,
+        choice: Option<usize>,
+        scene: &PlanningScene,
+        goal: Option<&Isometry3<f64>>,
+        why: impl FnOnce() -> (Obstacle, Vec<f64>),
+    ) {
+        if self.is_asked() {
+            let (obstacle, q) = why();
+            let sight = Sight::new(scene, q, goal, &obstacle);
+            let attempt = Attempt {
+                choice,
+                obstacle,
+                sight,
+            };
+            self.notes
+                .borrow_mut()
+                .iter_mut()
+                .for_each(|n| n.push(attempt.clone()));
+        }
+    }
+
+    /// Why a pose of the tool cannot be had without contact.
+    fn out_of_reach(
+        &self,
+        scene: &PlanningScene,
+        near: &[f64],
+        target: &Isometry3<f64>,
+    ) -> (Obstacle, Vec<f64>) {
+        let config = &self.task.config;
+        let chain = scene.chain();
+        let all = ik_goals(chain, near, target, &config.ik, 0..config.postures, |_| {
+            true
+        });
+        let touching = all.into_iter().map(|q| (contact_pairs(scene, &q), q));
+        if let Some((pairs, q)) = touching.min_by_key(|(pairs, _)| pairs.len()) {
+            return (Obstacle::Touches(pairs), q);
+        }
+        let ik = IkConfig {
+            position_only: true,
+            ..config.ik.clone()
+        };
+        let q = nearest_state(chain, target, near, &ik);
+        let tool = chain.forward_kinematics(&q).translation.vector;
+        let short = (tool - target.translation.vector).norm();
+        let obstacle = match short > 10.0 * ik.position_tolerance {
+            true => Obstacle::OutOfReach { short },
+            false => Obstacle::CannotTurnThatWay,
+        };
+        (obstacle, q)
+    }
+
+    /// What ends a straight motion from `q` too early.
+    fn cut_short(
+        &self,
+        scene: &PlanningScene,
+        q: &[f64],
+        straight: &Straight,
+        sign: f64,
+        cut: &Cut,
+    ) -> (Obstacle, Vec<f64>) {
+        let scene = cut.scene.as_deref().unwrap_or(scene);
+        let chain = scene.chain();
+        let tool = chain.forward_kinematics(q);
+        let motions = cut.states.windows(2);
+        let clear = motions.take_while(|m| scene.is_motion_valid(&m[0], &m[1]));
+        let clear = clear.count();
+        let of = cut.states.len().saturating_sub(1).max(1);
+        let reached = cut.reached * clear as f64 / of as f64;
+        let last = &cut.states[clear];
+        // What is just ahead.
+        let ahead = [0.001, 0.002, 0.005, 0.01].into_iter().find_map(|more| {
+            let target = straight.direction.from(&tool, sign * (reached + more));
+            let ik = &self.task.config.cartesian.ik;
+            let q = solve_ik(chain, &target, last, ik).ok()?.q;
+            let pairs = contact_pairs(scene, &q);
+            (!pairs.is_empty()).then_some((pairs, q))
+        });
+        let (pairs, there) = ahead.unwrap_or_else(|| (Vec::new(), last.clone()));
+        let least = straight.length.0;
+        let obstacle = Obstacle::StopsShort {
+            reached,
+            least,
+            pairs,
+        };
+        (obstacle, there)
+    }
+
+    /// The steps where it went no further, those of the furthest one in the
+    /// list, looked at again. With the number of that.
+    pub(crate) fn stuck(&self) -> RoboticsResult<(usize, Vec<Stuck<'a>>)> {
+        let furthest = self.stuck.borrow().0;
+        // Those that nothing was found after, and motions between two states.
+        let mut before: Vec<(&'a Step, State)> = Vec::new();
+        let mut motions = Vec::new();
+        {
+            let nodes = self.nodes.borrow();
+            for node in nodes.iter() {
+                let empty = node.children.as_ref().is_some_and(Vec::is_empty);
+                match node.rest.first() {
+                    Some((step, first)) if empty && *step == furthest => {
+                        before.push((first, node.state.clone()));
+                    }
+                    _ => {}
+                }
+                let Some(free) = node.free.as_ref().filter(|_| node.step == furthest) else {
+                    continue;
+                };
+                for (from, tried) in &node.tried {
+                    let step = nodes[*from].rest.first().map(|r| r.1);
+                    if let (Tried::Failed(_), Some(step)) = (tried, step) {
+                        let state = nodes[*from].state.clone();
+                        let scene = free.scene.clone();
+                        let to = (node.choice, scene, free.to.clone(), free.upright.clone());
+                        motions.push((step, state, to));
+                    }
+                }
+            }
+        }
+        let mut all: Vec<Stuck<'a>> = Vec::new();
+        fn of<'s, 'a>(all: &'s mut Vec<Stuck<'a>>, step: &'a Step) -> &'s mut Stuck<'a> {
+            let there = all.iter().position(|s| std::ptr::eq(s.step, step));
+            let there = there.unwrap_or_else(|| {
+                all.push(Stuck {
+                    step,
+                    states: Vec::new(),
+                    attempts: Vec::new(),
+                });
+                all.len() - 1
+            });
+            &mut all[there]
+        }
+        // Some of the states before each of the steps.
+        let mut some: Vec<(&'a Step, State)> = Vec::new();
+        while let Some(&(step, _)) = before.first() {
+            let (these, others): (Vec<_>, Vec<_>) =
+                before.into_iter().partition(|b| std::ptr::eq(b.0, step));
+            let every = these.len().div_ceil(STATES).max(1);
+            some.extend(these.into_iter().step_by(every));
+            before = others;
+        }
+        for (step, state) in some {
+            *self.notes.borrow_mut() = Some(Vec::new());
+            let scene = state.free_scene();
+            if matches!(step, Step::Move { .. }) && !scene.is_motion_valid(&state.q, &state.q) {
+                self.note(None, scene, None, || {
+                    let pairs = contact_pairs(scene, &state.q);
+                    (Obstacle::StillTouches(pairs), state.q.clone())
+                });
+            } else {
+                self.ways(step, &state)?;
+            }
+            let notes = self.notes.borrow_mut().take().unwrap_or_default();
+            let stuck = of(&mut all, step);
+            stuck.attempts.extend(furthest_of_each(notes));
+            stuck.states.push(state);
+        }
+        for (step, state, (choice, scene, to, upright)) in motions {
+            let chain = scene.chain();
+            let tilts = upright.as_ref().is_some_and(|upright| {
+                let ends = [&state.q, &to].map(|q| upright.usage(&chain.forward_kinematics(q)));
+                ends.into_iter().any(|used| used > 1.0)
+            });
+            let obstacle = if tilts {
+                Obstacle::NotUpright
+            } else {
+                Obstacle::NoWay
+            };
+            let goal = chain.forward_kinematics(&to);
+            let sight = Sight::new(&scene, to, Some(&goal), &obstacle);
+            let stuck = of(&mut all, step);
+            stuck.attempts.push(Attempt {
+                choice,
+                obstacle,
+                sight,
+            });
+            if stuck.states.len() < STATES {
+                stuck.states.push(state);
+            }
+        }
+        Ok((furthest, all))
     }
 
     fn moves(
@@ -1134,16 +1388,40 @@ impl<'a> Search<'a> {
             }),
             _ => None,
         };
+        let given = match to {
+            Target::Joints(states) => states.len(),
+            Target::Tool(poses) | Target::Place { poses, .. } => poses.len(),
+            Target::Grasp { grasps, .. } => grasps.len(),
+        };
+        if given == 0 {
+            self.note(None, scene, None, || (Obstacle::NoTargets, state.q.clone()));
+        }
         let mut ends: Vec<End> = Vec::new();
         match to {
             Target::Joints(states) => {
-                let valid = states.iter().enumerate();
-                let valid = valid.filter(|(_, q)| scene.is_state_valid(q));
-                ends.extend(valid.map(|(k, q)| (k, scene.clone(), q.clone(), None)));
+                for (k, q) in states.iter().enumerate() {
+                    if scene.is_state_valid(q) {
+                        ends.push((k, scene.clone(), q.clone(), None));
+                        continue;
+                    }
+                    self.note(Some(k), scene, None, || {
+                        let limits = beyond_limits(scene, q);
+                        let obstacle = match limits.is_empty() {
+                            true => Obstacle::Touches(contact_pairs(scene, q)),
+                            false => Obstacle::BeyondLimits(limits),
+                        };
+                        (obstacle, q.clone())
+                    });
+                }
             }
             Target::Tool(poses) => {
                 for (k, pose) in poses.iter().enumerate() {
                     let found = self.postures(scene, &state.q, pose);
+                    if found.is_empty() {
+                        self.note(Some(k), scene, Some(pose), || {
+                            self.out_of_reach(scene, &state.q, pose)
+                        });
+                    }
                     ends.extend(found.into_iter().map(|q| (k, scene.clone(), q, None)));
                 }
             }
@@ -1158,7 +1436,13 @@ impl<'a> Search<'a> {
                 }
                 let near = Arc::new(near);
                 for (k, tool) in grasps.iter().enumerate() {
-                    let found = self.postures(&near, &state.q, &(item.pose * tool));
+                    let pose = item.pose * tool;
+                    let found = self.postures(&near, &state.q, &pose);
+                    if found.is_empty() {
+                        self.note(Some(k), &near, Some(&pose), || {
+                            self.out_of_reach(&near, &state.q, &pose)
+                        });
+                    }
                     ends.extend(found.into_iter().map(|q| (k, near.clone(), q, None)));
                 }
             }
@@ -1183,7 +1467,13 @@ impl<'a> Search<'a> {
                         shape: smaller(&goal.shape),
                         ..goal.clone()
                     };
-                    if !scene.objects_near(&inside, 1e-9).is_empty() {
+                    let within = scene.objects_near(&inside, 1e-9);
+                    if !within.is_empty() {
+                        let tool = goal.pose * held.grip.inverse();
+                        self.note(Some(k), scene, Some(&tool), || {
+                            let (_, q) = self.out_of_reach(scene, &state.q, &tool);
+                            (Obstacle::Inside(goal.name.clone(), within), q)
+                        });
                         continue;
                     }
                     let mut there = (**scene).clone();
@@ -1192,7 +1482,13 @@ impl<'a> Search<'a> {
                     }
                     let there = Arc::new(there);
                     let tool = goal.pose * held.grip.inverse();
-                    for q in self.postures(&there, &state.q, &tool) {
+                    let found = self.postures(&there, &state.q, &tool);
+                    if found.is_empty() {
+                        self.note(Some(k), &there, Some(&tool), || {
+                            self.out_of_reach(&there, &state.q, &tool)
+                        });
+                    }
+                    for q in found {
                         ends.push((k, there.clone(), q, Some(goal.clone())));
                     }
                 }
@@ -1203,16 +1499,32 @@ impl<'a> Search<'a> {
             let (path_scene, mut path) = match (arrive, &goal) {
                 (None, _) => (there.clone(), vec![q.clone()]),
                 (Some(straight), Some(goal)) => match self.off(scene, goal, &q, straight, -1.0) {
-                    Some((resting, path)) => (Arc::new(resting), path),
-                    None => continue,
+                    Ok((resting, path)) => (Arc::new(resting), path),
+                    Err(cut) => {
+                        let end = scene.chain().forward_kinematics(&q);
+                        self.note(Some(choice), scene, Some(&end), || {
+                            self.cut_short(scene, &q, straight, -1.0, &cut)
+                        });
+                        continue;
+                    }
                 },
                 (Some(straight), None) => match self.straight(&there, &q, straight, -1.0) {
-                    Some(path) => (there.clone(), path),
-                    None => continue,
+                    Ok(path) => (there.clone(), path),
+                    Err(cut) => {
+                        let end = scene.chain().forward_kinematics(&q);
+                        self.note(Some(choice), &there, Some(&end), || {
+                            self.cut_short(&there, &q, straight, -1.0, &cut)
+                        });
+                        continue;
+                    }
                 },
             };
             path.reverse();
             if !scene.is_state_valid(&path[0]) {
+                self.note(Some(choice), scene, None, || {
+                    let pairs = contact_pairs(scene, &path[0]);
+                    (Obstacle::NotClear(pairs), path[0].clone())
+                });
                 continue;
             }
             let free = Free {
@@ -1260,16 +1572,35 @@ impl<'a> Search<'a> {
                 path.map(|path| (state.now.clone(), path))
             }
         };
-        let Some((scene, path)) = found else {
-            return Vec::new();
+        let (scene, path) = match found {
+            Ok(found) => found,
+            Err(cut) => {
+                self.note(None, &state.now, None, || {
+                    self.cut_short(&state.now, &state.q, straight, 1.0, &cut)
+                });
+                return Vec::new();
+            }
         };
         let q = path[path.len() - 1].clone();
         // Then it is off what it stood on.
         if state.held.is_some() && !state.now.is_state_valid(&q) {
+            self.note(None, &state.now, None, || {
+                let pairs = contact_pairs(&state.now, &q);
+                (Obstacle::NotClear(pairs), q.clone())
+            });
             return Vec::new();
         }
         let state = State { q, ..state.clone() };
         Way::sure(state, vec![Part::Straight(scene, path)])
+    }
+
+    /// Notes what is in the way of the fingers.
+    fn fingers_touch(&self, there: &PlanningScene, q: &[f64]) -> Vec<Way> {
+        self.note(None, there, None, || {
+            let pairs = contact_pairs(there, q);
+            (Obstacle::FingersTouch(pairs), q.to_vec())
+        });
+        Vec::new()
     }
 
     fn grasp(&self, object: &str, state: &State) -> RoboticsResult<Vec<Way>> {
@@ -1285,11 +1616,19 @@ impl<'a> Search<'a> {
         let mut parts = Vec::new();
         let mut clear = state.clear.clone();
         if hand.model.is_some() {
-            let Some(at) = hand.until_touching(&now, &state.q, object)? else {
-                return Ok(Vec::new());
+            let at = match hand.until_touching(&now, &state.q, object)? {
+                Ok(at) => at,
+                Err(touching) => {
+                    let closed = hand.with(&now, &hand.closed)?;
+                    let needed = hand.fingers;
+                    let obstacle = Obstacle::NoGrip { touching, needed };
+                    self.note(None, &closed, None, || (obstacle, state.q.clone()));
+                    return Ok(Vec::new());
+                }
             };
-            let Some((closed, action)) = hand.moved(&now, &state.q, &at)? else {
-                return Ok(Vec::new());
+            let (closed, action) = match hand.moved(&now, &state.q, &at)? {
+                Ok(moved) => moved,
+                Err(there) => return Ok(self.fingers_touch(&there, &state.q)),
             };
             clear = Arc::new(hand.with(&clear, &at)?);
             now = closed;
@@ -1331,8 +1670,9 @@ impl<'a> Search<'a> {
         let mut clear = (*state.clear).clone();
         clear.add_object(item);
         if hand.model.is_some() {
-            let Some((opened, action)) = hand.moved(&now, &state.q, &hand.open)? else {
-                return Ok(Vec::new());
+            let (opened, action) = match hand.moved(&now, &state.q, &hand.open)? {
+                Ok(moved) => moved,
+                Err(there) => return Ok(self.fingers_touch(&there, &state.q)),
             };
             clear = hand.with(&clear, &hand.open)?;
             now = opened;
@@ -1369,20 +1709,21 @@ impl Gripper {
     }
 
     /// The scene with the joints moved to `to` and that motion, if nothing is
-    /// in the way of it with the arm at `q`.
+    /// in the way of it with the arm at `q`. Otherwise the scene with them
+    /// where something is.
     fn moved(
         &self,
         scene: &PlanningScene,
         q: &[f64],
         to: &Joints,
-    ) -> RoboticsResult<Option<(PlanningScene, Action)>> {
+    ) -> RoboticsResult<Result<(PlanningScene, Action), PlanningScene>> {
         let from = self.there(scene, to);
         let end = self.with(scene, to)?;
         // Halved until nothing can cover its clearance in between.
         let clearance = |scene: &PlanningScene, travel: f64| scene.has_clearance(q, travel);
         let mut parts = vec![(0.0, 1.0, scene.clone(), end.clone())];
         if !clearance(&end, MOTION_MARGIN) {
-            return Ok(None);
+            return Ok(Err(end));
         }
         while let Some((low, high, first, last)) = parts.pop() {
             let share = (low + high) / 2.0;
@@ -1393,7 +1734,7 @@ impl Gripper {
                 continue;
             }
             if !clearance(&middle, MOTION_MARGIN) {
-                return Ok(None);
+                return Ok(Err(middle));
             }
             parts.push((low, share, first, middle.clone()));
             parts.push((share, high, middle, last));
@@ -1403,17 +1744,17 @@ impl Gripper {
             from,
             to: to.clone(),
         };
-        Ok(Some((end, action)))
+        Ok(Ok((end, action)))
     }
 
     /// Where the fingers are once closing makes them touch the object, if
-    /// enough of them do.
+    /// enough of them do. Otherwise how many do.
     fn until_touching(
         &self,
         scene: &PlanningScene,
         q: &[f64],
         object: &str,
-    ) -> RoboticsResult<Option<Joints>> {
+    ) -> RoboticsResult<Result<Joints, usize>> {
         let from = self.there(scene, &self.closed);
         let closed = self.with(scene, &self.closed)?;
         let gaps = |share: f64, within: f64| -> RoboticsResult<(PlanningScene, Vec<f64>)> {
@@ -1427,7 +1768,7 @@ impl Gripper {
         // No step is longer than the fingers are away.
         let (mut share, whole) = (0.0, closed.moved_from(scene));
         if whole == 0.0 {
-            return Ok(None);
+            return Ok(Err(0));
         }
         loop {
             let (_, all) = gaps(share, whole + TOUCH)?;
@@ -1435,10 +1776,13 @@ impl Gripper {
             if nearest <= TOUCH {
                 let touching = all.iter().filter(|gap| **gap <= GRIP).count();
                 let holds = nearest > 0.0 && touching >= self.fingers;
-                return Ok(holds.then(|| mix(&from, &self.closed, share)));
+                return Ok(match holds {
+                    true => Ok(mix(&from, &self.closed, share)),
+                    false => Err(touching),
+                });
             }
             if share >= 1.0 {
-                return Ok(None);
+                return Ok(Err(0));
             }
             let step = (nearest - TOUCH / 2.0) / (1.5 * whole);
             share = (share + step).min(1.0);
@@ -1462,6 +1806,33 @@ impl Gripper {
     }
 }
 
+/// Names of what touches in a state, or is so near that a motion through it is
+/// not valid.
+fn contact_pairs(scene: &PlanningScene, q: &[f64]) -> Vec<(String, String)> {
+    let mut wider = scene.clone();
+    wider.set_padding(wider.padding() + 1.5 * MOTION_MARGIN);
+    let contacts = wider.contacts(q).into_iter();
+    let mut pairs: Vec<_> = contacts.map(|c| (c.first, c.second)).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+/// Of the attempts at each target only the one that got furthest.
+fn furthest_of_each(attempts: Vec<Attempt>) -> Vec<Attempt> {
+    let mut best: Vec<Attempt> = Vec::new();
+    for attempt in attempts {
+        match best.iter_mut().find(|b| b.choice == attempt.choice) {
+            Some(there) if attempt.obstacle.progress() > there.obstacle.progress() => {
+                *there = attempt;
+            }
+            Some(_) => {}
+            None => best.push(attempt),
+        }
+    }
+    best
+}
+
 fn mix(from: &Joints, to: &Joints, share: f64) -> Joints {
     let each = from.iter().zip(to);
     each.map(|((name, a), (_, b))| (name.clone(), a + (b - a) * share))
@@ -1469,7 +1840,7 @@ fn mix(from: &Joints, to: &Joints, share: f64) -> Joints {
 }
 
 /// The shape without its outermost [`REST`].
-fn smaller(shape: &Shape) -> Shape {
+pub(crate) fn smaller(shape: &Shape) -> Shape {
     let less = |v: f64| (v - REST).max(0.0);
     match shape {
         Shape::Sphere { radius } => Shape::Sphere {

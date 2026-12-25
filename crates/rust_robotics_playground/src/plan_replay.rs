@@ -1,117 +1,23 @@
 //! Looks at a recorded plan of an arm again: how it stands at the start and at
-//! the goal, what touches there, and why no path was found. Records come from
+//! the goal, what touches there, and why no path was found. The same for tasks
+//! of many steps, at the step that fails. Records come from
 //! `rust_robotics::manipulation::record`; some failures are made here.
 
+mod case;
 mod raster;
 mod sample;
 mod solid;
 mod view;
 
-use rust_robotics::manipulation::explain::{Explanation, Reason};
-use rust_robotics::manipulation::{PlanRecord, RecordedGoal};
-
 #[cfg(target_arch = "wasm32")]
 use crate::files;
 use crate::files::Opened;
+use case::{Attempt, Case, Path, Record};
 use sample::Sample;
 
-/// Pace of the arm along a path, for the joint that moves most \[rad/s\].
-const PACE: f64 = 0.8;
-
-/// Whether this is a recorded plan, of whatever version.
+/// Whether this is a recorded plan or task, of whatever version.
 pub fn is_plan(file: &[u8]) -> bool {
-    file.starts_with(b"RRARM")
-}
-
-/// What is known about a plan once it was looked into.
-struct Case {
-    record: PlanRecord,
-    /// None if there is a path.
-    why: Option<Explanation>,
-    /// Postures at the goal.
-    goals: Vec<Vec<f64>>,
-    path: Option<Path>,
-    /// Counts up with each case, for what is drawn from it.
-    bodies: view::Bodies,
-}
-
-/// States with the time at each.
-struct Path {
-    states: Vec<(f64, Vec<f64>)>,
-}
-
-impl Path {
-    fn new(states: Vec<Vec<f64>>) -> Self {
-        let mut timed: Vec<(f64, Vec<f64>)> = Vec::with_capacity(states.len());
-        for q in states {
-            let time = timed.last().map_or(0.0, |(t, before)| {
-                let each = before.iter().zip(&q).map(|(a, b)| (a - b).abs());
-                t + each.fold(0.0, f64::max) / PACE
-            });
-            timed.push((time, q));
-        }
-        Self { states: timed }
-    }
-
-    fn end(&self) -> f64 {
-        self.states.last().map_or(0.0, |s| s.0)
-    }
-
-    fn at(&self, time: f64) -> Vec<f64> {
-        let next = self.states.partition_point(|s| s.0 <= time);
-        let last = self.states.len() - 1;
-        if next == 0 || next > last {
-            return self.states[next.min(last)].1.clone();
-        }
-        let ((t0, a), (t1, b)) = (&self.states[next - 1], &self.states[next]);
-        let share = (time - t0) / (t1 - t0);
-        let each = a.iter().zip(b);
-        each.map(|(a, b)| a + share * (b - a)).collect()
-    }
-}
-
-impl Case {
-    fn new(record: PlanRecord) -> Result<Self, String> {
-        let goals = record.goal_states();
-        let known = record.why.clone().filter(|why| !why.problems.is_empty());
-        let (why, path) = match known {
-            Some(why) => (Some(why), None),
-            None => match record.plan() {
-                Ok((path, _)) => (None, Some(Path::new(path))),
-                Err(_) => {
-                    let asked = record.clone().explained().map_err(|e| e.to_string())?;
-                    (asked.why, None)
-                }
-            },
-        };
-        Ok(Self {
-            bodies: view::Bodies::new(&record.scene),
-            goals,
-            why,
-            path,
-            record,
-        })
-    }
-
-    /// Which state shows best what is wrong.
-    fn first_view(&self) -> Show {
-        let problem = self.why.as_ref().and_then(|w| w.problems.first());
-        match problem.map(|p| &p.reason) {
-            Some(
-                Reason::StartBeyondLimits(_) | Reason::StartTouches(_) | Reason::AlwaysTouch(_),
-            ) => Show::Start,
-            None if self.path.is_some() => Show::Path,
-            _ => Show::Goal(0),
-        }
-    }
-
-    fn state(&self, show: Show, clock: f64) -> Vec<f64> {
-        match (show, &self.path) {
-            (Show::Goal(k), _) => self.goals[k].clone(),
-            (Show::Path, Some(path)) => path.at(clock),
-            _ => self.record.start.clone(),
-        }
-    }
+    Record::is_one(file)
 }
 
 /// Which state of the arm is shown.
@@ -124,7 +30,7 @@ enum Show {
 
 /// What to look into next, after the page has said so.
 struct Next {
-    record: Result<PlanRecord, String>,
+    record: Result<Record, String>,
     waited: bool,
 }
 
@@ -135,7 +41,7 @@ pub struct PlanReplayDemo {
     case: Option<Case>,
     next: Option<Next>,
     /// The plan that failed, while one with a suggestion is shown.
-    failed: Option<(String, PlanRecord)>,
+    failed: Option<(String, Record)>,
     error: Option<String>,
     show: Show,
     playing: bool,
@@ -191,7 +97,7 @@ impl PlanReplayDemo {
     }
 
     /// Look into this plan as soon as the page has said so.
-    fn begin(&mut self, title: String, record: PlanRecord) {
+    fn begin(&mut self, title: String, record: Record) {
         self.title = title;
         self.error = None;
         self.next = Some(Next {
@@ -202,7 +108,7 @@ impl PlanReplayDemo {
 
     /// Show a file, or say what is wrong with it.
     pub fn open(&mut self, file: Opened) {
-        let opened = file.and_then(|(name, bytes)| match PlanRecord::read(&bytes[..]) {
+        let opened = file.and_then(|(name, bytes)| match Record::read(&bytes) {
             Ok(record) => Ok((name, record)),
             Err(e) => Err(format!("{name}: {e}")),
         });
@@ -223,17 +129,14 @@ impl PlanReplayDemo {
     }
 
     /// Plan with a suggestion followed.
-    fn attempt(&mut self, problem: usize, fix: usize) {
+    fn attempt(&mut self, attempt: Attempt) {
         let Some(case) = &self.case else { return };
-        let Some(why) = &case.why else { return };
-        match case.record.fixed(why, problem, fix) {
+        match case.followed(attempt) {
             Ok(fixed) => {
-                let mut record = case.record.clone();
-                record.why = Some(why.clone());
-                self.failed = Some((self.title.clone(), record));
+                self.failed = Some((self.title.clone(), case.explained()));
                 self.begin(format!("{} (fixed)", self.title), fixed);
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -287,30 +190,38 @@ impl PlanReplayDemo {
             }
             crate::ui_kit::hint(
                 ui,
-                "Or drop a .rrarm file anywhere here. It stays on your computer.",
+                "Or drop a .rrarm or .rrtask file anywhere here. It stays on your computer.",
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = ctx;
-            crate::ui_kit::hint(ui, "Drop a .rrarm file here, or name it when starting.");
+            crate::ui_kit::hint(
+                ui,
+                "Drop a .rrarm or .rrtask file here, or name it when starting.",
+            );
         }
         if let Some(error) = &self.error {
             ui.colored_label(view::WRONG, error);
         }
 
-        crate::ui_kit::section(ui, "PLANS THAT FAIL");
-        ui.horizontal_wrapped(|ui| {
-            for sample in Sample::ALL {
-                let chosen = self.sample == Some(sample);
-                let chip = ui.selectable_label(chosen, sample.label());
-                self.place(sample.slug(), &chip);
-                if chip.clicked() {
-                    self.choose(sample);
-                }
-            }
-        });
         self.why(ui);
+        for (title, samples) in [
+            ("PLANS THAT FAIL", &Sample::PLANS[..]),
+            ("TASKS THAT FAIL", &Sample::TASKS[..]),
+        ] {
+            crate::ui_kit::section(ui, title);
+            ui.horizontal_wrapped(|ui| {
+                for &sample in samples {
+                    let chosen = self.sample == Some(sample);
+                    let chip = ui.selectable_label(chosen, sample.label());
+                    self.place(sample.slug(), &chip);
+                    if chip.clicked() {
+                        self.choose(sample);
+                    }
+                }
+            });
+        }
         self.joints(ui);
         crate::ui_kit::hint(
             ui,
@@ -319,19 +230,19 @@ impl PlanReplayDemo {
         crate::ui_kit::how_it_works(
             ui,
             "plan_how",
-            "A PlanRecord writes down the robot with its shapes, the scene, the start, the goal and the planner's settings, so neither the robot description nor its meshes are needed here. The same Rust planner runs in this page. Every suggestion was tried when the reasons were looked for: with it there is a path. Try it plans again with that one, and the first one for anything else that is wrong.",
+            "A PlanRecord writes down the robot with its shapes, the scene, the start, the goal and the planner's settings, so neither the robot description nor its meshes are needed here. A TaskRecord does the same for picking, carrying and placing, step by step. The same Rust planner runs in this page. Every suggestion was tried when the reasons were looked for: with it there is a path. Try it plans again with that one, and the first one for anything else that is wrong.",
         );
     }
 
     fn why(&mut self, ui: &mut egui::Ui) {
-        crate::ui_kit::section(ui, "WHY THERE IS NO PATH");
+        crate::ui_kit::section(ui, "WHY IT FAILS");
         if self.next.is_some() {
             crate::ui_kit::hint(ui, "Looking into it…");
             return;
         }
         let Some(case) = &self.case else { return };
-        let Some(why) = case.why.clone() else {
-            crate::ui_kit::hint(ui, "There is one: see it move.");
+        if !case.fails() {
+            crate::ui_kit::hint(ui, "It does not: see it move.");
             if let Some((title, record)) = self.failed.clone() {
                 let back = ui.button("↺ Back to the failure");
                 self.place("back", &back);
@@ -341,26 +252,27 @@ impl PlanReplayDemo {
                 }
             }
             return;
-        };
+        }
         let mut chosen = None;
         let mut n = 0;
-        for (k, problem) in why.problems.iter().enumerate() {
-            ui.label(egui::RichText::new(problem.reason.to_string()).color(view::WRONG));
-            for (m, fix) in problem.fixes.iter().enumerate() {
+        for trouble in case.troubles() {
+            ui.label(egui::RichText::new(&trouble.text).color(view::WRONG));
+            for (fix, attempt) in &trouble.fixes {
                 ui.label(format!("• {fix}"));
+                let Some(attempt) = attempt else { continue };
                 let button = ui.button("▶ Try it");
                 self.place(format!("try{n}"), &button);
                 n += 1;
                 if button.clicked() {
-                    chosen = Some((k, m));
+                    chosen = Some(*attempt);
                 }
             }
-            if problem.fixes.is_empty() {
+            if trouble.fixes.is_empty() {
                 crate::ui_kit::hint(ui, "Nothing that was tried helped.");
             }
         }
-        if let Some((problem, fix)) = chosen {
-            self.attempt(problem, fix);
+        if let Some(attempt) = chosen {
+            self.attempt(attempt);
         }
     }
 
@@ -404,20 +316,13 @@ impl PlanReplayDemo {
             .collect();
         set("actions", format!("{{{}}}", places.join(",")));
         let Some(case) = &self.case else { return };
-        let why = case.why.as_ref().map(ToString::to_string);
-        set("why", why.unwrap_or_default());
+        set("why", case.text());
         let states = case.path.as_ref().map_or(0, |p| p.states.len());
         set("waypoints", states.to_string());
-        let q = case.state(self.show, self.clock);
-        set("touching", view::touching(case, &q).join("; "));
-    }
-}
-
-/// Where the goal is, if it is one of the tool.
-fn goal_pose(record: &PlanRecord) -> Option<&nalgebra::Isometry3<f64>> {
-    match &record.goal {
-        RecordedGoal::Tool(pose) => Some(pose),
-        RecordedGoal::Joints(_) => None,
+        let still = case.state(self.show, self.clock);
+        set("touching", view::touching(case, &still).join("; "));
+        set("state", still.text);
+        set("clock", self.clock.to_string());
     }
 }
 
@@ -427,30 +332,59 @@ mod tests {
 
     #[test]
     fn samples_fail_and_every_suggestion_helps() {
-        for sample in Sample::ALL {
+        for sample in Sample::PLANS.iter().chain(&Sample::TASKS) {
             let case = Case::new(sample.record().unwrap()).unwrap();
-            let why = case.why.as_ref().expect("no path");
+            assert!(case.fails() && case.path.is_none());
             let mut tried = 0;
-            for (k, problem) in why.problems.iter().enumerate() {
-                for n in 0..problem.fixes.len() {
-                    let fixed = Case::new(case.record.fixed(why, k, n).unwrap()).unwrap();
-                    let path = fixed.path.expect("a path");
-                    assert!(path.end() > 0.0);
-                    assert_eq!(path.at(0.0), path.states[0].1);
-                    assert_eq!(path.at(1e9), path.states.last().unwrap().1);
-                    tried += 1;
-                }
+            for (fix, attempt) in case.troubles().iter().flat_map(|t| &t.fixes) {
+                let Some(attempt) = attempt else { continue };
+                let fixed = Case::new(case.followed(*attempt).unwrap()).unwrap();
+                let path = fixed.path.unwrap_or_else(|| panic!("{sample:?}: {fix}"));
+                assert!(path.end() > 0.0);
+                assert_eq!(path.at(0.0).1, path.states[0].2);
+                assert_eq!(path.at(1e9).1, path.states.last().unwrap().2);
+                tried += 1;
             }
             assert!(tried > 0, "{sample:?}");
         }
     }
 
     #[test]
+    fn a_task_is_shown_from_begin_to_end() {
+        let case = Case::new(Sample::Closed.record().unwrap()).unwrap();
+        let fixed = case.followed(Attempt::Fix(0, 0)).unwrap();
+        let case = Case::new(fixed).unwrap();
+        let end = case.path.as_ref().unwrap().end();
+        let part = |time: f64| {
+            let still = case.state(Show::Path, time);
+            let scene = &case.stages[still.stage].scene;
+            let held = scene.held_objects(&still.q);
+            let is_held = held.iter().any(|o| o.name == "part");
+            let all = held.iter().chain(scene.objects());
+            let part = all.into_iter().find(|o| o.name == "part").unwrap();
+            (is_held, part.pose.translation.vector)
+        };
+        let (first, last) = (part(0.0), part(end));
+        assert!(!first.0 && !last.0);
+        assert!((last.1 - first.1).norm() > 0.5, "it is somewhere else");
+        // It never jumps, and is in the hand on the way.
+        let steps = (end / 0.01) as usize;
+        let way: Vec<_> = (0..=steps).map(|k| part(k as f64 * 0.01)).collect();
+        assert!(way.iter().any(|p| p.0));
+        for w in way.windows(2) {
+            let by = (w[0].1 - w[1].1).norm();
+            assert!(by < 0.05 && (w[0].0 || w[1].0 || by == 0.0), "{by}");
+        }
+        let text = case.state(Show::Path, end).text;
+        assert!(text.starts_with("step 8 of 8, move to a state"), "{text}");
+    }
+
+    #[test]
     fn shows_what_is_wrong() {
         let case = |s: Sample| Case::new(s.record().unwrap()).unwrap();
         let touches = |case: &Case| {
-            let q = case.state(case.first_view(), 0.0);
-            view::touching(case, &q).join(", ")
+            let still = case.state(case.first_view(), 0.0);
+            view::touching(case, &still).join(", ")
         };
         let table = case(Sample::Table);
         assert_eq!(table.first_view(), Show::Goal(0));
@@ -458,6 +392,8 @@ mod tests {
         assert_eq!(case(Sample::Limit).first_view(), Show::Start);
         assert!(!touches(&case(Sample::Floor)).is_empty());
         assert!(touches(&case(Sample::Far)).is_empty());
+        assert_eq!(touches(&case(Sample::Taken)), "part touches other");
+        assert_eq!(touches(&case(Sample::Shelf)), "part touches shelf");
     }
 
     fn screen(demo: &mut PlanReplayDemo, frames: usize, size: [f32; 2]) {
@@ -487,10 +423,17 @@ mod tests {
         screen(&mut demo, 3, [900.0, 700.0]);
         assert_eq!((demo.error.as_ref(), demo.sample), (None, None));
         let case = demo.case.as_ref().unwrap();
-        assert!(case.why.is_some() && case.path.is_none());
-        demo.attempt(0, 0);
+        assert!(case.fails() && case.path.is_none());
+        demo.attempt(Attempt::Fix(0, 0));
         screen(&mut demo, 3, [320.0, 740.0]);
         assert!(demo.case.as_ref().unwrap().path.is_some() && demo.playing);
+
+        let file = include_bytes!("../../../scripts/web_smoke/fixtures/place_taken.rrtask");
+        assert!(is_plan(file));
+        demo.open(Ok(("taken.rrtask".into(), file.to_vec())));
+        screen(&mut demo, 3, [900.0, 700.0]);
+        let case = demo.case.as_ref().unwrap();
+        assert!(demo.error.is_none() && case.is_task() && case.fails());
 
         for bytes in [&b"hello, I am not a plan"[..], &file[..200], b""] {
             demo.open(Ok(("other".into(), bytes.to_vec())));
@@ -503,13 +446,22 @@ mod tests {
     /// format: `cargo test -p rust_robotics_playground -- --ignored fixture`.
     #[test]
     #[ignore = "writes a file"]
-    fn writes_the_plan_fixture() {
-        let path = concat!(
+    fn writes_the_plan_fixtures() {
+        let folder = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../scripts/web_smoke/fixtures/goal_in_table.rrarm"
+            "/../../scripts/web_smoke/fixtures"
         );
-        let record = Sample::Table.record().unwrap().explained().unwrap();
-        record.write(std::fs::File::create(path).unwrap()).unwrap();
+        for (sample, name) in [
+            (Sample::Table, "goal_in_table.rrarm"),
+            (Sample::Taken, "place_taken.rrtask"),
+        ] {
+            let case = Case::new(sample.record().unwrap()).unwrap();
+            let file = std::fs::File::create(format!("{folder}/{name}")).unwrap();
+            match case.explained() {
+                Record::Plan(record) => record.write(file).unwrap(),
+                Record::Task(record) => record.write(file).unwrap(),
+            }
+        }
     }
 
     /// Saves pictures to look at: `PICTURES=folder cargo test ... --ignored`.
@@ -517,7 +469,7 @@ mod tests {
     #[ignore = "writes files"]
     fn writes_pictures() {
         let folder = std::env::var("PICTURES").unwrap();
-        for sample in Sample::ALL {
+        for sample in Sample::PLANS.iter().chain(&Sample::TASKS) {
             let case = Case::new(sample.record().unwrap()).unwrap();
             let clock = web_time::Instant::now();
             let picture = view::picture_of(&case, case.first_view(), [900, 650]);

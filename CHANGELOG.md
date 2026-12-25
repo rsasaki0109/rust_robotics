@@ -71,6 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The errors of `RrtConnect` for invalid states say what is wrong with them.
   Example `headless_arm_explain`, compared with what MoveIt says in
   [docs/moveit_parity.md](docs/moveit_parity.md).
+- Reasons for arm tasks that fail: `Task::explain` says which step fails and what
+  stops each way to do it, and suggests changes that it has tried on the whole
+  task. `TaskRecord` keeps a task in a file, and Plan Replay in the playground
+  shows it, with five failing tasks built in. Example `headless_arm_task_explain`,
+  compared with the MoveIt Task Constructor in [docs/moveit_parity.md](docs/moveit_parity.md).
+  A `Task` gives up at once on free motions from a state in contact, instead
+  of searching for seconds.
 - Recordings of arm plans: `PlanRecord` writes robot, scene, start, goal and
   parameters of a plan to a file, with the reasons if it failed, and plans it again, also
   with a suggestion followed. `PlanningScene::held_objects` for viewers.

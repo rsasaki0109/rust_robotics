@@ -21,29 +21,29 @@ use serde_json::{json, Value};
 use super::{common, mean, median, pick as chosen, results_files, write, Result, Robot};
 
 /// The only arm with fingers here is the Panda.
-const FINGER: &str = "panda_finger_joint1";
-const HAND: [&str; 3] = ["panda_hand", "panda_leftfinger", "panda_rightfinger"];
-const HOME: [f64; 7] = [-1.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785];
-const OPEN: f64 = 0.04;
+pub(super) const FINGER: &str = "panda_finger_joint1";
+pub(super) const HAND: [&str; 3] = ["panda_hand", "panda_leftfinger", "panda_rightfinger"];
+pub(super) const HOME: [f64; 7] = [-1.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785];
+pub(super) const OPEN: f64 = 0.04;
 /// Between the finger tips, from the hand \[m\].
-const REACH: f64 = 0.1034;
-const APPROACH: (f64, f64) = (0.03, 0.1);
-const LIFT: (f64, f64) = (0.02, 0.05);
+pub(super) const REACH: f64 = 0.1034;
+pub(super) const APPROACH: (f64, f64) = (0.03, 0.1);
+pub(super) const LIFT: (f64, f64) = (0.02, 0.05);
 
-struct Part {
-    name: String,
-    half_extents: Vector3<f64>,
-    pose: Isometry3<f64>,
+pub(super) struct Part {
+    pub(super) name: String,
+    pub(super) half_extents: Vector3<f64>,
+    pub(super) pose: Isometry3<f64>,
 }
 
-struct Problem {
-    parts: Vec<Part>,
+pub(super) struct Problem {
+    pub(super) parts: Vec<Part>,
     /// Which part goes where, one after the other.
-    moves: Vec<(usize, Isometry3<f64>)>,
+    pub(super) moves: Vec<(usize, Isometry3<f64>)>,
 }
 
 impl Problem {
-    fn scene(&self, scene: &PlanningScene) -> PlanningScene {
+    pub(super) fn scene(&self, scene: &PlanningScene) -> PlanningScene {
         let mut scene = scene.clone();
         for part in &self.parts {
             let half_extents = part.half_extents;
@@ -55,7 +55,7 @@ impl Problem {
 }
 
 /// The poses in which a box fills the same space standing up or upside down.
-fn turned(pose: &Isometry3<f64>) -> Vec<Isometry3<f64>> {
+pub(super) fn turned(pose: &Isometry3<f64>) -> Vec<Isometry3<f64>> {
     let turn = |axis: Vector3<f64>| UnitQuaternion::new(axis * PI);
     let (x, z) = (turn(Vector3::x()), turn(Vector3::z()));
     let all = [UnitQuaternion::identity(), z, x, z * x];
@@ -63,14 +63,14 @@ fn turned(pose: &Isometry3<f64>) -> Vec<Isometry3<f64>> {
 }
 
 /// Grasps as poses of the hand.
-fn grasps(half_extents: &Vector3<f64>) -> Vec<Isometry3<f64>> {
+pub(super) fn grasps(half_extents: &Vector3<f64>) -> Vec<Isometry3<f64>> {
     // The fingers close along the y axis of the hand.
     let tool = Isometry3::new(Vector3::z() * REACH, Vector3::z() * FRAC_PI_2);
     let all = box_grasps(half_extents, 2.0 * OPEN - 0.005, 0.02);
     all.into_iter().map(|g| g * tool.inverse()).collect()
 }
 
-fn problems(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Problem> {
+pub(super) fn problems(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Problem> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut problems = Vec::new();
     while problems.len() < count {
@@ -124,7 +124,7 @@ fn problems(scene: &PlanningScene, count: usize, seed: u64) -> Vec<Problem> {
     problems
 }
 
-fn pose_json(pose: &Isometry3<f64>) -> Value {
+pub(super) fn pose_json(pose: &Isometry3<f64>) -> Value {
     let (t, r) = (pose.translation.vector, pose.rotation.coords);
     json!([t.x, t.y, t.z, r.x, r.y, r.z, r.w])
 }

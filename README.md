@@ -78,6 +78,22 @@ robot's URDF or meshes. What was suggested can be tried there with a click:
 
 [![A plan that failed: the gripper inside the table, with the reason and three things that help](docs/assets/playground/plan-replay.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan)
 
+It works for whole tasks too, such as picking a part and placing it elsewhere: which step fails,
+what stops each way to do it, and what helps.
+
+```text
+Step 5 fails: put the object down. Of 16 ways
+   16: 'part' would be inside 'other'
+  Any of these helps, as was tried:
+  - move where step 5 leads to by 33.0 mm along -x
+  - take away 'other'
+```
+
+In 120 tasks spoiled on purpose it named the reason and had a suggestion that works every time.
+The MoveIt Task Constructor named it for 72, without saying what to change, and planned 33 that
+would not work, such as with fingers that hold nothing
+([how this was measured](docs/moveit_parity.md#when-a-task-fails)).
+
 The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
 
 ```text

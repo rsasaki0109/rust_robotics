@@ -21,7 +21,8 @@
 //!
 //! When a plan fails, [`explain`](explain::explain) says why and what helps,
 //! which MoveIt leaves to the user. A [`record::PlanRecord`] keeps such a plan
-//! in a file, to look into it elsewhere.
+//! in a file, to look into it elsewhere. [`Task::explain`] and
+//! [`record::TaskRecord`] do the same for tasks.
 
 pub mod cartesian;
 pub mod collision;
@@ -37,6 +38,7 @@ pub mod robot_model;
 pub mod sample_robots;
 pub mod servo;
 pub mod task;
+pub mod task_explain;
 pub mod time_parameterization;
 pub mod voxels;
 
@@ -47,11 +49,14 @@ pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use mesh::Mesh;
 pub use pick_place::{box_grasps, PickPlace, PickPlaceConfig, PickPlacePlan};
 pub use planner::{RrtConnect, RrtConnectConfig};
-pub use record::{PlanRecord, RecordedGoal};
+pub use record::{PlanRecord, RecordedGoal, TaskRecord};
 pub use robot_model::{KinematicChain, RobotModel};
 pub use servo::{Servo, ServoCommand, ServoConfig, ServoStatus, ServoStep};
 pub use task::{
     pick, put, Action, Direction, Gripper, Step, Straight, Target, Task, TaskConfig, TaskPlan,
+};
+pub use task_explain::{
+    Cause, Change, Obstacle, Seen, Sight, TaskExplanation, TaskFix, TaskProblem,
 };
 pub use time_parameterization::{
     parameterize, parameterize_smooth, JointTrajectory, TimeParameterizationConfig,

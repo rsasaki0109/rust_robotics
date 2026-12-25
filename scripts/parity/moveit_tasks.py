@@ -11,6 +11,11 @@ solution. Each task runs in a process of its own, which is stopped after
 `--limit` seconds, as this version of the Task Constructor has no limit.
 
 Writes tasks/results_mtc_<ik time>.json.
+
+With `--failed` it runs those of `export --task-failures`, which are spoiled in
+one known way, and also keeps all that can be read about why they fail: the
+log and the comments of the failures that each stage keeps. They are in
+task_failures/.
 """
 
 import argparse
@@ -41,7 +46,8 @@ def fingers(name, spec, at):
 
 
 def build(node, spec, base, problem, scene, ik_time):
-    task = core.Task("", False)
+    # Failures are only kept for introspection.
+    task = core.Task("", "kind" in problem)
     task.name = "tasks"
     task.loadRobotModel(node)
     ompl = core.PipelinePlanner(node, "ompl", PLANNER)
@@ -51,7 +57,9 @@ def build(node, spec, base, problem, scene, ik_time):
     current = stages.FixedState("current")
     current.setState(scene)
     task.add(current)
-    task.add(fingers("open", spec, spec["open"]))
+    if problem.get("open_first", True):
+        task.add(fingers("open", spec, spec["open"]))
+    lift = problem.get("lift", spec["lift"])
     at = {p["name"]: p["pose"] for p in problem["parts"]}
     for k, move in enumerate(problem["moves"]):
         part = problem["parts"][move["part"]]
@@ -77,7 +85,7 @@ def build(node, spec, base, problem, scene, ik_time):
         attach = stages.ModifyPlanningScene("attach")
         attach.attachObject(name, tool)
         pick.insert(attach)
-        pick.insert(along("lift", straight, base, 1.0, spec["lift"], tool))
+        pick.insert(along("lift", straight, base, 1.0, lift, tool))
         pick.insert(allow("forbid table", [name], [TABLE], False))
         task.add(pick)
         task.add(stages.Connect(f"transfer {k}", [(ARM, ompl)]))
@@ -146,24 +154,40 @@ def solve(moveit_dir, spec, problem, ik_time):
         scene.apply_collision_object(box)
     parts = {"frame": base, "objects": [
         {"name": p["name"], "size": p["size"], "position": p["pose"][:3],
-         "orientation_xyzw": p["pose"][3:]} for p in problem["parts"]]}
+         "orientation_xyzw": p["pose"][3:]} for p in problem["parts"] + problem.get("boxes", [])]}
     for part in collision_objects(parts):
         scene.apply_collision_object(part)
     for a, b in scene_spec["allowed_collisions"]:
         scene.allowed_collision_matrix.set_entry(a, b, True)
-    scene.current_state.set_joint_group_positions(ARM, spec["start"])
+    scene.current_state.set_joint_group_positions(ARM, problem.get("start", spec["start"]))
     scene.current_state.set_joint_group_positions(HAND, [0.0])
     scene.current_state.update()
 
     task = build(node, spec, base, problem, scene, ik_time)
     t0 = time.perf_counter()
-    task.plan(1)
+    error = ""
+    try:
+        task.plan(1)
+    except Exception as e:  # a start in contact, for example
+        error = str(e)
     took = (time.perf_counter() - t0) * 1e3
     entry = {"id": problem["id"], "success": len(task.solutions) > 0, "planning_time_ms": [took]}
     if entry["success"]:
         best = task.solutions[0].toMsg()
         entry["motions"] = [m for sub in best.sub_trajectory if (m := motion(sub, joints, finger))]
+    elif "kind" in problem:
+        entry["comments"] = [error] + comments(task)
     return entry
+
+
+def comments(stage):
+    """Why each stage inside this one failed."""
+    said = [f"{stage.name}: {text}" for text in sorted({s.comment for s in stage.failures}) if text]
+    try:
+        children = list(stage)
+    except TypeError:
+        return said
+    return said + [text for child in children for text in comments(child)]
 
 
 def main():
@@ -175,9 +199,10 @@ def main():
     parser.add_argument("--jobs", type=int, default=2, help="tasks at the same time")
     parser.add_argument("--only", type=int, help="run just this task and write it to --out")
     parser.add_argument("--out")
+    parser.add_argument("--failed", action="store_true", help="the tasks that are spoiled")
     args = parser.parse_args()
     moveit_dir = os.path.join(os.path.abspath(args.dir), "moveit")
-    out_dir = os.path.join(os.path.abspath(args.dir), "tasks")
+    out_dir = os.path.join(os.path.abspath(args.dir), "task_failures" if args.failed else "tasks")
     with open(os.path.join(out_dir, "problems.json")) as f:
         spec = json.load(f)
 
@@ -194,7 +219,7 @@ def main():
         with tempfile.TemporaryDirectory() as folder:
             out = os.path.join(folder, "result.json")
             command = [sys.executable, os.path.abspath(__file__), args.dir, "--only", str(k),
-                       "--out", out, "--ik-time", str(args.ik_time)]
+                       "--out", out, "--ik-time", str(args.ik_time)] + ["--failed"] * args.failed
             log = os.path.join(folder, "log")
             try:
                 with open(log, "w") as f:
@@ -202,12 +227,21 @@ def main():
                     subprocess.run(command, stdout=f, stderr=f, timeout=args.limit + 2, check=True)
             except subprocess.TimeoutExpired:
                 entry = {"id": k, "success": False, "planning_time_ms": [args.limit * 1e3]}
+                if args.failed:
+                    with open(log) as f:
+                        entry |= {"solved": False, "text": f.read(), "time_ms": args.limit * 1e3}
             except subprocess.CalledProcessError:
                 with open(log) as f:
                     raise SystemExit(f"task {k} failed:\n{f.read()[-3000:]}")
             else:
                 with open(out) as f:
                     entry = json.load(f)
+            if args.failed:
+                with open(log) as f:
+                    said = f.read()
+                entry["text"] = "\n".join([said] + entry.pop("comments", []))
+                entry["solved"] = entry["success"]
+                entry["time_ms"] = entry["planning_time_ms"][0]
         print(f"#{k}: {'ok' if entry['success'] else 'no solution'} {entry['planning_time_ms'][0]:.0f} ms", flush=True)
         return entry
 
