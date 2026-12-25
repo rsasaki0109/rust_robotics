@@ -241,6 +241,16 @@ path = "examples/headless_navigator.rs"
 required-features = ["planning", "control"]
 
 [[example]]
+name = "headless_navigator_explain"
+path = "examples/headless_navigator_explain.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "replay_drive"
+path = "examples/replay_drive.rs"
+required-features = ["planning", "control"]
+
+[[example]]
 name = "headless_costmap_navigation"
 path = "examples/headless_costmap_navigation.rs"
 required-features = ["planning", "control"]

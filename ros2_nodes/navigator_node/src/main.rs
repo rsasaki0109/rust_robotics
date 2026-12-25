@@ -4,14 +4,17 @@
 
 mod localizer;
 
-use std::{cell::RefCell, env, rc::Rc, sync::Arc, time::Duration, time::SystemTime};
+use std::{
+    cell::RefCell, env, fs::File, io::BufWriter, rc::Rc, sync::Arc, time::Duration,
+    time::SystemTime,
+};
 
 use localizer::{compose, yaw_of, Localizer, Odometry};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
-    tiles::TileFiles, Goal, NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState,
-    Scan,
+    record::Recorder, tiles::TileFiles, Goal, NavigationStatus, Navigator, NavigatorConfig,
+    OccupancyMap, RobotState, Scan,
 };
 use safe_drive::{
     context::Context,
@@ -33,6 +36,9 @@ use safe_drive::{
 /// Zero commands sent after the end of a drive, before falling silent so
 /// that others may use the base.
 const STOP_COMMANDS: usize = 20;
+
+/// Waiting for sensors for so long is worth an explanation \[s\].
+const LONG_WAIT: f64 = 3.0;
 
 fn text(name: &str, default: &str) -> String {
     env::var(name).unwrap_or_else(|_| default.to_string())
@@ -84,15 +90,22 @@ struct Node {
     /// Laser on the robot.
     laser: Pose2D,
     localizer: Localizer,
-    navigator: Option<Navigator>,
+    navigator: Option<Recorder<BufWriter<File>>>,
+    /// Where to record drives, if at all, and how many files there are.
+    record: (String, usize),
     map_frame: String,
     /// Latest time from /clock, if that is used.
     clock: Option<f64>,
     status: NavigationStatus,
+    /// When it began, and whether it was explained.
+    since: (f64, bool),
+    /// Time of the last scan that was used, and how many in a row were not.
+    scans: (f64, usize),
     stops_left: usize,
     commands: Publisher<geometry_msgs::msg::Twist>,
     paths: Publisher<nav_msgs::msg::Path>,
     statuses: Publisher<std_msgs::msg::String>,
+    explanations: Publisher<std_msgs::msg::String>,
     logger: Logger,
 }
 
@@ -113,7 +126,29 @@ impl Node {
             origin: Point2D::new(origin.x, origin.y),
             cells: msg.data.as_slice(),
         };
-        match Navigator::new(self.config.clone(), &map) {
+        let new = match self.record.0.is_empty() {
+            true => Navigator::new(self.config.clone(), &map).map(Recorder::off),
+            false => {
+                // Each map begins another file.
+                self.record.1 += 1;
+                let (name, count) = &self.record;
+                let name = match count {
+                    1 => name.clone(),
+                    n => format!("{name}.{n}"),
+                };
+                match File::create(&name) {
+                    Ok(file) => {
+                        pr_info!(self.logger, "recording to {}", name);
+                        Recorder::new(self.config.clone(), &map, BufWriter::new(file))
+                    }
+                    Err(e) => {
+                        pr_warn!(self.logger, "not recording to {}: {}", name, e);
+                        Navigator::new(self.config.clone(), &map).map(Recorder::off)
+                    }
+                }
+            }
+        };
+        match new {
             Ok(mut new) => {
                 let goals = self.navigator.iter().flat_map(|n| n.goals().copied());
                 let goals: Vec<Goal> = goals.collect();
@@ -156,9 +191,34 @@ impl Node {
 
     fn on_scan(&mut self, msg: &sensor_msgs::msg::LaserScan) {
         let time = seconds(&msg.header.stamp);
-        let (Some(navigator), Some(robot)) = (&mut self.navigator, self.localizer.pose_at(time))
-        else {
+        let Some(navigator) = &mut self.navigator else {
             return;
+        };
+        let robot = match (self.localizer.pose_at(time), self.localizer.latest()) {
+            (Some(robot), _) => {
+                self.scans = (time, 0);
+                robot
+            }
+            (None, Some(now)) => {
+                self.scans.1 += 1;
+                let off = now.time - time;
+                if self.scans.1 % 50 == 10 {
+                    pr_warn!(
+                        self.logger,
+                        "{} scans in a row carry a time for which there is no pose; that of the odometry is {:.2} s later",
+                        self.scans.1,
+                        off
+                    );
+                }
+                // If all are like that the navigator is to see it.
+                let timeout = self.config.scan_timeout;
+                let all = off.abs() > timeout && now.time - self.scans.0 > timeout;
+                match self.localizer.pose_at(now.time).filter(|_| all) {
+                    Some(robot) => robot,
+                    None => return,
+                }
+            }
+            (None, None) => return,
         };
         let ranges: Vec<f64> = msg.ranges.iter().map(|&r| f64::from(r)).collect();
         navigator.observe_scan(&Scan::from_ranges(
@@ -225,6 +285,7 @@ impl Node {
         }
         if update.status != self.status {
             self.status = update.status;
+            self.since = (time, false);
             let mut msg = std_msgs::msg::String::new().ok_or("cannot allocate a String")?;
             msg.data.assign(&format!("{:?}", update.status));
             self.statuses.send(&msg)?;
@@ -241,6 +302,26 @@ impl Node {
                 navigator.path().len(),
                 navigator.command_delay()
             );
+        }
+        let explain = match update.status {
+            NavigationStatus::Failed => true,
+            NavigationStatus::WaitingForSensors => time - self.since.0 > LONG_WAIT,
+            _ => false,
+        };
+        if explain && !self.since.1 {
+            self.since.1 = true;
+            let why = navigator.explain().to_string();
+            pr_warn!(self.logger, "{}", why);
+            let mut msg = std_msgs::msg::String::new().ok_or("cannot allocate a String")?;
+            msg.data.assign(&why);
+            self.explanations.send(&msg)?;
+        }
+        if ended && self.stops_left == 1 {
+            navigator.flush();
+        }
+        if let Some(e) = navigator.error().filter(|_| !self.record.0.is_empty()) {
+            pr_warn!(self.logger, "no longer recording: {}", e);
+            self.record.0.clear();
         }
         Ok(())
     }
@@ -275,9 +356,14 @@ fn main() -> Result<(), DynError> {
         true => None,
         false => {
             let files = Arc::new(TileFiles::open(&tiles)?);
-            Some(Navigator::with_tiles(config.clone(), files)?)
+            Some(Recorder::off(Navigator::with_tiles(config.clone(), files)?))
         }
     };
+
+    let record = text("NAVIGATOR_RECORD", "");
+    if !(record.is_empty() || tiles.is_empty()) {
+        return Err("a drive on a map of tiles cannot be recorded".into());
+    }
 
     let ctx = Context::new()?;
     let node = ctx.create_node("navigator_node", None, Default::default())?;
@@ -303,13 +389,17 @@ fn main() -> Result<(), DynError> {
             false => Localizer::default(),
         },
         navigator,
+        record: (record, 0),
         map_frame: text("NAVIGATOR_MAP_FRAME", "map"),
         clock: None,
         status: NavigationStatus::Idle,
+        since: (0.0, false),
+        scans: (f64::NEG_INFINITY, 0),
         stops_left: 0,
         commands: node.create_publisher(&text("NAVIGATOR_CMD_TOPIC", "/cmd_vel"), None)?,
         paths: node.create_publisher("/planned_path", Some(latched()))?,
         statuses: node.create_publisher("/navigation_status", Some(latched()))?,
+        explanations: node.create_publisher("/navigation_explanation", Some(latched()))?,
         logger: Logger::new("navigator_node"),
     }));
 

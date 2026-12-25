@@ -443,6 +443,16 @@ impl RecoverySequence {
         self.next_action()
     }
 
+    /// The actions it goes through.
+    pub fn actions(&self) -> &[RecoveryAction] {
+        &self.actions
+    }
+
+    /// How many it takes before it gives up.
+    pub fn max_recoveries(&self) -> usize {
+        self.max_recoveries
+    }
+
     /// The robot is moving again; the next failure starts with a clearing.
     pub fn progressed(&mut self) {
         self.cleared = false;

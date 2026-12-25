@@ -427,10 +427,16 @@ pub fn compare(dir: &Path) -> Result<String> {
     if !dir.join("problems.json").exists() {
         return Ok(String::new());
     }
+    report(&dir, "Why a motion cannot be planned", &KINDS)
+}
+
+/// How often the reason is told in each file of results, by the words that the
+/// problems ask for.
+pub fn report(dir: &Path, title: &str, kinds: &[(&str, &str)]) -> Result<String> {
     let spec: Value = serde_json::from_str(&fs::read_to_string(dir.join("problems.json"))?)?;
     let problems = spec["problems"].as_array().ok_or("no problems")?;
-    let mut report = String::from("## Why a motion cannot be planned\n");
-    for file in results_files(&dir)? {
+    let mut report = format!("## {title}\n");
+    for file in results_files(dir)? {
         let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
         #[derive(Default)]
         struct Score {
@@ -467,10 +473,10 @@ pub fn compare(dir: &Path) -> Result<String> {
             score.times.extend(r["time_ms"].as_f64());
         }
         report.push_str(&format!(
-            "\n{}\n\n| What is wrong | Cases | Planned all the same | Reason told | With a suggestion that works | Suggestions that work | Median time [ms] | Longest [ms] |\n|---|---|---|---|---|---|---|---|\n",
+            "\n{}\n\n| What is wrong | Cases | Succeeded all the same | Reason told | With a suggestion that works | Suggestions that work | Median time [ms] | Longest [ms] |\n|---|---|---|---|---|---|---|---|\n",
             data["planner"].as_str().unwrap_or("?")
         ));
-        for (kind, title) in KINDS {
+        for &(kind, title) in kinds {
             let Some(s) = scores.get(kind) else { continue };
             let longest = s.times.iter().copied().fold(0.0, f64::max);
             report.push_str(&format!(

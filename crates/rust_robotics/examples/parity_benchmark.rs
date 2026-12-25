@@ -25,7 +25,8 @@
 //! office), `--servo` (only the servo tasks, as many as
 //! `--queries`; for `compare` as well), `--tasks` (likewise those for a hand
 //! with fingers, which need the Panda as `--robot`), `--failures` (likewise
-//! motions that cannot be planned, and whether the reason is told). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! motions that cannot be planned, and whether the reason is told), `--stranded`
+//! (likewise drives that do not arrive). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -66,6 +67,8 @@ mod pick_place;
 mod replay;
 #[path = "parity_support/servo.rs"]
 mod servo;
+#[path = "parity_support/stranded.rs"]
+mod stranded;
 #[path = "parity_support/tasks.rs"]
 mod tasks;
 
@@ -82,6 +85,7 @@ struct Options {
     only_servo: bool,
     only_tasks: bool,
     only_failures: bool,
+    only_stranded: bool,
     runs: usize,
     map: Option<PathBuf>,
     /// Arm to plan for.
@@ -100,6 +104,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_servo: false,
         only_tasks: false,
         only_failures: false,
+        only_stranded: false,
         runs: 12,
         map: None,
         upright: None,
@@ -164,6 +169,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--servo" => options.only_servo = true,
             "--tasks" => options.only_tasks = true,
             "--failures" => options.only_failures = true,
+            "--stranded" => options.only_stranded = true,
             "--jerk" => {
                 let jerk = args.get(i + 1).ok_or("--jerk needs a number")?;
                 options.robot.jerk = Some(jerk.parse()?);
@@ -1376,6 +1382,9 @@ fn export(options: &Options) -> Result<()> {
             options.seed,
         );
     }
+    if options.only_stranded {
+        return stranded::export(&options.dir, options.queries, options.seed);
+    }
     if options.only_failures {
         export_moveit(&options.dir, options)?;
         return failures::export(&options.dir, &options.robot, options.queries, options.seed);
@@ -1421,6 +1430,10 @@ fn compare(options: &Options) -> Result<()> {
     let dir = &options.dir;
     if options.only_tasks {
         println!("{}", tasks::compare(dir)?);
+        return Ok(());
+    }
+    if options.only_stranded {
+        println!("{}", stranded::compare(dir)?);
         return Ok(());
     }
     if options.only_failures {

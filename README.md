@@ -49,7 +49,7 @@ Pause, replay, and share your experiment. No installation or account required.
 [Course editor](docs/assets/drone-editor.mp4) ·
 [Flight photograph](docs/assets/drone-photo-wide.png)
 
-## When a plan fails, it says why
+## When it fails, it says why
 
 "Planning failed" is where hours go with robot arms. Here you ask why, and get the
 reason together with changes that have already been tried:
@@ -70,6 +70,24 @@ millimetres it says the same sentence after the 5 s it is given ([how this was m
 ```bash
 cargo run --release -p rust_robotics --example headless_arm_explain \
   --features manipulation
+```
+
+The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
+
+```text
+Scans keep coming, but the time they carry is 4.54 s behind that of the robot's state: the clocks differ, or the wrong one is used.
+  - add +4.54 s to the time of the scans, or find what delays them
+```
+
+Of 40 drives with one known fault each (blocked or narrow ways, wrong clocks, a turned laser, a
+wrong pose, a base that does not obey) it named the fault in 39, and in the other the robot arrived
+all the same. Nav2's result and log named it in 12
+([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). A drive can also be
+recorded and done again, bit for bit, without a robot, simulator or ROS.
+
+```bash
+cargo run --release -p rust_robotics --example headless_navigator_explain \
+  --features "planning,control"
 ```
 
 ## Quick Start

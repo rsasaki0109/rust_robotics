@@ -14,6 +14,9 @@ missing.
 # Map, scans and goals in, commands out: the whole stack behind one type
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"
 
+# Drives that fail, why, and what helps; recorded and done again
+cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
+
 # Closed loop: costmap + cost-aware A* + Regulated Pure Pursuit
 cargo run --release -p rust_robotics --example headless_costmap_navigation --features "planning,control"
 
@@ -47,6 +50,8 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
 | — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
+| Error codes, logs | `Navigator::explain`: what is wrong, where, and what helps | see [below](#when-a-drive-fails) |
+| `ros2 bag` | `navigation::record`: the same drive again, bit for bit, without ROS | records what the navigator gets, nothing else |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
 | `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
@@ -522,6 +527,80 @@ them. It has no clock, threads or middleware.
   Nav2. Tables above were made before the change.
 - **Limits:** a round robot with differential drive and one planar laser. The
   map cannot be replaced while running. It has not driven a real robot.
+
+## When a drive fails
+
+`Navigator::explain` can be asked at any time, also after it has given up:
+
+```text
+No way to the goal is wide enough: the widest is 0.09 m wide at (3.98, 2.33), next to something that is not on the map, and the robot needs more than 0.44 m.
+  - clear the way at (3.94, 2.00); there is one then
+```
+
+It looks at what everything else rests on first: whether scans come and with which
+clock, whether they fit the map, then the robot's place, the goal, the way, and whether
+the base does as it is told. A suggestion about the map is made only if there is a way
+with it. A scan that does not fit is laid over the map in all headings and places within
+5 m, and mirrored, to find out how the laser or the pose is wrong.
+
+We made drives that have one known fault each, in two rooms with furniture and a door
+(`parity_benchmark export --stranded`), and gave the same ones to all of Nav2 with the
+parameters of `nav2_bringup`, on a made-up robot whose motion, scans and pose have the
+fault (`scripts/parity/nav2_stranded.py`). The reason counts as told if words for it are
+in the text; for Nav2 that is the result of the action and its log. Four cases each, a
+seed not used before, 120 s at most:
+
+| What is wrong | Nav2 told | Ours told | Ours: a suggestion that works |
+|---|---|---|---|
+| Goal inside furniture on the map | 0 | 4 | 4 |
+| Goal under a box not on the map | 0, but 3 arrived nearby | 4 | 4 |
+| Door too narrow | 0 | 4 | 1 |
+| Box not on the map in the only door | 0 | 4 | 4 |
+| Scans stop | 4 | 4 | — |
+| Scans carry another clock | 4 | 4 | 4 |
+| Laser mounted the wrong way | 0 | 3, and 1 arrived | 3 |
+| Robot not where it is said to be | 0 | 4 | 3 |
+| Base does not move | 4 | 4 | — |
+| Base turns the wrong way | 0 | 4 | — |
+| **All 40** | **12** | **39** | **23** |
+| Nothing wrong | 4 arrived | 4 arrived, nothing told | — |
+
+- **What Nav2 says.** Where there is no way it is `Failed to create plan with tolerance
+  of: 0.500000`, whatever the cause. A stopped sensor or another clock shows in the
+  collision monitor's warnings, 20 a second. In 1.3.14 the result's message was empty.
+- **Nav2's planner takes any place within 0.5 m of the goal**, so it can drive up to a box on it. We
+  allow 0.125 m and give up, with the nearest goal that can be reached.
+- **On 88 more cases** (another unused seed, ours only) 2 of 80 arrived all the same, 77 of
+  the other 78 were told, and 55 of 63 suggestions brought the robot to its goal. In the
+  one left, a box on the goal was reported as a way too narrow next to something that is
+  not on the map. All eight suggestions that failed are the other reading of a turned laser:
+  that the robot stands elsewhere, which one scan cannot rule out.
+- **Not found:** more than one fault at a time was not tested, nor a real robot. A
+  symmetric room or a hall without features leaves the pose open. Too narrow a door
+  mostly has no remedy. Scans that are late by a little (0.35 s) are found while
+  driving with turns; this and an upside-down laser are only covered by tests.
+- **Cost:** nothing worth measuring while driving; asking takes up to 0.1 s for 24 000 cells,
+  and 0.3 to 0.6 s if the scan does not fit.
+- **Driving is the same.** On 90 runs over three maps every state is identical to
+  before. The one change concerns goals under an unmapped box: the navigator used to go
+  round it for ever, since it cleared its costmap each time it had seen all sides. It now gives up.
+
+### The same drive again
+
+`navigation::record::Recorder` stands in for a `Navigator` and writes down the
+parameters, map, goals, scans and states it gets, with the commands it gave. `Replay`
+gives them to a new one, and tells for each command whether it is the same, bit for bit.
+That needs no simulator, no robot and no ROS, and works in a debugger or a test:
+
+```bash
+NAVIGATOR_RECORD=drive.rrnav ros2_nodes/navigator_node/target/release/navigator_node
+cargo run --release -p rust_robotics --example replay_drive --features "planning,control" -- drive.rrnav
+```
+
+Two drives of the node with real ROS messages, recorded this way, gave the same 161 and 528 commands in
+another program. It is exact for the same version on the same kind of computer. With
+other parameters (`Replay::with`) the robot still moves as it did, so that answers what
+would have been done at a moment, not how the drive would have ended.
 
 ## In Gazebo, against all of Nav2
 

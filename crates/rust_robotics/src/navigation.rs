@@ -39,6 +39,9 @@
 //! of the robot are held cell by cell. The rest stays packed in memory, or on
 //! disk if the navigator is made [`with_tiles`](Navigator::with_tiles).
 //!
+//! When it does not get to its goal, [`Navigator::explain`] says why, and
+//! [`record`] keeps a drive so that it can be gone through again.
+//!
 //! The robot is taken to be round. Commands are kept away from what the last
 //! scan shows, so an obstacle the sensor cannot see is not avoided unless it
 //! is on the map; this does not replace a safety-rated stop.
@@ -49,6 +52,8 @@ pub mod tiles {
 }
 
 mod alignment;
+pub mod explain;
+pub mod record;
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -87,6 +92,9 @@ const APPROACH_PATIENCE: f64 = 0.7;
 const APPROACH_REACH: f64 = 0.7;
 const APPROACH_DECEL: f64 = 0.6;
 const APPROACH_TURN: f64 = 0.3;
+/// The way counts as shorter if it is by this much \[m\], and may be found shut
+/// this many times without getting shorter before that counts as no progress.
+const SHUT: (f64, usize) = (0.5, 3);
 /// Standing still for this long \[s\] with something within this distance of
 /// the robot's radius \[m\], it is hemmed in and goes back at once.
 const HEMMED_IN: (f64, f64) = (1.0, 0.03);
@@ -376,7 +384,8 @@ pub enum NavigationStatus {
     Recovering(Movement),
     /// It has reached the last goal.
     Reached,
-    /// It has given up. A new goal starts afresh.
+    /// It has given up; [`Navigator::explain`] says why. A new goal starts
+    /// afresh.
     Failed,
 }
 
@@ -465,6 +474,10 @@ pub struct Navigator {
     turning_since: Option<f64>,
     /// Closest the robot has come within `goal_tolerance`, and when.
     closest: Option<(f64, f64)>,
+    /// Shortest way left so far \[m\], and how often the way has turned out to
+    /// be shut since then.
+    nearest: (f64, usize),
+    watch: explain::Watch,
 }
 
 impl Navigator {
@@ -649,6 +662,8 @@ impl Navigator {
             standing: 0.0,
             turning_since: None,
             closest: None,
+            nearest: (f64::INFINITY, 0),
+            watch: explain::Watch::default(),
             config,
         })
     }
@@ -677,8 +692,32 @@ impl Navigator {
             };
             inside && g.yaw.map_or(true, f64::is_finite)
         };
-        if goals.is_empty() || !goals.iter().all(on_map) {
-            return Err(invalid("every goal must be a finite pose on the map"));
+        if goals.is_empty() {
+            return Err(invalid("there is no goal"));
+        }
+        if let Some(g) = goals.iter().find(|g| !on_map(g)) {
+            let (cells, resolution, x, y) = match &self.large {
+                Some(large) => {
+                    let l = large.source.layout();
+                    ((l.width, l.height), l.resolution, l.origin_x, l.origin_y)
+                }
+                None => {
+                    let m = self.global.costmap();
+                    (
+                        (m.width(), m.height()),
+                        m.resolution(),
+                        m.origin_x(),
+                        m.origin_y(),
+                    )
+                }
+            };
+            return Err(invalid(&format!(
+                "every goal must be a finite pose on the map: ({:.2}, {:.2}) is not, the map goes from ({x:.2}, {y:.2}) to ({:.2}, {:.2})",
+                g.position.x,
+                g.position.y,
+                x + cells.0 as f64 * resolution,
+                y + cells.1 as f64 * resolution
+            )));
         }
         self.goals = goals;
         self.begin_goal();
@@ -697,8 +736,13 @@ impl Navigator {
         if ![s.x, s.y, s.yaw, scan.time].iter().all(|v| v.is_finite()) {
             return;
         }
+        let mut fits = false;
         if let Some(aligner) = &mut self.aligner {
             s = aligner.observe(s, &scan.hits);
+            fits = aligner.fits();
+        }
+        if self.status != NavigationStatus::Failed {
+            self.watch.scan(scan, fits.then_some(s.yaw));
         }
         let (sin, cos) = s.yaw.sin_cos();
         let to_map = |points: &[Point2D]| -> Vec<Point2D> {
@@ -732,6 +776,10 @@ impl Navigator {
     pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
         let mut planned = false;
         let mut state = *state;
+        if self.status != NavigationStatus::Failed {
+            // After that it stays as it was.
+            self.watch.state(&state, self.last);
+        }
         if let Some(aligner) = &mut self.aligner {
             state.pose = aligner.update(state.pose, (state.linear, state.angular), state.time);
         }
@@ -755,7 +803,9 @@ impl Navigator {
             match self.goals.front().copied() {
                 Some(goal) => {
                     let wanted = self.pursue(goal, state, &mut planned);
-                    self.limit(wanted, state)
+                    let command = self.limit(wanted, state);
+                    self.watch.command(wanted, command);
+                    command
                 }
                 None => (0.0, 0.0),
             }
@@ -871,7 +921,9 @@ impl Navigator {
     }
 
     fn begin_goal(&mut self) {
+        self.watch.begin(self.goals.front().copied());
         self.recovery.reset();
+        self.nearest = (f64::INFINITY, 0);
         self.forget_stuck_places();
         self.given_up.clear();
         self.motion = None;
@@ -921,6 +973,7 @@ impl Navigator {
                     self.motion = None;
                     let since = *self.turning_since.get_or_insert(state.time);
                     if state.time - since > self.config.recovery_motion.time_allowance {
+                        self.watch.turn_failed();
                         self.finish(NavigationStatus::Failed);
                     }
                     return;
@@ -998,6 +1051,14 @@ impl Navigator {
                 self.global.update_map(pose);
                 failed = !self.plan(goal.position, pose, time);
             }
+            if failed {
+                self.nearest.1 += 1;
+                // The recovery may clear it.
+                if let Some(costs) = self.global.layer::<ObstacleLayer>().and_then(|l| l.costs()) {
+                    let map = self.global.costmap();
+                    self.watch.shut((map.origin_x(), map.origin_y()), costs);
+                }
+            }
         }
 
         // Something goes up and down here: not a place to rest, but one where
@@ -1052,7 +1113,11 @@ impl Navigator {
             }
             match self.progress.update(pose, time) {
                 Progress::Moved => {
-                    self.recovery.progressed();
+                    // Seen from the other side, what shuts the way may look
+                    // open again. Do not go round it for ever.
+                    if self.nearest.1 < SHUT.1 {
+                        self.recovery.progressed();
+                    }
                     self.held_for = 0.0;
                 }
                 Progress::Waiting => {}
@@ -1145,6 +1210,11 @@ impl Navigator {
                 if path.points.len() >= 2 && self.controller.set_path(&path.points).is_ok() =>
             {
                 self.path = path.points;
+                let left = self.path.windows(2);
+                let left: f64 = left.map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+                if left < self.nearest.0 - SHUT.0 {
+                    self.nearest = (left, 0);
+                }
                 true
             }
             _ => false,

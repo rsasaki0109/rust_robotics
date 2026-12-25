@@ -62,6 +62,8 @@ cargo test --workspace --lib --tests
   - `/planned_path` (`nav_msgs/Path`)
   - `/navigation_status` (`std_msgs/String`): `Driving`, `Turning`,
     `Recovering(...)`, `WaitingForSensors`, `Reached`, `Failed`
+  - `/navigation_explanation` (`std_msgs/String`): why, when it has failed or
+    waited 3 s for sensors, and what would help; also in the log
 - **Configuration** (environment variables):
   - `NAVIGATOR_LASER_X`, `_LASER_Y`, `_LASER_YAW`: laser on the robot
   - `NAVIGATOR_ROBOT_RADIUS` (0.22), `NAVIGATOR_MAX_SPEED` (0.5),
@@ -71,6 +73,10 @@ cargo test --workspace --lib --tests
   - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command, to
     start from; it is then learned from how the odometry follows the commands
   - `NAVIGATOR_GOAL_TOLERANCE` (0.25), `NAVIGATOR_YAW_TOLERANCE` (0.25)
+  - `NAVIGATOR_RECORD`: file to record drives to, about 100 MB an hour for 360
+    points 5 times a second. `cargo run --release -p rust_robotics --example
+    replay_drive -- FILE` goes through it again, without ROS. Not with
+    `NAVIGATOR_MAP_TILES`
   - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
     the robot are held at full detail
   - `NAVIGATOR_MAP_TILES`: folder of a map cut into tiles with

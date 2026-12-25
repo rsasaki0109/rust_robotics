@@ -1,0 +1,484 @@
+//! Drives to look at again: a [`Recorder`] writes down everything a
+//! [`Navigator`] gets, and a [`Replay`] gives it to another one, which does the
+//! same again, bit for bit. No simulator, clock or middleware is needed.
+//!
+//! ```
+//! # use rust_robotics::navigation::{*, record::*};
+//! # use rust_robotics::prelude::*;
+//! # fn main() -> RoboticsResult<()> {
+//! # let map = OccupancyMap { width: 80, height: 80, resolution: 0.05, origin: Point2D::new(0.0, 0.0), cells: &[0; 6400] };
+//! # let state = RobotState { pose: Pose2D::new(1.0, 2.0, 0.0), linear: 0.0, angular: 0.0, time: 0.0 };
+//! let mut file = Vec::new(); // or a std::fs::File, best in a BufWriter
+//! let mut navigator = Recorder::new(NavigatorConfig::default(), &map, &mut file)?;
+//! navigator.set_goal(Goal::position(3.0, 2.0))?;
+//! navigator.update(&state); // and so on, as with a Navigator
+//! drop(navigator);
+//!
+//! let mut replay = Replay::new(&file[..])?;
+//! while let Some(step) = replay.step()? {
+//!     assert!(step.same);
+//! }
+//! println!("{}", replay.navigator().explain()); // No scan has come yet.
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Navigators [with tiles](Navigator::with_tiles) cannot be recorded, as the map
+//! goes into the recording.
+//!
+//! The same holds for the same build of this library on the same kind of
+//! computer; others may round differently, which `same` tells.
+
+use std::io::{self, Read, Write};
+use std::ops::Deref;
+
+use super::*;
+
+const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x01";
+
+/// A [`Navigator`] that writes down what it gets. Read from it as from a
+/// `Navigator`.
+///
+/// A drive takes 16 bytes for each point of a scan: about 100 MB an hour for
+/// 360 points 5 times a second.
+#[derive(Debug)]
+pub struct Recorder<W: Write> {
+    navigator: Navigator,
+    /// `None` once it has failed.
+    sink: Option<W>,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> Recorder<W> {
+    /// Fails as [`Navigator::new`] does, or if nothing can be written.
+    pub fn new(
+        config: NavigatorConfig,
+        map: &OccupancyMap<'_>,
+        mut sink: W,
+    ) -> RoboticsResult<Self> {
+        let mut head = MAGIC.to_vec();
+        config.put(&mut head);
+        (map.width, map.height).put(&mut head);
+        (map.resolution, map.origin).put(&mut head);
+        let navigator = Navigator::new(config, map)?;
+        head.extend(map.cells.iter().map(|&c| c as u8));
+        sink.write_all(&head).map_err(RoboticsError::IoError)?;
+        Ok(Self {
+            navigator,
+            sink: Some(sink),
+            error: None,
+        })
+    }
+
+    /// Only passes everything on, for programs that record on demand.
+    pub fn off(navigator: Navigator) -> Self {
+        Self {
+            navigator,
+            sink: None,
+            error: None,
+        }
+    }
+
+    /// See [`Navigator::set_goal`].
+    pub fn set_goal(&mut self, goal: Goal) -> RoboticsResult<()> {
+        self.set_goals([goal])
+    }
+
+    /// See [`Navigator::set_goals`].
+    pub fn set_goals(&mut self, goals: impl IntoIterator<Item = Goal>) -> RoboticsResult<()> {
+        let goals: Vec<Goal> = goals.into_iter().collect();
+        self.navigator.set_goals(goals.iter().copied())?;
+        self.write(&Event::Goals(goals));
+        Ok(())
+    }
+
+    /// See [`Navigator::cancel`].
+    pub fn cancel(&mut self) {
+        self.navigator.cancel();
+        self.write(&Event::Cancel);
+    }
+
+    /// See [`Navigator::observe_scan`].
+    pub fn observe_scan(&mut self, scan: &Scan) {
+        self.navigator.observe_scan(scan);
+        self.write(&Event::Scan(scan.clone()));
+    }
+
+    /// See [`Navigator::update`].
+    pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
+        let update = self.navigator.update(state);
+        self.write(&Event::Update(*state, Outcome::of(&update)));
+        update
+    }
+
+    /// Pass on what the sink holds back, as before looking at a file.
+    pub fn flush(&mut self) {
+        if let Some(Err(e)) = self.sink.as_mut().map(Write::flush) {
+            (self.sink, self.error) = (None, Some(e));
+        }
+    }
+
+    /// What kept it from writing on. The robot goes on driving then.
+    pub fn error(&self) -> Option<&io::Error> {
+        self.error.as_ref()
+    }
+
+    fn write(&mut self, event: &Event) {
+        let Some(sink) = &mut self.sink else { return };
+        let mut bytes = Vec::new();
+        event.put(&mut bytes);
+        if let Err(e) = sink.write_all(&bytes) {
+            (self.sink, self.error) = (None, Some(e));
+        }
+    }
+}
+
+impl<W: Write> Deref for Recorder<W> {
+    type Target = Navigator;
+
+    fn deref(&self) -> &Navigator {
+        &self.navigator
+    }
+}
+
+/// One call of [`Navigator::update`] in a [`Replay`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayStep {
+    pub state: RobotState,
+    pub update: NavigationUpdate,
+    /// The command that was sent when it was recorded \[m/s\], \[rad/s\].
+    pub recorded: (f64, f64),
+    /// Command and status are what they were, bit for bit.
+    pub same: bool,
+}
+
+/// Goes through what a [`Recorder`] has written.
+#[derive(Debug)]
+pub struct Replay<R: Read> {
+    navigator: Navigator,
+    source: R,
+}
+
+impl<R: Read> Replay<R> {
+    /// Fails if this is not a recording of this version, or `source` cannot be
+    /// read.
+    pub fn new(source: R) -> RoboticsResult<Self> {
+        Self::with(source, |_| {})
+    }
+
+    /// With other parameters than it was recorded with: what would they have
+    /// answered? The robot still moves as it did, so this is good for looking
+    /// at a moment, not for judging a whole drive.
+    pub fn with(mut source: R, change: impl FnOnce(&mut NavigatorConfig)) -> RoboticsResult<Self> {
+        let mut magic = [0; 8];
+        source
+            .read_exact(&mut magic)
+            .map_err(RoboticsError::IoError)?;
+        if &magic != MAGIC {
+            return Err(invalid("not a recording of a drive, or of another version"));
+        }
+        let head = |source: &mut R| -> io::Result<_> {
+            let config = NavigatorConfig::get(source)?;
+            let (width, height) = <(usize, usize)>::get(source)?;
+            let (resolution, origin) = <(f64, Point2D)>::get(source)?;
+            let count = width
+                .checked_mul(height)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let mut cells = Vec::new();
+            source.take(count as u64).read_to_end(&mut cells)?;
+            Ok((config, width, height, resolution, origin, cells))
+        };
+        let (mut config, width, height, resolution, origin, cells) =
+            head(&mut source).map_err(RoboticsError::IoError)?;
+        let cells: Vec<i8> = cells.into_iter().map(|c| c as i8).collect();
+        change(&mut config);
+        let map = OccupancyMap {
+            width,
+            height,
+            resolution,
+            origin,
+            cells: &cells,
+        };
+        Ok(Self {
+            navigator: Navigator::new(config, &map)?,
+            source,
+        })
+    }
+
+    /// Go on to the next update. `None` at the end, or where the recording
+    /// breaks off.
+    pub fn step(&mut self) -> RoboticsResult<Option<ReplayStep>> {
+        loop {
+            let event = match Event::get(&mut self.source) {
+                Ok(event) => event,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(RoboticsError::IoError(e)),
+            };
+            match event {
+                Event::Goals(goals) => self.navigator.set_goals(goals)?,
+                Event::Cancel => self.navigator.cancel(),
+                Event::Scan(scan) => self.navigator.observe_scan(&scan),
+                Event::Update(state, recorded) => {
+                    let update = self.navigator.update(&state);
+                    return Ok(Some(ReplayStep {
+                        state,
+                        update,
+                        recorded: (recorded.linear, recorded.angular),
+                        same: Outcome::of(&update).bits() == recorded.bits(),
+                    }));
+                }
+            }
+        }
+    }
+
+    /// As it is after the last step.
+    pub fn navigator(&self) -> &Navigator {
+        &self.navigator
+    }
+}
+
+enum Event {
+    Goals(Vec<Goal>),
+    Cancel,
+    Scan(Scan),
+    Update(RobotState, Outcome),
+}
+
+#[derive(Clone, Copy)]
+struct Outcome {
+    linear: f64,
+    angular: f64,
+    status: u8,
+}
+
+impl Outcome {
+    fn of(update: &NavigationUpdate) -> Self {
+        Self {
+            linear: update.linear,
+            angular: update.angular,
+            status: match update.status {
+                NavigationStatus::Idle => 0,
+                NavigationStatus::WaitingForSensors => 1,
+                NavigationStatus::Driving => 2,
+                NavigationStatus::Turning => 3,
+                NavigationStatus::Recovering(_) => 4,
+                NavigationStatus::Reached => 5,
+                NavigationStatus::Failed => 6,
+            },
+        }
+    }
+
+    fn bits(self) -> (u64, u64, u8) {
+        (self.linear.to_bits(), self.angular.to_bits(), self.status)
+    }
+}
+
+/// To bytes and back.
+trait Code: Sized {
+    fn put(&self, to: &mut Vec<u8>);
+    fn get(from: &mut impl Read) -> io::Result<Self>;
+}
+
+macro_rules! numbers {
+    ($($t:ty),*) => {$(
+        impl Code for $t {
+            fn put(&self, to: &mut Vec<u8>) {
+                to.extend(self.to_le_bytes());
+            }
+
+            fn get(from: &mut impl Read) -> io::Result<Self> {
+                let mut bytes = [0; std::mem::size_of::<$t>()];
+                from.read_exact(&mut bytes)?;
+                Ok(Self::from_le_bytes(bytes))
+            }
+        }
+    )*};
+}
+
+/// Structs field by field. All have to be listed, or it does not compile.
+macro_rules! structs {
+    ($($t:ident { $($field:ident),* $(,)? })*) => {$(
+        impl Code for $t {
+            fn put(&self, to: &mut Vec<u8>) {
+                let Self { $($field),* } = self;
+                $($field.put(to);)*
+            }
+
+            fn get(from: &mut impl Read) -> io::Result<Self> {
+                Ok(Self { $($field: Code::get(from)?),* })
+            }
+        }
+    )*};
+}
+
+numbers!(u8, i8, u64, f64);
+
+impl Code for usize {
+    fn put(&self, to: &mut Vec<u8>) {
+        (*self as u64).put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        u64::get(from)?.try_into().map_err(|_| broken())
+    }
+}
+
+impl Code for bool {
+    fn put(&self, to: &mut Vec<u8>) {
+        to.push(u8::from(*self));
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        Ok(u8::get(from)? != 0)
+    }
+}
+
+impl<A: Code, B: Code> Code for (A, B) {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.0.put(to);
+        self.1.put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        Ok((A::get(from)?, B::get(from)?))
+    }
+}
+
+impl<T: Code> Code for Option<T> {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.is_some().put(to);
+        if let Some(v) = self {
+            v.put(to);
+        }
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        Ok(match bool::get(from)? {
+            true => Some(T::get(from)?),
+            false => None,
+        })
+    }
+}
+
+impl<T: Code> Code for Vec<T> {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.len().put(to);
+        self.iter().for_each(|v| v.put(to));
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        // The count may be wrong, so memory is not asked for in advance.
+        (0..usize::get(from)?).map(|_| T::get(from)).collect()
+    }
+}
+
+fn broken() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "broken recording")
+}
+
+structs! {
+    NavigatorConfig {
+        robot_radius, goal_tolerance, goal_approach, yaw_tolerance, command_delay,
+        learn_command_delay, align_to_map, scan_timeout, plan_period, local_size, map_window,
+        map, obstacles, inflation, planner, route, controller, tracker, monitor,
+        failure_tolerance, progress_radius, progress_time, recovery, recovery_motion, turn_accel,
+    }
+    StaticLayerConfig { lethal_cost_threshold, track_unknown_space, use_maximum }
+    ObstacleLayerConfig {
+        obstacle_max_range, obstacle_min_range, raytrace_max_range, raytrace_min_range,
+        clearing, marking,
+    }
+    InflationLayerConfig { inflation_radius, cost_scaling_factor, inscribed_radius, inflate_unknown }
+    CostmapPlannerConfig {
+        cost_penalty, tight_penalty, tight_cost, allow_unknown, unknown_cost, max_iterations,
+        tolerance, start_tolerance, smooth_path,
+    }
+    RouteKeeperConfig { length_ratio, length_margin, patience }
+    DiffDriveMppiConfig {
+        time_steps, model_dt, batch_size, vx_max, vx_min, wz_max, ax_max, az_max, calm_az_max,
+        vx_std, wz_std, noise_correlation, temperature, moving_temperature, obstacle_weight,
+        tight_cost, tight_weight, tight_speed, robot_radius, moving_weight, moving_margin,
+        moving_alert, path_weight, progress_weight, heading_weight, reverse_weight,
+        smoothness_weight, moving_smoothness_weight, detour_margin, allow_unknown, seed,
+    }
+    MovingObstacleTrackerConfig {
+        gate, window, min_speed, min_travel, max_size, map_margin, coast,
+    }
+    EvasiveMonitorConfig { fixed, horizon, dt, vx_max, vx_min, wz_max, ax_max, az_max }
+    CollisionMonitorConfig { robot_radius, time_before_collision, simulation_time_step, min_points }
+    RecoveryMotionConfig { drive_speed, spin_speed, spin_decel, look_ahead, time_allowance }
+    Point2D { x, y }
+    Pose2D { x, y, yaw }
+    Goal { position, yaw }
+    Scan { sensor, time, hits, misses }
+    RobotState { pose, linear, angular, time }
+    Outcome { linear, angular, status }
+}
+
+impl Code for RecoverySequence {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.actions().to_vec().put(to);
+        self.max_recoveries().put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        let (actions, most) = Code::get(from)?;
+        Self::new(actions, most).map_err(|_| broken())
+    }
+}
+
+impl Code for RecoveryAction {
+    fn put(&self, to: &mut Vec<u8>) {
+        let (kind, size) = match *self {
+            Self::ClearCostmaps => (0u8, 0.0),
+            Self::Move(Movement::Spin(a)) => (1, a),
+            Self::Move(Movement::Drive(d)) => (2, d),
+            Self::Move(Movement::Wait(t)) => (3, t),
+            Self::Move(Movement::Retrace(d)) => (4, d),
+        };
+        (kind, size).put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        let (kind, size) = <(u8, f64)>::get(from)?;
+        Ok(match kind {
+            0 => Self::ClearCostmaps,
+            1 => Self::Move(Movement::Spin(size)),
+            2 => Self::Move(Movement::Drive(size)),
+            3 => Self::Move(Movement::Wait(size)),
+            4 => Self::Move(Movement::Retrace(size)),
+            _ => return Err(broken()),
+        })
+    }
+}
+
+impl Code for Event {
+    fn put(&self, to: &mut Vec<u8>) {
+        match self {
+            Self::Goals(goals) => {
+                to.push(1);
+                goals.put(to);
+            }
+            Self::Cancel => to.push(2),
+            Self::Scan(scan) => {
+                to.push(3);
+                scan.put(to);
+            }
+            Self::Update(state, outcome) => {
+                to.push(4);
+                state.put(to);
+                outcome.put(to);
+            }
+        }
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        Ok(match u8::get(from)? {
+            1 => Self::Goals(Code::get(from)?),
+            2 => Self::Cancel,
+            3 => Self::Scan(Code::get(from)?),
+            4 => Self::Update(Code::get(from)?, Code::get(from)?),
+            _ => return Err(broken()),
+        })
+    }
+}

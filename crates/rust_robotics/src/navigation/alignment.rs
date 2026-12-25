@@ -66,6 +66,18 @@ impl Shift {
     }
 }
 
+/// `POINTS.0` of a scan's points at most.
+pub(super) fn thinned(hits: &[Point2D]) -> Vec<Point2D> {
+    let finite = |p: &&Point2D| p.x.is_finite() && p.y.is_finite();
+    let step = hits.iter().filter(finite).count().div_ceil(POINTS.0).max(1);
+    hits.iter().filter(finite).step_by(step).copied().collect()
+}
+
+/// `pose` after the motion of the map that takes `from` to `to`.
+pub(super) fn moved_along(from: Pose2D, to: Pose2D, pose: Pose2D) -> Pose2D {
+    Shift::between(from, to).apply(pose)
+}
+
 /// Lays scans over the map.
 #[derive(Debug, Clone)]
 pub(super) struct MapAligner {
@@ -153,14 +165,7 @@ impl MapAligner {
 
     /// Lay a scan over the map. Returns the corrected pose of the sensor.
     pub(super) fn observe(&mut self, sensor: Pose2D, hits: &[Point2D]) -> Pose2D {
-        let finite = |p: &&Point2D| p.x.is_finite() && p.y.is_finite();
-        let count = hits.iter().filter(finite).count();
-        let points: Vec<Point2D> = hits
-            .iter()
-            .filter(finite)
-            .step_by(count.div_ceil(POINTS.0).max(1))
-            .copied()
-            .collect();
+        let points = thinned(hits);
         let found = [self.correction, Shift::NONE]
             .into_iter()
             .map(|start| self.fit(start.apply(sensor), &points))
@@ -189,6 +194,50 @@ impl MapAligner {
         if points.len() < POINTS.1 {
             return None;
         }
+        let pose = self.descend(start, points)?;
+        let close = self.walls_near(pose, points, FIT.1).count();
+        (close as f64 >= FIT.0 * points.len() as f64).then_some(pose)
+    }
+
+    /// Whether the last scan fitted.
+    pub(super) fn fits(&self) -> bool {
+        self.misses == 0
+    }
+
+    /// Share of `points` with a wall close by.
+    pub(super) fn share(&self, pose: Pose2D, points: &[Point2D]) -> f64 {
+        self.walls_near(pose, points, FIT.1).count() as f64 / points.len().max(1) as f64
+    }
+
+    /// The same, but only of those seen past no other wall.
+    pub(super) fn clear_share(&self, pose: Pose2D, points: &[Point2D]) -> f64 {
+        let clear = |p: &Point2D| {
+            let long = (p.x - pose.x).hypot(p.y - pose.y);
+            let steps = ((long - 3.0 * FIT.1) / self.resolution).max(0.0) as usize;
+            (1..=steps).all(|k| {
+                let f = k as f64 * self.resolution / long;
+                let x = pose.x + f * (p.x - pose.x) - self.origin.x;
+                let y = pose.y + f * (p.y - pose.y) - self.origin.y;
+                let cell = |v: f64| (v / self.resolution).floor() as i64;
+                !self.is_wall(cell(x), cell(y))
+            })
+        };
+        let near = self.walls_near(pose, points, FIT.1);
+        near.filter(|(at, _)| clear(at)).count() as f64 / points.len().max(1) as f64
+    }
+
+    /// The same, but with a wall only roughly near, for a first look.
+    pub(super) fn rough_share(&self, pose: Pose2D, points: &[Point2D]) -> f64 {
+        self.walls_near(pose, points, 2.5 * FIT.1).count() as f64 / points.len().max(1) as f64
+    }
+
+    /// Where the scan fits best from `start` on, and its share there.
+    pub(super) fn settle(&self, start: Pose2D, points: &[Point2D]) -> (Pose2D, f64) {
+        let pose = self.descend(start, points).unwrap_or(start);
+        (pose, self.share(pose, points))
+    }
+
+    fn descend(&self, start: Pose2D, points: &[Point2D]) -> Option<Pose2D> {
         let mut pose = start;
         for step in 0..STEPS.1 {
             let reach = if step < STEPS.0 { REACH.0 } else { REACH.1 };
@@ -212,8 +261,7 @@ impl MapAligner {
                 break;
             }
         }
-        let close = self.walls_near(pose, points, FIT.1).count();
-        (close as f64 >= FIT.0 * points.len() as f64).then_some(pose)
+        Some(pose)
     }
 
     /// Those of `points` with a wall in `reach`, in map coordinates, and the

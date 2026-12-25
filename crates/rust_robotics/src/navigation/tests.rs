@@ -360,6 +360,8 @@ fn cancels_and_rejects_bad_input() {
 /// a box, not on the map, in the lower opening of the second wall.
 struct Hall {
     known: Vec<i8>,
+    /// Another box in the upper opening.
+    shut: bool,
     pose: Pose2D,
     step: usize,
 }
@@ -379,6 +381,7 @@ impl Hall {
             .collect();
         Self {
             known,
+            shut: false,
             pose: Pose2D::new(2.0, 1.0, 0.0),
             step: 0,
         }
@@ -395,7 +398,7 @@ impl Hall {
     }
 
     fn occupied(&self, x: f64, y: f64) -> bool {
-        let boxed = (30.0..30.4).contains(&x) && y < 1.6;
+        let boxed = (30.0..30.4).contains(&x) && (y < 1.6 || (self.shut && y > 10.4));
         boxed || self.known[(y / 0.1) as usize * Self::SIZE.0 + (x / 0.1) as usize] > 0
     }
 
@@ -503,4 +506,342 @@ fn goes_through_a_doorway_behind_what_goes_up_and_down_in_it() {
     world.navigator.set_goal(Goal::position(5.0, 3.0)).unwrap();
     assert_eq!(world.run(60.0), NavigationStatus::Reached);
     assert_eq!(world.navigator.recoveries(), 0);
+}
+
+mod why {
+    use super::super::explain::{Fix, Obstacle, Reason};
+    use super::super::record::{Recorder, Replay};
+    use super::*;
+
+    /// Runs until it gives up and says why.
+    fn why(world: &mut World, goal: (f64, f64)) -> (Reason, Vec<Fix>) {
+        world
+            .navigator
+            .set_goal(Goal::position(goal.0, goal.1))
+            .unwrap();
+        assert_ne!(world.run(240.0), NavigationStatus::Reached);
+        let why = world.navigator.explain();
+        println!("{why}");
+        let first = why.problems.into_iter().next().unwrap();
+        (first.reason, first.fixes)
+    }
+
+    #[test]
+    fn a_goal_in_something() {
+        let mut world = World::new(&[[4.0, 1.5, 5.0, 2.5]], &[], 0);
+        let (reason, fixes) = why(&mut world, (4.4, 2.0));
+        let Reason::GoalBlocked {
+            by: Obstacle::OnMap,
+            ..
+        } = reason
+        else {
+            panic!("{reason:?}");
+        };
+        let Fix::MoveGoal(p) = fixes[0] else {
+            panic!("{fixes:?}");
+        };
+        world
+            .navigator
+            .set_goal(Goal {
+                position: p,
+                yaw: None,
+            })
+            .unwrap();
+        assert_eq!(world.run(60.0), NavigationStatus::Reached);
+        assert_eq!(world.navigator.explain().problems, []);
+    }
+
+    #[test]
+    fn a_door_too_narrow_and_one_that_is_shut() {
+        // 0.4 m wide, and the robot needs 0.44 m.
+        let wall = [[3.0, 0.0, 3.2, 1.8], [3.0, 2.2, 3.2, 4.0]];
+        let mut world = World::new(&wall, &[], 0);
+        let (reason, fixes) = why(&mut world, (5.0, 2.0));
+        let Reason::TooNarrow {
+            by: Obstacle::OnMap,
+            at,
+            width,
+            ..
+        } = reason
+        else {
+            panic!("{reason:?}");
+        };
+        assert!((width - 0.4).abs() < 0.03, "{width}");
+        assert!(
+            (at.x - 3.1).abs() < 0.2 && (at.y - 2.0).abs() < 0.1,
+            "{at:?}"
+        );
+        let Fix::SmallerRadius(r) = fixes[0] else {
+            panic!("{fixes:?}");
+        };
+        assert!(r < 0.2 && r > 0.1);
+
+        // A box that nobody knows of in a door of 0.8 m.
+        let wall = [[3.0, 0.0, 3.2, 1.6], [3.0, 2.4, 3.2, 4.0]];
+        let mut world = World::new(&wall, &[[3.3, 1.7, 3.6, 2.3]], 0);
+        let (reason, fixes) = why(&mut world, (5.0, 2.0));
+        let Reason::TooNarrow {
+            by: Obstacle::Seen,
+            at,
+            ..
+        } = reason
+        else {
+            panic!("{reason:?}");
+        };
+        assert!((at.x - 3.3).hypot(at.y - 2.0) < 0.6, "{at:?}");
+        let clear =
+            |f: &Fix| matches!(f, Fix::Clear(p) if (p[0].x - 3.4).hypot(p[0].y - 2.0) < 0.4);
+        assert!(fixes.iter().any(clear), "{fixes:?}");
+    }
+
+    #[test]
+    fn sensors_that_stop_or_have_another_clock() {
+        let mut world = World::new(&[], &[], 0);
+        world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+        world.run(2.0);
+        world.scanning = false;
+        world.run(4.0);
+        let why = world.navigator.explain();
+        assert!(matches!(why.problems[0].reason, Reason::ScansStopped { ago } if ago > 3.5));
+
+        let mut world = World::new(&[], &[], 0);
+        world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+        for _ in 0..40 {
+            world.scanning = false;
+            let mut scan = world.scan();
+            scan.time -= 7.5;
+            world.navigator.observe_scan(&scan);
+            assert_eq!(world.tick().status, NavigationStatus::WaitingForSensors);
+        }
+        let why = world.navigator.explain();
+        let Reason::ClocksDiffer { behind } = why.problems[0].reason else {
+            panic!("{why}");
+        };
+        assert!((behind - 7.5).abs() < 0.2);
+    }
+
+    #[test]
+    fn on_a_large_map() {
+        let mut hall = Hall::new();
+        (hall.shut, hall.pose) = (true, Pose2D::new(20.0, 6.0, 0.0));
+        let config = NavigatorConfig {
+            map_window: 30.0,
+            controller: DiffDriveMppiConfig {
+                batch_size: 200,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut navigator = Navigator::new(config, &hall.map()).unwrap();
+        navigator.set_goal(Goal::position(60.1, 6.0)).unwrap();
+        assert_eq!(hall.drive(&mut navigator, 60.0), NavigationStatus::Failed);
+        let why = navigator.explain();
+        println!("{why}");
+        let Reason::GoalBlocked { at, .. } = why.problems[0].reason else {
+            panic!("{why}");
+        };
+        assert!((at.x - 60.1).abs() < 0.2 && (at.y - 6.0).abs() < 0.2);
+
+        navigator.set_goal(Goal::position(55.0, 1.0)).unwrap();
+        assert_eq!(hall.drive(&mut navigator, 400.0), NavigationStatus::Failed);
+        let why = navigator.explain();
+        println!("{why}");
+        let Reason::TooNarrow {
+            by: Obstacle::Seen,
+            at,
+            ..
+        } = why.problems[0].reason
+        else {
+            panic!("{why}");
+        };
+        assert!((at.x - 30.2).abs() < 1.0, "{why}");
+        let clear = |f: &Fix| matches!(f, Fix::Clear(p) if (p[0].x - 30.2).abs() < 0.5);
+        assert!(why.problems[0].fixes.iter().any(clear), "{why}");
+    }
+
+    /// Drives a room of odd shape with every scan changed.
+    fn with_scans(yaw: f64, change: impl Fn(&World, &mut Scan, Pose2D), seconds: f64) -> World {
+        let blocks = [
+            [0.0, 3.0, 1.5, 4.0],
+            [4.5, 0.0, 6.0, 1.0],
+            [3.0, 3.2, 3.4, 4.0],
+        ];
+        let mut world = World::new(&blocks, &[], 0);
+        world.scanning = false;
+        world.navigator.set_goal(Goal::position(5.0, 3.0)).unwrap();
+        world.pose = Pose2D::new(1.2, 1.3, yaw);
+        let mut before = VecDeque::from([world.pose; 7]);
+        for k in 0..(seconds / 0.05) as usize {
+            before.push_back(world.pose);
+            let then = before.pop_front().unwrap();
+            if k % 4 == 0 {
+                let mut scan = world.scan();
+                change(&world, &mut scan, then);
+                world.navigator.observe_scan(&scan);
+            }
+            if world.tick().status == NavigationStatus::Failed {
+                break;
+            }
+        }
+        world
+    }
+
+    #[test]
+    fn a_sensor_mounted_the_wrong_way() {
+        let turned = with_scans(
+            0.5,
+            |_, scan, _| scan.sensor.yaw = normalize_angle(scan.sensor.yaw + 2.0),
+            1.0,
+        );
+        let why = turned.navigator.explain();
+        println!("{why}");
+        assert!(matches!(why.problems[0].reason, Reason::ScanOffMap { .. }));
+        let right = |f: &Fix| matches!(f, Fix::TurnSensor { by, .. } if (by + 2.0).abs() < 0.1);
+        assert!(why.problems[0].fixes.iter().any(right), "{why}");
+
+        let flipped = with_scans(
+            0.5,
+            |_, scan, _| scan.hits.iter_mut().for_each(|p| p.y = -p.y),
+            1.0,
+        );
+        let why = flipped.navigator.explain();
+        println!("{why}");
+        assert!(matches!(why.problems[0].fixes[0], Fix::FlipSensor { .. }));
+    }
+
+    #[test]
+    fn scans_that_come_late() {
+        let late = |world: &World, scan: &mut Scan, then: Pose2D| {
+            // What was seen 0.35 s ago, with the pose of now.
+            let mut old = World::new(&[], &[], 0);
+            old.cells.clone_from(&world.cells);
+            old.pose = then;
+            (scan.hits, scan.misses) = (old.scan().hits, old.scan().misses);
+        };
+        let world = with_scans(2.6, late, 8.0);
+        let why = world.navigator.explain();
+        println!("{why}");
+        let found = why.problems.iter().find_map(|p| match p.reason {
+            Reason::ScansLate { by } => Some(by),
+            _ => None,
+        });
+        assert!((found.unwrap() - 0.35).abs() < 0.12, "{found:?}");
+        assert_eq!(
+            with_scans(2.6, |_, _, _| {}, 8.0)
+                .navigator
+                .explain()
+                .problems,
+            []
+        );
+    }
+
+    #[test]
+    fn a_base_that_does_not_do_as_told() {
+        let drive = |act: fn((f64, f64)) -> (f64, f64), report: fn((f64, f64)) -> (f64, f64)| {
+            let mut world = World::new(&[], &[], 0);
+            world.navigator.set_goal(Goal::position(2.0, 3.2)).unwrap();
+            for k in 0..80 {
+                let time = f64::from(k) * 0.05;
+                let mut scan = world.scan();
+                scan.time = time;
+                world.navigator.observe_scan(&scan);
+                let (linear, angular) = report(world.speed);
+                let u = world.navigator.update(&RobotState {
+                    pose: world.pose,
+                    linear,
+                    angular,
+                    time,
+                });
+                world.speed = act((u.linear, u.angular));
+                world.pose = unicycle_step(world.pose, world.speed.0, world.speed.1, 0.05);
+            }
+            let why = world.navigator.explain();
+            println!("{why}");
+            why.problems.into_iter().next().map(|p| p.reason)
+        };
+        let still = drive(|_| (0.0, 0.0), |v| v);
+        assert!(matches!(
+            still,
+            Some(Reason::BaseDoesNotFollow {
+                reported: false,
+                ..
+            })
+        ));
+        assert_eq!(drive(|(v, w)| (v, -w), |v| v), Some(Reason::TurnsBackwards));
+        assert_eq!(drive(|v| v, |_| (0.0, 0.0)), Some(Reason::NoSpeeds));
+        assert_eq!(drive(|v| v, |v| v), None);
+    }
+
+    #[test]
+    fn a_recorded_drive_is_the_same_again() {
+        let mut world = World::new(&[], &[[2.5, 1.7, 2.8, 2.3]], 2);
+        let occupancy: Vec<i8> = cells(&[]).iter().map(|&o| 100 * i8::from(o)).collect();
+        let map = OccupancyMap {
+            width: W,
+            height: H,
+            resolution: RES,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &occupancy,
+        };
+        let config = world.navigator.config().clone();
+        let mut file = Vec::new();
+        let mut recorder = Recorder::new(config, &map, &mut file).unwrap();
+        recorder.set_goal(Goal::position(4.5, 2.0)).unwrap();
+        world.navigator.set_goal(Goal::position(4.5, 2.0)).unwrap();
+        let mut updates = Vec::new();
+        for _ in 0..200 {
+            let (pose, speed, step) = (world.pose, world.speed, world.step);
+            if step % 4 == 0 {
+                recorder.observe_scan(&world.scan());
+            }
+            let state = RobotState {
+                pose,
+                linear: speed.0,
+                angular: speed.1,
+                time: step as f64 * 0.05,
+            };
+            updates.push(recorder.update(&state));
+            assert_eq!(updates.last(), Some(&world.tick()));
+        }
+        assert!(recorder.error().is_none());
+        drop(recorder);
+        let mut replay = Replay::new(&file[..]).unwrap();
+        for update in &updates {
+            let step = replay.step().unwrap().unwrap();
+            assert!(step.same && step.update == *update);
+        }
+        assert_eq!(replay.step().unwrap(), None);
+        assert_eq!(replay.navigator().path(), world.navigator.path());
+
+        // Other parameters answer differently.
+        let mut slow = Replay::with(&file[..], |c| c.controller.vx_max = 0.1).unwrap();
+        let mut same = true;
+        while let Some(step) = slow.step().unwrap() {
+            same &= step.same;
+        }
+        assert!(!same);
+        // Broken off or no recording at all.
+        let mut broken = Replay::new(&file[..file.len() - 5]).unwrap();
+        let count = std::iter::from_fn(|| broken.step().unwrap()).count();
+        assert_eq!(count, updates.len() - 1);
+        assert!(Replay::new(&b"something else"[..]).is_err());
+    }
+
+    #[test]
+    fn measures_room_as_it_is() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let map = Costmap2D::new(23, 17, 0.1, 0.0, 0.0, 0).unwrap();
+        let ways = super::super::explain::Ways::new(&map, 0.2);
+        let mut rng = StdRng::seed_from_u64(4);
+        for _ in 0..50 {
+            let set: Vec<bool> = (0..23 * 17).map(|_| rng.random_bool(0.03)).collect();
+            let room = ways.room(&set);
+            for (c, &found) in room.iter().enumerate() {
+                let away =
+                    |o: usize| (o % 23).abs_diff(c % 23).pow(2) + (o / 23).abs_diff(c / 23).pow(2);
+                let least = (0..set.len()).filter(|&o| set[o]).map(away).min();
+                assert_eq!(found as usize, least.unwrap_or(found as usize));
+            }
+        }
+    }
 }

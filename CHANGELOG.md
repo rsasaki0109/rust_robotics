@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (about 12x faster).
 
 ### Fixed
+- `Navigator` no longer goes round an unmapped box on its goal for ever. It used to
+  clear its costmap each time it had seen the box from all sides, and to begin
+  again; now that counts as no progress after three times.
 - `Navigator` no longer gives up within seconds when something holds it from
   both sides: after an attempt to go back that got nowhere it waits
   (`RecoverySequence::next_wait`) before the next one.
@@ -50,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used to land in cell (0, 0).
 
 ### Added
+- Reasons for drives that fail: `Navigator::explain` says what is wrong with the
+  sensors, the pose, the goal, the way or the base, in numbers and places on the
+  map, with changes that open a way. `navigator_node` publishes it. Example
+  `headless_navigator_explain`, compared with what Nav2 says in
+  [docs/nav2_parity.md](docs/nav2_parity.md#when-a-drive-fails).
+- Recordings of drives: `navigation::record::Recorder` writes down all that a
+  `Navigator` gets, and `Replay` does the same drive again, bit for bit.
+  `NAVIGATOR_RECORD` turns it on in `navigator_node`, and the example
+  `replay_drive` goes through a file.
 - Reasons for arm plans that fail: `explain` says what is wrong in numbers, with
   the names of joints, links and objects, and suggests changes that it has tried.
   The errors of `RrtConnect` for invalid states say what is wrong with them.
