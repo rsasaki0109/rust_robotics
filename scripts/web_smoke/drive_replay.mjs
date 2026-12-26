@@ -19,9 +19,15 @@ async function ready(page, title) {
 // On phones the controls are below the scene.
 async function visible(page, name) {
   const { width, height } = page.viewportSize();
-  for (let i = 0; i < 20; i++) {
-    const p = JSON.parse((await state(page)).replayActions)[name];
-    if (p && p[1] > 60 && p[1] < height - 20) return p;
+  const place = async () => JSON.parse((await state(page)).replayActions)[name];
+  for (let i = 0; i < 40; i++) {
+    const p = await place();
+    if (p && p[1] > 60 && p[1] < height - 20) {
+      // Not while the page still glides, or moves up as what was in it is gone.
+      await page.waitForTimeout(150);
+      if ((await place())?.[1] !== p[1]) continue;
+      return p;
+    }
     // Not over the scene, where scrolling zooms.
     await page.mouse.move(width / 2, height - 30);
     await page.mouse.wheel(0, p && p[1] <= 60 ? -150 : 150);
