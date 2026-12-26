@@ -2,7 +2,7 @@
   "method": "Two complete fresh censuses of the same frozen raw packet; every table, full query/trace, source, binary, log and provenance compared byte for byte.",
   "all_equal": true,
   "files": 14,
-  "raw_provenance_sha256": "c895560daf491f54f1a4f15ed3543252f6fb3659e44ea69cb27d81e5193f08d3",
+  "raw_provenance_sha256": "3fc5fcf3f5e26b1c64797a0f13408ddf69cb1217e39e2f69ab6bb49ef775a082",
   "implementation_commit": "029384d4c50d0e8d0b8cfac8f27b1ddbae0a8287",
   "sha256": {
     "cases.csv": {
@@ -51,7 +51,7 @@
     },
     "sources.json": {
       "bytes": 23240,
-      "sha256": "3879104a2ce7f307816917946a1ebfa12e803a5b3c6eeb1cacded0ee3118d511"
+      "sha256": "f41a475b0039c91fde2fabcc0bb4a596aa152682bba0ab38ef004ffae19852c6"
     },
     "summary.csv": {
       "bytes": 9530,

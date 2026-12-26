@@ -37,15 +37,15 @@
   "evidence_sha256": {
     "cases.csv": "bc275b37c3166928bfd6b63955aa1420c4fdc71bfa2d47df3c63f9e8ed0b6519",
     "events.csv": "1d8c8ee7546cbfe99656a2ae71fd1a2af79a1260c888d4d36628c5e783ba1d95",
-    "freeze-pins.json": "f9e691d64ff7b84cc4c05cec61f6c2c0408a99d6116927d54488e1bba16a587d",
+    "freeze-pins.json": "492a0f7078bc5e51ed8e2d615ea51c0fa77c02e66902d1b3d14caee658384e06",
     "gate-patterns.csv": "f563e99a2b9c9413cffcab7e92f19979ea945706a945b44d486e6822f6a84284",
     "pairs.csv": "42190d7247afd03f5b5f3af295f28d01d5f0d8af516051f44f3d29cb307ed755",
-    "protocol.md": "3c3984fc292b7462d76c8a56be5d3fcb913ec659396a5e53c6c31cb198935e06",
+    "protocol.md": "609b8f59f1827c91f485bff0d49181322337a94f87ebeed7c80bdbb3877af509",
     "ready-runs.csv": "6ccb6ada337cf6930a85fe8ba8a96003862f7121db80e0067a58223bcdc4c1c5",
     "release-census.rs": "771f1ecafd95e8c3da93b02f80449417660f701835f35ac1501691cdfd206333",
-    "repeat-verification.json": "093f4049085138994c8d4f094f8b99dc8b7e7a90de315c178de853c2a7671189",
+    "repeat-verification.json": "c737f2503630765e4a9924cae8ebf109838b598a62d98fbf5f811b0ac3db623b",
     "report.md": "fe026c59abf29c33355099130bfd6c90ae8f577093c3874f6a4d76932d88f5df",
-    "sources.json": "3879104a2ce7f307816917946a1ebfa12e803a5b3c6eeb1cacded0ee3118d511",
+    "sources.json": "f41a475b0039c91fde2fabcc0bb4a596aa152682bba0ab38ef004ffae19852c6",
     "summary.csv": "45d6f1aadae6ea845ed42201e60183509f14a2f335cb82e8622ba96ecbd7f7c4",
     "verification.csv": "2c4373f335fb89950343d57ff3fcc8eb2956cfa67b2bab092f53a587128ef896"
   }
