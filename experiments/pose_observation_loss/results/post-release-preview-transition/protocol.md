@@ -10,7 +10,7 @@ causal estimate of successful arrival.
 Freeze this protocol and hashes before extracting new transition or flip
 distributions; commit implementation and meaningful tests before querying them.
 Bind all inherited frozen inputs, the complete previous census, its scripts,
-the raw provenance fbe1fe056b2d9fb18f34fd080d00a66222cc88a68d35e1eea259b3f970c0139a
+the raw provenance c895560daf491f54f1a4f15ed3543252f6fb3659e44ea69cb27d81e5193f08d3
 and all111 raw files. Verify the entire retained census output against its
 14-file repeat manifest, including all799688 native input and geometry rows.
 Reuse its complete timer, physics and estimator audit as bound evidence.
