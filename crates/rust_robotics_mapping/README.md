@@ -7,7 +7,7 @@ Gaussian-weighted implicit surface projection for 2D scans.
 
 ```toml
 [dependencies]
-rust_robotics_mapping = "0.2"
+rust_robotics_mapping = "0.4"
 ```
 
 Project site: https://rsasaki0109.github.io/rust_robotics/

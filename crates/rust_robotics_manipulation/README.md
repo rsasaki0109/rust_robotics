@@ -25,7 +25,7 @@ of what MoveIt provides for a single arm:
 
 ```toml
 [dependencies]
-rust_robotics_manipulation = "0.3"
+rust_robotics_manipulation = "0.4"
 ```
 
 Project site: https://rsasaki0109.github.io/rust_robotics/

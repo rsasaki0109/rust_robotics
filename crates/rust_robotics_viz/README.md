@@ -4,7 +4,7 @@ Visualization helpers for RustRobotics examples and demos.
 
 ```toml
 [dependencies]
-rust_robotics_viz = "0.1"
+rust_robotics_viz = "0.4"
 ```
 
 This crate is intentionally small and is mostly used by the workspace examples

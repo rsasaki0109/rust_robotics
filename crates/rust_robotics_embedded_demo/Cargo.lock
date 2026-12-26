@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_control"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "num-traits",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_core"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "num-traits",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_localization"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "num-traits",

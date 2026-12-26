@@ -35,6 +35,7 @@ packages=(
   rust_robotics_mapping
   rust_robotics_viz
   rust_robotics_slam
+  rust_robotics_manipulation
   rust_robotics
 )
 

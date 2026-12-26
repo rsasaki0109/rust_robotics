@@ -6,7 +6,7 @@ localization.
 
 ```toml
 [dependencies]
-rust_robotics_localization = "0.1"
+rust_robotics_localization = "0.4"
 ```
 
 ```rust

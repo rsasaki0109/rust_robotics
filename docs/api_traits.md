@@ -128,12 +128,10 @@ release on crates.io.
 
 It is advisory (`continue-on-error: true`): the job is green even when it finds
 something, so read its log. Until December 2026 the names were separated by
-spaces, and it checked nothing. `[Unreleased]` breaks two crates outside
-Tier 1 (see `CHANGELOG.md`), so it can become a hard gate once the version is
-0.4.0.
+spaces, and it checked nothing. Once 0.4.0 is on crates.io it can become a hard
+gate.
 
-`rust_robotics_manipulation` is not on crates.io yet; add it after its first
-release. `rust_robotics_playground` and `rust_robotics_embedded_demo` are not
+`rust_robotics_manipulation` is new in 0.4.0; add it once that is on crates.io. `rust_robotics_playground` and `rust_robotics_embedded_demo` are not
 published.
 
 ## Frozen corpus

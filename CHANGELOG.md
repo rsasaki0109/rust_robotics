@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared
+with both on the same problems, and that say why something failed. See
+[docs/nav2_parity.md](docs/nav2_parity.md) and
+[docs/moveit_parity.md](docs/moveit_parity.md). Nothing was tried on a real robot.
+
+New crate: `rust_robotics_manipulation`, which is also the feature `manipulation` of
+`rust_robotics`, on by default.
+
 ### Breaking
-The next release has to be 0.4.0. Found by `cargo semver-checks` against 0.3.0:
+Found by `cargo semver-checks` against 0.3.0:
 - `rust_robotics_optimization`: `LinearSolver` has the new variant
   `BlockSparseCholesky`. A `match` without `_` needs an arm for it.
 - `rust_robotics_slam`: `LidarGraphSlamConfig` has the new fields
@@ -17,25 +27,6 @@ The next release has to be 0.4.0. Found by `cargo semver-checks` against 0.3.0:
   Where all fields are written out, add `..Default::default()`.
 
 ### Changed
-- Joints on a `KinematicChain` with a `<mimic>` follow their leader instead of
-  moving on their own, and their limits count for it, so such chains have fewer
-  joints than before.
-- Convex hulls of dense meshes are made in a fraction of a second; for 25 000
-  corners it could take minutes. `generate_collision_matrix` uses all cores and
-  only looks at whether links touch.
-- `DiffDriveMppi` takes about 28 % less time per cycle and stores no paths:
-  rollouts are scored step by step, and noise comes from a table made once.
-  Same behaviour within the spread of random seeds, but not the same commands
-  for a given seed. `navigator_node` sleeps until its next step instead of
-  polling every 2 ms.
-- `CostmapPlanner` keeps 5 bytes per cell instead of 16, and
-  `InflationLayer` works in bands of rows instead of holding 8 bytes for
-  every cell: the same paths and costs, in less time. For 4000 x 4000 cells
-  a costmap and planner take 113 MB instead of 385 MB.
-- `MovingObstacleTracker` reports an obstacle only once it has come
-  `min_travel` (0.2 m); the changing view of a standing box used to pass for
-  motion. `DiffDriveMppi` turns more smoothly unless a moving obstacle is
-  within reach (`smoothness_weight` 20, `moving_smoothness_weight` 5).
 - `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
   instead of a dense solve: the same results, and graph SLAM on the Intel log
   takes 17 s instead of about half an hour.
@@ -56,16 +47,6 @@ The next release has to be 0.4.0. Found by `cargo semver-checks` against 0.3.0:
   tie-breaking depends on hash order and cannot be compared before and after.
 - `calc_spline_course` no longer clones the spline three times per sample
   (about 12x faster).
-
-### Fixed
-- `Navigator` no longer goes round an unmapped box on its goal for ever. It used to
-  clear its costmap each time it had seen the box from all sides, and to begin
-  again; now that counts as no progress after three times.
-- `Navigator` no longer gives up within seconds when something holds it from
-  both sides: after an attempt to go back that got nowhere it waits
-  (`RecoverySequence::next_wait`) before the next one.
-- `Costmap2D::world_to_map` and `cost_at_world` take NaN for outside the map;
-  it used to land in cell (0, 0).
 
 ### Added
 - [`actions/check-moveit`](actions/check-moveit/README.md), a GitHub Action that

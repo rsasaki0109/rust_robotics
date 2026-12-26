@@ -3,9 +3,10 @@
 This workspace has several crates that depend on each other. Publish them in
 dependency order and wait for the crates.io index to update between layers.
 
-> **Release status (2026-11-24):** `0.3.0` is live on crates.io for all nine
+> **Release status (2026-12-26):** `0.3.0` is live on crates.io for nine
 > crates. (`0.2.0` was tagged on GitHub but never published to crates.io, so
-> crates.io went `0.1.0` -> `0.3.0`.) `vendor/nearest_neighbor` stays at
+> crates.io went `0.1.0` -> `0.3.0`.) `0.4.0` is prepared and adds a tenth,
+> `rust_robotics_manipulation`. `vendor/nearest_neighbor` stays at
 > `0.1.0`; it only needs re-publishing if it actually changed (skip step 1). For
 > subsequent releases the "confirm name is absent" preflight does not apply (the
 > crates already exist). Bump the version in `[workspace.package]`, the internal
@@ -14,12 +15,14 @@ dependency order and wait for the crates.io index to update between layers.
 > a new crate resolves its siblings to the new version instead of the
 > already-published one.
 >
-> A crate that has never been published (e.g. `rust_robotics_optimization` in
-> 0.3.0) is subject to the crates.io new-crate rate limit (HTTP 429). Publish
-> the already-published crates first, then that crate on its own with
-> `cargo publish -p <crate>`, retrying after the time in the error message. If
-> `cargo publish` verification fails on the release machine, `--no-verify` is
-> acceptable after a separate `cargo build` and `cargo test`.
+> A crate that has never been published (`rust_robotics_manipulation` in
+> 0.4.0) needs a `CARGO_REGISTRY_TOKEN` that may publish new crates, and is
+> subject to the crates.io new-crate rate limit (HTTP 429). `rust_robotics`
+> depends on it, so it has to wait for it. If the limit is hit, run the
+> workflow again after the time in the error message; what is published
+> already is skipped. If `cargo publish` verification fails on the release
+> machine, `--no-verify` is acceptable after a separate `cargo build` and
+> `cargo test`.
 
 ## Preflight
 
@@ -61,6 +64,7 @@ cargo info rust_robotics_control
 cargo info rust_robotics_mapping
 cargo info rust_robotics_slam
 cargo info rust_robotics_viz
+cargo info rust_robotics_manipulation
 cargo info rust_robotics_nearest_neighbor
 ```
 
@@ -113,7 +117,11 @@ cargo publish -p rust_robotics_viz
 cargo publish -p rust_robotics_slam --dry-run
 cargo publish -p rust_robotics_slam
 
-# 6. Umbrella crate depends on all domain crates.
+# 6. Manipulation depends on core.
+cargo publish -p rust_robotics_manipulation --dry-run
+cargo publish -p rust_robotics_manipulation
+
+# 7. Umbrella crate depends on all domain crates.
 cargo publish -p rust_robotics --dry-run
 cargo publish -p rust_robotics
 ```
@@ -124,9 +132,9 @@ retry after the crates.io index catches up.
 ## After Publish
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
-gh release create v0.3.0 --title "v0.3.0" \
+git tag v0.4.0
+git push origin v0.4.0
+gh release create v0.4.0 --title "v0.4.0" \
   --generate-notes
 ```
 
