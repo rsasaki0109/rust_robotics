@@ -835,18 +835,24 @@ impl YourArmDemo {
             return;
         };
         let sum = self.trial.get_or_insert_with(Trial::default);
-        let some = setup.try_out(2, Duration::from_millis(50), 100 + sum.plans as u64);
-        self.trying = match some {
-            Ok(some) if some.plans > 0 => {
-                sum.poses += some.poses;
-                sum.reached += some.reached;
-                sum.plans += some.plans;
-                sum.planned += some.planned;
-                sum.longest_plan = sum.longest_plan.max(some.longest_plan);
-                sum.plans < TRIES
+        // One by one, so that the goals do not depend on how fast the machine is.
+        let begin = web_time::Instant::now();
+        for _ in 0..2 {
+            match setup.try_out(1, Duration::MAX, 100 + sum.plans as u64) {
+                Ok(one) if one.plans > 0 => {
+                    sum.poses += one.poses;
+                    sum.reached += one.reached;
+                    sum.plans += one.plans;
+                    sum.planned += one.planned;
+                    sum.longest_plan = sum.longest_plan.max(one.longest_plan);
+                    self.trying = sum.plans < TRIES;
+                }
+                _ => self.trying = false,
             }
-            _ => false,
-        };
+            if !self.trying || begin.elapsed() > Duration::from_millis(50) {
+                break;
+            }
+        }
         ctx.request_repaint();
     }
 
@@ -1437,7 +1443,11 @@ mod tests {
         demo.trying = true;
         screen(&mut demo, SIZE);
         let trial = demo.trial.as_ref().unwrap();
-        assert!(trial.plans == TRIES && trial.planned >= TRIES - 1);
+        let (plans, planned) = (trial.plans, trial.planned);
+        assert!(
+            plans == TRIES && planned >= TRIES - 1,
+            "{planned} of {plans}"
+        );
     }
 
     #[test]
