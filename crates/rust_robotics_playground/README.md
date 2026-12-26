@@ -8,6 +8,9 @@ and GitHub Pages deployment.
 
 ```bash
 cargo run -p rust_robotics_playground
+cargo run --release -p rust_robotics_playground -- drive.rrnav   # look at a recorded drive
+cargo run --release -p rust_robotics_playground -- plan.rrarm    # or at a recorded plan of an arm
+cargo run --release -p rust_robotics_playground -- task.rrtask   # or at a task of many steps
 ```
 
 ## Run in the browser (WASM)
@@ -31,15 +34,15 @@ Live demo: https://rsasaki0109.github.io/rust_robotics/playground/
 
 ## Choose an experiment
 
-The [showcase](https://rsasaki0109.github.io/rust_robotics/) groups all eleven
+The [showcase](https://rsasaki0109.github.io/rust_robotics/) groups all fourteen
 interactive demos by what a visitor wants to try:
 
 | Topic | Experiments |
 | --- | --- |
 | Planning | Grid planners, sampling planners, parking |
 | Localization & SLAM | Belief update lab, live PF/EKF, LiDAR SLAM and classical SLAM replays |
-| Control | Controller arena, MPPI, ADMM formation |
-| Manipulation & flight | Arm lab, box pushing, drone race |
+| Control | Controller arena, drive replay, MPPI, ADMM formation |
+| Manipulation & flight | Arm lab, your arm (from its URDF or xacro file), plan replay, box pushing, drone race |
 
 Selecting a topic changes the real screenshot preview, suggested experiment,
 and demo list. Topic URLs such as `?topic=perception` reopen that selection;
@@ -84,6 +87,11 @@ All tabs encode their important configuration in share links:
 - ADMM Formation: noise, visible runs, timeline frame, and playback state
 - Controller Arena: path preset (or the course you drew), target speed, and
   turn response, exact replay frame, playback state, replay rate, and selected controller
+- Drive Replay: which of the built-in drives, and the moment if paused. An opened
+  recording is not shared, as it stays on the visitor's computer
+- Plan Replay: which of the built-in plans and tasks. An opened one is not shared either
+- Your Arm: which of the built-in arms, and whether there is a box in the way. Files that
+  were opened are not shared either
 - MPPI: sample count, horizon, temperature λ, noise σ, moving obstacles,
   start, goal, and obstacles
 - Pushing: goal pose, pusher friction, run state, and obstacles; Contact lab:

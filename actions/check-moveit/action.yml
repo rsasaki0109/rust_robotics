@@ -1,0 +1,63 @@
+name: Check MoveIt configurations
+description: >-
+  Finds links that an SRDF calls Never and that do touch, poses that MoveIt refuses,
+  and mistakes in URDF files. Needs no ROS.
+branding:
+  icon: check-circle
+  color: orange
+
+inputs:
+  config:
+    description: >-
+      Folders of *_moveit_config packages or SRDF files, one a line, each with the
+      arguments of its xacro files if it needs any, such as
+      "my_moveit_config ur_type:=ur10e". All packages with an SRDF by default.
+    default: ""
+  packages:
+    description: >-
+      More folders with packages that robots are described in, one a line. Those in
+      the workspace and in /opt/ros are found without.
+    default: ""
+  strict:
+    description: Whether warnings let the check fail as well.
+    default: "false"
+
+outputs:
+  fixed:
+    description: >-
+      Folder with the SRDF files as they should be, by their packages. Empty if there
+      is nothing to correct.
+    value: ${{ steps.check.outputs.fixed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Which rr-arm it is
+      id: version
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh" version
+
+    - name: Look for one that was built before
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/rr-arm
+        key: rr-arm-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.key }}
+
+    - name: Install Rust
+      if: steps.cache.outputs.cache-hit != 'true' && steps.version.outputs.cargo != 'true'
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build rr-arm
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh" build
+
+    - name: Check
+      id: check
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh" check
+      env:
+        CHECK_CONFIG: ${{ inputs.config }}
+        CHECK_PACKAGES: ${{ inputs.packages }}
+        CHECK_STRICT: ${{ inputs.strict }}

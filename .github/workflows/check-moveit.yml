@@ -1,0 +1,57 @@
+name: Check MoveIt action
+
+# On all branches, as nothing else runs the action itself.
+on:
+  push:
+    paths:
+      - .github/workflows/check-moveit.yml
+      - actions/check-moveit/**
+      - crates/rust_robotics/src/bin/rr-arm/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  example:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: ubuntu-latest
+            container: ros:jazzy
+          - os: macos-latest
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Finds the line that is wrong
+        id: wrong
+        continue-on-error: true
+        uses: ./actions/check-moveit
+        with:
+          config: actions/check-moveit/example/arm_moveit_config
+
+      - name: Take over the files that it wrote
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.wrong.outcome }}
+          FIXED: ${{ steps.wrong.outputs.fixed }}
+        run: |
+          test "$OUTCOME" = failure
+          cp -R "$FIXED"/. actions/check-moveit/example/
+          grep "They do touch" actions/check-moveit/example/arm_moveit_config/config/arm.srdf
+
+      - name: Finds nothing any more, and the packages by itself
+        id: right
+        uses: ./actions/check-moveit
+        with:
+          strict: "true"
+
+      - name: Nothing left to correct
+        shell: bash
+        env:
+          FIXED: ${{ steps.right.outputs.fixed }}
+        run: test -z "$FIXED"

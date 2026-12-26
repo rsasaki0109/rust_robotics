@@ -7,7 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+The next release has to be 0.4.0. Found by `cargo semver-checks` against 0.3.0:
+- `rust_robotics_optimization`: `LinearSolver` has the new variant
+  `BlockSparseCholesky`. A `match` without `_` needs an arm for it.
+- `rust_robotics_slam`: `LidarGraphSlamConfig` has the new fields
+  `loop_drift_rate`, `loop_yaw_drift_rate`, `loop_wide_radius`,
+  `loop_wide_min_score`, `loop_wide_max_mean_residual` and `loop_wide_agreement`.
+  Where all fields are written out, add `..Default::default()`.
+
 ### Changed
+- Joints on a `KinematicChain` with a `<mimic>` follow their leader instead of
+  moving on their own, and their limits count for it, so such chains have fewer
+  joints than before.
+- Convex hulls of dense meshes are made in a fraction of a second; for 25 000
+  corners it could take minutes. `generate_collision_matrix` uses all cores and
+  only looks at whether links touch.
+- `DiffDriveMppi` takes about 28 % less time per cycle and stores no paths:
+  rollouts are scored step by step, and noise comes from a table made once.
+  Same behaviour within the spread of random seeds, but not the same commands
+  for a given seed. `navigator_node` sleeps until its next step instead of
+  polling every 2 ms.
+- `CostmapPlanner` keeps 5 bytes per cell instead of 16, and
+  `InflationLayer` works in bands of rows instead of holding 8 bytes for
+  every cell: the same paths and costs, in less time. For 4000 x 4000 cells
+  a costmap and planner take 113 MB instead of 385 MB.
+- `MovingObstacleTracker` reports an obstacle only once it has come
+  `min_travel` (0.2 m); the changing view of a standing box used to pass for
+  motion. `DiffDriveMppi` turns more smoothly unless a moving obstacle is
+  within reach (`smoothness_weight` 20, `moving_smoothness_weight` 5).
+- `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
+  instead of a dense solve: the same results, and graph SLAM on the Intel log
+  takes 17 s instead of about half an hour.
+- `LidarGraphSlam` also finds loops that drift has moved out of reach of the
+  local search (`loop_drift_rate`, on by default; 0 turns it off). The ACES
+  log's error drops from 0.55 m to 0.047 m.
 - A\*, Greedy Best-First, BFS and DFS grid planners keep their closed set in a
   grid bitmap instead of a hash map: the same paths, 1.4–2.5x faster (A\* on
   the 100x100 speed-comparison map: 2.78 ms → 1.54 ms).
@@ -23,7 +57,204 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `calc_spline_course` no longer clones the spline three times per sample
   (about 12x faster).
 
+### Fixed
+- `Navigator` no longer goes round an unmapped box on its goal for ever. It used to
+  clear its costmap each time it had seen the box from all sides, and to begin
+  again; now that counts as no progress after three times.
+- `Navigator` no longer gives up within seconds when something holds it from
+  both sides: after an attempt to go back that got nowhere it waits
+  (`RecoverySequence::next_wait`) before the next one.
+- `Costmap2D::world_to_map` and `cost_at_world` take NaN for outside the map;
+  it used to land in cell (0, 0).
+
 ### Added
+- [`actions/check-moveit`](actions/check-moveit/README.md), a GitHub Action that
+  checks the MoveIt configurations of a repository without ROS and marks the lines
+  that are wrong, and `rr-arm --check` and `--strict` for other CI.
+- `rr-arm --fix-srdf FOLDER`, `ArmSetup::overlooked` and `MoveItFiles::without`, and a
+  button under Your Arm: finds the links anywhere on a robot that an SRDF calls
+  `Never` and that do touch, and writes its files, xacro as well, without those
+  lines, so that MoveIt checks them. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#an-srdf-that-misses-collisions).
+- Settings made for MoveIt: `rr-arm`, `ArmSetup::from_moveit` and Your Arm in the
+  playground take over the groups, named poses, ignored pairs of links and joint
+  limits of a `*_moveit_config`, and say which of the pairs that it calls `Never`
+  do touch. In programs also `moveit::Srdf` and `moveit::Limits`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#settings-made-for-moveit).
+- Xacro files without ROS and Python: `rr-arm`, `ArmSetup` and Your Arm in the
+  playground read them as they are, and `rr-arm FILE --urdf OUT` only converts.
+  It says which values an argument can have. In programs: `xacro::from_file`,
+  `xacro::from_files` and `SetupConfig::xacro_arguments`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#xacro-without-ros).
+- Your Arm in the playground: drop the folder with a URDF and its meshes on the
+  page, or a .zip of it, and `ArmSetup` runs in the browser. It shows the arm,
+  what is wrong with the file, and plans to wherever the tool is dragged.
+  In programs: `Files` and `ArmSetup::from_files`, which need no disk.
+- `rr-arm`, a command that needs nothing but the URDF of an arm: it finds the
+  joints, the tool and the meshes, works out which links need no collision check
+  and where to start from, says what is wrong with the file, tries random goals
+  and plans to a given one. It writes a program to start from, an SRDF and a
+  file for Plan Replay. In programs: `ArmSetup`, `find_arms`. See
+  [docs/moveit_parity.md](docs/moveit_parity.md#from-a-urdf-to-a-plan).
+- COLLADA (`.dae`) meshes in URDF files: `Mesh::from_dae`.
+- Reasons for drives that fail: `Navigator::explain` says what is wrong with the
+  sensors, the pose, the goal, the way or the base, in numbers and places on the
+  map, with changes that open a way. `navigator_node` publishes it. Example
+  `headless_navigator_explain`, compared with what Nav2 says in
+  [docs/nav2_parity.md](docs/nav2_parity.md#when-a-drive-fails).
+- Recordings of drives: `navigation::record::Recorder` writes down all that a
+  `Navigator` gets, and `Replay` does the same drive again, bit for bit.
+  `NAVIGATOR_RECORD` turns it on in `navigator_node`, and the example
+  `replay_drive` goes through a file.
+- Drive Replay in the playground: open such a recording in the browser, go back
+  and forth in it, and see on the map why the robot did not arrive. Four
+  failing drives are built in, with suggestions to try. For viewers:
+  `Navigator::last_scan` and `Replay::map`.
+- Reasons for arm plans that fail: `explain` says what is wrong in numbers, with
+  the names of joints, links and objects, and suggests changes that it has tried.
+  The errors of `RrtConnect` for invalid states say what is wrong with them.
+  Example `headless_arm_explain`, compared with what MoveIt says in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
+- Reasons for arm tasks that fail: `Task::explain` says which step fails and what
+  stops each way to do it, and suggests changes that it has tried on the whole
+  task. `TaskRecord` keeps a task in a file, and Plan Replay in the playground
+  shows it, with five failing tasks built in. Example `headless_arm_task_explain`,
+  compared with the MoveIt Task Constructor in [docs/moveit_parity.md](docs/moveit_parity.md).
+  A `Task` gives up at once on free motions from a state in contact, instead
+  of searching for seconds.
+- Recordings of arm plans: `PlanRecord` writes robot, scene, start, goal and
+  parameters of a plan to a file, with the reasons if it failed, and plans it again, also
+  with a suggestion followed. `PlanningScene::held_objects` for viewers.
+- Plan Replay in the playground: open such a file in the browser and see in 3D
+  how the arm stands, what touches and why there is no path. Seven failing plans
+  are built in; suggestions can be tried in all.
+- Tasks of any steps for arms: `task::Task` plans lists of moves, straight
+  motions, grasps, releases and choices between them, with fingers that open and
+  close until they touch (`Gripper`, `PlanningScene::move_others`), and can
+  return several plans. `PickPlace` is built on it and solves the same tasks;
+  its errors now name the step that failed. Example `headless_arm_task`, compared
+  with the MoveIt Task Constructor in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
+- Arms that follow commands moment by moment: `servo::Servo` takes velocities of
+  the joints or the tool, or a pose that may move, and answers with the next
+  state for the motors. It takes a step only if the arm can still brake after it
+  without touching anything or leaving its limits. Example `headless_arm_servo`,
+  compared with MoveIt Servo in [docs/moveit_parity.md](docs/moveit_parity.md).
+- `Servo` slides along obstacles and joint limits instead of stopping in front of
+  them (`ServoConfig::slide`, on by default, and `ServoStatus::Sliding`), with
+  every step checked as before.
+- `detour::PoseServo`: a `Servo` for a target pose that notices when it is stuck
+  in front of an obstacle, plans a way around in a thread of its own, follows it
+  and goes on servoing.
+- `ServoConfig::constraints`: what the tool keeps to whatever the command, such as
+  not to tilt a cup or to stay in a box, also on the detours of `PoseServo`.
+- `Load`: a limit on how much something on the tool may be accelerated, so that it does
+  not slip off a tray or spill (`set_load` of `KinematicChain` and `PlanningScene`).
+  It holds for all timing of an arm's motions and for `Servo`, up to where that stops,
+  and only slows down what has to be slower. Example `headless_arm_load`.
+- `DetourConfig::search`: `PoseServo` looks for a quicker way around for a moment once
+  it has one.
+- Limits on the jerk of arm trajectories: `set_jerk_limits` of `KinematicChain`
+  and `PlanningScene`, and `parameterize_smooth`. Accelerations build up
+  gradually from rest and back to it, and motions take little longer
+  ([docs/moveit_parity.md](docs/moveit_parity.md)). `ChainJoint` has a new field
+  `max_jerk`, infinite by default.
+- Point clouds as obstacles for arms: `VoxelMap` gathers scans in voxels and
+  forgets what later ones see through, `Shape::Voxels` puts them into a
+  `PlanningScene`, and `PlanningScene::sort_points` leaves out the arm and known
+  objects. Example `headless_arm_point_cloud`, compared with MoveIt's octomap in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
+- Arms and objects made of triangle meshes: `RobotModel::from_urdf_file` reads
+  the STL and OBJ files of a URDF, `Shape::Mesh` is for objects, and hollows
+  stay hollow. Links off the planned chain, such as fingers, are carried along
+  (`chain_with` sets their joints), and `PlanningScene::allow_from_srdf` takes
+  over disabled collisions. Example `headless_arm_meshes`, compared with MoveIt
+  on four arms in [docs/moveit_parity.md](docs/moveit_parity.md).
+- `RrtConnect::plan_to_pose` searches towards all inverse kinematics solutions
+  at once if none can be reached directly, and turns joints the shorter way.
+- `max_time` of `RrtConnectConfig` and `ConstrainedRrtConnectConfig` limits the
+  time for a plan. Shortcuts end once they gain little, and motions are checked
+  from the middle outwards: the slowest plans take about a quarter of the time.
+- `PlanningScene` checks the boxes and cylinders of a robot as they are, not as
+  capsules around them, so arms get closer to things and solve more tasks.
+  Shortcuts of `RrtConnect` keep 1 mm on top of the padding.
+- Arm plans take about an eighth of the time (median 0.3–0.4 ms on the MoveIt
+  comparison, with the same paths): time parameterization, inverse kinematics
+  and collision distances were reworked. `PlanningScene::is_path_valid` checks
+  a whole path ([docs/moveit_parity.md](docs/moveit_parity.md)).
+- `rust_robotics_manipulation::pick_place`: `PickPlace` plans a whole pick and
+  place task over many grasps, and `PlanningScene::attach_object` makes an
+  object part of the arm while it is held. Example `headless_pick_and_place`,
+  compared with the MoveIt Task Constructor in
+  [docs/moveit_parity.md](docs/moveit_parity.md).
+- `rust_robotics_manipulation::constrained`: `ConstrainedRrtConnect` plans arm
+  motions that keep the tool upright, in an orientation or within a box the whole
+  way (`ToolConstraint`), with the example `headless_arm_constraints` and a
+  comparison with MoveIt ([docs/moveit_parity.md](docs/moveit_parity.md)).
+- `DiffDriveMppiConfig::tight_speed` and `tight_weight`: go slowly and keep off
+  walls in tight places. Off by default, also in `Navigator`: in Gazebo they
+  did not help.
+- `NavigatorConfig::align_to_map` (on by default): `Navigator` lays each scan
+  over the map and corrects the localizer's pose with it, so walls no longer
+  pass for moving obstacles when that pose is some centimetres off.
+  `Navigator::pose` tells the corrected pose. `MovingObstacleTracker` counts a
+  turn at a known end of an obstacle's line if it was out of sight before.
+- `CommandDelay` learns how late a base acts on its commands, from the commands
+  sent and the speeds reported. `Navigator` uses it unless
+  `NavigatorConfig::learn_command_delay` is off; `command_delay` is now the
+  value it starts from. The robot no longer turns on the spot for long on a
+  base that acts late.
+- Obstacles that go up and down a line: `MovingObstacleTracker` learns where
+  they turn back and predicts it (`MovingObstacle::turns`, `at`), and
+  `plan_in_time` (`TimedPlannerConfig`) searches a costmap in space and time
+  for where to wait and when to go. `Navigator` waits outside their line until
+  the way is clear, and prefers ways around it. The way includes the time
+  that turns take, and the robot keeps to the one it has chosen
+  ([docs/nav2_parity.md](docs/nav2_parity.md)).
+- Large maps: `Navigator` holds only the surroundings of the robot at full
+  detail when a map is longer or wider than `NavigatorConfig::map_window`
+  (50 m), and used to fail to plan across them. `costmap::PackedMap` keeps
+  the rest in packed tiles, `TileFiles` leaves them on disk
+  (`Navigator::with_tiles`, `tile_map` example), `TiledLayer` draws those
+  under a costmap, and `RouteGraph` finds the way to goals beyond it.
+  `LayeredCostmap::with_rolling_slack` moves a rolling window only now and
+  then.
+- `CostmapPlannerConfig::tight_penalty` and `tight_cost`: an extra cost for
+  places that barely fit, off by default.
+- `NavigatorConfig::goal_approach` and `turn_accel`: `Navigator` drives on to
+  within 0.12 m of the goal and turns to its heading gently. Its defaults
+  keep further from obstacles and, with `DiffDriveMppiConfig::calm_az_max`,
+  turn less abruptly unless a moving obstacle is near. Drives take longer
+  than with the earlier defaults.
+- `RouteKeeper::given_up`: where the route just left was blocked.
+  `Navigator` avoids a place that has turned it back twice, instead of going
+  to and fro before a narrow gap. `DiffDriveMppiConfig::moving_temperature`:
+  the temperature while a moving obstacle comes near.
+- `DiffDriveMppiConfig::moving_alert`: how near the present plan must come to
+  a moving obstacle before the limits and weights for quick reactions apply.
+  They used to apply to any moving obstacle up to several metres away.
+- `RecoverySequence::next_retrace`: `Navigator` goes back at once when it
+  stands with no room to move, instead of trying to turn and waiting first.
+  It also no longer creeps over the last half metre to a goal.
+- `Movement::Retrace`: go back the way the robot came. The default
+  `RecoverySequence` uses it instead of backing up 0.3 m, and `Navigator`
+  then plans round the place where it got stuck. `limit_escape` of the
+  collision monitors lets a robot that touches something move away from it.
+- `ros2_nodes/navigator_node`: `Navigator` as a ROS 2 node, and
+  `scripts/parity/gazebo/drive.py`, which drives a simulated TurtleBot3 with
+  it or with Nav2.
+- `rust_robotics::navigation::Navigator`: map, laser scans and goals in,
+  velocity commands out. Costmaps, replanning, MPPI, collision monitor and
+  recovery behind one type; see the `headless_navigator` example.
+- `control::recovery`: progress checker, spin / wait / straight-drive
+  movements that stop in front of obstacles, and the order to try them in.
+- `control::velocity_smoother`: speed and acceleration limits, a stop when
+  commands cease; its answers match Nav2's velocity smoother. Both modules
+  build without `std`.
+- `EvasiveMonitor`: a collision monitor that plays moving obstacles forward
+  and slows down, stops or drives out of the way, whichever puts contact off
+  longest. `DiffDriveMppi::set_pending_commands` plans around commands the
+  base has not carried out yet.
 - Rust vs C++ vs Python comparison: `scripts/speed_comparison.cpp`,
   `scripts/run_speed_comparison.sh` and `scripts/evaluate_implementations.py`
   (result agreement, peak memory, binary size, build time, memory safety).

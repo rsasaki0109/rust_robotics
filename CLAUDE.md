@@ -16,6 +16,7 @@ crates/
 ├── rust_robotics_mapping     # 地図生成 (Gaussian Grid Map, Ray Casting)
 ├── rust_robotics_slam        # SLAM (ICP, EKF-SLAM, FastSLAM)
 ├── rust_robotics_optimization # 非線形最小二乗・ファクターグラフ最適化
+├── rust_robotics_manipulation # マニピュレータ (URDF, IK, 衝突判定, RRT-Connect, TOPP-RA, Cartesian)
 ├── rust_robotics_viz         # 可視化 (gnuplot wrapper)
 ├── rust_robotics_playground  # egui/WASM インタラクティブデモ (GitHub Pages, 非公開)
 └── rust_robotics             # Umbrella crate (feature-gated re-exports)
@@ -38,6 +39,24 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps  # doc警告チェッ
 cargo run -p rust_robotics --example headless_grid_planners --features planning
 cargo run -p rust_robotics --example headless_localizers --features localization
 cargo run -p rust_robotics --example headless_navigation_loop --features "planning,localization,control"
+cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"   # Nav2 相当 (docs/nav2_parity.md)
+cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
+cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
+cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録した走行 (navigator_node の NAVIGATOR_RECORD) をそのまま再現
+cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ)
+cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
+cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (xacro も ROS・Python なしでそのまま読める: `robot.urdf.xacro 名前:=値`、`--urdf OUT` で変換だけ。MoveIt の `*_moveit_config` フォルダも渡せて、グループ・姿勢・上限を引き継ぎ、SRDF の見落としを指摘。`--fix-srdf FOLDER` で、当たるのに Never とされた行を外した SRDF を書き出し、MoveIt でそのまま使える。`--check` は問題の指摘だけで終了コード 0/1/2 (GitHub Action `actions/check-moveit` が使う)。`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
+cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
+cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation  # 工具を傾けずに運ぶ (拘束つき計画)
+cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation   # つかむ・運ぶ・置く
+cargo run --release -p rust_robotics --example headless_arm_task --features manipulation         # 指の開閉と自由に組める作業手順 (MoveIt Task Constructor 相当)
+cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation       # メッシュの腕・物の衝突判定 (引数に URDF を渡せる)
+cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation  # カメラの点群を障害物として避ける (OctoMap 相当)
+cargo run --release -p rust_robotics --example headless_arm_load --features manipulation         # トレイの部品が滑らず、コップの水がこぼれない速さで運ぶ (荷物が感じる加速度の上限)
+cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation        # 操縦桿やカメラの指示をその場で追い、障害物に沿って滑り、行き詰まったら回り道を計画、工具を傾けない指定も可 (MoveIt Servo 相当)
+cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation      # 計画が失敗した理由と、試して確かめた直し方 (`-- FOLDER` でファイルに残す)
+cargo run --release -p rust_robotics --example headless_arm_task_explain --features manipulation # つかむ・運ぶ作業が失敗した手順と理由、試して確かめた直し方 (`-- FOLDER` で .rrtask に残す)
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity       # Nav2/MoveIt 同一問題ベンチ (scripts/parity/README.md)
 
 # Visualization (gnuplot必要)
 cargo run -p rust_robotics --example a_star --features "planning,viz"
@@ -46,11 +65,11 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 
 ## Feature flags (umbrella crate)
 
-- `planning`, `localization`, `control`, `mapping`, `slam` — 各ドメインcrate
+- `planning`, `localization`, `control`, `mapping`, `slam`, `manipulation` — 各ドメインcrate
 - `viz` — 可視化 (gnuplot依存)
 - `gif` — アニメGIF出力 (純Rust、gnuplot不要。`render_gif_*` exampleで使用)
 - `full` — 全feature有効
-- デフォルト: `planning`, `localization`, `control`, `mapping`, `slam`
+- デフォルト: `planning`, `localization`, `control`, `mapping`, `slam`, `manipulation`
 
 ## ギャラリーGIF再生成
 
@@ -64,7 +83,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - 確認: `cargo build -p rust_robotics_core -p rust_robotics_localization -p rust_robotics_control --no-default-features --target thumbv7em-none-eabihf`
 - 実行デモ: `crates/rust_robotics_embedded_demo/`(workspace除外)。`./scripts/run_embedded_demo.sh` で QEMU (netduinoplus2, semihosting) 上に EKF + Pure Pursuit/PID を走らせる。詳細は `docs/embedded_demo.md`
 - localization: PF/MCL/EnKF と experiments はエントロピー源が必要なため `std` feature 限定
-- control: Tier 1 コントローラ(PID / Pure Pursuit / Stanley / LQR Steer)のみ no_std。MPPI / MPC / cgmres / pusher-slider / racing / consensus ADMM は `rand` / `clarabel` が必要なため `std` feature 限定
+- control: Tier 1 コントローラ(PID / Pure Pursuit / Regulated Pure Pursuit / Stanley / LQR Steer)と `collision_monitor` / `velocity_smoother` / `recovery` / `command_delay` のみ no_std。MPPI (コストマップ版は `diff_drive_mppi`、動く障害物の追跡は `moving_obstacle_tracker`) / MPC / cgmres / pusher-slider / racing / consensus ADMM は `rand` / `clarabel` が必要なため `std` feature 限定
 - no_std での f64 数学は `#[cfg(not(feature = "std"))] use num_traits::Float;`(libm経由)。新モジュール追加時も同パターンを使う
 - no_std モジュールで `Vec` / `vec!` を使う場合は `use alloc::vec::Vec;` をモジュール先頭に追加(`#[macro_use] extern crate alloc;` は lib.rs に既にあるので `vec!` は全体で使える)
 - workspace の nalgebra / rust_robotics_core は default-features = false。std が必要なクレートは `features = ["std"]` を明示する
@@ -74,7 +93,8 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - GitHub Actions: `.github/workflows/ci.yml`
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
-- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ 13 ケース, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
+- `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF) で実際に動かす (全ブランチ)
+- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ 14 ケース, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
 - Clippy/doc/fmtは `-D warnings` でエラー扱い
 
 ## 注意事項

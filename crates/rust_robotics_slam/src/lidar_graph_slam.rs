@@ -15,10 +15,18 @@
 //!    residual, and correction size pass the gates; it then becomes a loop
 //!    edge and the whole graph is re-optimized with
 //!    [`optimize_pose_graph`](crate::pose_graph_optimization::optimize_pose_graph).
+//! 4. **Wide search**: drift grows with the distance travelled, and after a
+//!    long round trip the right node can be far outside `loop_search_radius`.
+//!    New nodes are then also compared, by exhaustive correlative matching,
+//!    with every old node that `loop_drift_rate` allows. One such match
+//!    proves little in a building full of similar corridors, so they are
+//!    held back until several from successive nodes agree with each other.
 //!
 //! The front end keeps running in its own (drifting) frame; only its relative
 //! motion between nodes is used, so optimized node poses never disturb the
 //! local matcher.
+
+use std::collections::HashMap;
 
 use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
 use rust_robotics_core::Pose2D;
@@ -34,6 +42,21 @@ use crate::scan_to_map::{
     transform_scan_to_world, translational_observability, ScanRegistration, ScanToMapConfig,
     ScanToMapMatcher, ScanToMapUpdate,
 };
+use crate::wide_loop::CoarseMap;
+
+/// Every this many old nodes one is a target of the wide search.
+const WIDE_STRIDE: usize = 2;
+/// Nodes before and after the target that make up its map, and nodes before
+/// the new one that are matched along with it.
+const WIDE_NEIGHBORS: usize = 3;
+/// Wide search around each target \[m\]; targets are about 2 m apart.
+const WIDE_REACH: f64 = 3.0;
+/// Points farther than this from the robot are left out \[m\].
+const WIDE_RANGE: f64 = 12.0;
+/// Coarse matches per new node that are refined, best first.
+const WIDE_REFINED: usize = 3;
+/// Agreeing matches must come from nodes at most this far apart \[m\].
+const WIDE_MEMORY: f64 = 15.0;
 
 /// Tuning parameters for [`LidarGraphSlam`].
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +98,24 @@ pub struct LidarGraphSlamConfig {
     pub loop_ambiguity_ratio: f64,
     /// Alternatives closer than this to the best match are the same solution \[m\].
     pub loop_ambiguity_separation: f64,
+    /// Largest expected drift per metre travelled \[m/m\]. Old nodes within
+    /// this times the distance travelled since (loop edges count as short
+    /// cuts) are compared by the wide search; 0 turns it off. It does not run
+    /// with `deferred_optimization`.
+    pub loop_drift_rate: f64,
+    /// Largest expected heading drift per metre travelled \[rad/m\].
+    pub loop_yaw_drift_rate: f64,
+    /// Upper bound on the radius of the wide search \[m\].
+    pub loop_wide_radius: f64,
+    /// Minimum score (0 to 1) of a coarse match in the wide search.
+    pub loop_wide_min_score: f64,
+    /// Maximum mean residual of a refined match of the wide search \[m\]:
+    /// stricter than `loop_max_mean_residual`, because the estimate says
+    /// little about whether the match is plausible.
+    pub loop_wide_max_mean_residual: f64,
+    /// This many matches from different nodes must agree before the wide
+    /// search closes a loop.
+    pub loop_wide_agreement: usize,
     /// Base standard deviations `(xy [m], yaw [rad])` of an odometry edge.
     pub odometry_sigma: (f64, f64),
     /// Odometry translation uncertainty per meter travelled in a direction
@@ -121,6 +162,12 @@ impl Default for LidarGraphSlamConfig {
             loop_ambiguity_shifts: [1.0, 2.0, 3.0],
             loop_ambiguity_ratio: 0.9,
             loop_ambiguity_separation: 0.3,
+            loop_drift_rate: 0.1,
+            loop_yaw_drift_rate: 0.004,
+            loop_wide_radius: 40.0,
+            loop_wide_min_score: 0.55,
+            loop_wide_max_mean_residual: 0.035,
+            loop_wide_agreement: 3,
             odometry_sigma: (0.005, 0.0005),
             odometry_scale_sigma: 0.05,
             odometry_yaw_sigma: 0.05,
@@ -198,6 +245,14 @@ struct LoopJob {
     check: Option<LoopCheck>,
 }
 
+/// A match of the wide search that waits for others to agree with it.
+#[derive(Debug, Clone, Copy)]
+struct WideMatch {
+    closure: LoopClosure,
+    /// Distance travelled when the new node was created \[m\].
+    travelled: f64,
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     /// Optimized pose in the graph frame.
@@ -205,6 +260,8 @@ struct Node {
     /// Front-end pose when the node was created.
     front_end_pose: Pose2D,
     scan: Vec<Vector2<f64>>,
+    /// Distance travelled up to here \[m\].
+    travelled: f64,
 }
 
 /// Scan-to-map odometry with pose-graph loop closure.
@@ -232,6 +289,9 @@ pub struct LidarGraphSlam {
     unobserved_translation: Matrix2<f64>,
     /// Distance travelled since the last node without any accepted match.
     unobserved_yaw_distance: f64,
+    wide_matches: Vec<WideMatch>,
+    /// Maps of the wide search's targets, built when first needed.
+    coarse_maps: HashMap<usize, CoarseMap>,
 }
 
 impl LidarGraphSlam {
@@ -250,6 +310,8 @@ impl LidarGraphSlam {
             loop_queue: std::collections::VecDeque::new(),
             unobserved_translation: Matrix2::zeros(),
             unobserved_yaw_distance: 0.0,
+            wide_matches: Vec::new(),
+            coarse_maps: HashMap::new(),
         }
     }
 
@@ -342,6 +404,9 @@ impl LidarGraphSlam {
                 loop_closure = self.detect_loop(index);
                 if let Some(closure) = loop_closure {
                     optimized = self.accept_loop(closure);
+                } else if let Some(closure) = self.detect_wide_loop(index) {
+                    loop_closure = Some(closure);
+                    optimized = true;
                 }
             }
         }
@@ -368,7 +433,12 @@ impl LidarGraphSlam {
         let front_end_pose = self.front_end.pose();
         let pose = self.pose();
         let index = self.nodes.len();
+        let travelled = self.nodes.last().map_or(0.0, |last| {
+            let step = relative_pose(last.front_end_pose, front_end_pose);
+            last.travelled + step.x.hypot(step.y)
+        });
         self.nodes.push(Node {
+            travelled,
             pose,
             front_end_pose,
             scan: scan_body.to_vec(),
@@ -474,6 +544,221 @@ impl LidarGraphSlam {
             .collect()
     }
 
+    /// Distance to every node over the graph, where loop edges are free: a
+    /// measure of how far two estimates can have drifted apart \[m\].
+    fn drift_distances(&self, index: usize) -> Vec<f64> {
+        let mut distance = vec![f64::INFINITY; self.nodes.len()];
+        let mut loops: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for closure in &self.loop_closures {
+            loops[closure.from].push(closure.to);
+            loops[closure.to].push(closure.from);
+        }
+        distance[index] = 0.0;
+        // Bellman-Ford along the chain; a few sweeps settle it.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut relax = |distance: &mut Vec<f64>, from: usize, to: usize| {
+                let step = (self.nodes[from].travelled - self.nodes[to].travelled).abs();
+                if distance[from] + step < distance[to] {
+                    distance[to] = distance[from] + step;
+                    changed = true;
+                }
+            };
+            for i in (1..self.nodes.len()).rev() {
+                relax(&mut distance, i, i - 1);
+            }
+            for i in 1..self.nodes.len() {
+                relax(&mut distance, i - 1, i);
+            }
+            for (i, others) in loops.iter().enumerate() {
+                for &j in others {
+                    if distance[i] < distance[j] {
+                        distance[j] = distance[i];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        distance
+    }
+
+    /// Points (and normals) of nodes `first..=last` in the frame of node
+    /// `center`, placed by the front end, which is accurate over this range.
+    fn local_map(
+        &self,
+        first: usize,
+        last: usize,
+        center: usize,
+    ) -> (Vec<Vector2<f64>>, Vec<Vector2<f64>>) {
+        let front = &self.config.front_end;
+        let (mut points, mut normals) = (Vec::new(), Vec::new());
+        for node in &self.nodes[first..=last] {
+            let pose = relative_pose(self.nodes[center].front_end_pose, node.front_end_pose);
+            let (p, n) = scan_points_with_normals(
+                &node.scan,
+                pose,
+                front.normal_neighbor_distance,
+                0.1f64.max(front.voxel_size),
+            );
+            for (point, normal) in p.into_iter().zip(n) {
+                if point.norm_squared() <= WIDE_RANGE * WIDE_RANGE {
+                    points.push(point);
+                    normals.push(normal);
+                }
+            }
+        }
+        (points, normals)
+    }
+
+    /// Looks for loops beyond the reach of [`Self::detect_loop`]. Closes
+    /// them, and returns the last, once enough matches agree.
+    fn detect_wide_loop(&mut self, index: usize) -> Option<LoopClosure> {
+        let config = self.config;
+        let gap = config.loop_min_node_gap.max(WIDE_NEIGHBORS + 1);
+        if config.loop_drift_rate <= 0.0 || index < gap + WIDE_NEIGHBORS {
+            return None;
+        }
+        let current = self.nodes[index].pose;
+        let drift = self.drift_distances(index);
+        let targets: Vec<usize> = (0..=index - gap)
+            .step_by(WIDE_STRIDE)
+            .filter(|&t| {
+                let radius = (config.loop_drift_rate * drift[t]).min(config.loop_wide_radius);
+                let pose = self.nodes[t].pose;
+                // Less drift is the business of the local search.
+                radius > 0.5 * config.loop_search_radius
+                    && (pose.x - current.x).hypot(pose.y - current.y) <= radius + WIDE_REACH
+            })
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+
+        let (source, _) = self.local_map(index - WIDE_NEIGHBORS, index, index);
+        let coarse_source = thin_out(&source, 0.3);
+        let mut matches = Vec::new();
+        for t in targets {
+            if !self.coarse_maps.contains_key(&t) {
+                let first = t.saturating_sub(WIDE_NEIGHBORS);
+                let map = CoarseMap::new(&self.local_map(first, t + WIDE_NEIGHBORS, t).0);
+                self.coarse_maps.insert(t, map);
+            }
+            let yaw = relative_pose(self.nodes[t].pose, current).yaw;
+            let tolerance = 0.1 + config.loop_yaw_drift_rate * drift[t];
+            if let Some(found) = self.coarse_maps[&t].search(
+                &coarse_source,
+                yaw,
+                tolerance,
+                WIDE_REACH,
+                config.loop_wide_min_score,
+            ) {
+                matches.push((found, t));
+            }
+        }
+        matches.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+
+        let travelled = self.nodes[index].travelled;
+        self.wide_matches
+            .retain(|m| travelled - m.travelled <= WIDE_MEMORY);
+        let mut agreed = None;
+        for (found, t) in matches.into_iter().take(WIDE_REFINED) {
+            let closure = match self.verify_wide_match(t, index, found.pose, &source) {
+                LoopVerification::Accepted(closure) => closure,
+                LoopVerification::Ambiguous => {
+                    self.ambiguous_loop_rejections += 1;
+                    continue;
+                }
+                LoopVerification::Rejected => continue,
+            };
+            let new = WideMatch { closure, travelled };
+            let mut group: Vec<WideMatch> = self
+                .wide_matches
+                .iter()
+                .filter(|old| old.closure.to != index && self.agree(old, &new))
+                .copied()
+                .collect();
+            self.wide_matches.push(new);
+            group.push(new);
+            let mut from_nodes: Vec<usize> = group.iter().map(|m| m.closure.to).collect();
+            from_nodes.dedup();
+            if agreed.is_none() && from_nodes.len() >= config.loop_wide_agreement {
+                agreed = Some(group);
+            }
+        }
+        let group = agreed?;
+        for m in &group {
+            let information = diagonal_information(config.loop_sigma);
+            self.add_edge(
+                m.closure.from,
+                m.closure.to,
+                m.closure.relative,
+                information,
+            );
+            self.loop_closures.push(m.closure);
+        }
+        self.wide_matches.clear();
+        self.optimize();
+        group.last().map(|m| m.closure)
+    }
+
+    /// Whether two matches describe the same loop: going from one old node to
+    /// the other directly or by way of the new nodes ends at the same pose.
+    fn agree(&self, a: &WideMatch, b: &WideMatch) -> bool {
+        let node = |i: usize| self.nodes[i].front_end_pose;
+        let old = relative_pose(node(a.closure.from), node(b.closure.from));
+        let new = relative_pose(node(a.closure.to), node(b.closure.to));
+        let error = relative_pose(
+            compose_pose(old, b.closure.relative),
+            compose_pose(a.closure.relative, new),
+        );
+        let old_travel =
+            (self.nodes[a.closure.from].travelled - self.nodes[b.closure.from].travelled).abs();
+        let travel = old_travel + (a.travelled - b.travelled).abs();
+        old_travel <= 2.0 * WIDE_MEMORY
+            && error.x.hypot(error.y) <= 0.2 + 0.01 * travel
+            && error.yaw.abs() <= 0.03 + 0.002 * travel
+    }
+
+    /// Registers a coarse match precisely and applies the loop gates and the
+    /// ambiguity check.
+    fn verify_wide_match(
+        &self,
+        target: usize,
+        index: usize,
+        seed: Pose2D,
+        source: &[Vector2<f64>],
+    ) -> LoopVerification {
+        let first = target.saturating_sub(WIDE_NEIGHBORS);
+        let (points, normals) = self.local_map(first, target + WIDE_NEIGHBORS, target);
+        let registration = self.register_loop(source, &points, &normals, seed);
+        let inlier_ratio = registration.correspondences as f64 / source.len().max(1) as f64;
+        let (observability, _) = translational_observability(&registration.hessian);
+        if inlier_ratio < self.config.loop_min_inlier_ratio
+            || registration.mean_residual > self.config.loop_wide_max_mean_residual
+            || observability < self.config.degeneracy_ratio
+        {
+            return LoopVerification::Rejected;
+        }
+        if self.config.loop_ambiguity_check
+            && self.is_ambiguous(
+                &registration,
+                source,
+                (&points, &normals),
+                &self.ambiguity_seeds(&registration),
+            )
+        {
+            return LoopVerification::Ambiguous;
+        }
+        LoopVerification::Accepted(LoopClosure {
+            from: target,
+            to: index,
+            relative: registration.pose,
+            inlier_ratio,
+            mean_residual: registration.mean_residual,
+        })
+    }
+
     /// Coarse-to-fine point-to-line registration for loop verification.
     fn register_loop(
         &self,
@@ -510,12 +795,16 @@ impl LidarGraphSlam {
 
     /// Whether re-registering from any of `seeds` finds a distinct
     /// alternative alignment that scores nearly as well as the accepted one.
-    fn is_ambiguous(&self, check: &LoopCheck, seeds: &[Pose2D]) -> bool {
-        let best = &check.registration;
+    fn is_ambiguous(
+        &self,
+        best: &ScanRegistration,
+        source: &[Vector2<f64>],
+        (target, normals): (&[Vector2<f64>], &[Vector2<f64>]),
+        seeds: &[Pose2D],
+    ) -> bool {
         let best_inliers = best.correspondences as f64;
         seeds.iter().any(|seed| {
-            let alternative =
-                self.register_loop(&check.source, &check.target, &check.normals, *seed);
+            let alternative = self.register_loop(source, target, normals, *seed);
             let separation =
                 (alternative.pose.x - best.pose.x).hypot(alternative.pose.y - best.pose.y);
             separation > self.config.loop_ambiguity_separation
@@ -525,12 +814,17 @@ impl LidarGraphSlam {
         })
     }
 
+    fn is_check_ambiguous(&self, check: &LoopCheck, seeds: &[Pose2D]) -> bool {
+        let target = (check.target.as_slice(), check.normals.as_slice());
+        self.is_ambiguous(&check.registration, &check.source, target, seeds)
+    }
+
     fn verify_loop(&self, candidate: usize, index: usize) -> LoopVerification {
         let Some(check) = self.register_candidate(candidate, index) else {
             return LoopVerification::Rejected;
         };
         if self.config.loop_ambiguity_check
-            && self.is_ambiguous(&check, &self.ambiguity_seeds(&check.registration))
+            && self.is_check_ambiguous(&check, &self.ambiguity_seeds(&check.registration))
         {
             return LoopVerification::Ambiguous;
         }
@@ -632,7 +926,7 @@ impl LidarGraphSlam {
         if let Some(mut check) = job.check.take() {
             let seeds = self.ambiguity_seeds(&check.registration);
             let end = (check.next_seed + AMBIGUITY_SEEDS_PER_STEP).min(seeds.len());
-            if self.is_ambiguous(&check, &seeds[check.next_seed..end]) {
+            if self.is_check_ambiguous(&check, &seeds[check.next_seed..end]) {
                 self.ambiguous_loop_rejections += 1;
             } else if end == seeds.len() {
                 let closure = self.closure(&check);
@@ -736,6 +1030,16 @@ impl LidarGraphSlam {
     }
 }
 
+/// One point per square cell of side `cell`.
+fn thin_out(points: &[Vector2<f64>], cell: f64) -> Vec<Vector2<f64>> {
+    let mut seen = std::collections::HashSet::new();
+    points
+        .iter()
+        .filter(|p| seen.insert(((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)))
+        .copied()
+        .collect()
+}
+
 fn diagonal_information((xy, yaw): (f64, f64)) -> Matrix3<f64> {
     Matrix3::from_diagonal(&Vector3::new(
         1.0 / (xy * xy),
@@ -746,6 +1050,8 @@ fn diagonal_information((xy, yaw): (f64, f64)) -> Matrix3<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
     use crate::scan_to_map::{ranges_to_points, ray_cast_ranges, LineSegment};
 
@@ -868,6 +1174,65 @@ mod tests {
             corrected.x.hypot(corrected.y)
         );
         assert!(corrected.yaw.abs() < 0.01, "yaw error {}", corrected.yaw);
+    }
+
+    /// Drives a ring corridor of 20 m by 12 m once around and 8 m further,
+    /// with odometry alone, and wrong, on one stretch. Returns the error of
+    /// the final pose \[m\].
+    fn ring_corridor(loop_drift_rate: f64) -> f64 {
+        let mut walls = polygon(&[(-1.5, -1.5), (21.5, -1.5), (21.5, 13.5), (-1.5, 13.5)]);
+        walls.extend(polygon(&[
+            (1.5, 1.5),
+            (18.5, 1.5),
+            (18.5, 10.5),
+            (1.5, 10.5),
+        ]));
+        // Irregular clutter along the walls.
+        for i in 0..18 {
+            let s = f64::from(i);
+            let (x, size) = (0.5 + 1.1 * s + 0.4 * (2.3 * s).sin(), 0.3 + 0.2 * s.sin());
+            let y = if i % 3 == 0 { 1.2 } else { -1.3 };
+            for y in [y, 12.0 - y] {
+                let x = if y > 6.0 { 20.0 - 0.9 * x } else { x };
+                walls.extend(polygon(&[(x, y), (x + size, y), (x + size / 2.0, y + 0.3)]));
+            }
+        }
+        let scan = |pose| ranges_to_points(&ray_cast_ranges(pose, &walls, 180, 12.0));
+
+        let config = LidarGraphSlamConfig {
+            loop_drift_rate,
+            ..LidarGraphSlamConfig::default()
+        };
+        let mut truth = Pose2D::new(2.0, 0.0, 0.0);
+        let mut slam = LidarGraphSlam::new(config, truth);
+        slam.update(Pose2D::origin(), &scan(truth));
+        let drive = Pose2D::new(0.2, 0.0, 0.0);
+        let turn = Pose2D::new(0.0, 0.0, PI / 20.0);
+        let legs = [(90, true), (60, true), (100, true), (60, true), (50, false)];
+        for (leg, (steps, turns)) in legs.into_iter().enumerate() {
+            let turns = if turns { 10 } else { 0 };
+            for i in 0..steps + turns {
+                let step = if i < steps { drive } else { turn };
+                truth = compose_pose(truth, step);
+                if leg == 2 && (20..60).contains(&i) {
+                    // 8 m driven, 13 m reported.
+                    slam.update(Pose2D::new(0.325, 0.0, 0.0), &[]);
+                    slam.front_end.reset(slam.front_end.pose());
+                } else {
+                    slam.update(step, &scan(truth));
+                }
+            }
+        }
+        let error = relative_pose(truth, slam.pose());
+        error.x.hypot(error.y)
+    }
+
+    #[test]
+    fn wide_search_closes_a_loop_the_local_search_cannot_reach() {
+        let without = ring_corridor(0.0);
+        assert!(without > 4.0, "only {without:.2} m of drift");
+        let with = ring_corridor(LidarGraphSlamConfig::default().loop_drift_rate);
+        assert!(with < 0.1, "{with:.3} m of error left");
     }
 
     #[test]

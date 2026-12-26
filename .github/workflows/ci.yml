@@ -49,6 +49,20 @@ jobs:
         cargo run -p rust_robotics --example headless_grid_planners --features planning
         cargo run -p rust_robotics --example headless_localizers --features localization
         cargo run -p rust_robotics --example headless_navigation_loop --features "planning,localization,control"
+        cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"
+        cargo run -p rust_robotics --example headless_navigator --features "planning,control"
+        cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
+        cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation
+        cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_task --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_point_cloud --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_servo --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_load --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
+        cargo run --release -p rust_robotics --example headless_arm_task_explain --features manipulation
+        cargo run --release -p rust_robotics --example parity_benchmark --features "planning,control,manipulation" -- target/parity --problems 5 --queries 3 --repeats 1 --runs 1
         cargo run -p rust_robotics --example headless_mission_recovery --features "planning,localization,control"
         cargo run -p rust_robotics --example headless_factor_graph_stack --no-default-features --features slam
         cargo run -p rust_robotics --example headless_euroc_vio --no-default-features --features slam
@@ -352,6 +366,7 @@ jobs:
     - name: Check semver compliance
       uses: obi1kenobi/cargo-semver-checks-action@v2
       with:
-        # Exclude crates not published to crates.io
-        package: rust_robotics_core rust_robotics_optimization rust_robotics_planning rust_robotics_localization rust_robotics_control rust_robotics_mapping rust_robotics_slam rust_robotics_viz
+        # Separated by commas: with spaces it passes for one name and checks nothing.
+        # Crates that are not on crates.io (yet) are left out.
+        package: rust_robotics_core, rust_robotics_optimization, rust_robotics_planning, rust_robotics_localization, rust_robotics_control, rust_robotics_mapping, rust_robotics_slam, rust_robotics_viz, rust_robotics
       continue-on-error: true

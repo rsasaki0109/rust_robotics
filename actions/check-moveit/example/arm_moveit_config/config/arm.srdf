@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<robot name="arm">
+  <group name="arm">
+    <chain base_link="base" tip_link="wrist"/>
+  </group>
+  <group_state name="straight" group="arm">
+    <joint name="joint1" value="0"/>
+    <joint name="joint2" value="0"/>
+    <joint name="joint3" value="0"/>
+  </group_state>
+  <disable_collisions link1="shoulder" link2="elbow" reason="Adjacent"/>
+  <disable_collisions link1="elbow" link2="wrist" reason="Adjacent"/>
+  <!-- Wrong: they do where both joints are bent. -->
+  <disable_collisions link1="shoulder" link2="wrist" reason="Never"/>
+</robot>

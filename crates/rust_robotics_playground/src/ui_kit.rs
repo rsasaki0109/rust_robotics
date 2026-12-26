@@ -241,9 +241,13 @@ mod tests {
             include_str!("controller_arena.rs"),
             include_str!("controller_arena/dwa.rs"),
             include_str!("controller_arena/dwa/view.rs"),
+            include_str!("drive_replay.rs"),
+            include_str!("drive_replay/view.rs"),
             include_str!("grid_planners.rs"),
             include_str!("localization.rs"),
             include_str!("parking.rs"),
+            include_str!("plan_replay.rs"),
+            include_str!("plan_replay/view.rs"),
             include_str!("pushing.rs"),
             include_str!("sampling.rs"),
             include_str!("slam.rs"),
@@ -253,6 +257,7 @@ mod tests {
             include_str!("slam/exploration/view.rs"),
             include_str!("slam_drive.rs"),
             include_str!("ui_kit.rs"),
+            include_str!("your_arm.rs"),
         ] {
             for line in source.lines() {
                 if line.trim_start().starts_with("//") {

@@ -1,0 +1,173 @@
+# Nav2 / MoveIt parity benchmark
+
+Runs the same problems on RustRobotics and on Nav2 / MoveIt 2, then scores
+every result with the same code.
+
+| Step | Where | Command |
+|---|---|---|
+| 1. Export problems, ROS configs, Rust results | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity` |
+| 2a. Nav2 | ROS 2 Jazzy + Nav2 | `ros2 launch scripts/parity/nav2_bench.launch.py dir:=target/parity` then `python3 scripts/parity/nav2_bench.py target/parity` |
+| 2c. Nav2 controllers and bare planner timing | same, plus `ros-jazzy-nav2-regulated-pure-pursuit-controller ros-jazzy-nav2-mppi-controller nlohmann-json3-dev` | see below |
+| 2b. MoveIt 2 | ROS 2 Jazzy + MoveIt 2 (`moveit_py`) | `python3 scripts/parity/moveit_bench.py target/parity` (add `--planner RRTstarkConfigDefault` etc. for more rows) |
+| 2d. Pick and place | same as 2b, plus `ros-jazzy-moveit-task-constructor-core` | `python3 scripts/parity/moveit_pick_place.py target/parity --ik-time 0.005` |
+| 2e. Servo | same as 2b, plus `ros-jazzy-moveit-servo` | build `servo_harness`, then `python3 scripts/parity/moveit_servo.py target/parity`, see the top of that script |
+| 2f. Tasks with fingers | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --ik-time 0.01` |
+| 2g. Plans that fail | same as 2b | `python3 scripts/parity/moveit_failures.py target/parity` |
+| 2h. Drives that fail | 2a, plus `ros-jazzy-nav2-bringup` | `python3 scripts/parity/nav2_stranded.py target/parity` |
+| 2i. Tasks that fail | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --failed` |
+| 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
+
+Run step 1 on the machine that will report timings; copy the directory if
+ROS runs elsewhere (timings are then not comparable, quality metrics are).
+Another arm for the MoveIt queries, meshes included: `--robot URDF --chain
+BASE,TIP`, with `--packages FOLDER` if its `package://` files are not under
+`/opt/ros/jazzy/share`. `--scale S` makes the table scene larger, and `--voxels SIZE`
+gives the table as two depth cameras see it, to MoveIt as an octomap.
+`--jerk K` limits the jerk to K times the acceleration limits, and has MoveIt smooth
+with Ruckig. Step 2b then also
+checks 5000 random states, and `compare` counts where the two disagree.
+
+`--tasks` in steps 1 and 3 leaves out everything but the tasks of step 2f. They need an
+arm with fingers: `--robot /opt/ros/jazzy/share/moveit_resources_panda_description/urdf/panda.urdf
+--chain panda_link0,panda_hand`.
+
+`--failures` leaves out everything but the plans that fail, of step 2g; the full export does
+not have them.
+
+`--task-failures` likewise leaves out everything but the tasks that fail, of step 2i, with the same
+`--robot` and `--chain` as `--tasks`.
+
+`--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
+1 to 3 minutes for each, two at a time.
+
+`--servo` likewise leaves out everything but the servo tasks. Step 2e also
+needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or
+with `--goals` the targets in `servo_goals/`. `--servo --upright 3` exports targets
+to `servo_upright/` that are to be reached without tilting the tool by more than 3
+degrees; run them with `--upright`.
+
+Options for step 1: `--problems N`, `--queries N`, `--repeats N`,
+`--seed S` (a different map and query set), `--upright DEG` (arm queries that
+keep the tool pointing down the whole way; `moveit_bench.py` then sets a path
+constraint, and `--constrained-space` makes OMPL search in its projected
+state space).
+
+## Nav2 controllers
+
+`nav2_harness` loads Nav2's plugins as libraries and steps them in lockstep
+with a simulator that matches the one in
+`crates/rust_robotics/examples/parity_support/control.rs`.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cmake -S scripts/parity/nav2_harness -B target/nav2_harness   # add -DPython3_EXECUTABLE=/usr/bin/python3.12 if needed
+cmake --build target/nav2_harness   # also builds nav2_smoother (test data) if ros-jazzy-nav2-velocity-smoother is installed
+for mode in planners RPP MPPI navigation; do
+  target/nav2_harness/nav2_harness target/parity $mode \
+    --ros-args --params-file scripts/parity/nav2_harness/params.yaml
+done
+```
+
+MPPI takes five to ten minutes per problem set. `--runs N` in step 1 sets the runs
+per situation (default 12); `compare` also writes `nav2_control/scores.json`
+and `nav2_navigation/scores.json` with one entry per run, for paired
+statistics. `navigation` runs Nav2's costmap layers, NavFn and MPPI as one
+stack on simulated laser scans; its counterpart is
+`parity_support/navigation.rs`. Give parallel runs different
+`ROS_DOMAIN_ID`s.
+
+## Real maps and recorded scans
+
+Logs come from
+<http://ais.informatik.uni-freiburg.de/slamevaluation/datasets.php>. SLAM
+takes about ten seconds for these two (`fr079`, `mit-csail`).
+
+```bash
+cargo run --release -p rust_robotics --example carmen_lidar_slam --no-default-features --features slam -- \
+  fr079.clf fr079.relations --occupancy fr079.pgm --scans fr079_scans.json
+
+# Problems on a random 20 m piece of the map; then nav2_harness and compare as above
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/real --map fr079.pgm --seed 1
+
+# The recorded scans through both costmaps
+mkdir -p target/replay/nav2_replay
+cp fr079.pgm target/replay/nav2_replay/map.pgm
+cp fr079_scans.json target/replay/nav2_replay/scans.json
+target/nav2_harness/nav2_harness target/replay replay --ros-args --params-file scripts/parity/nav2_harness/params.yaml
+cargo run --release -p rust_robotics --example parity_benchmark -- replay target/replay
+```
+
+## Gazebo
+
+`gazebo/drive.py` starts a headless simulation of Nav2's TurtleBot3 sandbox,
+Nav2's map server and AMCL, and either our `navigator_node` or all of Nav2
+with the parameters it ships. It sends the same goals to either, adds boxes
+the map does not show, and scores each drive from the simulator's true poses.
+
+```bash
+sudo apt install ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim
+source /opt/ros/jazzy/setup.bash
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
+python3 scripts/parity/gazebo/drive.py rust rust.json --goals 6 --boxes 3 --seed 10
+python3 scripts/parity/gazebo/drive.py nav2 nav2.json --goals 6 --boxes 3 --seed 10
+```
+
+`--office` drives through 20 m x 20 m of furnished rooms instead, laid out anew
+for each seed, with goals at least 5 m apart.
+
+`--movers 2` adds posts that move across the robot's ways, and scores how often
+one comes within 3 cm of it. `--wedged` starts the robot squeezed in between a pillar and a box instead.
+
+`memory.py` measures memory and CPU time instead, on maps of any size and
+without a simulator: `python3 scripts/parity/gazebo/memory.py rust 200` for
+200 m x 200 m. `nav2` starts Nav2 as shipped, `nav2-composed` in one process,
+and `rust 200 --tiles` reads the map from disk.
+
+Run one at a time: on four cores, two at once slow Nav2's control loop down.
+Give the shell its own `ROS_DOMAIN_ID` if other ROS programs are running.
+
+## What is exported
+
+`target/parity/nav2/`
+- `map.pgm`, `map.yaml`: 20 m x 20 m office map at 0.05 m (4 x 4 rooms, doors, furniture), seeded.
+- `nav2_params.yaml`: static + inflation layers (radius 0.55, scaling 3.0, robot radius 0.22), planners `Smac2D` (cost_travel_multiplier 2.0, tolerance 0.125) and `NavFn` (A*).
+- `problems.json`: start/goal pairs at least 5 m apart in one connected free component.
+- `results_rust_costmap_astar.json`: `CostmapPlanner` with the same costmap settings.
+
+`target/parity/moveit/`
+- `arm6.urdf`, `arm6.srdf` (group `arm` = base_link to tool0; disabled pairs from our sampled collision matrix), `kinematics.yaml` (KDL), `joint_limits.yaml` (velocity + acceleration limits).
+- `scene.json`: floor, table, divider boxes; base_link-floor allowed.
+- `queries.json`: tool0 pose goals (FK of random valid configurations), each starting where the previous ended.
+- `results_rust_rrtconnect_toppra.json`: IK + RRT-Connect + shortcutting + collision-checked TOPP-RA.
+
+## Results schema
+
+Any `results_*.json` in `nav2/` or `moveit/` is picked up by `compare`, so other planners can be added:
+
+```json
+{"kind": "nav2", "planner": "name", "results": [
+  {"id": 0, "success": true, "planning_time_ms": [1.2, 1.1], "path": [[x, y], ...]}]}
+{"kind": "moveit", "planner": "name", "results": [
+  {"id": 0, "success": true, "planning_time_ms": [12.0],
+   "times": [...], "positions": [[q1..q6], ...], "velocities": [...], "accelerations": [...]}]}
+```
+
+## Metrics (`report.md`)
+
+- Nav2: success count, median planning time, mean path length, mean and worst clearance from an exact distance transform of `map.pgm` (cell-centre distance minus half a cell).
+- Arm: success count, median planning time, mean trajectory duration, mean joint-space path length, worst clearance and number of touching trajectories (RustRobotics capsule model, trajectory densified to 0.01 rad), final tool position error, peak velocity and acceleration ratios to the exported limits.
+- Lengths, durations and clearances are averaged only over problems every planner solved.
+
+The capsule model contains the URDF geometry, so arm clearances are
+conservative for everyone; a MoveIt trajectory can score 0 here while being
+collision-free against MoveIt's exact shapes.
+
+The ROS scripts were run on Ubuntu 24.04 with the Jazzy debs of Nav2 1.3.14
+and MoveIt 2.12.4; CI does not run them. Packages: `ros-jazzy-nav2-planner
+ros-jazzy-nav2-smac-planner ros-jazzy-nav2-navfn-planner
+ros-jazzy-nav2-map-server ros-jazzy-nav2-lifecycle-manager
+ros-jazzy-moveit-py ros-jazzy-moveit-planners-ompl
+ros-jazzy-moveit-kinematics ros-jazzy-moveit-simple-controller-manager`.
+Jazzy needs Python 3.12: if `python3` is another version, call `python3.12`.
+Stop the Nav2 launch before starting another one, or two planner servers
+answer the same action.

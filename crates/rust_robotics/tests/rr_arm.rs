@@ -1,0 +1,276 @@
+//! Runs the command `rr-arm` as a user would.
+#![cfg(feature = "manipulation")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rust_robotics::manipulation::sample_robots::ARM6_URDF;
+use rust_robotics::manipulation::PlanRecord;
+
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("rr_arm_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("robot.urdf"), ARM6_URDF).unwrap();
+    folder
+}
+
+fn run(folder: &Path, arguments: &[&str]) -> (Option<i32>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+    let command = command.current_dir(folder).args(arguments);
+    let output = command.args(["--tries", "5"]).output().unwrap();
+    let said = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8(said).unwrap())
+}
+
+#[test]
+fn plans_with_nothing_but_a_urdf() {
+    let folder = folder("plans");
+    let goal = ["robot.urdf", "--to", "0.4,0.2,0.4", "--save", "out"];
+    let (code, said) = run(&folder, &goal);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains("6 joints") && said.contains("Planned in"),
+        "{said}"
+    );
+    let read = |name: &str| std::fs::read(folder.join("out").join(name)).unwrap();
+    assert!(PlanRecord::read(&read("plan.rrarm")[..]).is_ok());
+    assert!(String::from_utf8(read("robot.srdf"))
+        .unwrap()
+        .contains("<chain "));
+    assert!(String::from_utf8(read("main.rs"))
+        .unwrap()
+        .contains("ArmSetup::from_urdf_file"));
+
+    // Too far away, which it says.
+    let (code, said) = run(&folder, &["robot.urdf", "--to", "4,0,0.4"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("out of reach"), "{said}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn says_what_is_wrong_with_the_call() {
+    let folder = folder("call");
+    for (arguments, wanted) in [
+        (&["nothing.urdf"][..], "cannot read"),
+        (&["robot.urdf", "--to", "1,2"], "three or six"),
+        (&["robot.urdf", "--box", "0,0,0,1,1,0"], "positive"),
+        (&["robot.urdf", "--tip", "nowhere"], "nowhere"),
+        (&["robot.urdf", "--frob"], "--frob"),
+    ] {
+        let (code, said) = run(&folder, arguments);
+        assert_eq!(code, Some(2), "{said}");
+        assert!(said.contains(wanted), "{said}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn makes_the_urdf_from_xacro_itself() {
+    let folder = folder("xacro");
+    let head = r#"<robot xmlns:xacro="http://www.ros.org/wiki/xacro""#;
+    let arm = ARM6_URDF.replacen("<robot", head, 1);
+    let (start, rest) = arm.split_at(arm.find("<link").unwrap());
+    let ask = r#"<xacro:arg name="size" default="none"/>
+        <xacro:property name="of" value="${xacro.load_yaml('sizes/$(arg size).yaml')}"/>"#;
+    let rest = rest.replace(r#"radius="0.05""#, r#"radius="${of.radius / 2}""#);
+    std::fs::write(folder.join("arm.xacro"), format!("{start}{ask}{rest}")).unwrap();
+    std::fs::create_dir_all(folder.join("sizes")).unwrap();
+    for (size, radius) in [("small", 0.08), ("large", 0.12)] {
+        let file = folder.join("sizes").join(format!("{size}.yaml"));
+        std::fs::write(file, format!("radius: {radius}")).unwrap();
+    }
+
+    let (code, said) = run(&folder, &["arm.xacro"]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("Set size:=, one of large, small"), "{said}");
+    let (code, said) = run(&folder, &["arm.xacro", "size:=large", "--urdf", "-"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(r#"radius="0.06""#) && !said.contains("xacro:"));
+    let save = ["arm.xacro", "size:=small", "--save", "out"];
+    let (code, said) = run(&folder, &save);
+    assert_eq!(code, Some(0), "{said}");
+    let program = std::fs::read_to_string(folder.join("out/main.rs")).unwrap();
+    assert!(
+        program.contains(r#"("size".into(), "small".into())"#),
+        "{program}"
+    );
+    assert!(folder.join("out/robot.urdf").is_file());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn takes_the_settings_made_for_moveit() {
+    let folder = folder("moveit");
+    let write = |path: &str, text: &str| {
+        let path = folder.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let joints = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow",
+        "wrist_1",
+        "wrist_2",
+        "wrist_3",
+    ];
+    let pose = |name: &str, q: f64| {
+        let joints = joints.map(|j| format!("<joint name='{j}' value='{q}'/>"));
+        let joints = joints.concat();
+        format!("<group_state name='{name}' group='six'>{joints}</group_state>")
+    };
+    write("arm_description/urdf/arm.urdf", ARM6_URDF);
+    write(
+        "arm_moveit_config/package.xml",
+        "<package><name>arm_moveit_config</name><exec_depend>arm_description</exec_depend></package>",
+    );
+    write(
+        "arm_moveit_config/config/arm.srdf",
+        &format!(
+            "<robot name='arm'><group name='six'><chain base_link='base_link' tip_link='tool0'/></group>{}{}</robot>",
+            pose("home", 0.1),
+            pose("bent", 0.3)
+        ),
+    );
+    write(
+        "arm_moveit_config/config/joint_limits.yaml",
+        "default_velocity_scaling_factor: 0.1\ndefault_acceleration_scaling_factor: 0.1",
+    );
+    let (code, said) = run(
+        &folder,
+        &["arm_moveit_config", "--to", "bent", "--save", "out"],
+    );
+    assert_eq!(code, Some(0), "{said}");
+    for text in [
+        "group  six",
+        "poses  home, bent",
+        "moves at 10 %",
+        "Planned in",
+    ] {
+        assert!(said.contains(text), "{text}: {said}");
+    }
+    let program = std::fs::read_to_string(folder.join("out/main.rs")).unwrap();
+    assert!(program.contains("arm.srdf") && program.contains(r#"group: Some("six".into())"#));
+    let given = ["arm_description/urdf/arm.urdf", "--moveit"];
+    let (code, said) = run(&folder, &[given[0], given[1], "arm_moveit_config"]);
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said) = run(&folder, &["arm_moveit_config", "--to", "nowhere"]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("only home, bent"), "{said}");
+
+    // Its links fold onto each other, whatever the SRDF says.
+    let srdf = "arm_moveit_config/config/arm.srdf";
+    let text = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    let links = ["link1", "link2", "link3", "link4", "link5", "link6"];
+    let mut never = String::new();
+    for (k, a) in links.iter().enumerate() {
+        for b in links.iter().skip(k + 2) {
+            never += &format!("<disable_collisions link1='{a}' link2='{b}' reason='Never'/>\n");
+        }
+    }
+    let text = text.replace("</robot>", &format!("{never}</robot>"));
+    write(srdf, &text);
+    let (code, said) = run(&folder, &["arm_moveit_config", "--fix-srdf", "fixed"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Looked at the 10 pairs"), "{said}");
+    let fixed = std::fs::read_to_string(folder.join("fixed").join(srdf)).unwrap();
+    assert!(fixed.contains("<!-- They do touch: <disable_collisions"));
+    let as_before = fixed
+        .replace("<!-- They do touch: ", "")
+        .replace(" -->", "");
+    assert_eq!(as_before, text);
+    // Not in place of what was there.
+    let (code, said) = run(&folder, &["arm_moveit_config", "--fix-srdf", "."]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("would be written over"), "{said}");
+    let same = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    assert_eq!(same, text);
+    let robot = "arm_description/urdf/arm.urdf";
+    assert_eq!(run(&folder, &[robot, "--fix-srdf", "fixed"]).0, Some(2));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// The program with the example of the action, once as on a computer and once as on
+/// GitHub.
+#[test]
+fn checks_as_the_action_does() {
+    let folder = folder("check");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actions/check-moveit/example");
+    let srdf = "arm_moveit_config/config/arm.srdf";
+    for file in [
+        srdf,
+        "arm_moveit_config/package.xml",
+        "arm_description/package.xml",
+        "arm_description/urdf/arm.urdf",
+    ] {
+        let to = folder.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(example.join(file), to).unwrap();
+    }
+    let check = |arguments: &[&str], github: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+        command.args(arguments).current_dir(&folder);
+        for name in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+            command.env_remove(name);
+        }
+        if github {
+            command.env("GITHUB_ACTIONS", "true");
+            command.env("GITHUB_WORKSPACE", &folder);
+            command.env("GITHUB_STEP_SUMMARY", folder.join("summary.md"));
+        }
+        let output = command.output().unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(said).unwrap())
+    };
+    let config = "arm_moveit_config";
+    let (code, said) = check(&[config, "--check", "--fix-srdf", "fixed"], false);
+    assert_eq!(code, Some(1), "{said}");
+    let place = format!("{srdf}:14: error: The SRDF says never, but shoulder and wrist do touch");
+    assert!(said.contains(&place), "{said}");
+    assert!(!said.contains("::error"), "{said}");
+    let (code, said) = check(&[config, "--check"], true);
+    assert_eq!(code, Some(1), "{said}");
+    let mark = format!("\n::error file={srdf},line=14,title=rr-arm::The SRDF says never");
+    assert!(said.contains(&mark), "{said}");
+    let summary = std::fs::read_to_string(folder.join("summary.md")).unwrap();
+    assert!(
+        summary.contains(&format!("| error | `{srdf}:14` | ")),
+        "{summary}"
+    );
+
+    // Whoever knows better can say so.
+    let text = std::fs::read_to_string(folder.join(srdf)).unwrap();
+    let write = |text: &str| std::fs::write(folder.join(srdf), text).unwrap();
+    write(&text.replace("Never", "User"));
+    assert_eq!(check(&[config, "--check"], false).0, Some(0));
+    let fixed = std::fs::read_to_string(folder.join("fixed").join(srdf)).unwrap();
+    write(&fixed);
+    assert_eq!(check(&[config, "--strict"], false).0, Some(0));
+
+    // Folded up, which MoveIt refuses.
+    let folded = fixed.replace(r#"joint2" value="0""#, r#"joint2" value="2.9181""#);
+    write(&folded.replace(r#"joint3" value="0""#, r#"joint3" value="1.9797""#));
+    let (code, said) = check(&[config, "--check"], false);
+    assert_eq!(code, Some(0), "{said}");
+    let place = format!("{srdf}:6: warning: the pose 'straight'");
+    assert!(said.contains(&place), "{said}");
+    assert_eq!(check(&[config, "--strict"], false).0, Some(1));
+
+    // Another for a robot that is not there.
+    let other = fixed.replace("shoulder", "a").replace("elbow", "b");
+    let other = other.replace("wrist", "c").replace("base", "d");
+    std::fs::write(folder.join("arm_moveit_config/config/b.srdf"), other).unwrap();
+    let (code, said) = check(&[config, "--check"], false);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains("Not looked at") && said.contains("config/b.srdf"),
+        "{said}"
+    );
+
+    std::fs::remove_dir_all(folder.join("arm_description")).unwrap();
+    let (code, said) = check(&[config, "--check"], true);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("::error file=arm_moveit_config,title=rr-arm::could not be checked"));
+    std::fs::remove_dir_all(folder).unwrap();
+}

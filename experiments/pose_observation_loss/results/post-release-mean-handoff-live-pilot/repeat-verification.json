@@ -2,7 +2,7 @@
   "method": "Two complete fresh audits of the same frozen raw packet, with byte-for-byte comparison of all tables, native histories/queries/traces/source/binary/logs and provenance.",
   "all_equal": true,
   "files": 16,
-  "raw_provenance_sha256": "48183b3ebe431dbdddc1d54c8631783bbed54cdfd5430806c0554f85be669c6a",
+  "raw_provenance_sha256": "2d338ccb49e9f5e2726d8b4657335919b9d621be4666a50e17a7430884d461a2",
   "implementation_commit": "68b29bc9fa8445f85d262ca58bcbda7dbb240ebc",
   "analysis_commit": "39955d2be811c6ffbab4ca1152d21d6fefcd3bb4",
   "sha256": {
@@ -60,7 +60,7 @@
     },
     "sources.json": {
       "bytes": 29607,
-      "sha256": "a197814bddb11a2ec944ef229bf41b0c4921df29badd73a129e833fbcb734714"
+      "sha256": "9d1ef35e71d5b813ee2b6416acd7513c74ba38ae9aa7922cba72d67f157e4abe"
     },
     "summary.csv": {
       "bytes": 4068,

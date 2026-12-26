@@ -31,7 +31,7 @@ impl Default for PoseGraphConfig {
         Self {
             max_iterations: 20,
             tolerance: 1.0e-5,
-            linear_solver: LinearSolver::Dense,
+            linear_solver: LinearSolver::BlockSparseCholesky,
         }
     }
 }

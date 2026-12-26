@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<!-- Three links that fold onto each other. -->
+<robot name="arm">
+  <link name="base"/>
+  <link name="shoulder">
+    <collision>
+      <origin xyz="0.2 0 0"/>
+      <geometry><box size="0.3 0.05 0.05"/></geometry>
+    </collision>
+  </link>
+  <link name="elbow">
+    <collision>
+      <origin xyz="0.2 0 0"/>
+      <geometry><box size="0.3 0.05 0.05"/></geometry>
+    </collision>
+  </link>
+  <link name="wrist">
+    <collision>
+      <origin xyz="0.2 0 0"/>
+      <geometry><box size="0.3 0.05 0.05"/></geometry>
+    </collision>
+  </link>
+  <joint name="joint1" type="revolute">
+    <parent link="base"/>
+    <child link="shoulder"/>
+    <origin xyz="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3" upper="3" velocity="1" effort="1"/>
+  </joint>
+  <joint name="joint2" type="revolute">
+    <parent link="shoulder"/>
+    <child link="elbow"/>
+    <origin xyz="0.4 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3" upper="3" velocity="1" effort="1"/>
+  </joint>
+  <joint name="joint3" type="revolute">
+    <parent link="elbow"/>
+    <child link="wrist"/>
+    <origin xyz="0.4 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3" upper="3" velocity="1" effort="1"/>
+  </joint>
+</robot>

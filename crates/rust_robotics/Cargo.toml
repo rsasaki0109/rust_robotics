@@ -17,18 +17,20 @@ description = "Umbrella crate for the RustRobotics workspace - feature-gated re-
 features = ["full"]
 
 [features]
-default = ["planning", "localization", "control", "mapping", "slam"]
+default = ["planning", "localization", "control", "mapping", "slam", "manipulation"]
 planning = ["dep:rust_robotics_planning"]
 localization = ["dep:rust_robotics_localization"]
 control = ["dep:rust_robotics_control"]
 mapping = ["dep:rust_robotics_mapping"]
 slam = ["dep:rust_robotics_slam"]
+manipulation = ["dep:rust_robotics_manipulation"]
 viz = ["dep:rust_robotics_viz", "rust_robotics_control?/viz", "rust_robotics_slam?/viz"]
 gif = ["viz", "rust_robotics_viz/gif"]
 dora = ["dep:dora-node-api", "dep:eyre", "dep:serde", "dep:serde_json"]
-full = ["planning", "localization", "control", "mapping", "slam", "viz"]
+full = ["planning", "localization", "control", "mapping", "slam", "manipulation", "viz"]
 
 [dependencies]
+nalgebra = { workspace = true, features = ["std"] }
 rust_robotics_core = { workspace = true, features = ["std"] }
 rust_robotics_optimization = { workspace = true }
 rust_robotics_planning = { workspace = true, optional = true }
@@ -36,6 +38,7 @@ rust_robotics_localization = { workspace = true, optional = true }
 rust_robotics_control = { workspace = true, optional = true }
 rust_robotics_mapping = { workspace = true, optional = true }
 rust_robotics_slam = { workspace = true, optional = true }
+rust_robotics_manipulation = { workspace = true, optional = true }
 rust_robotics_viz = { workspace = true, optional = true }
 dora-node-api = { version = "0.3.0", optional = true, default-features = false }
 eyre = { version = "0.6.7", optional = true }
@@ -44,12 +47,18 @@ serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 gnuplot = { workspace = true }
-nalgebra = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # === Headless examples (require domain features but not viz) ===
+
+[[bin]]
+name = "rr-arm"
+path = "src/bin/rr-arm/main.rs"
+required-features = ["manipulation"]
 
 [[example]]
 name = "headless_grid_planners"
@@ -225,6 +234,86 @@ required-features = ["planning"]
 name = "headless_navigation_loop"
 path = "examples/headless_navigation_loop.rs"
 required-features = ["planning", "localization", "control"]
+
+[[example]]
+name = "tile_map"
+path = "examples/tile_map.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "headless_navigator"
+path = "examples/headless_navigator.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "headless_navigator_explain"
+path = "examples/headless_navigator_explain.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "replay_drive"
+path = "examples/replay_drive.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "headless_costmap_navigation"
+path = "examples/headless_costmap_navigation.rs"
+required-features = ["planning", "control"]
+
+[[example]]
+name = "headless_arm_constraints"
+path = "examples/headless_arm_constraints.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_motion_planning"
+path = "examples/headless_arm_motion_planning.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_meshes"
+path = "examples/headless_arm_meshes.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_point_cloud"
+path = "examples/headless_arm_point_cloud.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_explain"
+path = "examples/headless_arm_explain.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_task_explain"
+path = "examples/headless_arm_task_explain.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_load"
+path = "examples/headless_arm_load.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_servo"
+path = "examples/headless_arm_servo.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_arm_task"
+path = "examples/headless_arm_task.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "headless_pick_and_place"
+path = "examples/headless_pick_and_place.rs"
+required-features = ["manipulation"]
+
+[[example]]
+name = "parity_benchmark"
+path = "examples/parity_benchmark.rs"
+required-features = ["planning", "control", "manipulation"]
 
 [[example]]
 name = "headless_mission_recovery"

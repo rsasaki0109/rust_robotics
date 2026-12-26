@@ -135,7 +135,36 @@ relations):
 | scan-to-map | 0.057 ± 0.091 | 0.45 ± 0.64 |
 | graph SLAM | 0.015 ± 0.017 | 0.14 ± 0.12 |
 
-Real-data results are not recorded yet: the benchmark host was not reachable
-from the development environment. The defaults (0.1–25 m usable range, a scan
-processed every 0.1 m / 0.05 rad) are starting points, not tuned values.
+Real logs, default configuration, translation error \[m\] / rotation error
+\[deg\] (mean absolute):
 
+| log | scans | odometry | scan-to-map | graph SLAM | run time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Freiburg 079 | 4934 | 6.51 / 30.3 | 0.49 / 2.6 | **0.049 / 0.85** | 11 s |
+| MIT CSAIL | 1988 | 1.68 / 5.1 | 0.30 / 1.2 | **0.036 / 0.91** | 5 s |
+| Intel Research Lab | 13631 | 7.37 / 39.2 | 0.34 / 1.9 | **0.024 / 0.48** | 17 s |
+| ACES | 7374 | 0.55 / 2.3 | 0.73 / 1.9 | **0.047 / 0.50** | 4 s |
+| MIT Killian Court | 17480 | 50.3 / 9.3 | 15.9 / 7.7 | 7.4 / 5.4 | 60 s |
+
+- ACES used to fail (0.55 / 1.4): after a long round trip the estimate was
+  15 to 25 m off, and loops were only looked for within 4 m. The wide search
+  (`loop_drift_rate`) finds them. It was developed on ACES. There, heading
+  windows (`loop_yaw_drift_rate`) from 0.0025 to 0.008 rad/m give the same
+  result; 0.002 misses the loops.
+- Killian Court was not looked at until the settings were fixed. The wide
+  search halves the error there (15.4 / 8.5 without it; 7.5 / 5.4 on the first
+  look, before an ambiguity check was added for `headless_lidar_aliasing`), but the **map is
+  still wrong**: some revisits are 90 to 120 m off, beyond
+  `loop_wide_radius`. Raising that to 150 m (with
+  `loop_drift_rate` 0.15) made the error worse, 13.2 / 9.0.
+- Outdoors it does not work: on the Freiburg clinic log (6917 scans of a
+  campus with trees and few walls, 40 s) graph SLAM is at 2.35 / 4.6, worse
+  than odometry alone (0.63 / 0.6).
+- Intel used to take about half an hour and Freiburg 5 minutes. Nearly all of
+  it was a dense linear solve in the pose-graph optimizer; the block-sparse
+  Cholesky solver that replaced it gives the same errors.
+
+The defaults (0.1–25 m usable range, a scan processed every 0.1 m / 0.05 rad)
+are starting points, not tuned values. `--occupancy map.pgm --scans
+scans.json` also writes a `map_server`-style map and the scans at their
+optimized poses.

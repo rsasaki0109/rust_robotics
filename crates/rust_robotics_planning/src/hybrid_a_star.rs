@@ -224,6 +224,46 @@ impl VehicleFootprint {
     }
 }
 
+/// Obstacle points of a costmap: centres of lethal (and, unless
+/// `allow_unknown`, unknown) cells plus a ring just outside the map, so the
+/// planner's grid spans the whole costmap and never leaves it.
+fn costmap_obstacles(
+    costmap: &crate::costmap::Costmap2D,
+    allow_unknown: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    use crate::costmap::{LETHAL_OBSTACLE, NO_INFORMATION};
+    let (w, h) = (costmap.width(), costmap.height());
+    let res = costmap.resolution();
+    let mut ox = Vec::new();
+    let mut oy = Vec::new();
+    for my in 0..h {
+        for mx in 0..w {
+            let cost = costmap.cost(mx, my);
+            if cost == LETHAL_OBSTACLE || (!allow_unknown && cost == NO_INFORMATION) {
+                let (x, y) = costmap.map_to_world(mx, my);
+                ox.push(x);
+                oy.push(y);
+            }
+        }
+    }
+    let (x0, y0) = (
+        costmap.origin_x() - res / 2.0,
+        costmap.origin_y() - res / 2.0,
+    );
+    let (x1, y1) = (x0 + (w + 1) as f64 * res, y0 + (h + 1) as f64 * res);
+    for i in 0..=w + 1 {
+        let x = x0 + i as f64 * res;
+        ox.extend([x, x]);
+        oy.extend([y0, y1]);
+    }
+    for j in 0..=h + 1 {
+        let y = y0 + j as f64 * res;
+        ox.extend([x0, x1]);
+        oy.extend([y, y]);
+    }
+    (ox, oy)
+}
+
 /// Hybrid A* path planner
 pub struct HybridAStarPlanner {
     config: HybridAStarConfig,
@@ -292,6 +332,32 @@ impl HybridAStarPlanner {
         )?);
         planner.circle_offsets = circles.into_iter().map(|(offset, _)| offset).collect();
         Ok(planner)
+    }
+
+    /// A planner over a [`Costmap2D`](crate::costmap::Costmap2D): lethal
+    /// cells (and unknown ones unless `allow_unknown`) become obstacles, and
+    /// the costmap border bounds the search. Collisions are checked with
+    /// `config.robot_radius` around each pose, so a costmap inflated for the
+    /// same robot is not needed.
+    pub fn from_costmap(
+        costmap: &crate::costmap::Costmap2D,
+        config: HybridAStarConfig,
+        allow_unknown: bool,
+    ) -> RoboticsResult<Self> {
+        let (ox, oy) = costmap_obstacles(costmap, allow_unknown);
+        Self::new(&ox, &oy, config)
+    }
+
+    /// [`from_costmap`](Self::from_costmap) for a car with a rectangular
+    /// footprint.
+    pub fn from_costmap_with_vehicle(
+        costmap: &crate::costmap::Costmap2D,
+        config: HybridAStarConfig,
+        footprint: VehicleFootprint,
+        allow_unknown: bool,
+    ) -> RoboticsResult<Self> {
+        let (ox, oy) = costmap_obstacles(costmap, allow_unknown);
+        Self::with_vehicle(&ox, &oy, config, footprint)
     }
 
     /// Gives up (with an error) after `max_expansions` node expansions, so an
@@ -1164,5 +1230,30 @@ mod tests {
         for &d in &path.directions {
             assert!(d == 1 || d == -1, "Invalid direction: {}", d);
         }
+    }
+
+    #[test]
+    fn plans_on_a_costmap() {
+        use crate::costmap::{Costmap2D, FREE_SPACE, LETHAL_OBSTACLE};
+        // 30 m x 20 m at 0.5 m with a wall leaving a gap at the top.
+        let mut map = Costmap2D::new(60, 40, 0.5, 0.0, 0.0, FREE_SPACE).unwrap();
+        for my in 0..28 {
+            map.set_cost(30, my, LETHAL_OBSTACLE);
+        }
+        let config = HybridAStarConfig {
+            xy_resolution: 1.0,
+            robot_radius: 1.0,
+            ..HybridAStarConfig::default()
+        };
+        let mut planner = HybridAStarPlanner::from_costmap(&map, config, true)
+            .unwrap()
+            .with_max_expansions(50_000);
+        let path = planner.plan(5.0, 5.0, 0.0, 25.0, 5.0, 0.0).unwrap();
+        assert!(!path.is_empty());
+        for (&x, &y) in path.x.iter().zip(&path.y) {
+            let cost = map.cost_at_world(x, y).unwrap();
+            assert_ne!(cost, LETHAL_OBSTACLE, "({x:.2}, {y:.2})");
+        }
+        assert!(path.y.iter().any(|&y| y > 14.0), "must go over the wall");
     }
 }

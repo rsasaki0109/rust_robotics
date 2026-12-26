@@ -4,12 +4,15 @@ mod admm_formation;
 mod app;
 mod arm;
 mod controller_arena;
+mod drive_replay;
 mod drone_race;
 mod engagement;
+mod files;
 mod grid_planners;
 mod localization;
 mod mppi;
 mod parking;
+mod plan_replay;
 mod pushing;
 mod sampling;
 mod share;
@@ -17,6 +20,8 @@ mod slam;
 mod slam_drive;
 mod slam_nav;
 mod ui_kit;
+mod your_arm;
+mod zip;
 
 use app::PlaygroundApp;
 

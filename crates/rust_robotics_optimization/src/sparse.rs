@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nalgebra::{DMatrix, DVector};
 
@@ -157,6 +157,92 @@ impl BlockSparseHessian {
         Err(OptimizationError::LinearSolveFailed)
     }
 
+    /// Exact solve by block elimination. The block with the fewest
+    /// neighbours goes first, which keeps the fill-in low. Fails if the
+    /// matrix is not positive definite.
+    pub(crate) fn solve_cholesky(
+        &self,
+        right_hand_side: &DVector<f64>,
+    ) -> OptimizationResult<DVector<f64>> {
+        struct Eliminated {
+            offset: usize,
+            inverse: DMatrix<f64>,
+            /// Blocks to the variables eliminated later.
+            row: Vec<(usize, DMatrix<f64>)>,
+        }
+
+        // Every off-diagonal block is stored under both of its variables.
+        let mut rows: BTreeMap<usize, BTreeMap<usize, DMatrix<f64>>> = BTreeMap::new();
+        let mut diagonal: BTreeMap<usize, DMatrix<f64>> = BTreeMap::new();
+        for (&(row, column), block) in &self.blocks {
+            if row == column {
+                diagonal.insert(row, block.clone());
+                rows.entry(row).or_default();
+            } else {
+                rows.entry(row).or_default().insert(column, block.clone());
+                rows.entry(column)
+                    .or_default()
+                    .insert(row, block.transpose());
+            }
+        }
+        let mut queue: BTreeSet<(usize, usize)> = rows
+            .iter()
+            .map(|(&offset, row)| (row.len(), offset))
+            .collect();
+
+        let mut rhs = right_hand_side.clone();
+        let mut order = Vec::with_capacity(rows.len());
+        while let Some((_, k)) = queue.pop_first() {
+            let inverse = diagonal
+                .remove(&k)
+                .and_then(DMatrix::cholesky)
+                .ok_or(OptimizationError::LinearSolveFailed)?
+                .inverse();
+            let row = rows.remove(&k).unwrap_or_default();
+            let rhs_k = rhs.rows(k, inverse.nrows()).into_owned();
+            for (&i, to_i) in &row {
+                let factor = to_i.transpose() * &inverse;
+                rhs.rows_mut(i, factor.nrows()).sub_assign(&factor * &rhs_k);
+                if let Some(block) = diagonal.get_mut(&i) {
+                    *block -= &factor * to_i;
+                }
+                let Some(row_i) = rows.get_mut(&i) else {
+                    return Err(OptimizationError::LinearSolveFailed);
+                };
+                queue.remove(&(row_i.len(), i));
+                row_i.remove(&k);
+                for (&j, to_j) in &row {
+                    if j != i {
+                        let change = &factor * to_j;
+                        row_i
+                            .entry(j)
+                            .and_modify(|block| *block -= &change)
+                            .or_insert_with(|| -change);
+                    }
+                }
+                queue.insert((row_i.len(), i));
+            }
+            order.push(Eliminated {
+                offset: k,
+                inverse,
+                row: row.into_iter().collect(),
+            });
+        }
+
+        let mut solution = DVector::zeros(self.dimension);
+        for step in order.iter().rev() {
+            let dimension = step.inverse.nrows();
+            let mut value = rhs.rows(step.offset, dimension).into_owned();
+            for (j, block) in &step.row {
+                value -= block * solution.rows(*j, block.ncols());
+            }
+            solution
+                .rows_mut(step.offset, dimension)
+                .copy_from(&(&step.inverse * value));
+        }
+        Ok(solution)
+    }
+
     pub(crate) fn solve_schur(
         &self,
         right_hand_side: &DVector<f64>,
@@ -241,7 +327,7 @@ impl BlockSparseHessian {
     }
 }
 
-use core::ops::AddAssign;
+use core::ops::{AddAssign, SubAssign};
 
 #[cfg(test)]
 mod tests {
@@ -257,6 +343,46 @@ mod tests {
         let dense_solution = matrix.to_dense().lu().solve(&rhs).unwrap();
         let (sparse_solution, _) = matrix.solve_pcg(&rhs, 50, 1.0e-12).unwrap();
         assert!((dense_solution - sparse_solution).norm() < 1.0e-9);
+    }
+
+    #[test]
+    fn block_cholesky_matches_dense_solution() {
+        // A chain of 3-D blocks with loops and one 2-D block, like a pose
+        // graph with a landmark.
+        let sizes = [3, 3, 3, 2, 3, 3, 3];
+        let offsets: Vec<usize> = (0..sizes.len()).map(|i| sizes[..i].iter().sum()).collect();
+        let n = sizes.iter().sum();
+        let mut matrix = BlockSparseHessian::new(n);
+        let links = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (0, 5),
+            (1, 6),
+        ];
+        for (k, &(i, j)) in links.iter().enumerate() {
+            let jacobian = |cols: usize, sign: f64| {
+                DMatrix::from_fn(3, cols, |r, c| {
+                    sign * (f64::from(u8::from(r == c)) + 0.1 * ((k + 2 * r + 3 * c) as f64).sin())
+                })
+            };
+            let (a, b) = (jacobian(sizes[i], -1.0), jacobian(sizes[j], 1.0));
+            matrix.add_block(offsets[i], offsets[i], a.transpose() * &a);
+            matrix.add_block(offsets[j], offsets[j], b.transpose() * &b);
+            matrix.add_block(offsets[i], offsets[j], a.transpose() * &b);
+        }
+        matrix.add_block(0, 0, DMatrix::identity(3, 3));
+        let rhs = DVector::from_fn(n, |i, _| (i as f64).cos());
+        let dense = matrix.to_dense().lu().solve(&rhs).unwrap();
+        let sparse = matrix.solve_cholesky(&rhs).unwrap();
+        assert!((dense - sparse).norm() < 1.0e-9);
+
+        let mut indefinite = BlockSparseHessian::new(2);
+        indefinite.add_block(0, 0, DMatrix::from_diagonal_element(2, 2, -1.0));
+        assert!(indefinite.solve_cholesky(&DVector::zeros(2)).is_err());
     }
 
     #[test]

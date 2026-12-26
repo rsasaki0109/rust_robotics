@@ -26,6 +26,7 @@ pub mod scan_to_map;
 pub mod slam_benchmark;
 pub mod vio_pipeline;
 pub mod visual_frontend;
+mod wide_loop;
 
 // Re-exports
 pub use ekf_slam::EKFSLAMState;

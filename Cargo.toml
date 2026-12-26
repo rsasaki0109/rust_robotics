@@ -7,6 +7,7 @@ members = [
     "crates/rust_robotics_control",
     "crates/rust_robotics_mapping",
     "crates/rust_robotics_slam",
+    "crates/rust_robotics_manipulation",
     "crates/rust_robotics_viz",
     "crates/rust_robotics",
     "crates/rust_robotics_playground",
@@ -51,6 +52,7 @@ rust_robotics_localization = { path = "crates/rust_robotics_localization", versi
 rust_robotics_control = { path = "crates/rust_robotics_control", version = "0.3.0" }
 rust_robotics_mapping = { path = "crates/rust_robotics_mapping", version = "0.3.0" }
 rust_robotics_slam = { path = "crates/rust_robotics_slam", version = "0.3.0" }
+rust_robotics_manipulation = { path = "crates/rust_robotics_manipulation", version = "0.3.0" }
 rust_robotics_viz = { path = "crates/rust_robotics_viz", version = "0.3.0" }
 
 [patch.crates-io]
@@ -58,12 +60,16 @@ raw_sync_2 = { path = "vendor/raw_sync_2" }
 shared_memory_extended = { path = "vendor/shared_memory_extended" }
 
 # Scan matching and pose-graph optimization are dominated by small nalgebra
-# operations that are 20-50x slower unoptimized; keep the SLAM and optimizer
-# crates fast in dev/test builds so their headless examples stay cheap in CI.
+# operations that are 20-50x slower unoptimized, and so are arm plans; keep the
+# SLAM, optimizer and manipulation crates fast in dev/test builds so their
+# tests and headless examples stay cheap in CI.
 [profile.dev.package.rust_robotics_slam]
 opt-level = 2
 
 [profile.dev.package.rust_robotics_optimization]
+opt-level = 2
+
+[profile.dev.package.rust_robotics_manipulation]
 opt-level = 2
 
 # Web playground build (trunk, see crates/rust_robotics_playground/index.html):

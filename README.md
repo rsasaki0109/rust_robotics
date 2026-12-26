@@ -49,6 +49,114 @@ Pause, replay, and share your experiment. No installation or account required.
 [Course editor](docs/assets/drone-editor.mp4) ·
 [Flight photograph](docs/assets/drone-photo-wide.png)
 
+## Your arm, from nothing but its URDF
+
+No setup assistant, no configuration package. Give it the file and a place to go:
+
+```bash
+cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4 --save my_arm
+```
+
+It finds the arm, its tool and the meshes, works out which links can touch, lists what is wrong
+with the file (limits in degrees, meshes in millimetres or missing), tries random goals, and
+plans. `my_arm` then has a program to start from. On 44 robots it had never seen, from UR and KUKA
+arms to robots with two arms, it chose the right arm on 42, took 0.3 s to set one up, and planned
+2085 of 2091 random motions, all in simulation
+([how this was measured](docs/moveit_parity.md#from-a-urdf-to-a-plan)).
+
+Xacro files work as they are, without ROS and without Python:
+`rr-arm ur_description/urdf/ur.urdf.xacro ur_type:=ur10e`. If you leave the type out, it lists the 17
+that are there. On 328 real cases it made exactly what the original `xacro` makes
+([how it compares](docs/moveit_parity.md#xacro-without-ros)).
+
+Coming from MoveIt? Give it your `*_moveit_config`: `rr-arm ur_moveit_config ur_type:=ur10e --to up`.
+Groups, poses, limits and ignored pairs of links are taken over, and checked.
+
+**Staying with MoveIt?** Let it look at your SRDF: MoveIt does not check links that it calls `Never`, and
+`rr-arm YOUR_moveit_config --fix-srdf fixed` finds those that do touch and writes the files without these
+lines. In 13 of 59 published combinations of a robot and its settings, among them the Panda and 9 KUKA
+Agilus, MoveIt took states for good in which the robot touches itself. With the files written here it
+finds them ([details](docs/moveit_parity.md#an-srdf-that-misses-collisions)). To have that looked at whenever
+your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/README.md):
+
+```yaml
+- uses: actions/checkout@v4
+- uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+```
+
+**Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
+and the same happens in the browser. Drag the tool, and the arm plans its way there. The files stay on
+your computer.
+
+[![An arm set up from its URDF in the browser, on its way past a box](docs/assets/playground/your-arm.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf&urdf_sample=arm&urdf_box=1)
+
+## When it fails, it says why
+
+"Planning failed" is where hours go with robot arms. Here you ask why, and get the
+reason together with changes that have already been tried:
+
+```text
+The goal cannot be reached without touching something. In all 2 postures found there is contact, between 'gripper' and 'table' (2).
+  Any of these helps, as was tried:
+  - move the goal by 11.3 mm along +z
+  - allow 'gripper' and 'table' to touch, if they are meant to
+  - take away 'table', without which there is a path
+```
+
+In 160 plans spoiled on purpose it named the reason every time and had a suggestion
+that works for 159. MoveIt 2, given the same plans, named it for 56, all of them wrong
+starts or joint values, and found a path for 6; for a goal in a table, too far away or in
+millimetres it says the same sentence after the 5 s it is given ([how this was measured](docs/moveit_parity.md#when-a-plan-fails)).
+
+```bash
+cargo run --release -p rust_robotics --example headless_arm_explain \
+  --features manipulation
+```
+
+A plan that failed goes into a file with robot, scene, start and goal, and can be
+[looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan) in 3D, without the
+robot's URDF or meshes. What was suggested can be tried there with a click:
+
+[![A plan that failed: the gripper inside the table, with the reason and three things that help](docs/assets/playground/plan-replay.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan)
+
+It works for whole tasks too, such as picking a part and placing it elsewhere: which step fails,
+what stops each way to do it, and what helps.
+
+```text
+Step 5 fails: put the object down. Of 16 ways
+   16: 'part' would be inside 'other'
+  Any of these helps, as was tried:
+  - move where step 5 leads to by 33.0 mm along -x
+  - take away 'other'
+```
+
+In 120 tasks spoiled on purpose it named the reason and had a suggestion that works every time.
+The MoveIt Task Constructor named it for 72, without saying what to change, and planned 33 that
+would not work, such as with fingers that hold nothing
+([how this was measured](docs/moveit_parity.md#when-a-task-fails)).
+
+The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
+
+```text
+Scans keep coming, but the time they carry is 4.54 s behind that of the robot's state: the clocks differ, or the wrong one is used.
+  - add +4.54 s to the time of the scans, or find what delays them
+```
+
+Of 40 drives with one known fault each (blocked or narrow ways, wrong clocks, a turned laser, a
+wrong pose, a base that does not obey) it named the fault in 39, and in the other the robot arrived
+all the same. Nav2's result and log named it in 12
+([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). A drive can also be
+recorded and done again, bit for bit, without a robot, simulator or ROS, and
+[looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay),
+where nothing needs to be installed and the file stays on your computer:
+
+[![A drive that failed: the robot in front of a door closed by a box, with the reason and the place to clear](docs/assets/playground/drive-replay.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay)
+
+```bash
+cargo run --release -p rust_robotics --example headless_navigator_explain \
+  --features "planning,control"
+```
+
 ## Quick Start
 
 Clone the repository and launch the native playground:
@@ -71,6 +179,50 @@ cargo run -p rust_robotics --example headless_navigation_loop \
 <img src="./docs/assets/playground/arena.png" width="900" alt="Controller Arena inspecting Pure Pursuit, Stanley, and LQR Steer at the same simulation time">
 
 [Controller inspector guide](docs/controller_inspector.md)
+
+### Nav2-style navigation
+
+`Navigator` takes a map, laser scans and goals and returns velocity commands;
+it replans, avoids unmapped and moving obstacles, and recovers when stuck:
+
+```bash
+cargo run --release -p rust_robotics --example headless_navigator \
+  --features "planning,control"
+```
+
+The parts can also be used one by one. This example combines a
+layered costmap (static, obstacle and inflation layers with Nav2 cost
+semantics), cost-aware A* and Regulated Pure Pursuit, and replans around an
+obstacle that is missing from the prior map:
+
+```bash
+cargo run --release -p rust_robotics --example headless_costmap_navigation \
+  --features "planning,control"
+```
+
+[Nav2 parity status](docs/nav2_parity.md)
+
+### MoveIt-style arm motion planning
+
+URDF, planning scene with a sampled collision matrix, IK pose goals,
+RRT-Connect, TOPP-RA time parameterization with optional jerk limits, Cartesian
+moves, pick and place and longer tasks with fingers, for arms described by boxes and cylinders or by
+meshes, around obstacles that are described or seen by depth cameras. A servo loop
+follows a joystick or a camera, slides along obstacles, plans a way around when it
+is stuck and brakes before collisions. A tray can be carried so that nothing on it slips:
+
+```bash
+cargo run --release -p rust_robotics --example headless_arm_motion_planning \
+  --features manipulation
+cargo run --release -p rust_robotics --example headless_pick_and_place \
+  --features manipulation
+cargo run --release -p rust_robotics --example headless_arm_task \
+  --features manipulation
+cargo run --release -p rust_robotics --example headless_arm_servo \
+  --features manipulation
+```
+
+[MoveIt parity status](docs/moveit_parity.md)
 
 ## Use As A Library
 
@@ -461,7 +613,7 @@ ros2_nodes/                     — ROS2 navigation nodes (safe_drive-based)
 - [Algorithm gallery](docs/algorithm_gallery.md) — animations, source, and commands.
 - [Rust guide](docs/rust_guide.md) — library APIs, examples, and benchmarks.
 - [Playground guide](crates/rust_robotics_playground/README.md) — controls and browser builds.
-- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md).
+- [ROS2 / Gazebo](docs/ros2_integration.md) · [dora-rs](docs/dora_integration.md) · [Nav2 parity](docs/nav2_parity.md) · [MoveIt parity](docs/moveit_parity.md).
 - [Datasets and VIO](docs/datasets.md) · [Interfaces](docs/interfaces.md).
 - [Pose-observation loss experiment](experiments/pose_observation_loss/README.md).
 

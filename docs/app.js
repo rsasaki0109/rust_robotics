@@ -704,6 +704,13 @@ const playTiles = [
     link: "playground/?tab=arena&preset=hairpin&arena_frame=100&arena_playing=0&arena_focus=stanley"
   },
   {
+    id: "replay", topic: "control",
+    title: "Drive replay",
+    text: "Why did the robot not arrive? Go back and forth in a drive that failed, read the reason, and try what is suggested. Or open your own recording.",
+    image: "assets/playground/drive-replay.png",
+    link: "playground/?tab=replay&replay_sample=door"
+  },
+  {
     id: "mppi", topic: "control",
     title: "MPPI decision lab",
     text: "Choose a candidate future. Inspect its cost, weight and predicted motion beside MPPI's weighted control plan.",
@@ -723,6 +730,20 @@ const playTiles = [
     text: "Compare joint and Cartesian tracking at the same instant. Inspect their paths, errors and commands, or move the arm yourself.",
     image: "assets/playground/arm-tracking.png",
     link: "playground/?tab=arm&arm_view=compare&arm_cmp_case=straight&arm_cmp_frame=120"
+  },
+  {
+    id: "urdf", topic: "interaction",
+    title: "Your arm",
+    text: "Drop the folder with the URDF or xacro file of your robot. See what is wrong with it, drag the tool anywhere, and watch the arm plan its way. Nothing to install, and nothing is sent.",
+    image: "assets/playground/your-arm.png",
+    link: "playground/?tab=urdf&urdf_sample=arm&urdf_box=1"
+  },
+  {
+    id: "plan", topic: "interaction",
+    title: "Plan replay",
+    text: "Why does the arm find no path? See in 3D what touches at the goal, read the reason, and try what is suggested. Or see why a part cannot be picked and placed, or open your own recorded plan.",
+    image: "assets/playground/plan-replay.png",
+    link: "playground/?tab=plan&plan_sample=table"
   },
   {
     id: "pushing", topic: "interaction",

@@ -4,7 +4,7 @@
 
 - ROS2 Jazzy installed and sourced before build or run:
   - `source /opt/ros/jazzy/setup.bash`
-- `safe_drive` repository available as a sibling checkout:
+- `safe_drive` repository available as a sibling checkout (not for `navigator_node`, which takes it from crates.io):
   - `../safe_drive` relative to this repository root
 - Rust toolchain (stable) with `cargo`
 - Gazebo demo packages installed:
@@ -28,6 +28,7 @@ cargo build --release --manifest-path ros2_nodes/dwa_planner_node/Cargo.toml
 cargo build --release --manifest-path ros2_nodes/slam_node/Cargo.toml
 cargo build --release --manifest-path ros2_nodes/ekf_localizer_node/Cargo.toml
 cargo build --release --manifest-path ros2_nodes/waypoint_navigator_node/Cargo.toml
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
 ```
 
 ### Core library workspace
@@ -38,6 +39,67 @@ cargo test --workspace --lib --tests
 ```
 
 ## Node Descriptions and Topics
+
+### `navigator_node`
+
+- **Role**: The whole of navigation in one node, in place of Nav2's planner,
+  controller, behavior, collision monitor and BT navigator servers. Wraps
+  `rust_robotics::navigation::Navigator`. Independent of the other nodes
+  below.
+- **Subscriptions**:
+  - `/map` (`nav_msgs/OccupancyGrid`, transient local; not rotated)
+  - `/odom` (`nav_msgs/Odometry`)
+  - `/scan` (`sensor_msgs/LaserScan`)
+  - `/amcl_pose` (`geometry_msgs/PoseWithCovarianceStamped`): combined with
+    the odometry of the same time, which gives what AMCL publishes as the
+    `map -> odom` transform. The node does not read TF.
+  - `/goal_pose` (`geometry_msgs/PoseStamped`, in the map's frame). An
+    all-zero orientation means any heading.
+  - `/clock` with `NAVIGATOR_USE_SIM_TIME=true`
+- **Publications**:
+  - `/cmd_vel` (`geometry_msgs/Twist`) at 20 Hz while driving, zeros for a
+    second after the end, then nothing
+  - `/planned_path` (`nav_msgs/Path`)
+  - `/navigation_status` (`std_msgs/String`): `Driving`, `Turning`,
+    `Recovering(...)`, `WaitingForSensors`, `Reached`, `Failed`
+  - `/navigation_explanation` (`std_msgs/String`): why, when it has failed or
+    waited 3 s for sensors, and what would help; also in the log
+- **Configuration** (environment variables):
+  - `NAVIGATOR_LASER_X`, `_LASER_Y`, `_LASER_YAW`: laser on the robot
+  - `NAVIGATOR_ROBOT_RADIUS` (0.22), `NAVIGATOR_MAX_SPEED` (0.5),
+    `NAVIGATOR_MAX_REVERSE_SPEED` (0.35), `NAVIGATOR_MAX_YAW_RATE` (1.9),
+    `NAVIGATOR_MAX_ACCEL` (2.5), `NAVIGATOR_MAX_YAW_ACCEL` (3.2): set these to
+    what the base can really do
+  - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command, to
+    start from; it is then learned from how the odometry follows the commands
+  - `NAVIGATOR_GOAL_TOLERANCE` (0.25), `NAVIGATOR_YAW_TOLERANCE` (0.25)
+  - `NAVIGATOR_RECORD`: file to record drives to, about 100 MB an hour for 360
+    points 5 times a second. `cargo run --release -p rust_robotics --example
+    replay_drive -- FILE` goes through it again, without ROS. Not with
+    `NAVIGATOR_MAP_TILES`
+  - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
+    the robot are held at full detail
+  - `NAVIGATOR_MAP_TILES`: folder of a map cut into tiles with
+    `cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER`.
+    They are read from disk as the robot goes, and `/map` is not used.
+    `NAVIGATOR_MAP_FRAME` (`map`) is the frame of that map
+  - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
+    `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
+    to be in the map frame already, as `/slam_odom` is.
+- **Not there**: actions, lifecycle, parameters, TF, stamped velocity commands
+
+It needs a map and a localizer, for example Nav2's. It corrects the localizer's
+pose by laying each scan over the map; the corrected pose is only in its log,
+not published:
+
+```bash
+ros2 launch nav2_bringup localization_launch.py map:=my_map.yaml
+ros2_nodes/navigator_node/target/release/navigator_node
+```
+
+[`scripts/parity/gazebo/drive.py`](../scripts/parity/gazebo/drive.py) does
+this with a simulated TurtleBot3 and scores the drives, or those of Nav2; see
+[its instructions](../scripts/parity/README.md#gazebo).
 
 ### `path_planner_node`
 

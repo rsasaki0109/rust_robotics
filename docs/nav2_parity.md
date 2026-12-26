@@ -1,0 +1,1230 @@
+# Nav2 parity
+
+Goal: a navigation stack in plain Rust that matches Nav2 component by
+component, and beats it on axes we can measure: speed, determinism,
+`no_std` deployment and use without ROS.
+
+This page tracks what exists, how it maps onto Nav2 (parameter names are
+kept identical where possible, so YAML tuning carries over), and what is
+missing.
+
+## Run it
+
+```bash
+# Map, scans and goals in, commands out: the whole stack behind one type
+cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"
+
+# Drives that fail, why, and what helps; recorded and done again
+cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
+
+# Closed loop: costmap + cost-aware A* + Regulated Pure Pursuit
+cargo run --release -p rust_robotics --example headless_costmap_navigation --features "planning,control"
+
+# Micro-benchmarks (400 x 400 cells, 5 cm)
+cargo bench -p rust_robotics_planning --bench costmap
+```
+
+The example puts a box that is missing from the prior map in front of a door.
+The lidar marks it in the obstacle layer, the plan becomes blocked, and the
+robot replans through the other door. The run fails if the goal is not reached
+or if the robot body comes closer to an obstacle than its radius.
+
+## Component map
+
+| Nav2 | RustRobotics | Status |
+|---|---|---|
+| `costmap_2d::Costmap2D` (cost semantics 0/253/254/255) | `planning::costmap::Costmap2D` | done |
+| `LayeredCostmap`, `Layer` plugin API (`updateBounds` / `updateCosts`) | `LayeredCostmap`, `Layer` trait | done |
+| `StaticLayer` (trinary, `lethal_cost_threshold`, `track_unknown_space`, `use_maximum`) | `StaticLayer` | done |
+| `ObstacleLayer` (marking, ray-trace clearing, `obstacle_max_range`, `raytrace_max_range`, `updateWithMax`) | `ObstacleLayer` (+ `add_laser_scan`) | done; 2-D only |
+| `InflationLayer` (`inflation_radius`, `cost_scaling_factor`, `inflate_unknown`) | `InflationLayer` | done, **exact Euclidean distances** |
+| `VoxelLayer` | — | todo |
+| Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
+| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too** |
+| Keepout / speed filters | — | todo |
+| `nav2_smac_planner` 2D (`cost_penalty`, `allow_unknown`, `tolerance`) | `CostmapPlanner` | done |
+| Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
+| `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
+| RPP collision look-ahead | `first_collision_along_arc` | done |
+| `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
+| `nav2_dwb_controller` | `planning::dwa` | integrate |
+| Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
+| — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
+| Error codes, logs | `Navigator::explain`: what is wrong, where, and what helps | see [below](#when-a-drive-fails) |
+| `ros2 bag` | `navigation::record`: the same drive again, bit for bit, without ROS | records what the navigator gets, nothing else |
+| Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
+| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
+| `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
+| `nav2_bt_navigator` (navigate to pose, through poses) | `rust_robotics::navigation::Navigator` | done for the default tree's behavior; the order is fixed in code except for the list of recovery actions, no XML trees. `control::behavior_tree` is generic and separate |
+| `nav2_waypoint_follower` | `Navigator::set_goals`; `ros2_nodes/waypoint_navigator_node` | visits goals in turn; no task to run at each, and it does not skip a goal it cannot reach |
+
+## Where we already differ on purpose
+
+- **Exact inflation.** Nav2 spreads inflation as a brushfire from each
+  obstacle with a cached distance kernel; the distance a cell receives is
+  that of the obstacle whose wave front got there first, which is not
+  guaranteed to be the nearest one. `InflationLayer` runs a separable squared Euclidean
+  distance transform (Felzenszwalb & Huttenlocher) over the update window,
+  linear in its cell count. A test checks every cell against brute force.
+- **Incremental updates are tested against full rebuilds.** A test feeds
+  the same scans to an incrementally updated costmap and to one rebuilt from
+  scratch, and requires the two to be identical bit for bit.
+- **Footprint checks cover the interior.** Nav2's `FootprintCollisionChecker`
+  walks only the polygon outline, so an obstacle wholly inside a large
+  footprint goes unnoticed. `FootprintCollisionChecker` fills each row
+  between the outline cells (exact for convex footprints, conservative for
+  concave ones). Its "possibly inscribed" shortcut is padded by one cell
+  diagonal, and a test checks that it never changes a result.
+- **The controller has no ROS or map dependency.** RPP takes the obstacle
+  distance as a number, so it builds for `thumbv7em-none-eabihf` together with
+  the other Tier 1 controllers.
+
+- **Any-angle paths that keep their clearance.** `CostmapPlanner` shortcuts
+  the 8-connected path only where the straight segment costs no more and
+  passes no higher cell cost than the stretch it replaces.
+
+## Numbers so far
+
+`cargo bench -p rust_robotics_planning --bench costmap`, release build, one
+core of the development container, 400 x 400 cells at 5 cm, static border, a
+lattice of 0.3 m pillars and Nav2 default inflation parameters:
+
+| Benchmark | Time |
+|---|---|
+| Full update (static + obstacle + inflation, 160 000 cells) | 2.8 ms |
+| Incremental update after a 360-beam scan | 0.26 ms |
+| Cost-aware A*, corner to corner (≈ 27 m) | 4.2 ms |
+
+The planner is compared with Nav2 on the same problems below; the costmap
+update times are not.
+
+## Same-problem comparison with Nav2
+
+`parity_benchmark` exports a 20 m x 20 m office map (`map.pgm`/`map.yaml`),
+a `nav2_params.yaml` with the same static + inflation settings, and 50
+start/goal pairs; `scripts/parity/` runs them through `planner_server`
+(Smac2D and NavFn) and `compare` scores every planner with the same exact
+distance transform. See [scripts/parity/README.md](../scripts/parity/README.md).
+
+```bash
+cargo run --release -p rust_robotics --example parity_benchmark -- export target/parity
+# ROS 2 machine: scripts/parity/nav2_bench.launch.py + nav2_bench.py
+cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity
+```
+
+Measured in December 2026 on one 4-core Ubuntu 24.04 cloud container, ROS 2 Jazzy
+debs (Nav2 1.3.14), planners run one after the other. Four problem
+sets (`--seed 0 100 200 300`); the planner was tuned on seed 0 only.
+
+| Planner | Solved | Median plan time per set | Mean length | Mean min clearance | Worst clearance |
+|---|---|---|---|---|---|
+| CostmapPlanner | 200/200 | 2.2–2.7 ms | 14.32 m | 0.340 m | 0.199 m |
+| Nav2 Smac2D | 200/200 | 7.7–10.9 ms | 14.36 m | 0.328 m | 0.187 m |
+| Nav2 NavFn (A*) | 200/200 | 1.7–2.3 ms | 15.01 m | 0.335 m | 0.175 m |
+
+All times are bare library calls; `scripts/parity/nav2_harness` loads the Nav2
+plugins without planner_server. Paths are from planner_server. (Through the
+library, NavFn failed one of the 200.) Paired per problem:
+
+- **Against Smac2D:** 4x faster (median) and faster on all 200. Path length
+  is a tie: 0.04 m shorter on average, 95 % interval ±0.06 m, and longer on
+  two of the four sets.
+- **Against NavFn:** 0.69 ± 0.12 m shorter, and shorter on 191 of 200, but
+  **NavFn is about 1.2x faster**, and faster on 132 of 199. An earlier
+  version of this page had it the other way round because it used the time
+  planner_server reports, which includes server work.
+
+## Closed-loop path tracking against Nav2's controllers
+
+Every controller drives the same simulated robot (20 Hz, 2.5 m/s² and
+3.2 rad/s² limits) along the same paths, one control step at a time. Nav2's
+RPP and MPPI run as plugins inside `scripts/parity/nav2_harness`; MPPI has
+nav2_bringup's parameters, and both RPPs have the same ones. The situations:
+
+- **free**: nothing on the path;
+- **boxes**: two 0.2–0.3 m boxes on it, path not replanned;
+- **replanned**: the same boxes, path planned around them;
+- **noisy**: free path, but the pose drifts by 3 cm and 0.02 rad, speeds are
+  measured with noise, commands arrive 0.1 s late and the base drives up to
+  10 % too fast or slow;
+- **moving**: three 0.3 m boxes cross the path at 0.2–0.5 m/s and never give
+  way. The costmap updates at 5 Hz.
+
+`DiffDriveMppi` was tuned on seed 0. The numbers are from seeds 400, 500 and
+600, first run after the settings were fixed: 36 runs per situation.
+
+| MPPI: reached without contact | Ours | Nav2 |
+|---|---|---|
+| free | 36/36 | 36/36 |
+| boxes | 35/36 | 8/36 |
+| replanned | 36/36 | 32/36 |
+| noisy | 34/36 (**2 contacts**) | **35/36** (0 contacts) |
+| moving | 31/36 (5 contacts) | 8/36 (28 contacts) |
+
+Averages over the runs both finished, with the paired 95 % interval:
+
+| MPPI | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Time, free | 34.6 s | 34.0 s | +0.6 ± 0.7 s |
+| Time, replanned | 35.9 s | 39.3 s | −3.4 ± 1.1 s |
+| RMS off the path, free | 0.026 m | 0.028 m | −0.002 ± 0.001 m |
+| RMS off the path, noisy | 0.034 m | 0.039 m | −0.005 ± 0.004 m |
+| RMS yaw acceleration, free | 0.185 rad/s² | 0.191 rad/s² | −0.006 ± 0.012 |
+| RMS yaw acceleration, noisy | 0.330 rad/s² | 0.346 rad/s² | −0.016 ± 0.014 |
+| RMS yaw acceleration, replanned | 0.242 rad/s² | **0.214 rad/s²** | +0.028 ± 0.017 |
+| RMS acceleration, free | 0.113 m/s² | 0.128 m/s² | −0.015 ± 0.005 |
+| Compute per step, median / p99 | 1.8 / 3.0 ms | 4.1 / 5.1 ms | |
+
+- **On a free path the two are level**, including yaw smoothness, where ours
+  used to be 1.4–1.6x worse. The smoothness term compared neighbouring steps
+  and mostly saw sampling noise; it now spans 0.25 s. The price is speed: an
+  earlier, jerkier tuning was about 2 s faster than Nav2 there.
+- **Ours still turns harder around boxes**, replanned or not.
+- **Ours grazed a corner in 2 of 36 noisy runs**, by 5–8 mm. Over seven sets
+  it is 3 of 84, always where the path passes 22–24 cm from an obstacle (the
+  contact test trips at about 20 cm) and the pose is off by a few centimetres. A
+  steeper cost beside walls and tighter tracking did not reliably help. Plan
+  with more clearance than your localization error.
+- **Moving boxes are where prediction pays.** `MovingObstacleTracker` finds
+  them in the same costmaps Nav2 gets, plus the static map, and estimates
+  their velocity. Without it our controller was hit in 8 of 12 runs on seed
+  0, with it in none. Nav2's MPPI treats each costmap as frozen. Most of the
+  remaining contacts are boxes running into the robot from behind while it
+  drives at full speed.
+- **Most Nav2 failures with fixed boxes are stalls, not crashes**: it stops
+  where the inflated cost begins. A running Nav2 replans every second and has
+  recovery behaviours and a collision monitor, so the "boxes" and "moving"
+  rows overstate the practical gap.
+- **RPP drives identically**, as it should. Reached, ours / Nav2: free 34/30,
+  boxes 0/0, replanned 20/14, noisy 32/23, moving 19/17. The difference is in
+  how often each stops on its collision look-ahead. Contacts with moving
+  boxes: 15 / 14. A step takes 0.004 ms against 0.4–0.5 ms, which includes
+  Nav2's transforms.
+
+Limits of the comparison: Nav2's MPPI ran with its stock parameters while
+ours was tuned on maps of the same style, so part of the lead may be tuning.
+Walls and boxes are seen perfectly, noise levels are our choice, and nothing
+here ran on recorded sensor data or a real robot. Nav2's MPPI also draws its
+noise on a second thread, which its time does not show; ours is
+single-threaded.
+
+## Whole stacks against each other
+
+The runs above hand every controller a finished costmap and path. Here each
+stack has to build its own costmaps from a simulated laser, replan while
+driving and recover when stuck. `parity_benchmark` runs ours and
+`nav2_harness DIR navigation` runs Nav2's, in the same simulator:
+
+- **Known:** the map. **Not known:** two boxes on the way, and in the last
+  situation three moving ones that never give way.
+- **Sensing:** 360 beams, 3.5 m, 1 cm noise, 5 Hz. Pose error, delay and
+  drive error as in the noisy runs above, in every run.
+- **Nav2:** its own static, obstacle and inflation layers, NavFn at 1 Hz and
+  MPPI in a 3 m rolling window, with nav2_bringup 1.3.14's parameters.
+- **Ours:** the same layers and sizes, `CostmapPlanner` in a `RouteKeeper`,
+  `DiffDriveMppi` with `MovingObstacleTracker`, which here still followed
+  the costmap (see "Tracking from the scan").
+- **Around both:** one supervisor modelled on Nav2's default behavior tree
+  (clear costmaps, spin, wait, go back, at most six recoveries) and a
+  collision monitor like Nav2's "approach" action. These are
+  reimplementations; the BT navigator and its servers are not running.
+
+Development used seeds 0–300. These are seeds 700, 800 and 900: 36
+runs per situation. Success of ours is given for three random seeds of the
+controller, because a single one is noisy; the rest of the column is the
+first of them. A contact is anything within 0.20 m of
+the robot's centre (the stacks plan with a radius of 0.22 m).
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map: reached without contact | 35, 35, 35 of 36 | **36/36** |
+| Two unknown boxes: reached without contact | 30, 30, 32 of 36 | 27/36 |
+| Boxes and moving obstacles: reached without contact | **13, 17, 12 of 36** | 3/36 |
+| – reached at all | 31/36 | 24/36 |
+| – runs with a contact | 18 | 30 |
+| – runs with a contact while driving at the obstacle | 7 | 17 |
+| Recoveries, boxes / moving | 15 / 26 | 41 / 54 |
+| Control step, median / p99 | 1.8 / 2.7 ms | 4.6 / 6.1 ms |
+| Plan, median / p99 | 1.6 / 9.5 ms | 2.8 / 8.5 ms |
+
+Averages over the runs both finished, with the paired 95 % interval:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Time, nothing off the map | 36.0 s | 40.7 s | −4.7 ± 1.7 s |
+| Time, boxes | 39.8 s | 55.6 s | −15.8 ± 7.6 s |
+| Path length, boxes | 15.8 m | 17.2 m | −1.4 ± 0.9 m |
+| Min clearance, boxes | 0.315 m | **0.341 m** | −0.026 ± 0.015 m |
+| RMS yaw acceleration, map only | 0.39 rad/s² | 0.37 rad/s² | +0.02 ± 0.02 |
+| RMS yaw acceleration, boxes | 0.53 rad/s² | **0.39 rad/s²** | +0.13 ± 0.04 |
+
+- **With unknown boxes the success rates are close** (three to five runs
+  apart). Ours
+  gets there sooner, but passes closer and turns harder.
+- **Moving obstacles are the clear difference**, and a contact is not always
+  the robot's fault: the boxes ram whatever stands in their way. Nav2's
+  default stack has no prediction to answer them with.
+- **`RouteKeeper` matters.** With pose error, a narrow passage opens and
+  closes from scan to scan, and plain replanning sends the robot back and
+  forth. It raised our box runs from 39, 37 and 40 to 43, 43 and 45 of 48
+  over three controller seeds, and cut recoveries from 86 to 35.
+- **Our failure without boxes** is what it does not solve: a goal in a
+  doorway with two ways to it, between which the robot commuted for 100 s.
+  Doubling the patience at each change did not help.
+- **An earlier version of this table was too good:** 21 of 36 with moving
+  obstacles. That was one run per scenario, and the local costmap had a bug
+  (see "Costmaps from recorded scans"). On the development seeds the fix itself does no
+  harm: 51 of 96 with it, 45 without; the rest is the noise of one run.
+- Both stacks lose up to a quarter of the box runs, mostly at gaps that are
+  barely wider than the robot once the pose error is added.
+
+Limits: Nav2 ran with stock parameters, ours was developed on maps of the
+same style. The world is 2-D, there are no ROS message delays, and nothing
+ran on a real robot. Recovery and collision monitoring are
+the same code for both, so this says nothing about Nav2's own.
+
+## On maps of real buildings
+
+The same comparison on maps built by our graph SLAM from two public laser
+logs of the
+[SLAM benchmark](http://ais.informatik.uni-freiburg.de/slamevaluation/datasets.php),
+Freiburg 079 (offices) and MIT CSAIL (corridors): three random 20 m pieces
+of each, 36 runs per situation and building. Nothing was tuned on them.
+Robot, laser and obstacles are still simulated.
+
+| Reached without contact | Freiburg, ours | Nav2 | MIT, ours | Nav2 |
+|---|---|---|---|---|
+| Nothing off the map | 35/36 | 35/36 | 32/36 | 32/36 |
+| Two unknown boxes | 32/36 | 30/36 | 32/36 | 31/36 |
+| Boxes and moving obstacles | 17/36 | 12/36 | **12/36** | 3/36 |
+
+Both buildings together, runs both finished, paired 95 % interval:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Time, nothing off the map | 32.2 s | 35.6 s | −3.4 ± 1.9 s |
+| Time, boxes | 34.9 s | 40.4 s | −5.5 ± 3.0 s |
+| Min clearance, boxes | 0.312 m | 0.319 m | −0.007 ± 0.007 m |
+| RMS yaw acceleration, boxes | 0.55 rad/s² | **0.41 rad/s²** | +0.14 ± 0.03 |
+
+- The lead is smaller than on the generated maps. Without moving obstacles
+  the success rates are level; ours is faster on average, though not in the
+  MIT corridors with nothing off the map.
+- With moving obstacles ours succeeds more often (29 against 15 of 72), but
+  drives at an obstacle about as often (25 against 28 runs). The low count
+  on the generated maps did not carry over.
+- Failures with nothing off the map are the same runs for both. One per
+  building starts 0.19 m from a wall and so counts as a contact. In a first look at
+  MIT these were goals in slivers of free space seen through a door or
+  glass. That look also showed goals next to the cut edge of a piece, which
+  the laser saw as a wall and the map did not; pieces now have a wall there,
+  and both stacks were run again.
+
+## Tracking from the scan, and new maps
+
+In the runs above, our robot had often lost the moving obstacle shortly
+before a contact: the tracker forgot an obstacle that was hidden for one
+costmap and saw only the 3 m window. `MovingObstacleTracker` now can follow
+the points of each laser scan (`update_scan`) and lets a hidden obstacle keep
+its course for a second (`coast`). In plain view it now misses about 2 % of
+the nearby obstacles; most of the rest are behind walls or have just
+appeared.
+
+The change was chosen on the generated seeds 0–300 and the Freiburg and MIT
+pieces, which are therefore development data from here on. The final runs
+use maps nothing was tried on: generated seeds 1000, 1100 and 1200, and
+three pieces of a third building, the Intel Research Lab. Boxes and moving
+obstacles, three controller seeds, 36 runs each:
+
+| Reached without contact | Generated | Intel | Together |
+|---|---|---|---|
+| Ours, new tracking | 18, 20, 17 | 19, 14, 18 | **106/216** |
+| Ours, before | 14, 18, 16 | 14, 14, 15 | 91/216 |
+| Nav2 (one run) | 6 | 7 | 13/72 |
+
+All situations, both groups of maps together, first controller seed:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map | 71/72 | 64/72 |
+| Two unknown boxes | **65/72** | 47/72 |
+| Boxes and moving obstacles | **37/72** | 13/72 |
+| – runs with a contact while driving at the obstacle | 19 | 24 |
+
+- **The better tracking helps a little.** On the development maps it was 128
+  against 111 of 240.
+- **It did not clearly reduce contacts that are our own fault**, which was
+  the aim: 63 against 69 over the three seeds. Heavier or wider avoidance
+  costs did not either, nor did leaving tracked obstacles out of the
+  costmaps; leaving them out of the global one made things worse.
+- **With unknown boxes ours leads on these maps**, 18 runs that only ours
+  finished and none that only Nav2 did. On the earlier maps the two were
+  close, so the size of this lead depends on the map.
+- Ours still turns harder around boxes: 0.62 against 0.41 rad/s² on both
+  groups of maps.
+
+## Getting out of the way
+
+Most remaining contacts came from the side, and in many of them the
+collision monitor had just cut the command to zero: it takes every point for
+a fixed one, so it stopped the robot in front of the obstacle. Two changes:
+
+- `EvasiveMonitor` plays tracked obstacles forward with the robot. If they
+  would meet, it compares slowing down, stopping and driving out of the way,
+  and takes what puts contact off longest. Fixed points are handled as
+  before.
+- `DiffDriveMppi::set_pending_commands`: the base reacts 0.1 s late, so the
+  controller now plans from where the robot will be by then.
+
+On the development maps (240 runs with moving obstacles) runs without contact
+rose from 128 to 168. The final runs use maps nothing was tried on: generated
+seeds 2000, 2100 and 2200, and three pieces of a fourth building, ACES. Three
+controller seeds, 36 runs each:
+
+| Boxes and moving obstacles | Generated | ACES | Together |
+|---|---|---|---|
+| Reached without contact, now | 28, 31, 27 | 22, 24, 26 | **158/216** |
+| – before | 26, 26, 23 | 22, 23, 23 | 143/216 |
+| – Nav2 (one run) | 10 | 5 | 15/72 |
+| Contacts while driving at the obstacle, now | 4, 4, 3 | 8, 6, 3 | **28** |
+| – before | 4, 6, 10 | 11, 13, 6 | 50 |
+
+- **Contacts that are our own fault fell by 44 %** (22 fewer; 95 % interval
+  over the 72 scenarios 2 to 43).
+- **The gain in successful runs is not certain:** 15 more, interval −2 to 34,
+  and much less than on the development maps.
+- With unknown boxes only, nothing changed: 209 of 216 before and after.
+- **The price is harder turning:** RMS yaw acceleration 0.88 instead of
+  0.78 rad/s² with moving obstacles, 0.68 instead of 0.65 with boxes.
+- Of the 72 contacts that remain (116 before), 44 are obstacles running into
+  the robot.
+
+All situations, both groups of maps, first controller seed:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map | 72/72 | 71/72 |
+| Two unknown boxes | 70/72 | 63/72 |
+| Boxes and moving obstacles | **50/72** | 15/72 |
+| – runs with a contact while driving at the obstacle | **9** | 31 |
+| Time, boxes, runs both finished | 40.5 s | 45.8 s (ours −5.3 ± 3.1 s) |
+| Min clearance, boxes | 0.313 m | **0.337 m** |
+| RMS yaw acceleration, boxes | 0.68 rad/s² | **0.41 rad/s²** |
+
+Nav2 runs with stock parameters and a copy of its own collision monitor,
+which has no notion of moving obstacles; it is not told about the delay.
+
+## Turning more smoothly
+
+Ours turned harder than Nav2 around boxes. Part of the cause was a mistake:
+with nothing moving at all, `MovingObstacleTracker` reported a moving
+obstacle 37 % of the time, because the visible part of a box changes as the
+robot passes. An obstacle now has to come 0.2 m before it counts
+(`min_travel`). `DiffDriveMppi` also weighs smoothness four times as much,
+except while a moving obstacle is within reach; without that exception, runs
+without contact fell from 90 to 75 of 120 on the development maps.
+
+The final runs again use maps nothing was tried on: generated seeds 3000,
+3100 and 3200, and three pieces of MIT Killian Court (as a whole that map is
+wrong, but over 20 m it is good enough). Three controller seeds, 216 runs
+per situation:
+
+| | Now | Before |
+|---|---|---|
+| RMS yaw acceleration, nothing off the map | **0.31 rad/s²** | 0.36 rad/s² |
+| – boxes | **0.45 rad/s²** | 0.61 rad/s² |
+| – boxes and moving obstacles | **0.84 rad/s²** | 0.89 rad/s² |
+| Reached without contact, nothing off the map | 203/216 | 204/216 |
+| – boxes | 195/216 | 197/216 |
+| – boxes and moving obstacles | 162/216 | 167/216 |
+| Contacts while driving at the obstacle | 22 | 16 |
+
+The success rates and contacts differ by no more than chance would explain
+(moving obstacles: 95 % interval −22 to +11 runs, −6 to +20 contacts), which
+also means a small loss cannot be ruled out.
+
+Against Nav2, first controller seed, 72 runs per situation:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Nothing off the map: reached without contact | 68/72 | 67/72 |
+| Two unknown boxes: reached without contact | 65/72 | 66/72 |
+| Boxes and moving obstacles: reached without contact | **54/72** | 19/72 |
+| RMS yaw acceleration, nothing off the map | **0.31 rad/s²** | 0.37 rad/s² |
+| – boxes (paired difference +0.05 ± 0.03) | 0.45 rad/s² | **0.39 rad/s²** |
+| – boxes and moving obstacles (15 runs) | 0.80 rad/s² | **0.44 rad/s²** |
+| Time, boxes | **39.4 s** | 46.5 s |
+| Min clearance, boxes | 0.339 m | **0.358 m** |
+
+- **Around boxes most of the gap is gone**: 0.05 rad/s² instead of 0.27 on
+  the previous set of maps. With moving obstacles ours still turns nearly
+  twice as hard as Nav2, which mostly does not avoid them.
+- **On these maps the lead with boxes is gone too**: 65 against 66 runs. It
+  was 70 against 63 and 65 against 47 on earlier ones, so it depends on the
+  map.
+- Raising the softmax temperature as well reaches Nav2's smoothness, but
+  loses a few box runs (213 instead of 219 of 240 on the development maps).
+
+The tables further up were made before this change.
+
+## Costmaps from recorded scans
+
+`parity_benchmark replay` and `nav2_harness DIR replay` feed every recorded
+scan of the two logs to both rolling local costmaps (obstacle layer +
+inflation) and compare every tenth result cell by cell.
+
+| | Freiburg 079 | MIT CSAIL |
+|---|---|---|
+| Scans | 4934 | 1988 |
+| Obstacle cells in both, of those in either | 98.1 % | 99.1 % |
+| Costs that differ by more than 10 | 3.0 % | 1.9 % |
+| Update, median, ours / Nav2 | 0.14 / 0.20 ms | 0.15 / 0.19 ms |
+
+This found a bug: at first only 43 % of the obstacle cells agreed. When the
+window moved by, say, 5.999999 cells, the obstacle layer moved by 5 and sat
+5 cm off the map. The earlier tests used rounder numbers and passed.
+
+`MovingObstacleTracker` following the costmap reports something moving in 23 %
+(Freiburg) and 16 % (MIT) of the updates. The logs have no labels, so how many of these are
+people and how many are false alarms is unknown.
+
+## Recovery and velocity smoothing
+
+`control::recovery` holds what the benchmark's supervisor used to do itself:
+notice a lack of progress, choose the next action, and carry out a spin, wait
+or straight drive that stops in front of obstacles. The benchmark now uses
+it. On 144 runs over four development maps, 141 came out the same as before;
+the other three gave up in both versions, at slightly different times.
+(Backing up has since become going back the way the robot came, see
+[below](#getting-out-of-a-tight-place).) The
+behaviors have unit tests but were not compared with Nav2's behavior server.
+
+`control::velocity_smoother` is tested against the real node: for 400
+requests in two configurations its answers equal Nav2 1.3.14's to within
+1e-9, including the option that keeps the curvature and the deadband. The
+benchmark does not use it, since its controllers already respect the limits.
+
+## One type for the whole stack
+
+`rust_robotics::navigation::Navigator` takes a map, laser scans and goals and
+returns velocity commands. It owns the costmaps, `RouteKeeper`,
+`DiffDriveMppi`, `MovingObstacleTracker`, `EvasiveMonitor` and the recovery
+sequence, and hands one set of limits, radius and control period to all of
+them. It has no clock, threads or middleware.
+
+- **Same driving as measured above.** The benchmark's own supervisor is gone;
+  it now runs `Navigator`. On 144 runs over four development maps (0, 100,
+  Freiburg and MIT CSAIL pieces) every state of every run was identical to
+  the old supervisor's.
+- **New, and covered by tests only:** turning to a goal's heading, several
+  goals in turn, a new goal on the way, cancelling, and standing still while
+  scans are missing or the pose is not finite. These were not compared with
+  Nav2.
+- **Timing now covers more.** The benchmark's control time is a whole update,
+  including the collision monitor (2.04 ms against 1.96 ms before), and its
+  plan time includes the global costmap update (1.45 ms against 0.54 ms). The
+  Nav2 columns time the planner and controller calls alone, so this favours
+  Nav2. Tables above were made before the change.
+- **Limits:** a round robot with differential drive and one planar laser. The
+  map cannot be replaced while running. It has not driven a real robot.
+
+## When a drive fails
+
+`Navigator::explain` can be asked at any time, also after it has given up:
+
+```text
+No way to the goal is wide enough: the widest is 0.09 m wide at (3.98, 2.33), next to something that is not on the map, and the robot needs more than 0.44 m.
+  - clear the way at (3.94, 2.00); there is one then
+```
+
+It looks at what everything else rests on first: whether scans come and with which
+clock, whether they fit the map, then the robot's place, the goal, the way, and whether
+the base does as it is told. A suggestion about the map is made only if there is a way
+with it. A scan that does not fit is laid over the map in all headings and places within
+5 m, and mirrored, to find out how the laser or the pose is wrong.
+
+We made drives that have one known fault each, in two rooms with furniture and a door
+(`parity_benchmark export --stranded`), and gave the same ones to all of Nav2 with the
+parameters of `nav2_bringup`, on a made-up robot whose motion, scans and pose have the
+fault (`scripts/parity/nav2_stranded.py`). The reason counts as told if words for it are
+in the text; for Nav2 that is the result of the action and its log. Four cases each, a
+seed not used before, 120 s at most:
+
+| What is wrong | Nav2 told | Ours told | Ours: a suggestion that works |
+|---|---|---|---|
+| Goal inside furniture on the map | 0 | 4 | 4 |
+| Goal under a box not on the map | 0, but 3 arrived nearby | 4 | 4 |
+| Door too narrow | 0 | 4 | 1 |
+| Box not on the map in the only door | 0 | 4 | 4 |
+| Scans stop | 4 | 4 | — |
+| Scans carry another clock | 4 | 4 | 4 |
+| Laser mounted the wrong way | 0 | 3, and 1 arrived | 3 |
+| Robot not where it is said to be | 0 | 4 | 3 |
+| Base does not move | 4 | 4 | — |
+| Base turns the wrong way | 0 | 4 | — |
+| **All 40** | **12** | **39** | **23** |
+| Nothing wrong | 4 arrived | 4 arrived, nothing told | — |
+
+- **What Nav2 says.** Where there is no way it is `Failed to create plan with tolerance
+  of: 0.500000`, whatever the cause. A stopped sensor or another clock shows in the
+  collision monitor's warnings, 20 a second. In 1.3.14 the result's message was empty.
+- **Nav2's planner takes any place within 0.5 m of the goal**, so it can drive up to a box on it. We
+  allow 0.125 m and give up, with the nearest goal that can be reached.
+- **On 88 more cases** (another unused seed, ours only) 2 of 80 arrived all the same, 77 of
+  the other 78 were told, and 55 of 63 suggestions brought the robot to its goal. In the
+  one left, a box on the goal was reported as a way too narrow next to something that is
+  not on the map. All eight suggestions that failed are the other reading of a turned laser:
+  that the robot stands elsewhere, which one scan cannot rule out.
+- **Not found:** more than one fault at a time was not tested, nor a real robot. A
+  symmetric room or a hall without features leaves the pose open. Too narrow a door
+  mostly has no remedy. Scans that are late by a little (0.35 s) are found while
+  driving with turns; this and an upside-down laser are only covered by tests.
+- **Cost:** nothing worth measuring while driving; asking takes up to 0.1 s for 24 000 cells,
+  and 0.3 to 0.6 s if the scan does not fit.
+- **Driving is the same.** On 90 runs over three maps every state is identical to
+  before. The one change concerns goals under an unmapped box: the navigator used to go
+  round it for ever, since it cleared its costmap each time it had seen all sides. It now gives up.
+
+### The same drive again
+
+`navigation::record::Recorder` stands in for a `Navigator` and writes down the
+parameters, map, goals, scans and states it gets, with the commands it gave. `Replay`
+gives them to a new one, and tells for each command whether it is the same, bit for bit.
+That needs no simulator, no robot and no ROS, and works in a debugger or a test:
+
+```bash
+NAVIGATOR_RECORD=drive.rrnav ros2_nodes/navigator_node/target/release/navigator_node
+cargo run --release -p rust_robotics --example replay_drive --features "planning,control" -- drive.rrnav
+```
+
+Two drives of the node with real ROS messages, recorded this way, gave the same 161 and 528 commands in
+another program. It is exact for the same version on the same kind of computer. With
+other parameters (`Replay::with`) the robot still moves as it did, so that answers what
+would have been done at a moment, not how the drive would have ended.
+
+### Looking at it in the browser
+
+[Drive Replay](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay) in the
+playground opens such a file, by dialog or dropped on the page. It shows map, scans, path
+and robot at any moment, what the robot was doing over time, and what `explain` says, with
+the places marked. The page runs the same Rust code; the file is not sent anywhere.
+Four failing drives are built in, and there the suggestions can be tried with a click.
+
+A browser rounds differently from the robot's computer, so many commands differ in the
+last digits, which the page says. This did not change the outcome: 44 drives
+(`parity_benchmark export --stranded --queries 44 --seed 7`, which also keeps the
+recordings) ended the same way in Chromium, with the same text for the reason. In 37 no
+command differed by more than 0.00002 m/s or rad/s, but in three single ones did by up to 0.2 m/s
+and 0.8 rad/s. Drives of one to two minutes opened in 1 to 54 s without a graphics card, and can
+be looked at meanwhile. Reasons are asked for when the status changes, every 5 to 40 s
+while the robot stays in one place, and at the end.
+
+The start of a file has a checksum, so that a broken one is told instead of believed.
+
+## In Gazebo, against all of Nav2
+
+Here nothing of Nav2 is reimplemented. `ros2_nodes/navigator_node` wraps
+`Navigator`; `scripts/parity/gazebo/drive.py` puts it, or the complete Nav2
+1.3.14 with the parameters it ships, between Nav2's AMCL and a simulated
+TurtleBot3 Waffle in Nav2's sandbox world, with the same goals (position and
+heading). Scores come from the simulator's true poses and the robot's
+rectangular body.
+
+The present state is in "Smoother among moving obstacles", "In a furnished
+office" and "Memory" below; the tables before them are from earlier versions
+of `Navigator`. Seeds 20–24, six goals each:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Map only: reached without contact | 18/18 | 18/18 |
+| Three unknown boxes: reached without contact | 30/30 | 30/30 |
+| Time, map only | **11.6 s** | 14.1 s |
+| Time, boxes | **12.1 s** | 17.6 s (difference −5.5 s, 95 % interval −7.3 to −3.6) |
+| Path length, boxes | **3.13 m** | 3.67 m |
+| Mean smallest gap to a pillar or box, boxes | 0.144 m | **0.189 m** |
+| – smallest of all | 0.106 m | 0.081 m |
+| RMS yaw acceleration, boxes | 0.52 rad/s² | **0.31 rad/s²** |
+| Distance from the goal, boxes | 0.22 m | **0.14 m** |
+
+- **The first attempt lost.** On seeds 10–14 ours reached 28 of 30 goals with
+  boxes and Nav2 30 of 30. Ours had entered a 0.51 m gap between a box and a
+  pillar, touched, and could not get out for this goal or the next. It had
+  been given Nav2's radius of 0.22 m, but the body reaches 0.25 m at its rear
+  corners. The table is with 0.25 m, on seeds not used before; Nav2 kept its
+  0.22 m.
+- **The table predates the way out of tight places** described next. With it,
+  seeds 20 and 21 with boxes were driven again: 12 of 12, without contact.
+- **Not the same settings.** Ours was also told the base's real limits (0.46
+  m/s, 1 m/s², 2 rad/s²), which Nav2's shipped parameters do not match. Part
+  of the time saved is that ours stops at the edge of the 0.25 m tolerance.
+- **Limits:** one small world, one simulated robot, nothing moving (see below). The
+  outer wall is not part of the gap measurement.
+
+### Getting out of a tight place
+
+In that lost attempt every recovery action was refused, since obstacles were
+close. Now the last one, which was backing up 0.3 m, goes back 0.6 m along
+the way the robot came. While it does, and only then, the robot may move
+slowly although something is within its radius, as long as it comes no
+closer. Planning then avoids the place, unless there is no other way.
+
+`drive.py --wedged` starts the robot between a pillar and a box, 1 cm from
+its body on either side. One goal each on seeds 30–37, not used before:
+
+| | Reached | Left the gap |
+|---|---|---|
+| Ours | **7/8** (18–24 s) | 8/8 |
+| Ours before | 0/8 | 0/8 |
+| Nav2 | 0/8 (six gave up, two still trying after 120 s) | 0/8 |
+
+- **The failure:** it backed out into a corner of the outer wall and found no
+  way on from there. It does not look which way out is better.
+- **What this does not show:** a robot placed there does not know how it came,
+  so it backs straight up. Following the way back is covered by unit tests
+  only. Nav2 has its shipped parameters; others may do better.
+- **Normal driving is unchanged:** on six maps of the office benchmark, 87 of
+  90 runs are identical to before; the other three give up in both versions.
+
+### Among moving posts
+
+`drive.py --movers 2` adds two posts of 0.25 m that are not on the map and go
+up and down lines across the ways between the goals, at 0.2–0.4 m/s. They
+never give way: a post that comes within 3 cm of the body stops there, which
+counts as a hit, and turns back after three seconds. Seeds 50–59, six goals
+each, not used before:
+
+| | Ours | Nav2 |
+|---|---|---|
+| Reached | 60/60 | 60/60 |
+| Reached without a hit | **56/60** | 44/60 |
+| Hits | **4** | 25 (21 more, 95 % interval over sessions 6 to 37) |
+| – while the robot was moving | **4** | 18 |
+| Mean time | **16.1 s** | 19.9 s (difference −3.7 s, −6.2 to −1.7) |
+| Mean smallest gap to a pillar | 0.170 m | **0.221 m** |
+| RMS yaw acceleration | 0.58 rad/s² | **0.33 rad/s²** |
+| Distance from the goal | 0.21 m | **0.11 m** |
+
+- **Why:** ours estimates where obstacles are going; Nav2's shipped setup sees
+  them only as cells in the costmap.
+- **Our hits:** all four came while the robot was moving, up to 0.46 m/s, with
+  the post coming from the side or from behind. In development drives they
+  followed a post turning round at the end of its line, which the velocity,
+  fitted over 0.8 s, shows late. Dropping the old motion once an obstacle
+  leaves its course was tried and not kept: over 20 benchmark runs with moving
+  obstacles own contacts stayed at 2–3 against 3, and one or two runs no
+  longer reached the goal.
+- **Limits:** the posts turn round at once and yield to nobody, so this is not
+  how people move. Meetings differ between the two, since each arrives at its
+  own time. Settings differ as above.
+
+### Gentler defaults
+
+Ours was faster above but came closer to things, turned more abruptly and
+stopped further from the goal. The defaults now drive on to within 0.12 m of
+the goal, limit turning unless a moving obstacle is near, and weigh distance
+from obstacles more, in planning and in driving. All three conditions again,
+on seeds not used before (70–74 with boxes, 70–72 map only, 70–78 with
+posts), six goals each. Differences are ours minus Nav2, with 95 % intervals:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 17.4 s | **15.8 s** | +1.6 s (+0.7 to +2.3) |
+| Path length | **3.69 m** | 3.79 m | −0.10 m (−0.17 to −0.02) |
+| Mean smallest gap | 0.207 m | 0.215 m | −0.008 m (−0.023 to +0.006) |
+| RMS yaw acceleration | 0.325 rad/s² | 0.323 rad/s² | +0.002 (−0.024 to +0.025) |
+| Distance from the goal | 0.117 m | 0.095 m | +0.022 m (−0.013 to +0.056) |
+| Heading error at the goal, mean | 0.06 rad | 0.21 rad | |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 16.8 s | **14.3 s** | +2.5 s (+1.6 to +3.3) |
+| Mean smallest gap | 0.228 m | 0.234 m | −0.006 m (−0.020 to +0.008) |
+| RMS yaw acceleration | 0.299 rad/s² | 0.306 rad/s² | −0.007 (−0.025 to +0.010) |
+| Distance from the goal | 0.121 m | 0.107 m | +0.014 m (−0.028 to +0.056) |
+| **Two posts:** reached | 54/54 | 54/54 | |
+| Reached without a hit | **51/54** | 40/54 | +11 (over sessions, +6 to +16) |
+| Hits | 8 | 14 | −6 (over sessions, −16 to +8) |
+| – while the robot was moving | **2** | 13 | −11 (over sessions, −17 to −6) |
+| Mean time | 21.0 s | 17.5 s | +3.5 s (−0.1 to +7.7) |
+| Mean smallest gap to a pillar | 0.212 m | 0.208 m | +0.004 m (−0.010 to +0.018) |
+| RMS yaw acceleration | 0.42 rad/s² | **0.34 rad/s²** | +0.08 (+0.05 to +0.10) |
+| Distance from the goal | 0.110 m | 0.105 m | +0.005 m (−0.014 to +0.024) |
+
+- **What it bought and cost:** gap and distance from the goal no longer differ
+  measurably from Nav2's, nor does turning except among posts. The time
+  advantage is gone: ours is now the slower one.
+- **The smallest gap of all** is still smaller with ours: 0.099 against 0.112 m
+  with boxes, 0.125 against 0.177 m map only, 0.069 against 0.109 m with posts.
+- **Two slow drives among posts:** on seed 73 two goals in a row took 97 and
+  89 s; the next longest took 42 s. The robot stood so close to something that
+  it could not move, and it took over half a minute to get to going back:
+  each failed attempt had to run out its ten seconds first. Six of the eight
+  hits are one post touching it again and again while it stood there.
+- **Office benchmark:** old and new defaults on 13 seeds, 156 runs each:
+  reached 144 → 146, contacts 12 → 11, of which own 5 → 4. More room and
+  smoother turns in all three kinds of run, for up to about 10 % more time.
+- **Limits:** seed 79 had no room for the posts, for either. Nav2 has its
+  shipped parameters throughout; tuning was done for ours only.
+
+### Winning back time
+
+The defaults above had cost the time advantage. Since then `Navigator` no
+longer creeps over the last half metre to a goal, goes back at once when it
+stands with no room to move, and samples more boldly unless a moving obstacle
+is near. Again on seeds not used before (90–94 with boxes, 90–92 map only,
+90–97 without 91 with posts), six goals each:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 15.8 s | 15.6 s | +0.3 s (−1.1 to +1.7) |
+| Mean smallest gap | 0.187 m | 0.189 m | −0.002 m (−0.018 to +0.014) |
+| RMS yaw acceleration | 0.329 rad/s² | **0.299 rad/s²** | +0.030 (+0.016 to +0.044) |
+| Distance from the goal | 0.112 m | 0.120 m | −0.009 m (−0.042 to +0.026) |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 13.7 s | 14.5 s | −0.8 s (−2.6 to +0.9) |
+| Mean smallest gap | 0.183 m | **0.206 m** | −0.022 m (−0.046 to −0.002) |
+| RMS yaw acceleration | 0.326 rad/s² | 0.308 rad/s² | +0.018 (−0.005 to +0.040) |
+| Distance from the goal | 0.139 m | 0.122 m | +0.018 m (−0.025 to +0.060) |
+| **Two posts:** reached | 42/42 | 41/42 | |
+| Reached without a hit | 40/42 | 37/42 | +3 (over sessions, 0 to +7) |
+| Hits, all while the robot was moving | 3 | 5 | −2 (over sessions, −5 to +2) |
+| Time, where both reached the goal | 20.4 s | 20.4 s | +0.1 s (−5.5 to +4.3) |
+| Path length | 4.26 m | **3.96 m** | +0.30 m (+0.04 to +0.61) |
+| Mean smallest gap to a pillar | 0.191 m | 0.206 m | −0.015 m (−0.031 to +0.001) |
+| RMS yaw acceleration | 0.46 rad/s² | **0.34 rad/s²** | +0.13 (+0.10 to +0.15) |
+| Distance from the goal | 0.109 m | 0.099 m | +0.010 m (−0.019 to +0.039) |
+
+- **What it bought:** ours is no longer the slower one, but not measurably
+  faster either. The longest drive among posts took 44 s, against 97 s
+  before; Nav2 had one of 117 s and one that ran out of time at 120 s. The
+  typical drive among posts is slower with ours: median 18.5 against 15.1 s.
+- **What it cost:** turning is slightly less smooth than Nav2's with boxes
+  again, and the gap slightly smaller map only. The smallest gap of all was
+  0.092 against 0.082 m with boxes, 0.099 against 0.128 m map only, 0.046
+  against 0.111 m with posts.
+- **A first version was measured on seeds 80–88**, and changed because of
+  what it showed. It was bolder near moving obstacles too: there it kept less
+  room than Nav2 (0.177 against 0.199 m) and turned less smoothly (0.53
+  against 0.35 rad/s²), with 42 against 36 of 48 goals reached without a hit.
+  Times were level in all three conditions.
+- **To and fro:** a narrow gap can look blocked from near and open from afar,
+  and ours went back and forth between two ways because of it. A place that
+  has turned it back twice is now avoided until the goal is reached.
+- **Office benchmark**, 13 seeds, 156 runs each, also used for tuning:
+  reached 146 → 148, without contact 138 → 142, contacts 11 → 7, of which own
+  4 → 0. Room is about 1 cm less; times are 1–4 % shorter. The contacts were
+  flattered by choosing on these seeds: on 30 new ones, 116 runs with moving
+  obstacles, the same settings had 49 contacts, 21 of them own.
+- **Limits:** seeds 91 and 98 had no room for the posts, for either. With so
+  few hits, the difference among posts is not certain. Nav2 has its shipped
+  parameters; tuning was done for ours only.
+
+### Smoother among moving obstacles
+
+Among posts ours turned far less smoothly than Nav2. The cause: `Navigator`
+allowed abrupt turns as soon as any moving obstacle was within its planning
+reach of about 4 m, so nearly always. On seeds 80–88 over 60 % of the turning
+effort came more than 1 m from any post. Now the leave to turn abruptly grows
+with how near the present plan comes to a moving obstacle's predicted way
+(`moving_alert`, 0.6 m), and even then turns are kept smoother. Seeds not
+used before (110–120 without 113 and 117 with posts, 110–114 with boxes,
+110–112 map only), six goals each:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Two posts:** reached | 54/54 | 54/54 | |
+| Reached without a hit | **51/54** | 42/54 | +9 (over sessions, +3 to +16) |
+| Hits | **3** | 35 | −32 (over sessions, −54 to −13) |
+| – while the robot was moving | 2 | 17 | |
+| Time | **19.1 s** | 24.2 s | −5.2 s (−10.7 to −0.8) |
+| – median | 17.6 s | 16.6 s | |
+| – longest | 38 s | 116 s | |
+| Path length | 4.19 m | 4.19 m | 0.00 m (−0.22 to +0.22) |
+| Mean smallest gap to a pillar | 0.207 m | 0.202 m | +0.005 m (−0.007 to +0.018) |
+| RMS yaw acceleration | 0.385 rad/s² | **0.351 rad/s²** | +0.034 (+0.008 to +0.059) |
+| Distance from the goal | 0.130 m | 0.118 m | +0.012 m (−0.014 to +0.038) |
+| **Three boxes:** reached without contact | 30/30 | 30/30 | |
+| Time | 15.5 s | 18.6 s | −3.2 s (−10.2 to +1.2) |
+| – median | 15.0 s | 14.4 s | |
+| Mean smallest gap | 0.184 m | 0.196 m | −0.013 m (−0.034 to +0.007) |
+| RMS yaw acceleration | 0.311 rad/s² | 0.303 rad/s² | +0.007 (−0.019 to +0.036) |
+| Distance from the goal | 0.130 m | **0.098 m** | +0.032 m (+0.002 to +0.062) |
+| **Map only:** reached without contact | 18/18 | 18/18 | |
+| Time | 16.0 s | 18.9 s | −3.0 s (−13.5 to +3.2) |
+| – median | 15.2 s | 13.8 s | |
+| Mean smallest gap | 0.211 m | **0.228 m** | −0.017 m (−0.034 to −0.002) |
+| RMS yaw acceleration | 0.316 rad/s² | 0.314 rad/s² | +0.002 (−0.019 to +0.025) |
+| Distance from the goal | 0.109 m | 0.103 m | +0.006 m (−0.038 to +0.047) |
+
+- **Better:** the disadvantage in smoothness among posts fell from 0.13 to
+  0.03 rad/s², though these are different seeds, and the longer way and the
+  smaller mean gap seen there before were not seen again.
+- **Still behind:** turning among posts, the gap map only and the distance
+  from the goal with boxes. The typical drive is also slower in all three
+  conditions: the mean favours ours because Nav2 now and then takes very
+  long (six drives over 40 s among posts, one of 107 s each with boxes and
+  map only), and ours never did here.
+- **A close call:** with boxes ours once came within 0.024 m of an obstacle;
+  Nav2's smallest was 0.096 m. Map only it was 0.152 against 0.177 m, and to
+  the pillars among posts 0.068 against 0.083 m.
+- **How much the hits vary:** 25 of Nav2's 35 came in three of the nine
+  sessions, often several in one drive. On seeds 90–97 it had only five,
+  against three of ours.
+- **Fast simulation of posts**, 288 runs, used for tuning: without a hit
+  281 → 286, hits 8 → 2, yaw acceleration 0.386 → 0.307 rad/s², time 19.3 →
+  19.5 s. Asking for more room there only cost time and gave none.
+- **Office benchmark**, moving obstacles: on the 13 tuning seeds it looked
+  worse (without contact 42 → 36 of 52, contacts 7 → 18, own 0 → 11), on 30
+  new seeds level (73 → 79 of 116, 49 → 46, own 21 → 17). Together 115 of 168
+  before and after. Yaw acceleration fell from 0.74 to 0.57 rad/s² on the new
+  seeds, for 0.9 s more.
+- **Limits:** seeds 113, 117 and 121 had no room for the posts, for either.
+  Nav2 failed to start once on seed 114 and was started again. It has its
+  shipped parameters; tuning was done for ours only.
+
+### In a furnished office
+
+The sandbox is one small place. `drive.py --office` builds 20 m x 20 m of
+rooms with 1 m doors and 45 pieces of furniture, laid out anew for each seed,
+with goals at least 5 m apart. Six unknown boxes (seeds 20–26) or six moving
+posts that cross the way (seeds 20–27), four goals each, none of these seeds
+used before:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| **Six posts:** reached | 31/32 | 31/32 | |
+| Reached without a hit | **31/32** | 14/32 | +17 (over sessions, +11 to +23) |
+| Hits | **1** | 31 | −30 (over sessions, −46 to −16) |
+| – while the robot was moving | 0 | 19 | |
+| Time | 67.1 s | 80.4 s | −13.4 s (−29.6 to +1.9) |
+| – median | 57.8 s | 65.5 s | |
+| Mean smallest gap to a wall or furniture | 0.163 m | 0.187 m | −0.024 m (−0.067 to +0.022) |
+| – smallest of all | 0.015 m | **0.071 m** | |
+| RMS yaw acceleration | 0.383 rad/s² | 0.351 rad/s² | +0.032 (−0.010 to +0.076) |
+| **Six boxes:** reached without contact | 28/28 | 25/28 | |
+| Time | 52.4 s | 57.3 s | −4.9 s (−13.5 to +0.4) |
+| – median | 52.7 s | 59.3 s | |
+| Mean smallest gap | 0.172 m | 0.185 m | −0.013 m (−0.033 to +0.012) |
+| – smallest of all | 0.087 m | 0.086 m | |
+| RMS yaw acceleration | 0.283 rad/s² | 0.292 rad/s² | −0.009 (−0.030 to +0.018) |
+
+Times and gaps are compared only over drives that both began at the same
+place and finished: 29 with posts, 25 with boxes.
+
+- **Clear:** far fewer hits. The times favour ours, but the intervals include
+  zero.
+- **Our failure:** on seed 22 ours dodged posts for minutes, was then held
+  between a post and furniture, and gave up within three seconds, having
+  tried three times over to go back where there was no way. Nav2 reached that
+  goal, with three hits. Since then `Navigator` waits after it could not go
+  back; the table is from before. Nav2's three failures with boxes are
+  successive goals of one session, so perhaps one cause.
+- **Close calls are ours:** 0.015 m once and 0.037 m once, against 0.071 m.
+  The robot is planned for as a circle of 0.25 m, about its reach at the rear
+  corners, with nothing to spare. The 0.024 m of the sandbox came while it
+  turned on the spot at a goal, 13 cm off towards a pillar.
+- **What costs ours time:** gaps of about 0.5 m that open and close in the
+  costmap as it comes nearer, and doorways in which a post goes back and
+  forth, where it waits for up to two minutes.
+- **Tried and left out:** an extra cost for places that barely fit
+  (`CostmapPlannerConfig::tight_penalty`). It halved the time of the drives
+  it was made for and lengthened others as much: on seeds 1–4, −2.8 s with
+  boxes (−11.8 to +3.7) and +0.8 s with posts (−14.8 to +19.8). It is off.
+
+#### Again, after the wait was added
+
+`Navigator` now waits after it could not go back. Same task with posts, on
+seeds 40–47, none used before, both stacks:
+
+| | Ours | Nav2 | Difference |
+|---|---|---|---|
+| Reached | 32/32 | 32/32 | |
+| Reached without a hit | **30/32** | 9/32 | +21 (over sessions, +16 to +26) |
+| Hits | **3** | 51 | −48 (over sessions, −76 to −25) |
+| – while the robot was moving | 3 | 32 | |
+| Time | 62.2 s | 66.2 s | −4.0 s (−15.3 to +5.8) |
+| – median | 51.5 s | 53.4 s | |
+| Mean smallest gap to a wall or furniture | 0.185 m | 0.207 m | −0.022 m (−0.055 to +0.010) |
+| – smallest of all | 0.035 m | 0.029 m | |
+
+- **The hits are ours to fix too:** all three are one post on seed 40.
+- **The failure is gone where it was seen:** seed 22 now reaches all four
+  goals, with three hits by the post in that doorway instead of one. Whether
+  the wait was needed on seeds 40–47 was not recorded.
+- **Room to walls is unsolved.** Planning for a radius of 0.28 m instead of
+  0.25 m kept 0.096 m at least on seeds 20–27 (0.045 m without), but drives
+  became 4 m longer (0.3 to 9.3) and 12 s slower (−2 to +29) against the
+  version in the table above. It was left at 0.25 m; where there is room to
+  spare, `robot_radius` can be set larger.
+
+#### Posts that go back and forth in the way
+
+On layout 40 of the table above, one post goes up and down in a doorway and
+another right by a goal. The robot used to dodge each time they came, and gave
+up in some drives. Now:
+
+- `MovingObstacleTracker` learns the two ends of such a line and predicts the
+  turns. It relies on them from the third turn on, and only while the obstacle
+  keeps turning where expected; a stop or turn forced by the robot does not
+  count against it.
+- `Navigator` makes these lines costly in its map, so it prefers a way around.
+- Where the way does cross one, `plan_in_time` searches in space and time, in
+  the spirit of SIPP (Phillips and Likhachev, 2011), for where to wait and when
+  to go. The robot waits there facing its way, and does not rest on the line.
+
+In Gazebo, against our version before this (Nav2 was not run again):
+
+| | Before | Now |
+|---|---|---|
+| Layout 40, three drives of 4 goals: reached | 9/12 | **12/12** |
+| – hits | 8 | **1** |
+| – second goal, through the doorway | 146 s, 268 s, failed | 77–81 s |
+| – fourth goal, by the post | 180 s, two failed | 62–73 s |
+| Layouts 66–69, none used before: reached | 15/16 | 16/16 |
+| – hits | 1, and once a wall | 0 |
+| – time, 14 goals both reached | 77.0 s | 61.7 s (−53.1 to +0.8) |
+
+- **Layout 40 was used to develop this**, so it shows that the case is solved,
+  not how often it helps. Layouts 66–69 are too few to prove a gain. The
+  version just before the last fix was level with the old one on six other
+  unused layouts (60–65): 24/24 reached without a hit by both.
+- **In the fast simulation, 76 unused layouts**, with late scans and commands
+  as on a real robot: 302 of 304 goals reached instead of 300, hits 7 instead
+  of 19, and 7 to 12 s less per goal. Without the delays only a few seconds
+  are gained, and hits stay the same within chance.
+- **Posts that turn at random places** are not predicted; for them nothing
+  measurable changed.
+- With those delays the robot at times turned on the spot for minutes, before
+  and after this change. That is solved next.
+
+#### A post through the middle of the only door
+
+On layout 86 a post goes up and down through the only door of a room, 1 m
+wide, so the robot has to slip in during the few seconds the post is out of it.
+It lost minutes there, although the planner kept finding a way. Now the timed
+way includes the time turns take and leads through the door also from beside
+the post's line; the robot keeps to a way once chosen instead of changing
+sides; the learned line outlasts a pose that is off for a moment; and the way
+needs 2 cm of room to the post instead of 8 cm, as tracked obstacles look some
+5 cm larger than they are.
+
+| | Before | Now |
+|---|---|---|
+| Gazebo, layout 86, first goal, three drives | 215 s, 274 s, timeout | 184 s, 66 s, 204 s |
+| – reached, all goals | 10/12 | 12/12 |
+| – hits | 1 | 0 |
+| Gazebo, layouts 91–94, not used before: reached, hits | 16/16, 0 | 16/16, 0 |
+| – mean time | 66.7 s | 62.0 s |
+| Fast simulation, layout 86, first goal, 16 drives | 237 s | 127 s |
+| – reached, all goals | 51/64 | 60/64 |
+| Fast simulation, 52 unused layouts: reached | 207/208 | 207/208 |
+| – hits | 6 | 4 |
+| – mean time | **52.4 s** | 53.4 s (+0.3 to +1.8) |
+
+(A timeout counts as 300 s in the mean times.)
+
+- **Shorter, not solved:** two of the three drives in Gazebo still took about
+  three minutes for a way of some 6 m.
+- **It costs about a second per goal** on ordinary layouts in the fast
+  simulation. The four layouts in Gazebo are too few to tell.
+- **Layout 86 was used to develop this**, and the room of 2 cm was chosen on
+  it, so expect less elsewhere.
+- **Looking for another way** after 20 s without progress did not help: there
+  is no other door.
+- A search takes 13 ms in the middle and 25 ms at most, 0.3 % of a core over a
+  drive.
+
+#### Bases that act late on commands
+
+A controller that does not know its commands take effect late corrects again
+what it has already corrected, and the robot can keep turning on the spot.
+`command_delay` had to be measured and set by hand. `CommandDelay` now learns
+it while driving: it plays the commands sent to a model of the base for every
+delay from 0 to 0.5 s, and believes the one closest to the reported speeds.
+`command_delay` is only where it starts; `learn_command_delay: false` keeps it
+fixed.
+
+Fast simulation, scans and commands 0.1 s late, the delay not told, 76 layouts
+not used to develop this, 304 goals:
+
+| | Before | Now |
+|---|---|---|
+| Goals with more than two turns in one go | 73 | **8** |
+| – more than five | 44 | **0** |
+| Reached | 302 | 304 |
+| Hits | 7 | 4 |
+| Mean time, a failure counted as 300 s | 75.0 s | **51.0 s** |
+
+- **Other bases** (7 layouts, 28 goals each, learning off and on, all
+  reached): commands 0.2 s late 73.9 → 58.7 s, 0.3 s late 77.4 → 55.3 s, half
+  the acceleration 66.2 → 58.2 s, motors with a lag of 0.15 s 74.9 → 62.5 s.
+  Without a delay 58.0 s both times.
+- **Nothing gained or lost** where the delay was already right.
+- **Limits:** the base must report its speeds, and it takes some driving with
+  changing speeds until the delay is known.
+
+In Gazebo, layouts 70–73, none used before, 16 goals each:
+
+| | Before | Now |
+|---|---|---|
+| Commands made 0.15 s late: reached, hits | 16, 0 | 15, 0 |
+| – time, 14 goals comparable | 86.5 s | **55.9 s** (−48.5 to −15.5) |
+| – most turns in one go | 9.8 | 1.1 |
+| As they are: reached, hits | 16, 0 | 16, 0 |
+| – time | 61.4 s | 70.1 s (−3.0 to +23.4) |
+
+- It learned 0.15 to 0.20 s with the late commands, and 0 to 0.05 s without.
+- **The one failure** was on layout 73, where a post goes back and forth
+  through a doorway every ten seconds. The robot stood in front of it for
+  minutes without a way, and did not turn. In 24 drives through that layout in
+  the fast simulation, 96 of 96 goals were reached, and 93 before.
+  Two more drives each through it in Gazebo reached 8 of 8 both before and now,
+  in 88 and 77 s per goal. The next section
+  looks into it.
+- **Without late commands** the longer time is within chance, and the delay it
+  used was nearly always the same 0 s as before. The fast simulation, 16
+  drives through each of these layouts, gives 52.9 and 53.0 s.
+
+#### Laying the scan over the map
+
+The recordings of those waits showed another cause than the posts. AMCL's pose
+was off by 10 cm in the median, 20 to 30 cm at worst, and by 1 to 4°. Walls
+then seemed to stand beside themselves and looked like obstacles that move,
+five to seven of them at all times. Posts seemed to leave their line, so their
+turns were predicted a third of the time only, and a doorway looked closed that
+was not. The robot went to and fro between two routes instead of waiting for
+the post.
+
+`Navigator` now lays each scan over the map (at most 180 points, matched to the
+nearest walls) and corrects the pose with it. Between scans it goes by the
+reported speeds, so the localizer's jumps no longer reach the controller. Where
+the scan does not fit the map, five times in a row, the localizer is believed
+as before. `Navigator::pose` tells the corrected pose;
+`NavigatorConfig::align_to_map: false` turns this off. The tracker also counts
+a turn at a known end of the line if the post was out of sight before.
+
+Scans recorded in six Gazebo drives, played back:
+
+| | Before | Now |
+|---|---|---|
+| Things wrongly taken for moving, at any time | 5.7 | **0.2** |
+| Posts whose turns are predicted, share of the time | 30 % | **67 %** |
+| Error of the position predicted for 5 s later | 1.0 m | **0.42 m** |
+
+With AMCL-like errors made up for the purpose, the corrected pose was off by
+1.1 cm in the median and 2 cm at the 90th percentile.
+
+In Gazebo, layouts 74–79, none used before, one drive of 4 goals each:
+
+| | Before | Now |
+|---|---|---|
+| Reached | 20/24 | **24/24** |
+| Hits | 0 | 0 |
+| Time, the 20 goals both reached | 67.7 s | 59.5 s (−21.2 to +2.6) |
+| Standing within half a metre for over 12 s | 298 of 1709 s | 73 of 1508 s |
+
+- **The four failures** are one event: on layout 77 the robot came to stand
+  2 cm from a wall, on a place its map called blocked, and did not get away
+  for the rest of the drive. Without that layout it stood still for 78 s
+  before and 44 s now. One event does not tell how often this helps.
+- **The time** is within chance. On layouts 73 and 40, where this was
+  developed, it went from 82.2 to 60.9 s per goal, and the goal that had taken
+  217 s took 107 s; there was one hit by a post, and none before.
+- **Not nearer to the goal:** 13 cm off on average both times.
+- **In the fast simulation nothing changed beyond chance:** 26 unused layouts,
+  in five settings with exact poses or AMCL-like errors, 520 goals each, all
+  reached by both; 12 hits before and 13 now, times between 1.8 s shorter and
+  0.5 s longer. That simulation does not show the trouble seen in Gazebo.
+- **Limits:** along a bare corridor the scan does not tell how far along it the
+  robot is, and the localizer's word is kept. A pose more than half a metre or
+  20° off is not corrected. The robot still waits 13 to 18 s at times where
+  posts pass.
+
+#### Going slowly through tight places: tried, left off
+
+`DiffDriveMppiConfig` has `tight_speed`, a lower top speed where the way only
+just fits, and `tight_weight`, a cost for coming closer to walls there than the
+path does. `Navigator` uses neither:
+
+- **Going slowly** made the robot turn back before a gap of 50 cm in Gazebo
+  (layout 85) in 8 of 8 drives, against 2 of 6
+  without. In the fast simulation (208 goals) it brought no more room and took
+  61.8 instead of 60.1 s per goal, which may be chance.
+- **The cost alone** (weight 120) gave 0.7 cm more room on average (0.3 to 1.0)
+  over 416 unused goals of the fast simulation, with 22 passes closer than 10 cm
+  instead of 31, which may be chance. In Gazebo, layouts 85–90, it reached 22 of
+  24 goals and all 24 without it; both failures were waits of 300 s at one spot
+  of layout 86, where the robot without it lost some 200 s too. That may be
+  chance, but it is no reason to turn it on.
+- **Correction to the fast simulation:** until here it drove a robot of radius
+  0.22 m with accelerations of 2.5 m/s² and 3.2 rad/s², easier than Gazebo's
+  0.25 m, 1.0 m/s² and 2.0 rad/s². The figures from it further up compare
+  versions under those easier terms. A first gain of a fifth fewer close passes
+  was found that way and did not hold with Gazebo's values.
+
+### Memory
+
+`scripts/parity/gazebo/memory.py` runs `navigator_node` or Nav2 on square
+maps of any size (the offices above, side by side, at 5 cm) with a point robot
+that follows `/cmd_vel`, sent to the opposite corner. Counted is what sits
+between the localizer and `/cmd_vel`, as proportional set size, so that
+shared libraries count once; median over the first 15 s of the drive:
+
+| Map | Ours | Ours, map read from disk | Nav2, one process each | – without route, docking and waypoint servers | Nav2, composed |
+|---|---|---|---|---|---|
+| 20 m x 20 m | **20 MB** | | 272 MB | 209 MB | 171–172 MB |
+| 100 m x 100 m | **30 MB** | | 424 MB | 347 MB | 656–701 MB |
+| 200 m x 200 m | 43 MB | **26 MB** | 829 MB | 706 MB | 800–818 MB |
+| CPU time, 200 m (one core = 100 %) | **8 %** | 9 % | 146 % | 134 % | 122–125 % |
+
+In the Gazebo office, before the CPU savings below, ours took 21 MB and 11 %
+of a core, Nav2 281 MB and 114 %, or 218 MB and 92 % without the three servers
+ours has no part for.
+
+- **How:** of a map larger than 50 m only that much around the robot is held
+  cell by cell. The rest is run-length encoded in tiles of 10 m, 0.7 MB for
+  the 16 million cells of the largest map, or stays on disk. Autoware loads
+  its point cloud maps in tiles in the same way. Routes to goals further away
+  go over a graph of the places where one can cross from tile to tile, after
+  HPA* (Botea, Müller and Schaeffer, 2004).
+- **CPU time:** the controller still tries 2000 motions of 56 steps, 20 times
+  a second, but scores them step by step, several at once (SIMD), without storing their
+  paths, and reads its random numbers from a
+  table made once. One cycle takes 1.17 instead of 1.63 ms. Between steps
+  the node sleeps until the next one is due instead of looking every 2 ms.
+  On the 20 m map that is 6.9 % instead of 9.6 % of a core while driving and
+  0.9 % instead of 2.2 % at rest.
+- **Not fewer motions:** 1000 would halve the cycle again, but among moving
+  boxes (279 drives over 71 layouts in the fast simulation) the robot then
+  ran into something by its own fault in 39 and 40 drives. With 2000 it was
+  30 and 33, and before these savings 22, 32 and 33, each figure with other
+  random numbers.
+- **The drives after these savings:** in the Gazebo office with posts, layouts
+  40–47, 31 of 32 goals were reached instead of 32, 30 without a hit as
+  before, with 1 hit instead of 3 and in the same time. The one failure, on
+  layout 40, was in front of a post that goes back and forth right by the
+  goal. Three drives through that layout with each version failed at 1 of 12
+  goals before and 3 of 12 after: too few to tell chance from a loss.
+- **What it costs:** routes are no longer the best possible. On 40 pairs of
+  places each, their cost was 1.3 % above that of a search of the whole map
+  at 100 m (5.7 % at worst) and 3.0 % at 200 m (9.1 % at worst). Making the
+  graph took 0.6 and 2.8 s on four cores, once at the start. Planning at
+  200 m came down from 252 to 45 ms on average.
+- **Before this**, ours could not cross such maps at all: at 100 m the search
+  hit its limit of a million cells before it got to the opposite corner.
+- **Not remembered:** obstacles seen earlier are forgotten once they are out
+  of the window, so a blocked passage far away is found blocked again on the
+  next visit.
+- **Limits:** Nav2 has its shipped parameters. A rolling global costmap would
+  save it memory too, but then goals must lie inside it. ROS's own share is
+  in all figures. One run each for ours, one or two for Nav2, and maps with
+  long runs of equal cells; a map from noisy scans packs less well.
+
+## Next steps
+
+1. Slow down where an obstacle may come out of a doorway; gaps close to the robot's width;
+   our SLAM on the MIT Killian Court log, whose map is still wrong
+   ([datasets](datasets.md)).
+2. Cost penalty in costmap-backed Hybrid-A*.
+3. In Gazebo: shorter waits still at the door of layout 86, more room to spare
+   when passing and turning, less waiting at doorways and dodging of posts; then a real robot.

@@ -1300,48 +1300,6 @@ fn rms(values: &[f64]) -> f64 {
     (sum / values.len() as f64).sqrt()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn coupled_continuity_profile_preserves_c2_waypoint_acceleration() {
-        let case = coupled_continuity_drone_trajectory_cases()
-            .into_iter()
-            .next()
-            .expect("coupled continuity cases should exist");
-        let segment_durations = distance_scaled_durations(&case);
-        let profile = derive_coupled_continuity_profile(&case, &segment_durations);
-        let n = case.waypoints.len();
-
-        for index in 0..n {
-            let prev = (index + n - 1) % n;
-            let next = (index + 1) % n;
-            let prev_end = cubic_segment_end_acceleration(
-                case.waypoints[index] - case.waypoints[prev],
-                segment_durations[prev],
-                profile.velocities[prev],
-                profile.velocities[index],
-            );
-            let next_start = cubic_segment_start_acceleration(
-                case.waypoints[next] - case.waypoints[index],
-                segment_durations[index],
-                profile.velocities[index],
-                profile.velocities[next],
-            );
-
-            assert!(
-                (prev_end - next_start).norm() < 1e-8,
-                "waypoint {index} lost coupled acceleration continuity: prev_end={prev_end:?}, next_start={next_start:?}"
-            );
-            assert!(
-                (profile.accelerations[index] - prev_end).norm() < 1e-8,
-                "stored acceleration should match the coupled continuity solution at waypoint {index}"
-            );
-        }
-    }
-}
-
 /// Metrics for one case/variant/gain-set triple in a gain sensitivity sweep.
 #[derive(Debug, Clone)]
 pub struct GainSweepMetrics {
@@ -1418,5 +1376,47 @@ pub fn evaluate_lateral_gain_case(
         mean_thrust_n,
         max_thrust_n,
         mean_torque_norm_nm,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coupled_continuity_profile_preserves_c2_waypoint_acceleration() {
+        let case = coupled_continuity_drone_trajectory_cases()
+            .into_iter()
+            .next()
+            .expect("coupled continuity cases should exist");
+        let segment_durations = distance_scaled_durations(&case);
+        let profile = derive_coupled_continuity_profile(&case, &segment_durations);
+        let n = case.waypoints.len();
+
+        for index in 0..n {
+            let prev = (index + n - 1) % n;
+            let next = (index + 1) % n;
+            let prev_end = cubic_segment_end_acceleration(
+                case.waypoints[index] - case.waypoints[prev],
+                segment_durations[prev],
+                profile.velocities[prev],
+                profile.velocities[index],
+            );
+            let next_start = cubic_segment_start_acceleration(
+                case.waypoints[next] - case.waypoints[index],
+                segment_durations[index],
+                profile.velocities[index],
+                profile.velocities[next],
+            );
+
+            assert!(
+                (prev_end - next_start).norm() < 1e-8,
+                "waypoint {index} lost coupled acceleration continuity: prev_end={prev_end:?}, next_start={next_start:?}"
+            );
+            assert!(
+                (profile.accelerations[index] - prev_end).norm() < 1e-8,
+                "stored acceleration should match the coupled continuity solution at waypoint {index}"
+            );
+        }
     }
 }

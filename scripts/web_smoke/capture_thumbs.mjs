@@ -53,8 +53,11 @@ const shots = [
   { name: 'localization', query: 'tab=localization', wait: 9000 },
   { name: 'arena', query: 'tab=arena', wait: 9000 },
   { name: 'mppi', query: 'tab=mppi', wait: 1200 },
+  { name: 'drive-replay', query: 'tab=replay&replay_sample=door&replay_at=60', wait: 9000, size: [1280, 720], scale: 2 },
   { name: 'pushing', query: 'tab=pushing', wait: 600 },
   { name: 'admm', query: 'tab=admm', wait: 2600 },
+  { name: 'plan-replay', query: 'tab=plan&plan_sample=table', wait: 4000, size: [1280, 720], scale: 2 },
+  { name: 'your-arm', query: 'tab=urdf&urdf_sample=arm&urdf_box=1', wait: 1200, size: [1280, 720], scale: 2 },
   { name: 'drone', query: 'tab=drone&frame=30&playing=0&camera=chase&cinema=1', wait: 500, size: [1280, 760] },
 ];
 
@@ -74,14 +77,17 @@ const server = createServer(async (request, response) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}/`;
 
-const browser = await chromium.launch({
+// eframe sizes its framebuffer by the display's scale, so the browser has to
+// be started with it (see web_smoke.mjs).
+const launch = (scale) => chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
-  args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+  args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', `--force-device-scale-factor=${scale}`],
 });
 await mkdir(out, { recursive: true });
 for (const shot of shots.filter((s) => !only.length || only.includes(s.name))) {
   const [width, height] = shot.size ?? [1040, 640];
-  const page = await browser.newPage({ viewport: { width, height } });
+  const browser = await launch(shot.scale ?? 1);
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: shot.scale ?? 1 });
   await page.goto(`${base}?${shot.query}`, { waitUntil: 'load' });
   await page.waitForTimeout(3000);
   if (shot.name === 'drone') {
@@ -101,7 +107,6 @@ for (const shot of shots.filter((s) => !only.length || only.includes(s.name))) {
   }
   await page.screenshot(options);
   console.log(`captured ${shot.name}`);
-  await page.close();
+  await browser.close();
 }
-await browser.close();
 server.close();

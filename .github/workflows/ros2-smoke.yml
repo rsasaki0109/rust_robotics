@@ -80,8 +80,11 @@ jobs:
           ros-jazzy-turtlebot3-description \
           ros-jazzy-turtlebot3-gazebo
 
+    # Pinned: safe_drive (SAFE_DRIVE_REF, and its main branch as of 2026-12-26)
+    # imports `std::intrinsics::transmute`, which Rust 1.101 denies
+    # (`unstable_imports`). 1.100.1 is the toolchain of the last green run.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@1.100.1
 
     - name: Cache cargo
       uses: actions/cache@v4

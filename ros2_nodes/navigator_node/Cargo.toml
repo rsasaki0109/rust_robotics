@@ -1,0 +1,11 @@
+[package]
+name = "navigator_node"
+version = "0.1.0"
+edition = "2021"
+description = "ROS2 node around rust_robotics::navigation::Navigator using safe_drive"
+
+[dependencies]
+safe_drive = { version = "0.4.3", features = ["jazzy"] }
+rust_robotics = { path = "../../crates/rust_robotics", default-features = false, features = ["planning", "control"] }
+
+[workspace]

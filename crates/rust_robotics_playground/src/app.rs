@@ -3,15 +3,18 @@
 use crate::admm_formation::AdmmFormationDemo;
 use crate::arm::ArmDemo;
 use crate::controller_arena::ControllerArenaDemo;
+use crate::drive_replay::DriveReplayDemo;
 use crate::drone_race::DroneRaceDemo;
 use crate::engagement::Experiment;
 use crate::grid_planners::GridPlannerDemo;
 use crate::localization::LocalizationDemo;
 use crate::mppi::MppiDemo;
 use crate::parking::ParkingDemo;
+use crate::plan_replay::PlanReplayDemo;
 use crate::pushing::PushingDemo;
 use crate::sampling::SamplingDemo;
 use crate::slam::SlamDemo;
+use crate::your_arm::YourArmDemo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaygroundTab {
@@ -26,6 +29,9 @@ enum PlaygroundTab {
     Pushing,
     Arm,
     DroneRace,
+    DriveReplay,
+    PlanReplay,
+    YourArm,
 }
 
 pub struct PlaygroundApp {
@@ -41,6 +47,9 @@ pub struct PlaygroundApp {
     pushing_demo: PushingDemo,
     arm_demo: ArmDemo,
     drone_race_demo: DroneRaceDemo,
+    drive_replay_demo: DriveReplayDemo,
+    plan_replay_demo: PlanReplayDemo,
+    your_arm_demo: YourArmDemo,
     share_status: Option<&'static str>,
     onboarding_step: Option<u8>,
     recent_experiments: Vec<Experiment>,
@@ -80,11 +89,20 @@ impl PlaygroundApp {
         let mut arm_demo = ArmDemo::default();
         arm_demo.apply_share_query(&query);
         drone_race_demo.apply_share_query(&query);
+        let mut drive_replay_demo = DriveReplayDemo::default();
+        drive_replay_demo.apply_share_query(&query);
+        let mut plan_replay_demo = PlanReplayDemo::default();
+        plan_replay_demo.apply_share_query(&query);
+        let mut your_arm_demo = YourArmDemo::default();
+        your_arm_demo.apply_share_query(&query);
+        #[cfg(target_arch = "wasm32")]
+        crate::files::listen(&cc.egui_ctx);
         crate::engagement::track("playground_loaded");
         if !query.is_empty() {
             crate::engagement::track("shared_experiment_opened");
         }
-        Self {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut app = Self {
             tab,
             grid_demo,
             sampling_demo,
@@ -97,6 +115,9 @@ impl PlaygroundApp {
             pushing_demo,
             arm_demo,
             drone_race_demo,
+            drive_replay_demo,
+            plan_replay_demo,
+            your_arm_demo,
             share_status: None,
             onboarding_step: (!crate::engagement::onboarding_complete() && query.is_empty())
                 .then_some(0),
@@ -106,6 +127,59 @@ impl PlaygroundApp {
                 .then(crate::engagement::last_query)
                 .flatten(),
             touch_sized: None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = std::env::args_os().nth(1) {
+            let path = std::path::Path::new(&path);
+            match crate::files::around(path) {
+                Some(folder) => app.open_robot(folder),
+                None => app.open(crate::files::read(path)),
+            }
+        }
+        app
+    }
+
+    /// Shows a recording in the tab it is for.
+    fn open(&mut self, file: crate::files::Opened) {
+        let file = match file {
+            Ok((name, bytes)) if crate::files::of_robot(&name) => {
+                let handle = crate::files::Handle::Bytes(bytes.into());
+                return self.open_robot(vec![(name, handle)]);
+            }
+            other => other,
+        };
+        let tab = match &file {
+            Ok((_, bytes)) if crate::plan_replay::is_plan(bytes) => PlaygroundTab::PlanReplay,
+            Ok((_, bytes)) if crate::drive_replay::is_drive(bytes) => PlaygroundTab::DriveReplay,
+            // Whoever is asked says what is wrong with it.
+            _ if self.tab == PlaygroundTab::PlanReplay => PlaygroundTab::PlanReplay,
+            _ => PlaygroundTab::DriveReplay,
+        };
+        match tab {
+            PlaygroundTab::PlanReplay => self.plan_replay_demo.open(file),
+            _ => self.drive_replay_demo.open(file),
+        }
+        self.select_tab(tab);
+    }
+
+    /// Shows an arm from the files of its description.
+    fn open_robot(&mut self, folder: crate::files::Folder) {
+        self.your_arm_demo.open(folder);
+        self.select_tab(PlaygroundTab::YourArm);
+    }
+
+    /// Files dropped anywhere on the page, or chosen.
+    fn take_files(&mut self, ctx: &egui::Context) {
+        if let Some(folder) = crate::files::folder(ctx) {
+            return self.open_robot(folder);
+        }
+        let file = crate::files::dropped(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let file = file
+            .or_else(|| self.drive_replay_demo.picked())
+            .or_else(|| self.plan_replay_demo.picked());
+        if let Some(file) = file {
+            self.open(file);
         }
     }
 
@@ -122,6 +196,9 @@ impl PlaygroundApp {
             PlaygroundTab::Pushing => "Pushing",
             PlaygroundTab::Arm => "Arm Lab",
             PlaygroundTab::DroneRace => "Drone Race",
+            PlaygroundTab::DriveReplay => "Drive Replay",
+            PlaygroundTab::PlanReplay => "Plan Replay",
+            PlaygroundTab::YourArm => "Your Arm",
         }
     }
 
@@ -138,6 +215,9 @@ impl PlaygroundApp {
             PlaygroundTab::Pushing => self.pushing_demo.share_query(),
             PlaygroundTab::Arm => self.arm_demo.share_query(),
             PlaygroundTab::DroneRace => self.drone_race_demo.share_query(),
+            PlaygroundTab::DriveReplay => self.drive_replay_demo.share_query(),
+            PlaygroundTab::PlanReplay => self.plan_replay_demo.share_query(),
+            PlaygroundTab::YourArm => self.your_arm_demo.share_query(),
         }
     }
 
@@ -162,6 +242,9 @@ impl PlaygroundApp {
         }
         self.drone_race_demo.apply_share_query(query);
         self.arm_demo.apply_share_query(query);
+        self.drive_replay_demo.apply_share_query(query);
+        self.plan_replay_demo.apply_share_query(query);
+        self.your_arm_demo.apply_share_query(query);
         self.share_status = None;
     }
 
@@ -275,6 +358,15 @@ impl PlaygroundApp {
             PlaygroundTab::DroneRace => {
                 "Fly a 3D quadrotor race: five gates, three cameras, one autonomous pilot."
             }
+            PlaygroundTab::DriveReplay => {
+                "Why did the robot not arrive? Open a recorded drive, go back and forth, and ask."
+            }
+            PlaygroundTab::PlanReplay => {
+                "Why does the arm find no path? Open a recorded plan, see what touches, try what helps."
+            }
+            PlaygroundTab::YourArm => {
+                "Drop the folder with the URDF or xacro file of your robot: see what is wrong with it, and let the arm plan."
+            }
         }
     }
 }
@@ -293,12 +385,15 @@ impl PlaygroundTab {
             "pushing" => Some(Self::Pushing),
             "arm" => Some(Self::Arm),
             "drone" => Some(Self::DroneRace),
+            "replay" => Some(Self::DriveReplay),
+            "plan" => Some(Self::PlanReplay),
+            "urdf" => Some(Self::YourArm),
             _ => None,
         }
     }
 }
 
-const TABS: [PlaygroundTab; 11] = [
+const TABS: [PlaygroundTab; 14] = [
     PlaygroundTab::GridPlanners,
     PlaygroundTab::Sampling,
     PlaygroundTab::Parking,
@@ -310,13 +405,16 @@ const TABS: [PlaygroundTab; 11] = [
     PlaygroundTab::Pushing,
     PlaygroundTab::Arm,
     PlaygroundTab::DroneRace,
+    PlaygroundTab::DriveReplay,
+    PlaygroundTab::PlanReplay,
+    PlaygroundTab::YourArm,
 ];
 
 /// Below this width \[points\] the controls move below the scene (phones).
 const NARROW_WIDTH: f32 = 700.0;
 /// Below this width \[points\] the tab row no longer fits the header and
 /// becomes a drop-down.
-const TAB_ROW_WIDTH: f32 = 1520.0;
+const TAB_ROW_WIDTH: f32 = 1740.0;
 
 impl PlaygroundApp {
     fn controls_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -332,6 +430,9 @@ impl PlaygroundApp {
             PlaygroundTab::Pushing => self.pushing_demo.controls(ctx, ui),
             PlaygroundTab::Arm => self.arm_demo.controls(ctx, ui),
             PlaygroundTab::DroneRace => self.drone_race_demo.controls(ctx, ui),
+            PlaygroundTab::DriveReplay => self.drive_replay_demo.controls(ctx, ui),
+            PlaygroundTab::PlanReplay => self.plan_replay_demo.controls(ctx, ui),
+            PlaygroundTab::YourArm => self.your_arm_demo.controls(ctx, ui),
         }
     }
 
@@ -348,6 +449,9 @@ impl PlaygroundApp {
             PlaygroundTab::Pushing => self.pushing_demo.scene(ctx, ui),
             PlaygroundTab::Arm => self.arm_demo.scene(ctx, ui),
             PlaygroundTab::DroneRace => self.drone_race_demo.scene(ctx, ui),
+            PlaygroundTab::DriveReplay => self.drive_replay_demo.scene(ctx, ui),
+            PlaygroundTab::PlanReplay => self.plan_replay_demo.scene(ctx, ui),
+            PlaygroundTab::YourArm => self.your_arm_demo.scene_ui(ctx, ui),
         }
     }
 
@@ -459,6 +563,7 @@ impl eframe::App for PlaygroundApp {
             .begin_frame(ctx, self.tab == PlaygroundTab::Slam);
         self.admm_demo
             .begin_frame(ctx, self.tab == PlaygroundTab::AdmmFormation);
+        self.take_files(ctx);
         let screen = ctx.screen_rect();
         let narrow = screen.width() < NARROW_WIDTH
             || (self.tab == PlaygroundTab::DroneRace && screen.height() < 520.0);

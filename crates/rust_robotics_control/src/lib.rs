@@ -3,8 +3,8 @@
 //! Control and path tracking algorithms for the RustRobotics workspace.
 //!
 //! With default features disabled this crate is `no_std` (plus `alloc`) and
-//! the Tier 1 controllers — PID, Pure Pursuit, Stanley, and LQR Steer — build
-//! for bare-metal targets such as `thumbv7em-none-eabihf`. The sampling and
+//! the Tier 1 controllers — PID, Pure Pursuit, Regulated Pure Pursuit,
+//! Stanley, and LQR Steer — build for bare-metal targets such as `thumbv7em-none-eabihf`. The sampling and
 //! optimization-based controllers (MPPI, MPC, cgmres, pusher-slider, racing,
 //! consensus ADMM, ...) need `std` for random number generation or the clarabel
 //! solver and are compiled only when the `std` feature is enabled.
@@ -12,6 +12,8 @@
 #[macro_use]
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod diff_drive_mppi;
 #[cfg(feature = "std")]
 pub mod experiments;
 
@@ -27,12 +29,16 @@ pub mod behavior_tree;
 pub mod cbf_safety_filter;
 #[cfg(feature = "std")]
 pub mod cgmres_nmpc;
+pub mod collision_monitor;
+pub mod command_delay;
 #[cfg(feature = "std")]
 pub mod controller_arena;
 #[cfg(feature = "std")]
 pub mod ddp;
 #[cfg(feature = "std")]
 pub mod drone_3d_trajectory;
+#[cfg(feature = "std")]
+pub mod evasive_monitor;
 #[cfg(feature = "std")]
 pub mod feedback_linearization;
 #[cfg(feature = "std")]
@@ -50,6 +56,8 @@ pub mod minimum_snap_trajectory;
 pub mod model_predictive_trajectory_generator;
 #[cfg(feature = "std")]
 pub mod move_to_pose;
+#[cfg(feature = "std")]
+pub mod moving_obstacle_tracker;
 #[cfg(feature = "std")]
 pub mod mpc;
 #[cfg(feature = "std")]
@@ -76,6 +84,8 @@ pub mod racing_mppi_powertrain;
 pub mod racing_mppi_quadrotor;
 #[cfg(feature = "std")]
 pub mod rear_wheel_feedback;
+pub mod recovery;
+pub mod regulated_pure_pursuit;
 #[cfg(feature = "std")]
 pub mod rocket_landing;
 #[cfg(feature = "std")]
@@ -88,6 +98,7 @@ pub mod stanley_controller;
 pub mod state_machine;
 #[cfg(feature = "std")]
 pub mod two_joint_arm_control;
+pub mod velocity_smoother;
 
 // Re-exports
 #[cfg(feature = "std")]
@@ -162,6 +173,9 @@ pub use racing_mppi_quadrotor::{
 };
 #[cfg(feature = "std")]
 pub use rear_wheel_feedback::{RearWheelFeedbackConfig, RearWheelFeedbackController};
+pub use regulated_pure_pursuit::{
+    RegulatedPurePursuit, RegulatedPurePursuitConfig, RppCommand, RppMode,
+};
 pub use stanley_controller::{StanleyConfig, StanleyController};
 #[cfg(feature = "std")]
 pub use state_machine::StateMachine;
