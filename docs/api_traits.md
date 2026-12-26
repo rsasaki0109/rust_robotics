@@ -123,10 +123,18 @@ an entry in the release notes.
 CI runs `obi1kenobi/cargo-semver-checks-action` over the published crates
 (`rust_robotics_core`, `rust_robotics_optimization`, `rust_robotics_planning`,
 `rust_robotics_localization`, `rust_robotics_control`, `rust_robotics_mapping`,
-`rust_robotics_slam`, `rust_robotics_viz`) with `continue-on-error: true` —
-advisory today. Once 0.3.0 declares the stability contract, flip it to a hard
-gate so a Tier 1 break fails CI. `rust_robotics_playground` and
-`rust_robotics_embedded_demo` are not published and are excluded from the check.
+`rust_robotics_slam`, `rust_robotics_viz`, `rust_robotics`) against their last
+release on crates.io.
+
+It is advisory (`continue-on-error: true`): the job is green even when it finds
+something, so read its log. Until December 2026 the names were separated by
+spaces, and it checked nothing. `[Unreleased]` breaks two crates outside
+Tier 1 (see `CHANGELOG.md`), so it can become a hard gate once the version is
+0.4.0.
+
+`rust_robotics_manipulation` is not on crates.io yet; add it after its first
+release. `rust_robotics_playground` and `rust_robotics_embedded_demo` are not
+published.
 
 ## Frozen corpus
 

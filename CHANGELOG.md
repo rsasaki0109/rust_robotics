@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+The next release has to be 0.4.0. Found by `cargo semver-checks` against 0.3.0:
+- `rust_robotics_optimization`: `LinearSolver` has the new variant
+  `BlockSparseCholesky`. A `match` without `_` needs an arm for it.
+- `rust_robotics_slam`: `LidarGraphSlamConfig` has the new fields
+  `loop_drift_rate`, `loop_yaw_drift_rate`, `loop_wide_radius`,
+  `loop_wide_min_score`, `loop_wide_max_mean_residual` and `loop_wide_agreement`.
+  Where all fields are written out, add `..Default::default()`.
+
 ### Changed
 - Joints on a `KinematicChain` with a `<mimic>` follow their leader instead of
   moving on their own, and their limits count for it, so such chains have fewer

@@ -366,6 +366,7 @@ jobs:
     - name: Check semver compliance
       uses: obi1kenobi/cargo-semver-checks-action@v2
       with:
-        # Exclude crates not published to crates.io
-        package: rust_robotics_core rust_robotics_optimization rust_robotics_planning rust_robotics_localization rust_robotics_control rust_robotics_mapping rust_robotics_slam rust_robotics_viz
+        # Separated by commas: with spaces it passes for one name and checks nothing.
+        # Crates that are not on crates.io (yet) are left out.
+        package: rust_robotics_core, rust_robotics_optimization, rust_robotics_planning, rust_robotics_localization, rust_robotics_control, rust_robotics_mapping, rust_robotics_slam, rust_robotics_viz, rust_robotics
       continue-on-error: true
