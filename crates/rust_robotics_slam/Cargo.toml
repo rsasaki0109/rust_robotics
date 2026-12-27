@@ -27,4 +27,4 @@ nalgebra = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 gnuplot = { workspace = true, optional = true }
-nearest_neighbor = { package = "rust_robotics_nearest_neighbor", path = "../../vendor/nearest_neighbor", version = "0.1.0" }
+nearest_neighbor = { package = "rust_robotics_nearest_neighbor", path = "../../vendor/nearest_neighbor", version = "0.1.1" }

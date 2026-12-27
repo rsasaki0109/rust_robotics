@@ -26,6 +26,11 @@ if [[ -z "$version" ]]; then
   exit 1
 fi
 
+# Has a version of its own, and is not a member of the workspace.
+vendored=rust_robotics_nearest_neighbor
+vendored_manifest=vendor/nearest_neighbor/Cargo.toml
+vendored_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$vendored_manifest" | head -n 1)"
+
 packages=(
   rust_robotics_core
   rust_robotics_optimization
@@ -39,11 +44,40 @@ packages=(
   rust_robotics
 )
 
+# Asks the index that cargo uses; the web API of crates.io turns plain curl away.
+is_published() {
+  local reply status
+  reply="$(curl --silent --show-error --location --write-out '\n%{http_code}' \
+    "https://index.crates.io/${1:0:2}/${1:2:2}/$1")" || exit 1
+  status="${reply##*$'\n'}"
+  case "$status" in
+    200) grep -qF "\"vers\":\"$2\"" <<<"$reply" ;;
+    404) return 1 ;;
+    *) echo "could not look up $1 on crates.io: HTTP $status" >&2; exit 1 ;;
+  esac
+}
+
+# A version on crates.io cannot be changed. If the source here is another one,
+# users would get the old source.
+check_vendored_source() {
+  is_published "$vendored" "$vendored_version" || return 0
+  local dir
+  dir="$(mktemp -d)"
+  curl --fail --silent --show-error --location \
+    "https://static.crates.io/crates/${vendored}/${vendored}-${vendored_version}.crate" |
+    tar -xz -C "$dir"
+  if ! diff -r "$dir/${vendored}-${vendored_version}/src" vendor/nearest_neighbor/src >/dev/null; then
+    echo "${vendored} ${vendored_version} on crates.io has another source; raise its version" >&2
+    return 1
+  fi
+}
+
 wait_for_version() {
   local package="$1"
+  local version="${2:-$version}"
   local attempts=30
   for ((i = 1; i <= attempts; i++)); do
-    if curl --fail --silent --show-error "https://crates.io/api/v1/crates/${package}/${version}" >/dev/null; then
+    if is_published "$package" "$version"; then
       echo "${package} ${version} is visible on crates.io"
       return 0
     fi
@@ -55,6 +89,7 @@ wait_for_version() {
 }
 
 echo "validating RustRobotics ${version}"
+check_vendored_source
 "$cargo_bin" fmt --all -- --check
 "$cargo_bin" check -p rust_robotics --all-features
 "$cargo_bin" test -p rust_robotics --lib
@@ -69,8 +104,15 @@ fi
 
 : "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN is required for --publish}"
 
+if is_published "$vendored" "$vendored_version"; then
+  echo "skipping ${vendored} ${vendored_version}; already published"
+else
+  "$cargo_bin" publish --manifest-path "$vendored_manifest"
+  wait_for_version "$vendored" "$vendored_version"
+fi
+
 for package in "${packages[@]}"; do
-  if curl --fail --silent "https://crates.io/api/v1/crates/${package}/${version}" >/dev/null; then
+  if is_published "$package" "$version"; then
     echo "skipping ${package} ${version}; already published"
     continue
   fi

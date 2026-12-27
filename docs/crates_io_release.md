@@ -6,9 +6,10 @@ dependency order and wait for the crates.io index to update between layers.
 > **Release status (2026-12-26):** `0.3.0` is live on crates.io for nine
 > crates. (`0.2.0` was tagged on GitHub but never published to crates.io, so
 > crates.io went `0.1.0` -> `0.3.0`.) `0.4.0` is prepared and adds a tenth,
-> `rust_robotics_manipulation`. `vendor/nearest_neighbor` stays at
-> `0.1.0`; it only needs re-publishing if it actually changed (skip step 1). For
-> subsequent releases the "confirm name is absent" preflight does not apply (the
+> `rust_robotics_manipulation`. `vendor/nearest_neighbor` has a
+> version of its own and goes from `0.1.0` to `0.1.1`. Raise it, and the pin in
+> `crates/rust_robotics_slam/Cargo.toml`, whenever its source changes; the
+> preflight fails if that was forgotten. For subsequent releases the "confirm name is absent" preflight does not apply (the
 > crates already exist). Bump the version in `[workspace.package]`, the internal
 > dependency pins in `[workspace.dependencies]`, and
 > `crates/rust_robotics_embedded_demo/Cargo.toml` together before publishing, so
