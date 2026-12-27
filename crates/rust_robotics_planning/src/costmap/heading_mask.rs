@@ -156,6 +156,14 @@ impl HeadingMask {
         [short, -short].into_iter().find(|&s| free(s))
     }
 
+    /// Say that the robot cannot stand on a cell at these headings either (bit
+    /// `k` for [`angle`](Self::angle)`(k)`), until the next update.
+    pub fn block(&mut self, cell: usize, headings: u64) {
+        if let Some(bits) = self.blocked.get_mut(cell) {
+            *bits |= headings;
+        }
+    }
+
     /// Cells per row of the last costmap.
     pub fn width(&self) -> usize {
         self.width

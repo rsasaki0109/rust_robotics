@@ -18,6 +18,9 @@ pub struct OrientedPlannerConfig {
     pub reverse: f64,
     /// Length of detour worth not having to turn by a radian on the spot \[m\].
     pub turn: f64,
+    /// Length of detour worth not having to change between forwards and backwards
+    /// \[m\].
+    pub change: f64,
     /// Added to the cost of cells where the robot is [close](HeadingMask::close)
     /// to an obstacle, compared with free space.
     pub close: f64,
@@ -29,6 +32,7 @@ impl Default for OrientedPlannerConfig {
             cells: CostmapPlannerConfig::default(),
             reverse: 2.0,
             turn: 0.25,
+            change: 0.5,
             close: 4.0,
         }
     }
@@ -54,8 +58,9 @@ const STEPS: [(i32, i32); 4] = [(1, 0), (2, 1), (1, 1), (1, 2)];
 /// Factor on the cost of places where the robot touches something, near the
 /// start if it does so there, and how far from it \[m\].
 const ESCAPE: (f32, f64) = (20.0, 0.3);
-/// Cost of a metre between the goal and the end of the path.
-const BESIDE: f32 = 5.0;
+/// Cost of ending a cell farther from the goal; more than of driving there, even
+/// close to something.
+const BESIDE: f32 = 20.0;
 
 /// The cells that a step forwards goes through, the last one being where it
 /// ends, and the lengths charged for them.
@@ -163,7 +168,11 @@ impl OrientedPlanner {
     pub fn new(config: OrientedPlannerConfig) -> RoboticsResult<Self> {
         config.cells.validate()?;
         let valid = |v: f64, least: f64| v.is_finite() && v >= least;
-        if !(config.reverse >= 1.0 && valid(config.turn, 0.0) && valid(config.close, 0.0)) {
+        if !(config.reverse >= 1.0
+            && valid(config.turn, 0.0)
+            && valid(config.change, 0.0)
+            && valid(config.close, 0.0))
+        {
             return Err(RoboticsError::InvalidParameter(
                 "oriented planner parameters are out of range".to_string(),
             ));
@@ -242,9 +251,13 @@ impl OrientedPlanner {
 
         // Zeroed memory costs nothing until it is written to.
         let mut least = vec![0.0f32; cells * TURNS];
-        // How a state was reached, plus one, and whether it is done with.
+        // How a state was reached, plus one, whether forwards or backwards before,
+        // and whether it is done with.
         let mut from = vec![0u8; cells * TURNS];
         const DONE: u8 = 0x80;
+        const GEARS: [u8; 2] = [0x20, 0x40];
+        const HOW: u8 = 0x07;
+        let change = (self.config.change / map.resolution()) as f32;
         let arrived = cells * TURNS;
         let (mut goal_cost, mut goal_from) = (f32::INFINITY, 0);
         let mut open = BinaryHeap::new();
@@ -273,6 +286,7 @@ impl OrientedPlanner {
             }
             let (cell, heading) = (state / TURNS, state % TURNS);
             let here = least[state];
+            let gear = from[state] & (GEARS[0] | GEARS[1]);
             if let Some(end) = ends
                 .iter()
                 .find(|e| e.cell == cell && e.headings >> heading & 1 == 1)
@@ -305,10 +319,14 @@ impl OrientedPlanner {
                 .filter_map(|(k, m)| Some((k, m?)))
             {
                 let state = to * TURNS + heading;
-                let total = here + cost;
+                let gear_now = GEARS.get(k).copied().unwrap_or(gear);
+                let mut total = here + cost;
+                if gear != 0 && gear_now != gear {
+                    total += change;
+                }
                 if from[state] & DONE == 0 && (from[state] == 0 || total < least[state]) {
                     least[state] = total;
-                    from[state] = k as u8 + 1;
+                    from[state] = (k as u8 + 1) | gear_now;
                     open.push(Reverse(heap_key(total + left[to], state as u32)));
                 }
             }
@@ -331,7 +349,7 @@ impl OrientedPlanner {
             let (x, y) = map.map_to_world(cell % map.width(), cell / map.width());
             poses.push(Pose2D::new(x, y, yaw_of(heading)));
             let ((dx, dy), _) = step(heading)[1];
-            state = match from[state] & !DONE {
+            state = match from[state] & HOW {
                 1 => field.moved(cell, (-dx, -dy)).unwrap_or(first) * TURNS + heading,
                 2 => field.moved(cell, (dx, dy)).unwrap_or(first) * TURNS + heading,
                 3 => cell * TURNS + (heading + TURNS - 1) % TURNS,

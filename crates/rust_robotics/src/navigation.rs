@@ -627,6 +627,10 @@ impl Navigator {
             ax_max: c.ax_max,
             az_max: c.az_max,
         };
+        if config.footprint.is_some() {
+            let least = &mut config.monitor.fixed.min_points;
+            *least = (*least).min(shape::FEW_POINTS);
+        }
         // Checked now, since a later failure would strand the robot.
         RecoveryMotion::new(
             config.recovery_motion,
@@ -977,6 +981,10 @@ impl Navigator {
         self.recovery.reset();
         self.nearest = (f64::INFINITY, 0);
         self.forget_stuck_places();
+        if let Some(shape) = &mut self.shape {
+            shape.seen.clear();
+            shape.stuck = None;
+        }
         self.given_up.clear();
         self.motion = None;
         self.went_back = None;
@@ -988,6 +996,7 @@ impl Navigator {
         self.failing = 0.0;
         self.standing = 0.0;
         self.path.clear();
+        self.forget_stretches();
         self.replan = true;
         self.status = NavigationStatus::Driving;
         self.progress = self.new_progress();
@@ -1025,6 +1034,7 @@ impl Navigator {
     fn finish(&mut self, status: NavigationStatus) {
         self.goals.clear();
         self.path.clear();
+        self.forget_stretches();
         self.motion = None;
         self.turning_since = None;
         self.controller.reset();
@@ -1383,12 +1393,12 @@ impl Navigator {
     /// Stop and turn to `heading`.
     fn face(&self, heading: f64, state: &RobotState) -> (f64, f64) {
         // Without room it stays as it is.
-        self.face_by(self.turn_error(heading, state).unwrap_or(0.0))
+        self.face_by(self.turn_error(heading, state).unwrap_or(0.0), FACING.3)
     }
 
-    /// Stop and turn by `error`.
-    fn face_by(&self, error: f64) -> (f64, f64) {
-        let (gain, fastest, accel, enough) = FACING;
+    /// Stop and turn by `error`, until it is no more than `enough`.
+    fn face_by(&self, error: f64, enough: f64) -> (f64, f64) {
+        let (gain, fastest, accel, _) = FACING;
         let wanted = if error.abs() > enough {
             (gain * error).clamp(-fastest, fastest)
         } else {
@@ -1578,6 +1588,10 @@ impl Navigator {
         self.standing = 0.0;
         self.restart_progress(state.pose, state.time);
         self.replan = true;
+        if let Some(shape) = &mut self.shape {
+            shape.stuck = Some(Point2D::new(state.pose.x, state.pose.y));
+        }
+        self.forget_stretches();
         let before = self.recovery.recoveries();
         // Still where it was when it last tried to go back.
         let held = self
@@ -1619,6 +1633,7 @@ impl Navigator {
         }
         if self.recovery.recoveries() > before {
             self.path.clear();
+            self.forget_stretches();
             self.controller.reset();
             self.planner.reset();
         }
