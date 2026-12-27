@@ -79,7 +79,7 @@ cargo test --workspace --lib --tests
     `NAVIGATOR_MAP_TILES`
   - `NAVIGATOR_ZONES`: a parameter file made for Nav2's keepout and speed filters,
     with its `costmap_filter_info_server`s and the map servers of the masks. File
-    and masks (PGM) are read directly, at the start; those servers need not run
+    and masks (PGM or PNG) are read directly, at the start; those servers need not run
   - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
     the robot are held at full detail
   - `NAVIGATOR_MAP_TILES`: folder of a map cut into tiles with
@@ -100,6 +100,8 @@ ros2 launch nav2_bringup localization_launch.py map:=my_map.yaml
 ros2_nodes/navigator_node/target/release/navigator_node
 ```
 
+[`navigator_zones_test.py`](../ros2_nodes/launch/navigator_zones_test.py) runs the node
+with zones on a made-up robot, in half a minute and without Gazebo; CI does so too.
 [`scripts/parity/gazebo/drive.py`](../scripts/parity/gazebo/drive.py) does
 this with a simulated TurtleBot3 and scores the drives, or those of Nav2; see
 [its instructions](../scripts/parity/README.md#gazebo).

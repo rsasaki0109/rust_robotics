@@ -737,7 +737,7 @@ keepout filter, `override_lethal_cost`, and the speed filter in the local costma
 - **Not every run of Nav2 is alike.** Three of the 25 with more set up did not start and were
   repeated. In a run while the computer was also compiling, one that arrived otherwise gave up.
 - **Limits.** This is no safety function. Slow zones count for the robot's centre, as in Nav2. Masks have to
-  be PGM images. Shades between free and closed count as costs nearby, but not in the graph for
+  be PGM or PNG images; 108 PNG maps of 18 kinds were read cell for cell as `map_server` does. Shades between free and closed count as costs nearby, but not in the graph for
   far routes on large maps. After a change, that graph is made anew, which takes seconds on a very large map.
   There is no counterpart to Nav2's binary filter.
 

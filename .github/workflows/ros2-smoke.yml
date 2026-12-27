@@ -119,11 +119,18 @@ jobs:
         cargo build --release --manifest-path ros2_nodes/slam_node/Cargo.toml
         cargo build --release --manifest-path ros2_nodes/ekf_localizer_node/Cargo.toml
         cargo build --release --manifest-path ros2_nodes/waypoint_navigator_node/Cargo.toml
+        cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
 
     - name: Run synthetic SLAM ICP acceptance test
       run: |
         source /opt/ros/jazzy/setup.bash
         ROS_DOMAIN_ID=88 timeout 2m ./ros2_nodes/launch/run_slam_icp_acceptance_test.sh
+
+    # Uses the domains 60 to 63.
+    - name: Run navigator_node with zones
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        ROS_DOMAIN_ID=60 timeout 5m python3 ros2_nodes/launch/navigator_zones_test.py
 
     - name: Run headless navigation smoke test
       run: |
