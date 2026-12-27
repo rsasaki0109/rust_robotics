@@ -22,8 +22,8 @@ pub struct MapFile {
 
 impl MapFile {
     /// Read the YAML file of a map, or of a filter mask, and its image, as
-    /// `map_server` does. The image has to be a PGM, and the map must not be
-    /// rotated.
+    /// `map_server` does. The image has to be a PGM or PNG, and the map must
+    /// not be rotated.
     pub fn read(yaml: impl AsRef<Path>) -> RoboticsResult<Self> {
         let yaml = yaml.as_ref();
         let named = |what: String| invalid(&format!("{}: {what}", yaml.display()));
@@ -59,9 +59,10 @@ impl MapFile {
         let resolution = number("resolution")?;
         let image = beside(yaml, text("image")?);
         let data = fs::read(&image).map_err(|e| unreadable(&image, &e))?;
-        let (width, height, shades) =
-            read_pgm(&data).map_err(|e| invalid(&format!("{}: {e}", image.display())))?;
-        let value = |shade: f64| {
+        let value = |shade: f64, opaque: bool| {
+            if !opaque && mode != "raw" {
+                return -1;
+            }
             let dark = if negate { shade } else { 1.0 - shade };
             match mode {
                 "raw" => match (shade * 255.0).round() {
@@ -74,18 +75,23 @@ impl MapFile {
                 _ => -1,
             }
         };
+        let (width, height, mut cells) = if data.starts_with(PNG) {
+            read_png(&data, value)
+        } else {
+            read_pgm(&data, value).map_err(String::from)
+        }
+        .map_err(|e| invalid(&format!("{}: {e}", image.display())))?;
+        // An image starts at the top, a map at the bottom.
+        for y in 0..height / 2 {
+            let (upper, lower) = cells.split_at_mut((height - 1 - y) * width);
+            upper[y * width..][..width].swap_with_slice(&mut lower[..width]);
+        }
         Ok(Self {
             width,
             height,
             resolution,
             origin: Point2D::new(x, y),
-            // An image starts at the top, a map at the bottom.
-            cells: shades
-                .chunks(width)
-                .rev()
-                .flatten()
-                .map(|&s| value(s))
-                .collect(),
+            cells,
         })
     }
 
@@ -255,8 +261,55 @@ fn plain(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-/// Width, height and the shades of a PGM from 0, black, to 1.
-fn read_pgm(data: &[u8]) -> Result<(usize, usize, Vec<f64>), &'static str> {
+/// Width, height and cells, from the top. The cells are made of the shade, from
+/// 0, black, to 1, and whether nothing shines through.
+type Image = (usize, usize, Vec<i8>);
+
+/// How a PNG starts.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn read_png(data: &[u8], value: impl Fn(f64, bool) -> i8) -> Result<Image, String> {
+    // Maps may be large; the size is checked below.
+    let limits = png::Limits { bytes: usize::MAX };
+    let mut decoder = png::Decoder::new_with_limits(data, limits);
+    // No palettes, and at least 8 bits.
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let (width, height) = (reader.info().width as usize, reader.info().height as usize);
+    // Packed data grows no more than 1032 times, so do not believe a header
+    // that says so and ask for memory.
+    let raw = reader.info().raw_bytes().saturating_sub(height);
+    if raw / 1100 > data.len() {
+        return Err("the image ends early".into());
+    }
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
+    let samples = frame.color_type.samples();
+    let bytes = frame.buffer_size() / (width * height * samples);
+    let sample = |pixel: &[u8], k: usize| match bytes {
+        1 => u32::from(pixel[k]) * 257,
+        _ => u32::from(u16::from_be_bytes([pixel[2 * k], pixel[2 * k + 1]])),
+    };
+    let cells = pixels[..frame.buffer_size()]
+        .chunks_exact(samples * bytes)
+        .map(|pixel| {
+            let grey = match samples {
+                1 | 2 => sample(pixel, 0),
+                // As the image library of map_server weighs them.
+                _ => {
+                    let [r, g, b] = [0, 1, 2].map(|k| sample(pixel, k));
+                    (299 * r + 587 * g + 114 * b + 500) / 1000
+                }
+            };
+            let clear = samples % 2 == 0 && sample(pixel, samples - 1) < 65535;
+            // It keeps 8 bits.
+            value(f64::from(grey / 257) / 255.0, !clear)
+        })
+        .collect();
+    Ok((width, height, cells))
+}
+
+fn read_pgm(data: &[u8], value: impl Fn(f64, bool) -> i8) -> Result<Image, &'static str> {
     const ENDS: &str = "the image ends early";
     let mut at = 0;
     let mut word = || {
@@ -277,7 +330,7 @@ fn read_pgm(data: &[u8]) -> Result<(usize, usize, Vec<f64>), &'static str> {
     };
     let kind = word()?.0;
     if kind != "P5" && kind != "P2" {
-        return Err("the image is not a PGM; other kinds, such as PNG, have to be converted");
+        return Err("the image is neither a PGM nor a PNG; other kinds have to be converted");
     }
     let mut number = || word().map(|(w, at)| (w.parse::<usize>().unwrap_or(0), at));
     let (width, height) = (number()?.0, number()?.0);
@@ -287,23 +340,23 @@ fn read_pgm(data: &[u8]) -> Result<(usize, usize, Vec<f64>), &'static str> {
     if most == 0 || most > 255 {
         return Err("the image must have values up to 255");
     }
-    let shade = |v: usize| (v as f64 / most as f64).min(1.0);
-    let shades = if kind == "P5" {
+    let cell = |v: usize| value((v as f64 / most as f64).min(1.0), true);
+    let cells = if kind == "P5" {
         let pixels = data.get(header + 1..).and_then(|d| d.get(..count));
         pixels
             .ok_or(ENDS)?
             .iter()
-            .map(|&p| shade(p.into()))
+            .map(|&p| cell(p.into()))
             .collect()
     } else {
         // The count may be wrong, so memory is not asked for in advance.
-        let mut shades = Vec::new();
+        let mut cells = Vec::new();
         for _ in 0..count {
-            shades.push(shade(number()?.0));
+            cells.push(cell(number()?.0));
         }
-        shades
+        cells
     };
-    Ok((width, height, shades))
+    Ok((width, height, cells))
 }
 
 #[cfg(test)]
@@ -370,9 +423,67 @@ mod tests {
         assert!(error.contains("none.pgm"), "{error}");
         folder.write("m.png", b"\x89PNG\r\n");
         let error = read("trinary", 0, "m.png").unwrap_err().to_string();
-        assert!(error.contains("not a PGM"), "{error}");
+        assert!(error.contains("m.png"), "{error}");
         folder.write("short.pgm", b"P5 9 9 255\n123");
         assert!(read("trinary", 0, "short.pgm").is_err());
+    }
+
+    fn png(width: u32, colour: png::ColorType, depth: png::BitDepth, data: &[u8]) -> Vec<u8> {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, width, 1);
+        encoder.set_color(colour);
+        encoder.set_depth(depth);
+        if colour == png::ColorType::Indexed {
+            encoder.set_palette(vec![0, 0, 0, 250, 250, 250, 128, 128, 128]);
+        }
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(data).unwrap();
+        writer.finish().unwrap();
+        file
+    }
+
+    // The rules were found by comparing with the map_server of ROS 2 Jazzy.
+    #[test]
+    fn reads_png_images_as_the_map_server_does() {
+        use png::{BitDepth::*, ColorType::*};
+        let folder = Folder::new("png");
+        let read = |mode: &str, image: &[u8]| {
+            folder.write("m.png", image);
+            let text = format!("image: m.png\nmode: {mode}\nresolution: 0.05\norigin: [0, 0, 0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n");
+            MapFile::read(folder.write("m.yaml", text))
+        };
+        let cells = |mode: &str, image: &[u8]| read(mode, image).unwrap().cells;
+        let grey = png(4, Grayscale, Eight, &[0, 100, 205, 254]);
+        assert_eq!(cells("trinary", &grey), [100, -1, -1, 0]);
+        assert_eq!(cells("raw", &grey), [0, 100, -1, -1]);
+        // Colours are weighed; the second is 109.999, which counts as 110.
+        let colours = png(3, Rgb, Eight, &[255, 0, 0, 187, 70, 114, 0, 255, 0]);
+        assert_eq!(cells("raw", &colours), [76, -1, -1]);
+        assert_eq!(cells("scale", &colours), [100, 82, 48]);
+        // What is not opaque is unknown, but not in raw mode.
+        let clear = png(3, GrayscaleAlpha, Eight, &[0, 255, 0, 254, 9, 0]);
+        assert_eq!(cells("trinary", &clear), [100, -1, -1]);
+        assert_eq!(cells("raw", &clear), [0, 0, 9]);
+        let palette = png(4, Indexed, Two, &[0b00_01_10_00]);
+        assert_eq!(cells("trinary", &palette), [100, 0, -1, 100]);
+        // 30 * 257 - 1 is not yet 30.
+        let wide = png(2, Grayscale, Sixteen, &[0x1e, 0x1d, 0x1e, 0x1e]);
+        assert_eq!(cells("raw", &wide), [29, 30]);
+
+        assert!(read("raw", &grey[..grey.len() / 2]).is_err());
+        // A header that asks for far more memory than there is data for.
+        let mut header = b"IHDR\x40\0\0\0\x40\0\0\0\x08\0\0\0\0".to_vec();
+        let mut crc = !0u32;
+        for &byte in &header {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        header.extend((!crc).to_be_bytes());
+        let huge = [PNG, &[0, 0, 0, 13], &header, &grey[33..]].concat();
+        let error = read("raw", &huge).unwrap_err().to_string();
+        assert!(error.contains("ends early"), "{error}");
     }
 
     #[test]

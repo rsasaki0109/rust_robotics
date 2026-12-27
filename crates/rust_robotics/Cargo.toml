@@ -18,7 +18,7 @@ features = ["full"]
 
 [features]
 default = ["planning", "localization", "control", "mapping", "slam", "manipulation"]
-planning = ["dep:rust_robotics_planning"]
+planning = ["dep:rust_robotics_planning", "dep:png"]
 localization = ["dep:rust_robotics_localization"]
 control = ["dep:rust_robotics_control"]
 mapping = ["dep:rust_robotics_mapping"]
@@ -44,6 +44,8 @@ dora-node-api = { version = "0.3.0", optional = true, default-features = false }
 eyre = { version = "0.6.7", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+# Maps and zones that are PNG images.
+png = { version = "0.17", optional = true }
 
 [dev-dependencies]
 gnuplot = { workspace = true }

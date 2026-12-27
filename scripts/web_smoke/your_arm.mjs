@@ -91,8 +91,15 @@ export async function checkYourArm(page, shots, touch) {
     await press(page, 'plan', touch);
     await ready(page, 'arm.urdf');
   }
+  // It may plan for less time than there is between two looks at it, so note it.
+  await page.evaluate(() => {
+    const canvas = document.querySelector('canvas');
+    window.planned = false;
+    new MutationObserver(() => { window.planned ||= canvas.dataset.planWorking === '1'; })
+      .observe(canvas, { attributes: true, attributeFilter: ['data-plan-working'] });
+  });
   await press(page, 'box', touch);
-  await page.waitForFunction(() => document.querySelector('canvas').dataset.planWorking === '1');
+  await page.waitForFunction(() => window.planned);
   await page.waitForFunction(() => document.querySelector('canvas').dataset.planWorking === '0', null, { timeout: 60000 });
   assert(Number((await state(page)).planWaypoints) >= 2, 'past the box');
   await page.waitForTimeout(400);

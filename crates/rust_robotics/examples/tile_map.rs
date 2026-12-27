@@ -4,7 +4,7 @@
 //!     cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER
 //!
 //! Then start `navigator_node` with `NAVIGATOR_MAP_TILES=FOLDER`. Reads PGM
-//! images.
+//! and PNG images.
 
 use std::error::Error;
 

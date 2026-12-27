@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter files made for Nav2's keepout and speed filters (`Zones::from_nav2`). They count for
   routes, driving, recordings and `explain`, which tells which zone shuts the way.
   `navigator_node` reads them from `NAVIGATOR_ZONES`, and Drive Replay shows them.
-- `MapFile` reads the maps of ROS's `map_server`.
+- `MapFile` reads the maps of ROS's `map_server`, PGM and PNG.
 - `DiffDriveMppi::set_speed_limit`.
 - `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
   place.
