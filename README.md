@@ -7,8 +7,9 @@
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://rsasaki0109.github.io/rust_robotics/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Robotics algorithms in Rust: planning, localization, SLAM, control, and manipulation.
-Try them in your browser, then use the same library in your own project.
+Navigation and arm planning in Rust that say why they failed, and what would help.
+No ROS needed, but works with it. Plus localization, SLAM, control and many more algorithms
+to try in your browser.
 
 <p align="center">
   <a href="https://rsasaki0109.github.io/rust_robotics/playground/"><b>Open the playground</b></a>
@@ -19,6 +20,42 @@ Try them in your browser, then use the same library in your own project.
   ·
   <a href="https://docs.rs/rust_robotics"><b>API docs</b></a>
 </p>
+
+## What hurts with Nav2 and MoveIt 2, and what you get here
+
+| What hurts | Here | Measured |
+|---|---|---|
+| "Planning failed", and nothing else | [The reason, with changes that were already tried](#when-it-fails-it-says-why) | Reason named for 160 of 160 spoiled arm plans, MoveIt 56 ([more](docs/moveit_parity.md#when-a-plan-fails)) |
+| The robot does not arrive, and the log does not say why | The same for drives: sensors, clocks, pose, map, base | Fault named in 39 of 40 drives, Nav2 12 ([more](docs/nav2_parity.md#when-a-drive-fails)) |
+| Two things are wrong, and you find them one by one | Both at once, if the robot has met both | Both named: 27 of 40 drives, Nav2 2; 82 of 82 arm tasks, MoveIt 13 (more for [drives](docs/nav2_parity.md#when-two-things-are-wrong-at-once), [tasks](docs/moveit_parity.md#when-a-task-fails)) |
+| It happened once on the robot and never again | [One file replays the drive](docs/nav2_parity.md#the-same-drive-again), without robot, simulator or ROS | Two recorded drives gave the same commands bit for bit |
+| A setup assistant before the first motion | [`rr-arm robot.urdf`](#your-arm-from-nothing-but-its-urdf), and it plans | Right arm chosen on 42 of 44 robots it had never seen, 0.3 s each |
+| The SRDF lets the robot hit itself | [It finds the pairs of links and corrects the file](docs/moveit_parity.md#an-srdf-that-misses-collisions), for MoveIt too | 13 of 59 published combinations had this |
+| Navigation takes a whole computer | One process | 30 MB on a map of 100 m x 100 m, Nav2 347 to 701 MB; 8 % of a core on one of 200 m, Nav2 122 % or more ([more](docs/nav2_parity.md#memory)) |
+| People and carts walk into the way | Predicts where they go and keeps clear | 3 hits in 32 drives among moving posts in Gazebo, Nav2 51 ([more](docs/nav2_parity.md#again-after-the-wait-was-added)) |
+
+**What to know before you rely on it**
+
+- **Nothing here was tried on a real robot.** All numbers come from simulation, made-up faults or files,
+  and we wrote the tests ourselves. Nav2 had the parameters it is shipped with, only ours were tuned.
+- **Where Nav2 is ahead:** it stops closer to the goal, turns a little more smoothly among moving
+  obstacles, and keeps more room to walls. It is also as good at naming stopped scans and wrong clocks.
+  It has behavior trees in XML, 3-D voxel layers, keepout and speed zones, and robots that do not drive
+  like a TurtleBot; [we do not](docs/nav2_parity.md#component-map).
+- **Where MoveIt is ahead:** two arms in one task, planners to choose from, and controllers around it.
+  Its Task Constructor ends sooner on a task that fails, 0.7 against 3.3 s, as ours also tries what helps.
+
+**Try it on your own**
+
+| You have | Do this |
+|---|---|
+| A URDF, xacro or `*_moveit_config` | [Drop its folder on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf), nothing to install; or `cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4` |
+| A robot that you want to keep on MoveIt | `cargo run --release -p rust_robotics --bin rr-arm -- YOUR_moveit_config --check` |
+| A robot with ROS 2, a map, a laser and AMCL | [`navigator_node`](docs/ros2_integration.md#navigator_node) in place of Nav2's servers; `NAVIGATOR_RECORD=drive.rrnav` keeps the drive |
+| A recorded drive | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay), or look at the ones there first |
+| None of these yet | `cargo run --release -p rust_robotics --example headless_navigator_explain` |
+
+The commands need a [copy of this repository](#quick-start).
 
 ## Try in your browser
 
@@ -114,10 +151,9 @@ The goal cannot be reached without touching something. In all 2 postures found t
   - take away 'table', without which there is a path
 ```
 
-In 160 plans spoiled on purpose it named the reason every time and had a suggestion
-that works for 159. MoveIt 2, given the same plans, named it for 56, all of them wrong
-starts or joint values, and found a path for 6; for a goal in a table, too far away or in
-millimetres it says the same sentence after the 5 s it is given ([how this was measured](docs/moveit_parity.md#when-a-plan-fails)).
+In 160 plans spoiled on purpose it had a suggestion that works for 159. MoveIt 2 names wrong starts
+and joint values; for a goal in a table, too far away or in millimetres it says the same sentence
+after the 5 s it is given ([how this was measured](docs/moveit_parity.md#when-a-plan-fails)).
 
 ```bash
 cargo run --release -p rust_robotics --example headless_arm_explain \
@@ -149,8 +185,7 @@ In 120 tasks spoiled on purpose it named the reason and had a suggestion that wo
 The MoveIt Task Constructor named it for 72, without saying what to change, and planned 33 that
 would not work, such as with fingers that hold nothing
 ([how this was measured](docs/moveit_parity.md#when-a-task-fails)). In 246 more with two things wrong at
-once it named both every time, and following its first suggestions worked for 240. Of 82 such tasks
-the Task Constructor named both for 13.
+once it named both every time, and following its first suggestions worked for 240.
 
 The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
 
@@ -159,13 +194,10 @@ Scans keep coming, but the time they carry is 4.54 s behind that of the robot's 
   - add +4.54 s to the time of the scans, or find what delays them
 ```
 
-Of 40 drives with one known fault each (blocked or narrow ways, wrong clocks, a turned laser, a
-wrong pose, a base that does not obey) it named the fault in 39, and in the other the robot arrived
-all the same. Nav2's result and log named it in 12
-([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). With two faults at once it names
-both if the robot has met both: in 120 such drives that was so in 71, and for 44 of the others it took
-a second question. Nav2 got 40 of that kind and named both in 2, ours in 27 ([more](docs/nav2_parity.md#when-two-things-are-wrong-at-once)). A drive can also be
-recorded and done again, bit for bit, without a robot, simulator or ROS, and
+It knows of blocked or narrow ways, wrong clocks, a turned laser, a wrong pose and a base that does not
+obey ([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). With two of these at once the
+second may only show when the first is put right: of 120 such drives 71 arrived after asking once,
+and 44 after asking twice. A recorded drive can be
 [looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay),
 where nothing needs to be installed and the file stays on your computer:
 
