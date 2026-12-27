@@ -174,7 +174,7 @@ impl Zones {
     }
 
     /// Take away the zone to keep out of that is nearest to `at`, as suggested by
-    /// [`explain`](super::explain): of each mask the cells that hang together
+    /// `explain`: of each mask the cells that hang together
     /// there. False if there is none.
     pub fn open_nearest(&mut self, at: Point2D) -> bool {
         let closed = self.masks.iter_mut().filter(|m| m.rule == Rule::KeepOut);
