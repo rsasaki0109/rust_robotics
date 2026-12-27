@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
   variants `MorePostures` and `Constraint`.
 
+### Fixed
+
+- The ROS 2 demo no longer downloads the ground and the sun from fuel.gazebosim.org at each start, so it also starts when that is down.
+
 ## [0.4.0] - 2026-12-26
 
 Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared
