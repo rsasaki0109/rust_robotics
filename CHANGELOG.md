@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `explain` and `PlanRecord` also take motions that have to keep a constraint, such as
+  a cup carried upright (`ExplainConfig::constraints`): which constraint does not hold and
+  by how much, and changes that were tried, such as the tilt that would do. The Plan
+  Replay tab has two of them. `ConstrainedRrtConnect` says in its errors what is wrong.
+
+### Breaking
+- `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
+  `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
+  variants `MorePostures` and `Constraint`.
+
 ## [0.4.0] - 2026-12-26
 
 Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared

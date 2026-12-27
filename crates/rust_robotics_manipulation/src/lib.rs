@@ -57,7 +57,9 @@ pub mod xacro;
 pub use collision::{PlanningScene, Shape, WorldObject};
 pub use constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 pub use detour::{DetourConfig, PoseServo, Progress};
-pub use explain::{explain, ExplainConfig, Explanation, Fix, Goal, Problem, Reason};
+pub use explain::{
+    explain, BrokenConstraint, ExplainConfig, Explanation, Fix, Goal, Problem, Reason,
+};
 pub use ik::{solve_ik, IkConfig, IkSolution};
 pub use load::Load;
 pub use mesh::Mesh;

@@ -339,7 +339,8 @@ fn helps(scene: &PlanningScene, case: &Case, fixes: &[&Fix]) -> bool {
                     scene.remove_object(name);
                 }
             }
-            Fix::MoreIterations(_) => {}
+            // Only with constraints, of which there are none here.
+            Fix::MoreIterations(_) | Fix::MorePostures(_) | Fix::Constraint { .. } => {}
         }
     }
     let goal = match (&joints, &pose) {

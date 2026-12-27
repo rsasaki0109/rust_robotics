@@ -3,6 +3,7 @@
 use std::f64::consts::PI;
 
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};
+use rust_robotics::manipulation::constrained::ToolConstraint;
 use rust_robotics::manipulation::explain::{ExplainConfig, Goal};
 use rust_robotics::manipulation::planner::RrtConnectConfig;
 use rust_robotics::manipulation::sample_robots::{arm6_with_fingers, ARM6_URDF};
@@ -25,6 +26,8 @@ pub enum Sample {
     Limit,
     Wall,
     Floor,
+    Cup,
+    Low,
     Closed,
     Shelf,
     Taken,
@@ -33,7 +36,7 @@ pub enum Sample {
 }
 
 impl Sample {
-    pub const PLANS: [Self; 7] = [
+    pub const PLANS: [Self; 9] = [
         Self::Table,
         Self::Far,
         Self::Millimetres,
@@ -41,6 +44,8 @@ impl Sample {
         Self::Limit,
         Self::Wall,
         Self::Floor,
+        Self::Cup,
+        Self::Low,
     ];
 
     /// A part is carried from one side of a table to the other.
@@ -61,6 +66,8 @@ impl Sample {
             Self::Limit => "limit",
             Self::Wall => "wall",
             Self::Floor => "floor",
+            Self::Cup => "cup",
+            Self::Low => "low",
             Self::Closed => "closed",
             Self::Shelf => "shelf",
             Self::Taken => "taken",
@@ -83,6 +90,8 @@ impl Sample {
             Self::Limit => "Joint beyond its limit",
             Self::Wall => "Walled in",
             Self::Floor => "Standing on a floor",
+            Self::Cup => "Cup would spill",
+            Self::Low => "Kept too low",
             Self::Closed => "Fingers left closed",
             Self::Shelf => "No room to lift",
             Self::Taken => "Place taken",
@@ -164,6 +173,9 @@ impl Sample {
             // As it is measured: the base stands right on it.
             add("floor", [0.9, 0.9, 0.02], at(0.0, 0.0, -0.02));
         }
+        if self == Self::Low {
+            add("divider", [0.2, 0.02, 0.2], at(0.55, 0.0, 0.4));
+        }
         scene.generate_collision_matrix(2_000, 0.95, 1);
         let turn = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI);
         let down = |x: f64, y: f64, z: f64| Isometry3::from_parts([x, y, z].into(), turn);
@@ -186,6 +198,23 @@ impl Sample {
                 let mut goal = HOME;
                 goal[0] = 1.2;
                 return Ok(PlanRecord::new(&scene, &start, Goal::Joints(&goal), config));
+            }
+            Self::Cup | Self::Low => {
+                // The tool has to point down, but for this much.
+                let upright = ToolConstraint::keep_upright(&down(0.0, 0.0, 0.0), 0.05);
+                config.constraints = vec![upright];
+                start[4] = PI - start[1] - start[2];
+                if self == Self::Cup {
+                    down(0.45, 0.25, 0.36) * UnitQuaternion::new(Vector3::x() * 0.4)
+                } else {
+                    // Over the table, and not above the divider.
+                    config.constraints.push(ToolConstraint::Position {
+                        centre: at(0.5, 0.0, 0.4),
+                        half_extents: Vector3::new(0.13, 0.6, 0.12),
+                    });
+                    start[0] = -0.6;
+                    down(0.45, 0.25, 0.36)
+                }
             }
             _ => down(0.45, 0.25, 0.3),
         };

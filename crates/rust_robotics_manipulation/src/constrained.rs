@@ -17,6 +17,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::PlanningScene;
+use crate::explain::{broken, listed, state_problems};
 use crate::ik::IkConfig;
 use crate::planner::{ik_goals, lerp, max_norm, path_length, Deadline, Gain, PlanStats, Tree};
 use crate::robot_model::Frame;
@@ -170,6 +171,155 @@ impl ToolConstraint {
             Self::Position { half_extents, .. } => *half_extents *= share,
         }
         tight
+    }
+
+    /// Whether it lets the tool do as it likes.
+    pub(crate) fn is_free(&self) -> bool {
+        match self {
+            Self::Axis { tolerance, .. } | Self::Orientation { tolerance, .. } => {
+                *tolerance >= std::f64::consts::PI
+            }
+            Self::Position { half_extents, .. } => half_extents.iter().all(|h| h.is_infinite()),
+        }
+    }
+
+    /// Whether it still means what it says: an axis that may be at right angles
+    /// to its direction, or a box as large as an arm, does not.
+    pub(crate) fn says_something(&self) -> bool {
+        match self {
+            Self::Axis { tolerance, .. } | Self::Orientation { tolerance, .. } => {
+                *tolerance <= 0.5 * std::f64::consts::PI
+            }
+            Self::Position { half_extents, .. } => half_extents.iter().any(|&h| h < 1.0),
+        }
+    }
+
+    /// The whole angle that the tool is off at `pose` \[rad\], or its distance to
+    /// the box \[m\].
+    pub(crate) fn off(&self, pose: &Isometry3<f64>) -> f64 {
+        let mut bounds = Vec::new();
+        self.add_bounds(pose, &mut bounds);
+        match self {
+            Self::Axis { .. } | Self::Orientation { .. } => bounds[0].value,
+            Self::Position { .. } => {
+                let each = bounds.iter().map(|b| (b.value - b.tolerance).max(0.0));
+                each.map(|v| v * v).sum::<f64>().sqrt()
+            }
+        }
+    }
+
+    /// The same with the tolerance needed at `pose`, and some more.
+    pub(crate) fn wide_enough(&self, pose: &Isometry3<f64>) -> Self {
+        let more = |value: f64, unit: f64| (1.05 * value / unit).ceil() * unit;
+        let off = self.off(pose);
+        let mut wide = self.clone();
+        match &mut wide {
+            Self::Axis { tolerance, .. } | Self::Orientation { tolerance, .. } => {
+                *tolerance = tolerance.max(more(off, 1f64.to_radians()));
+            }
+            Self::Position {
+                centre,
+                half_extents,
+            } => {
+                let p = centre.inverse() * nalgebra::Point3::from(pose.translation.vector);
+                for (half, v) in half_extents.iter_mut().zip(p.iter()) {
+                    if v.abs() > *half {
+                        *half = more(v.abs(), 1e-3);
+                    }
+                }
+            }
+        }
+        wide
+    }
+
+    /// The pose nearest to `pose` that keeps this, with some room to spare.
+    pub(crate) fn pull(&self, pose: &Isometry3<f64>) -> Isometry3<f64> {
+        if self.usage(pose) <= 1.0 {
+            return *pose;
+        }
+        let mut bounds = Vec::new();
+        self.add_bounds(pose, &mut bounds);
+        let mut pulled = *pose;
+        for bound in bounds {
+            let moves = bound.gradient.fixed_rows::<3>(0).norm() > 0.0;
+            // No further into a large box than it takes.
+            let room = (1.0 - INSIDE) * bound.tolerance;
+            let room = if moves { room.min(0.005) } else { room };
+            let excess = bound.value - (bound.tolerance - room);
+            if excess > 0.0 {
+                let by = -excess * bound.gradient;
+                pulled.translation.vector += by.fixed_rows::<3>(0);
+                let turn = UnitQuaternion::new(by.fixed_rows::<3>(3).into_owned());
+                pulled.rotation = turn * pulled.rotation;
+            }
+        }
+        pulled
+    }
+
+    /// Boxes that are only wider along one axis, out of those that this one is
+    /// wider along than `other`.
+    pub(crate) fn one_by_one(&self, other: &Self) -> Vec<Self> {
+        let (
+            Self::Position {
+                centre,
+                half_extents,
+            },
+            Self::Position {
+                half_extents: before,
+                ..
+            },
+        ) = (self, other)
+        else {
+            return Vec::new();
+        };
+        let wider = (0..3).filter(|&k| half_extents[k] > before[k]);
+        let each = wider.map(|k| {
+            let mut one = *before;
+            one[k] = half_extents[k];
+            Self::Position {
+                centre: *centre,
+                half_extents: one,
+            }
+        });
+        each.collect()
+    }
+
+    /// This one, but where `other` differs only by a larger tolerance, with that.
+    pub(crate) fn or_looser(&self, other: &Self) -> Self {
+        let mut both = self.clone();
+        match (&mut both, other) {
+            (
+                Self::Axis {
+                    axis,
+                    direction,
+                    tolerance,
+                },
+                Self::Axis {
+                    axis: a,
+                    direction: d,
+                    tolerance: t,
+                },
+            ) if axis == a && direction == d => *tolerance = tolerance.max(*t),
+            (
+                Self::Orientation { target, tolerance },
+                Self::Orientation {
+                    target: o,
+                    tolerance: t,
+                },
+            ) if target == o => *tolerance = tolerance.max(*t),
+            (
+                Self::Position {
+                    centre,
+                    half_extents,
+                },
+                Self::Position {
+                    centre: c,
+                    half_extents: h,
+                },
+            ) if centre == c => *half_extents = half_extents.sup(h),
+            _ => {}
+        }
+        both
     }
 
     /// How much of the tolerance the tool uses at `pose`: up to 1 the
@@ -463,14 +613,17 @@ impl<'a> ConstrainedRrtConnect<'a> {
         }
         let goal_states = goals.iter().map(|g| (&g[..], "goal"));
         for (q, name) in std::iter::once((start, "start")).chain(goal_states) {
-            if self.usage(q) > 1.0 {
+            let broken = broken(&self.constraints, &self.scene.chain().forward_kinematics(q));
+            if !broken.is_empty() {
                 return Err(RoboticsError::PlanningError(format!(
-                    "{name} state breaks a constraint"
+                    "{name} state breaks a constraint: {}",
+                    listed(broken)
                 )));
             }
             if !self.scene.is_state_valid(q) {
                 return Err(RoboticsError::PlanningError(format!(
-                    "{name} state is invalid"
+                    "{name} state is invalid: {}",
+                    state_problems(self.scene, q)
                 )));
             }
         }
@@ -627,7 +780,8 @@ impl<'a> ConstrainedRrtConnect<'a> {
         }
         if different.is_empty() {
             return Err(RoboticsError::PlanningError(
-                "no valid IK solution for the target keeps the constraints".to_string(),
+                "no valid IK solution for the target keeps the constraints; `explain` says why"
+                    .to_string(),
             ));
         }
         self.plan_until(start, &different, deadline)

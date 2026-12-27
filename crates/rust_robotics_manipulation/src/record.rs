@@ -40,9 +40,10 @@ use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::cartesian::CartesianConfig;
 use crate::collision::{Contact, DisableReason, Held, Parts, PlanningScene, Shape, WorldObject};
-use crate::constrained::ConstrainedRrtConnectConfig;
+use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 use crate::explain::{
-    allow, explain, BeyondLimit, ExplainConfig, Explanation, Fix, Goal, Problem, Reason,
+    allow, change, explain, BeyondLimit, BrokenConstraint, ExplainConfig, Explanation, Fix, Goal,
+    Problem, Reason,
 };
 use crate::ik::{nearest_state, IkConfig};
 use crate::load::Load;
@@ -126,6 +127,16 @@ impl PlanRecord {
     /// computer, while iterations are the same everywhere.
     pub fn plan(&self) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let config = self.untimed();
+        if !config.constraints.is_empty() {
+            let (keep, settings) = (config.constraints, config.constrained);
+            let planner = ConstrainedRrtConnect::new(&self.scene, keep, settings)?;
+            return match &self.goal {
+                RecordedGoal::Joints(q) => planner.plan(&self.start, q),
+                RecordedGoal::Tool(pose) => {
+                    planner.plan_to_pose(&self.start, pose, &config.ik, config.postures)
+                }
+            };
+        }
         let planner = RrtConnect::new(&self.scene, config.rrt)?;
         match &self.goal {
             RecordedGoal::Joints(q) => planner.plan(&self.start, q),
@@ -138,6 +149,7 @@ impl PlanRecord {
     fn untimed(&self) -> ExplainConfig {
         let mut config = self.config.clone();
         config.rrt.max_time = None;
+        config.constrained.max_time = None;
         config
     }
 
@@ -196,10 +208,23 @@ impl PlanRecord {
                 }
             }
             Fix::MoreIterations(n) => {
-                let most = &mut self.config.rrt.max_iterations;
+                let most = match self.config.constraints.is_empty() {
+                    true => &mut self.config.rrt.max_iterations,
+                    false => &mut self.config.constrained.max_iterations,
+                };
                 *most = (*most).max(*n);
             }
+            Fix::MorePostures(n) => self.config.postures = self.config.postures.max(*n),
+            Fix::Constraint { .. } => change(&mut self.config.constraints, fix),
         }
+    }
+
+    /// The constraints that the tool does not keep at `q`.
+    pub fn broken_at(&self, q: &[f64]) -> Vec<BrokenConstraint> {
+        crate::explain::broken(
+            &self.config.constraints,
+            &self.scene.chain().forward_kinematics(q),
+        )
     }
 
     /// States to look at the goal in: the one asked for, or the postures found
@@ -233,7 +258,14 @@ impl PlanRecord {
         self.goal.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
-        put_more(&self.scene, &mut bytes);
+        let config = &self.config;
+        // Comes last, and only if there is something, as files from before have none.
+        let kept = !config.constraints.is_empty();
+        put_more(&self.scene, kept, &mut bytes);
+        if kept {
+            config.constraints.put(&mut bytes);
+            config.constrained.put(&mut bytes);
+        }
         seal(MAGIC, bytes, to)
     }
 
@@ -248,6 +280,11 @@ impl PlanRecord {
                 why: Code::get(from)?,
             };
             get_more(&mut record.scene, from)?;
+            record.config.constrained = ExplainConfig::default().constrained;
+            if !from.is_empty() {
+                record.config.constraints = Code::get(from)?;
+                record.config.constrained = Code::get(from)?;
+            }
             Ok(record)
         })?;
         let dof = record.scene.chain().dof();
@@ -387,7 +424,7 @@ impl TaskRecord {
         self.steps.put(&mut bytes);
         self.config.put(&mut bytes);
         self.why.put(&mut bytes);
-        put_more(&self.scene, &mut bytes);
+        put_more(&self.scene, false, &mut bytes);
         seal(TASK_MAGIC, bytes, to)
     }
 
@@ -422,13 +459,13 @@ impl TaskRecord {
 /// What came to be stored later: what the arm carries, and joints that follow
 /// others. Comes last, and only if there is something: files from before that
 /// end there.
-fn put_more(scene: &PlanningScene, to: &mut Vec<u8>) {
+fn put_more(scene: &PlanningScene, always: bool, to: &mut Vec<u8>) {
     let chain = scene.chain();
     let segments = chain.segments.iter().enumerate();
     let follows: Vec<(usize, Follows)> = segments
         .filter_map(|(k, segment)| Some((k, segment.follows?)))
         .collect();
-    if chain.load().is_some() || !follows.is_empty() {
+    if always || chain.load().is_some() || !follows.is_empty() {
         chain.load().copied().put(to);
         follows.put(to);
     }
@@ -701,18 +738,27 @@ impl Code for Matrix3<f64> {
     }
 }
 
+impl Code for UnitQuaternion<f64> {
+    fn put(&self, to: &mut Vec<u8>) {
+        self.coords.iter().for_each(|v| v.put(to));
+    }
+
+    fn get(from: &mut &[u8]) -> io::Result<Self> {
+        let ([i, j, k], w) = Code::get(from)?;
+        // As it was, bit for bit.
+        Ok(Self::new_unchecked(Quaternion::new(w, i, j, k)))
+    }
+}
+
 impl Code for Isometry3<f64> {
     fn put(&self, to: &mut Vec<u8>) {
         self.translation.vector.put(to);
-        self.rotation.coords.iter().for_each(|v| v.put(to));
+        self.rotation.put(to);
     }
 
     fn get(from: &mut &[u8]) -> io::Result<Self> {
         let place = Translation3::from(<Vector3<f64> as Code>::get(from)?);
-        let ([i, j, k], w) = Code::get(from)?;
-        // As it was, bit for bit.
-        let turn = UnitQuaternion::new_unchecked(Quaternion::new(w, i, j, k));
-        Ok(Self::from_parts(place, turn))
+        Ok(Self::from_parts(place, Code::get(from)?))
     }
 }
 
@@ -797,7 +843,8 @@ structs! {
     CollisionGeometry { origin, geometry }
     WorldObject { name, shape, pose }
     Held { name, shape, link, grip }
-    ExplainConfig { ik, rrt, postures, furthest }
+    ExplainConfig { ik, rrt, postures, furthest; constraints, constrained }
+    BrokenConstraint { index, constraint, off }
     IkConfig {
         position_tolerance, orientation_tolerance, position_only, max_iterations, max_restarts,
         max_step, seed,
@@ -867,6 +914,9 @@ enums! {
         6 CannotTurnThatWay { angle: angle }
         7 GoalTouches { postures: postures, pairs: pairs }
         8 NoWay { iterations: iterations }
+        9 StartBreaks { 0: broken }
+        10 GoalBreaks { 0: broken }
+        11 NoWayKeeping { iterations: iterations }
     }
     Fix {
         0 Degrees {}
@@ -878,6 +928,13 @@ enums! {
         6 AllowContact { 0: first, 1: second }
         7 Remove { 0: objects }
         8 MoreIterations { 0: iterations }
+        9 MorePostures { 0: postures }
+        10 Constraint { index: index, was: was, now: now }
+    }
+    ToolConstraint {
+        0 Axis { axis: axis, direction: direction, tolerance: tolerance }
+        1 Orientation { target: target, tolerance: tolerance }
+        2 Position { centre: centre, half_extents: half_extents }
     }
     JointType {
         0 Revolute {}
@@ -1074,6 +1131,136 @@ mod tests {
                 assert!(record.fixed(why, k, problem.fixes.len()).is_err());
             }
             assert!(record.fixed(why, why.problems.len(), 0).is_err());
+        }
+    }
+
+    /// A table with a wall across it, and a cup that must not tilt by more than
+    /// this \[rad\].
+    fn with_a_cup(tilt: f64) -> (PlanningScene, ExplainConfig) {
+        let mut scene = scene();
+        scene.add_object(boxed("wall", [0.3, 0.02, 0.15], [0.55, 0.0, 0.35]));
+        let config = ExplainConfig {
+            constraints: vec![ToolConstraint::keep_upright(&down(0.0, 0.0, 0.0), tilt)],
+            ..Default::default()
+        };
+        (scene, config)
+    }
+
+    const LEFT: [f64; 6] = [-0.7, 0.55, 1.35, 0.0, std::f64::consts::PI - 1.9, 0.0];
+
+    #[test]
+    fn failures_with_constraints_can_be_looked_into() {
+        let (scene, config) = with_a_cup(0.05);
+        let mut higher = scene.clone();
+        higher.add_object(boxed("top", [0.3, 0.02, 0.05], [0.55, 0.0, 0.55]));
+        let there = down(0.4, 0.25, 0.36);
+        let turned = |by: f64| there * UnitQuaternion::new(Vector3::x() * by);
+        let mut tilted = LEFT;
+        tilted[4] += 0.2;
+        let mut across = LEFT;
+        across[0] = 0.7;
+        let mut leaning = across;
+        leaning[4] -= 0.15;
+        let mut around = config.clone();
+        let ToolConstraint::Axis { direction, .. } = &mut around.constraints[0] else {
+            unreachable!()
+        };
+        *direction = -*direction;
+        let place = |centre, half: [f64; 3]| ExplainConfig {
+            constraints: vec![ToolConstraint::Position {
+                centre: Isometry3::translation(0.4, centre, 0.4),
+                half_extents: half.into(),
+            }],
+            ..config.clone()
+        };
+        let still = ExplainConfig {
+            constraints: vec![ToolConstraint::Orientation {
+                target: scene.chain().forward_kinematics(&LEFT).rotation,
+                tolerance: 0.05,
+            }],
+            ..config.clone()
+        };
+        type Is = fn(&Reason) -> bool;
+        type Case<'a> = (&'a str, [f64; 6], Goal<'a>, &'a ExplainConfig, Is, usize);
+        let start: Is = |r| matches!(r, Reason::StartBreaks(_));
+        let goal: Is = |r| matches!(r, Reason::GoalBreaks(_));
+        let way: Is = |r| matches!(r, Reason::NoWayKeeping { .. });
+        let cases: [Case; 9] = [
+            (
+                "tilted start",
+                tilted,
+                Goal::Tool(&there),
+                &config,
+                start,
+                1,
+            ),
+            (
+                "tilted goal",
+                LEFT,
+                Goal::Tool(&turned(0.4)),
+                &config,
+                goal,
+                1,
+            ),
+            (
+                "tilted goal state",
+                LEFT,
+                Goal::Joints(&leaning),
+                &config,
+                goal,
+                1,
+            ),
+            ("upside down", LEFT, Goal::Tool(&there), &around, start, 1),
+            (
+                "start outside",
+                LEFT,
+                Goal::Tool(&there),
+                &place(0.5, [0.5, 0.7, 0.5]),
+                start,
+                1,
+            ),
+            (
+                "goal outside",
+                LEFT,
+                Goal::Tool(&there),
+                &place(-0.3, [0.5, 0.5, 0.6]),
+                goal,
+                1,
+            ),
+            (
+                "below the wall",
+                LEFT,
+                Goal::Tool(&there),
+                &place(0.0, [0.15, 0.9, 0.125]),
+                way,
+                1,
+            ),
+            ("turned goal", LEFT, Goal::Tool(&there), &still, goal, 1),
+            ("fine", LEFT, Goal::Tool(&there), &config, start, 0),
+        ];
+        for (name, q, to, config, is, problems) in cases {
+            let clock = std::time::Instant::now();
+            let scene = if name == "below the wall" {
+                &higher
+            } else {
+                &scene
+            };
+            let record = PlanRecord::new(scene, &q, to, config.clone());
+            let record = again(&record.explained().unwrap());
+            let why = record.why.as_ref().unwrap();
+            println!("== {name} {:?}\n{why}\n", clock.elapsed());
+            assert_eq!(record.plan().is_err(), problems > 0, "{name}");
+            assert_eq!(why.problems.len(), problems, "{name}");
+            for (k, problem) in why.problems.iter().enumerate() {
+                assert!(is(&problem.reason) && !problem.fixes.is_empty(), "{name}");
+                for (n, fix) in problem.fixes.iter().enumerate() {
+                    let fixed = record.fixed(why, k, n).unwrap();
+                    let (path, _) = fixed
+                        .plan()
+                        .unwrap_or_else(|e| panic!("{name}, {fix}: {e}"));
+                    assert!(fixed.scene.is_path_valid(&path), "{name}, {fix}");
+                }
+            }
         }
     }
 

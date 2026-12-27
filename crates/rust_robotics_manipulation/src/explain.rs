@@ -32,6 +32,9 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! With [`ExplainConfig::constraints`] it does so for motions of
+//! [`ConstrainedRrtConnect`], such as those that keep a cup upright.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,6 +45,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 use crate::collision::{Contact, PlanningScene, MOTION_MARGIN};
+use crate::constrained::{ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint};
 use crate::ik::{nearest_state, pose_error, IkConfig};
 use crate::planner::{ik_goals, max_norm, RrtConnect, RrtConnectConfig};
 
@@ -73,6 +77,10 @@ pub struct ExplainConfig {
     pub postures: usize,
     /// How far from the goal to look for one that works \[m\].
     pub furthest: f64,
+    /// What the tool has to keep to on the way. If there is something, it is about
+    /// a plan of [`ConstrainedRrtConnect`] with the parameters below, not `rrt`.
+    pub constraints: Vec<ToolConstraint>,
+    pub constrained: ConstrainedRrtConnectConfig,
 }
 
 impl Default for ExplainConfig {
@@ -85,6 +93,11 @@ impl Default for ExplainConfig {
             },
             postures: 8,
             furthest: 0.2,
+            constraints: Vec::new(),
+            constrained: ConstrainedRrtConnectConfig {
+                max_iterations: 1_000,
+                ..ConstrainedRrtConnectConfig::default()
+            },
         }
     }
 }
@@ -96,6 +109,17 @@ pub struct BeyondLimit {
     pub position: f64,
     pub lower: f64,
     pub upper: f64,
+}
+
+/// A constraint that the tool does not keep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokenConstraint {
+    /// Which one of [`ExplainConfig::constraints`].
+    pub index: usize,
+    pub constraint: ToolConstraint,
+    /// The whole angle that the tool is off \[rad\], or how far it is outside of
+    /// the box \[m\].
+    pub off: f64,
 }
 
 /// What is wrong.
@@ -131,6 +155,14 @@ pub enum Reason {
     NoWay {
         iterations: usize,
     },
+    /// The tool does not keep the constraints at the start.
+    StartBreaks(Vec<BrokenConstraint>),
+    GoalBreaks(Vec<BrokenConstraint>),
+    /// There is a way between start and goal, but none was found that keeps
+    /// the constraints.
+    NoWayKeeping {
+        iterations: usize,
+    },
 }
 
 /// Something that helps, as was tried.
@@ -161,6 +193,15 @@ pub enum Fix {
     Remove(Vec<String>),
     /// Search longer: a way was found after this many iterations.
     MoreIterations(usize),
+    /// Look for this many postures at the goal: one of them can be reached.
+    MorePostures(usize),
+    /// Use `now` in place of `was`: with more tolerance, with any (infinite), or
+    /// with an axis that points the other way.
+    Constraint {
+        index: usize,
+        was: ToolConstraint,
+        now: ToolConstraint,
+    },
 }
 
 /// One thing that is wrong, and what helps, the least change first. Nothing is
@@ -197,6 +238,44 @@ impl fmt::Display for BeyondLimit {
             "joint '{joint}' at {position:.4} is {over:.4} {which} limit {limit:.4}"
         )
     }
+}
+
+impl fmt::Display for BrokenConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let off = self.off.to_degrees();
+        match &self.constraint {
+            ToolConstraint::Axis { tolerance, .. } => write!(
+                f,
+                "the tool is tilted by {off:.1} deg, {:.1} deg are allowed",
+                tolerance.to_degrees()
+            ),
+            ToolConstraint::Orientation { tolerance, .. } => write!(
+                f,
+                "the tool is turned {off:.1} deg away from its orientation, {:.1} deg are allowed",
+                tolerance.to_degrees()
+            ),
+            ToolConstraint::Position { .. } => write!(
+                f,
+                "the tool is {:.1} mm outside of the box that it has to stay in",
+                1e3 * self.off
+            ),
+        }
+    }
+}
+
+/// What the tool does not keep to at `pose`.
+pub(crate) fn broken(
+    constraints: &[ToolConstraint],
+    pose: &Isometry3<f64>,
+) -> Vec<BrokenConstraint> {
+    let each = constraints.iter().enumerate();
+    each.filter(|(_, c)| c.usage(pose) > 1.0)
+        .map(|(index, constraint)| BrokenConstraint {
+            index,
+            constraint: constraint.clone(),
+            off: constraint.off(pose),
+        })
+        .collect()
 }
 
 pub(crate) fn listed<T: fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
@@ -264,6 +343,16 @@ impl fmt::Display for Reason {
                 f,
                 "Start and goal are fine, but no way between them was found in {iterations} iterations."
             ),
+            Self::StartBreaks(broken) => {
+                write!(f, "The start breaks a constraint: {}.", listed(broken))
+            }
+            Self::GoalBreaks(broken) => {
+                write!(f, "The goal breaks a constraint: {}.", listed(broken))
+            }
+            Self::NoWayKeeping { iterations } => write!(
+                f,
+                "There is a way between start and goal, but none that keeps the constraints was found in {iterations} iterations."
+            ),
         }
     }
 }
@@ -321,6 +410,70 @@ impl fmt::Display for Fix {
                 listed(objects.iter().map(|o| format!("'{o}'")))
             ),
             Self::MoreIterations(n) => write!(f, "allow {n} iterations"),
+            Self::MorePostures(n) => write!(f, "look for {n} postures at the goal"),
+            Self::Constraint { was, now, .. } => match (was, now) {
+                _ if now.is_free() => {
+                    let what = match now {
+                        ToolConstraint::Axis { .. } => "tilt",
+                        ToolConstraint::Orientation { .. } => "orientation",
+                        ToolConstraint::Position { .. } => "place",
+                    };
+                    write!(f, "do without the constraint on the {what} of the tool")
+                }
+                (
+                    ToolConstraint::Axis {
+                        direction: before,
+                        tolerance,
+                        ..
+                    },
+                    ToolConstraint::Axis {
+                        direction,
+                        tolerance: wider,
+                        ..
+                    },
+                ) => match before == direction {
+                    true => write!(
+                        f,
+                        "let the tool tilt by {:.1} deg, not {:.1}",
+                        wider.to_degrees(),
+                        tolerance.to_degrees()
+                    ),
+                    false => write!(
+                        f,
+                        "turn the direction of the constraint around, to ({:.2}, {:.2}, {:.2})",
+                        direction.x, direction.y, direction.z
+                    ),
+                },
+                (
+                    ToolConstraint::Orientation { tolerance, .. },
+                    ToolConstraint::Orientation {
+                        tolerance: wider, ..
+                    },
+                ) => write!(
+                    f,
+                    "let the tool turn by {:.1} deg, not {:.1}",
+                    wider.to_degrees(),
+                    tolerance.to_degrees()
+                ),
+                (
+                    ToolConstraint::Position { half_extents, .. },
+                    ToolConstraint::Position {
+                        half_extents: wider,
+                        ..
+                    },
+                ) => {
+                    let each = half_extents.iter().zip(wider).zip(["x", "y", "z"]);
+                    let more = each.filter(|((a, b), _)| b > a);
+                    let more = more
+                        .map(|((a, b), axis)| format!("{:.0} mm along its {axis}", 1e3 * (b - a)));
+                    write!(
+                        f,
+                        "make the box of the constraint wider, on either side by {}",
+                        listed(more)
+                    )
+                }
+                _ => write!(f, "use the constraint {now:?}"),
+            },
         }
     }
 }
@@ -398,9 +551,13 @@ pub fn explain(
     }
     // Checks the planner's settings too.
     RrtConnect::new(scene, config.rrt.clone())?;
+    let (constraints, constrained) = (&config.constraints, &config.constrained);
+    ConstrainedRrtConnect::new(scene, constraints.clone(), constrained.clone())?;
     let mut search = Search {
         scene: scene.clone(),
         config,
+        constraints: constraints.clone(),
+        target: None,
         start: start.to_vec(),
         problems: Vec::new(),
     };
@@ -442,16 +599,43 @@ struct Search<'a> {
     /// With the first fix of each problem so far.
     scene: PlanningScene,
     config: &'a ExplainConfig,
+    /// Likewise.
+    constraints: Vec<ToolConstraint>,
     start: Vec<f64>,
+    /// Where the tool should go, if that is the goal.
+    target: Option<Isometry3<f64>>,
     problems: Vec<Problem>,
 }
 
 type States = Vec<Vec<f64>>;
 
 impl Search<'_> {
+    /// The same with one constraint changed.
+    fn with(&self, fix: &Fix) -> Self {
+        let mut other = Self {
+            scene: self.scene.clone(),
+            config: self.config,
+            constraints: self.constraints.clone(),
+            start: self.start.clone(),
+            target: self.target,
+            problems: Vec::new(),
+        };
+        change(&mut other.constraints, fix);
+        other
+    }
+
+    /// Whether the tool is where the constraints want it.
+    fn keeps(&self, q: &[f64]) -> bool {
+        self.constraints.is_empty() || self.keeps_at(&self.scene.chain().forward_kinematics(q))
+    }
+
+    fn keeps_at(&self, pose: &Isometry3<f64>) -> bool {
+        self.constraints.iter().all(|c| c.usage(pose) <= 1.0)
+    }
+
     /// Postures without contact at a tool pose.
     fn postures(&self, scene: &PlanningScene, pose: &Isometry3<f64>, most: usize) -> States {
-        let valid = |q: &[f64]| scene.is_motion_valid(q, q);
+        let valid = |q: &[f64]| self.keeps(q) && scene.is_motion_valid(q, q);
         ik_goals(
             scene.chain(),
             &self.start,
@@ -464,7 +648,24 @@ impl Search<'_> {
 
     /// Whether there is a way to one of these states, and after how many
     /// iterations it was found.
-    fn way_to(&self, scene: &PlanningScene, goals: &States, more: usize) -> Option<usize> {
+    fn way_to(
+        &self,
+        scene: &PlanningScene,
+        goals: &States,
+        more: usize,
+        reseed: u64,
+    ) -> Option<usize> {
+        if !self.constraints.is_empty() {
+            let config = ConstrainedRrtConnectConfig {
+                max_iterations: self.config.constrained.max_iterations * more,
+                shortcut_iterations: 0,
+                seed: self.config.constrained.seed.wrapping_add(reseed),
+                ..self.config.constrained.clone()
+            };
+            let planner = ConstrainedRrtConnect::new(scene, self.constraints.clone(), config);
+            let way = planner.ok()?.plan_to_any(&self.start, goals).ok()?;
+            return Some(way.1.iterations);
+        }
         let rrt = RrtConnectConfig {
             max_iterations: self.config.rrt.max_iterations * more,
             shortcut_iterations: 0,
@@ -476,7 +677,14 @@ impl Search<'_> {
     }
 
     fn works(&self, scene: &PlanningScene, goals: &States) -> bool {
-        !goals.is_empty() && self.way_to(scene, goals, 1).is_some()
+        !goals.is_empty() && self.way_to(scene, goals, 1, 0).is_some()
+    }
+
+    /// Whether it also does with other random numbers. Ways that keep constraints
+    /// can be so narrow that it is a matter of luck.
+    fn surely(&self, scene: &PlanningScene, goals: &States) -> bool {
+        self.works(scene, goals)
+            && (self.constraints.is_empty() || self.way_to(scene, goals, 1, 1).is_some())
     }
 
     /// Allows what touches in nearly every state.
@@ -507,11 +715,21 @@ impl Search<'_> {
     }
 
     /// The nearest valid state to `q` that was found, by trying further and
-    /// further away.
-    fn nearest_valid(&self, scene: &PlanningScene, q: &[f64]) -> Option<Vec<f64>> {
-        let fine = |q: &[f64]| scene.is_state_valid(q) && scene.has_clearance(q, ROOM);
+    /// further away. If `keep`, it keeps the constraints.
+    fn nearest_valid(&self, scene: &PlanningScene, q: &[f64], keep: bool) -> Option<Vec<f64>> {
+        let (constraints, config) = (&self.constraints, &self.config.constrained);
+        let planner = ConstrainedRrtConnect::new(scene, constraints.clone(), config.clone());
+        let planner = planner.ok().filter(|_| keep && !constraints.is_empty());
+        let fine = |q: &[f64]| {
+            (planner.is_none() || self.keeps(q))
+                && scene.is_state_valid(q)
+                && scene.has_clearance(q, ROOM)
+        };
         let mut centre = q.to_vec();
         scene.chain().clamp_to_limits(&mut centre);
+        if let Some(planner) = planner.as_ref().filter(|_| !self.keeps(&centre)) {
+            centre = planner.project(&centre)?;
+        }
         if fine(&centre) {
             return Some(centre);
         }
@@ -532,6 +750,9 @@ impl Search<'_> {
             tries
                 .iter_mut()
                 .for_each(|q| scene.chain().clamp_to_limits(q));
+            if let Some(planner) = &planner {
+                tries = tries.iter().filter_map(|q| planner.project(q)).collect();
+            }
             tries.retain(|q| fine(q));
             tries.sort_by(|a, b| max_norm(a, &centre).total_cmp(&max_norm(b, &centre)));
             if let Some(there) = tries.into_iter().next() {
@@ -574,17 +795,19 @@ impl Search<'_> {
         }
         let limits = beyond_limits(&self.scene, q);
         let mut fixes = Vec::new();
+        // What it did not do before is another problem.
+        let keep = self.keeps(q);
         if !limits.is_empty() {
             let radians: Vec<f64> = q.iter().map(|v| v.to_radians()).collect();
             let far = limits.iter().any(|l| l.position.abs() > 7.0);
             if far && self.scene.is_state_valid(&radians) {
                 fixes.push(Fix::Degrees);
             }
-            fixes.extend(self.nearest_valid(&self.scene, q).map(fix));
+            fixes.extend(self.nearest_valid(&self.scene, q, keep).map(fix));
             return Some((limits, Vec::new(), fixes));
         }
         let contacts = self.contacts(q);
-        fixes.extend(self.nearest_valid(&self.scene, q).map(fix));
+        fixes.extend(self.nearest_valid(&self.scene, q, keep).map(fix));
         Some((limits, contacts, fixes))
     }
 
@@ -597,8 +820,56 @@ impl Search<'_> {
         }
     }
 
+    /// Which constraints do not hold at a state that is fine otherwise, and what
+    /// helps.
+    fn unkept(
+        &self,
+        q: &[f64],
+        fix: fn(Vec<f64>) -> Fix,
+    ) -> Option<(Vec<BrokenConstraint>, Vec<Fix>)> {
+        let pose = self.scene.chain().forward_kinematics(q);
+        let broken = broken(&self.constraints, &pose);
+        if broken.is_empty() {
+            return None;
+        }
+        let around = match &broken[..] {
+            [one] if q == self.start => one.turned_around(&pose),
+            _ => None,
+        };
+        let mut fixes: Vec<Fix> = around.into_iter().collect();
+        if fixes.is_empty() {
+            fixes.extend(self.nearest_valid(&self.scene, q, true).map(fix));
+        }
+        if let [one] = &broken[..] {
+            if !matches!(fixes.first(), Some(Fix::Constraint { .. })) {
+                fixes.extend(one.widened(&pose));
+            }
+            fixes.push(one.dropped());
+        }
+        Some((broken, fixes))
+    }
+
     /// Whether there is a start to go on from.
     fn start(&mut self) -> bool {
+        self.start_state() && self.start_keeps()
+    }
+
+    fn start_keeps(&mut self) -> bool {
+        let Some((broken, fixes)) = self.unkept(&self.start, Fix::Start) else {
+            return true;
+        };
+        self.start = Self::fixed(&self.start, &fixes);
+        if let Some(fix) = fixes.first() {
+            change(&mut self.constraints, fix);
+        }
+        self.problems.push(Problem {
+            reason: Reason::StartBreaks(broken),
+            fixes,
+        });
+        self.keeps(&self.start)
+    }
+
+    fn start_state(&mut self) -> bool {
         let Some((limits, contacts, fixes)) = self.state(&self.start, Fix::Start) else {
             return true;
         };
@@ -614,8 +885,35 @@ impl Search<'_> {
     }
 
     fn goal_state(&mut self, goal: &[f64]) -> Option<States> {
-        let Some((limits, contacts, fixes)) = self.state(goal, Fix::GoalState) else {
+        let goal = &self.free_goal(goal)?[..];
+        let Some((broken, mut fixes)) = self.unkept(goal, Fix::GoalState) else {
             return Some(vec![goal.to_vec()]);
+        };
+        // Those after which something else would be wrong are no use if others are
+        // enough.
+        let is_enough = |fix: &Fix| {
+            let there = Self::fixed(goal, std::slice::from_ref(fix));
+            self.with(fix).surely(&self.scene, &vec![there])
+        };
+        let enough: Vec<Fix> = fixes.iter().filter(|f| is_enough(f)).cloned().collect();
+        if !enough.is_empty() {
+            fixes = enough;
+        }
+        let there = Self::fixed(goal, &fixes);
+        if let Some(fix) = fixes.first() {
+            change(&mut self.constraints, fix);
+        }
+        self.problems.push(Problem {
+            reason: Reason::GoalBreaks(broken),
+            fixes,
+        });
+        self.keeps(&there).then(|| vec![there])
+    }
+
+    /// The goal, or one near by within the limits that touches nothing.
+    fn free_goal(&mut self, goal: &[f64]) -> Option<Vec<f64>> {
+        let Some((limits, contacts, fixes)) = self.state(goal, Fix::GoalState) else {
+            return Some(goal.to_vec());
         };
         let there = Self::fixed(goal, &fixes);
         self.problems.push(Problem {
@@ -625,12 +923,89 @@ impl Search<'_> {
             },
             fixes,
         });
-        self.scene
-            .is_motion_valid(&there, &there)
-            .then(|| vec![there])
+        self.scene.is_motion_valid(&there, &there).then_some(there)
+    }
+
+    /// The nearest pose that keeps the constraints, if they can all be kept.
+    fn pulled(&self, goal: &Isometry3<f64>) -> Option<Isometry3<f64>> {
+        let mut pose = *goal;
+        for _ in 0..20 {
+            if self.keeps_at(&pose) {
+                return Some(pose);
+            }
+            for constraint in &self.constraints {
+                pose = constraint.pull(&pose);
+            }
+        }
+        None
+    }
+
+    /// Looks for the way to a pose that breaks constraints from one near by that
+    /// does not.
+    fn goal_breaks(
+        &mut self,
+        goal: &Isometry3<f64>,
+        broken: Vec<BrokenConstraint>,
+    ) -> Option<States> {
+        let mut fixes = Vec::new();
+        let mut pulled = self.pulled(goal);
+        let mut is_enough = pulled.is_some();
+        if let Some(pose) = pulled {
+            let there = self.postures(&self.scene, &pose, self.config.postures);
+            if !self.surely(&self.scene, &there) {
+                // What is wrong with that one is of no interest if another will do.
+                let near = self.goals_near(&pose, None).into_iter();
+                let mut near = near.filter_map(|fix| match fix {
+                    Fix::GoalPose { pose, .. } => Some(pose),
+                    _ => None,
+                });
+                let near = near.next();
+                is_enough = near.is_some();
+                pulled = near.or(pulled);
+            }
+        }
+        fixes.extend(pulled.map(|pose| Fix::GoalPose {
+            pose,
+            moved: pose.translation.vector - goal.translation.vector,
+            turned: pose.rotation.angle_to(&goal.rotation),
+        }));
+        if let [one] = &broken[..] {
+            for fix in one.widened(goal).into_iter().chain([one.dropped()]) {
+                let other = self.with(&fix);
+                if other.surely(
+                    &self.scene,
+                    &other.postures(&self.scene, goal, self.config.postures),
+                ) {
+                    fixes.push(fix);
+                }
+            }
+        }
+        if !is_enough && pulled.is_some() && fixes.len() > 1 {
+            fixes.remove(0);
+        }
+        let first = fixes.first().cloned();
+        self.problems.push(Problem {
+            reason: Reason::GoalBreaks(broken),
+            fixes,
+        });
+        match first? {
+            Fix::GoalPose { pose, .. } => self.goal_pose(&pose),
+            fix => {
+                change(&mut self.constraints, &fix);
+                self.goal_pose(goal)
+            }
+        }
     }
 
     fn goal_pose(&mut self, goal: &Isometry3<f64>) -> Option<States> {
+        // Those in another unit are told apart below.
+        if goal.translation.vector.norm() < 10.0 {
+            let broken = broken(&self.constraints, goal);
+            if !broken.is_empty() {
+                return self.goal_breaks(goal, broken);
+            }
+        }
+        self.target = Some(*goal);
         let scene = &self.scene;
         let chain = scene.chain();
         let ik = &self.config.ik;
@@ -648,7 +1023,7 @@ impl Search<'_> {
         if !all.is_empty() {
             let clear: States = all
                 .iter()
-                .filter(|q| scene.is_motion_valid(q, q))
+                .filter(|q| self.keeps(q) && scene.is_motion_valid(q, q))
                 .cloned()
                 .collect();
             if !clear.is_empty() {
@@ -749,7 +1124,7 @@ impl Search<'_> {
         for (first, second, _) in &pairs {
             let mut scene = self.scene.clone();
             allow(&mut scene, first, second);
-            if self.works(&scene, &self.postures(&scene, goal, self.config.postures)) {
+            if self.surely(&scene, &self.postures(&scene, goal, self.config.postures)) {
                 fixes.push(Fix::AllowContact(first.clone(), second.clone()));
             }
         }
@@ -757,7 +1132,7 @@ impl Search<'_> {
             if pairs.iter().any(|p| p.1 == object.name) {
                 let mut scene = self.scene.clone();
                 scene.remove_object(&object.name);
-                if self.works(&scene, &self.postures(&scene, goal, self.config.postures)) {
+                if self.surely(&scene, &self.postures(&scene, goal, self.config.postures)) {
                     fixes.push(Fix::Remove(vec![object.name.clone()]));
                 }
             }
@@ -832,8 +1207,12 @@ impl Search<'_> {
             ..self.config.ik.clone()
         };
         let stands = |pose: &Isometry3<f64>| {
-            let valid =
-                |q: &[f64]| self.scene.is_state_valid(q) && self.scene.has_clearance(q, ROOM);
+            if !self.keeps_at(pose) {
+                return States::new();
+            }
+            let valid = |q: &[f64]| {
+                self.keeps(q) && self.scene.is_state_valid(q) && self.scene.has_clearance(q, ROOM)
+            };
             ik_goals(self.scene.chain(), &self.start, pose, &config, 0..4, valid)
         };
         type Found = Vec<(f64, Fix)>;
@@ -872,7 +1251,7 @@ impl Search<'_> {
                     }
                 }
                 let pose = at(way, high);
-                if high * length < nearest && self.works(&self.scene, &stands(&pose)) {
+                if high * length < nearest && self.surely(&self.scene, &stands(&pose)) {
                     let fix = Fix::GoalPose {
                         pose,
                         moved: pose.translation.vector - goal.translation.vector,
@@ -907,7 +1286,7 @@ impl Search<'_> {
             for name in gone {
                 scene.remove_object(name);
             }
-            self.works(&scene, &goals)
+            self.surely(&scene, &goals)
         };
         for name in &names {
             let gone = [name.clone()];
@@ -928,16 +1307,113 @@ impl Search<'_> {
             }
             fixes.push(Fix::Remove(gone));
         }
+        let mut reason = Reason::NoWay {
+            iterations: match self.constraints.is_empty() {
+                true => self.config.rrt.max_iterations,
+                false => self.config.constrained.max_iterations,
+            },
+        };
+        if !self.constraints.is_empty() {
+            let mut found = self.loosened(&goals);
+            if let (Reason::NoWay { iterations }, true) = (&reason, self.is_free_way(&goals)) {
+                reason = Reason::NoWayKeeping {
+                    iterations: *iterations,
+                };
+            }
+            // Other postures may be on this side of what the constraints cut off.
+            let most = 4 * self.config.postures;
+            let others = self
+                .target
+                .map(|goal| self.postures(&self.scene, &goal, most));
+            if others.is_some_and(|others| self.surely(&self.scene, &others)) {
+                found.insert(0, Fix::MorePostures(most));
+            }
+            fixes.splice(0..0, found);
+        }
         // It may just take longer.
-        if let Some(iterations) = self.way_to(&self.scene, &goals, MORE) {
+        if let Some(iterations) = self.way_to(&self.scene, &goals, MORE, 0) {
+            // With other random numbers it may take some more.
+            let most = MORE * self.config.constrained.max_iterations;
+            let iterations = match self.constraints.is_empty() {
+                true => iterations,
+                false => (2 * iterations).min(most),
+            };
             fixes.insert(0, Fix::MoreIterations(iterations));
         }
-        self.problems.push(Problem {
-            reason: Reason::NoWay {
-                iterations: self.config.rrt.max_iterations,
-            },
-            fixes,
-        });
+        self.problems.push(Problem { reason, fixes });
+    }
+
+    /// Whether there is a way if the tool may do as it likes.
+    fn is_free_way(&self, goals: &States) -> bool {
+        let mut free = self.with(&Fix::MorePostures(0));
+        free.constraints.clear();
+        free.works(&self.scene, goals)
+    }
+
+    /// Constraints without which there is a way, each with the least more
+    /// tolerance found that will do.
+    fn loosened(&self, goals: &States) -> Vec<Fix> {
+        let mut fixes = Vec::new();
+        for (index, was) in self.constraints.iter().enumerate() {
+            let to = |now: ToolConstraint| Fix::Constraint {
+                index,
+                was: was.clone(),
+                now,
+            };
+            let helps = |fix: &Fix| self.with(fix).surely(&self.scene, goals);
+            let without = to(was.tightened(f64::INFINITY));
+            if was.is_free() || !helps(&without) {
+                continue;
+            }
+            let wider = [1.5, 2.0, 3.0, 5.0, 8.0].map(|share| was.tightened(share));
+            let mut wider = wider.into_iter().filter(|c| c.says_something());
+            if let Some(wide) = wider.find(|c| helps(&to(c.clone()))) {
+                let mut along_one = wide.one_by_one(was).into_iter().map(to);
+                fixes.push(along_one.find(helps).unwrap_or_else(|| to(wide)));
+            }
+            fixes.push(without);
+        }
+        fixes
+    }
+}
+
+/// Follows a suggestion for a constraint, if it is one.
+pub(crate) fn change(constraints: &mut [ToolConstraint], fix: &Fix) {
+    if let Fix::Constraint { index, now, .. } = fix {
+        if let Some(constraint) = constraints.get_mut(*index) {
+            // What another one needed stays.
+            *constraint = now.or_looser(constraint);
+        }
+    }
+}
+
+impl BrokenConstraint {
+    fn to(&self, now: ToolConstraint) -> Fix {
+        Fix::Constraint {
+            index: self.index,
+            was: self.constraint.clone(),
+            now,
+        }
+    }
+
+    fn dropped(&self) -> Fix {
+        self.to(self.constraint.tightened(f64::INFINITY))
+    }
+
+    /// With the tolerance that this pose needs, unless nothing is left of the
+    /// constraint then.
+    fn widened(&self, pose: &Isometry3<f64>) -> Option<Fix> {
+        let wide = self.constraint.wide_enough(pose);
+        wide.says_something().then(|| self.to(wide))
+    }
+
+    /// With the axis the other way, if that is what is wrong.
+    fn turned_around(&self, pose: &Isometry3<f64>) -> Option<Fix> {
+        let mut around = self.constraint.clone();
+        if let ToolConstraint::Axis { direction, .. } = &mut around {
+            *direction = -*direction;
+        }
+        (around.usage(pose) <= 1.0).then(|| self.to(around))
     }
 }
 

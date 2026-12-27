@@ -111,6 +111,17 @@ export async function checkPlanReplay(page, base, shots, touch) {
   assert.equal((await state(page)).planTitle, 'place_taken.rrtask');
   if (touch) return;
 
+  // A cup that would tilt at the goal.
+  await page.goto(`${base}?tab=plan&plan_sample=cup`, { waitUntil: 'load' });
+  d = await ready(page, 'Cup would spill');
+  assert.match(d.planWhy, /^The goal breaks a constraint: the tool is tilted by 22.9 deg/);
+  await page.waitForTimeout(300);
+  await shot('cup');
+  await press(page, 'try1', touch);
+  d = await ready(page, 'Cup would spill (fixed)');
+  assert.equal(d.planWhy, '');
+  assert(Number(d.planWaypoints) >= 2);
+
   // Dropped on another tab, it opens this one.
   await page.goto(`${base}?tab=grid`, { waitUntil: 'load' });
   await page.waitForFunction(() => !document.getElementById('loading'));

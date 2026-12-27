@@ -492,7 +492,10 @@ impl PlanReplayDemo {
             1..=3 => touching.join(", "),
             n => format!("{} and {} more", touching[..3].join(", "), n - 3),
         };
-        format!("{} · {} · {touching}", self.title, still.text)
+        let kept = case
+            .kept(still)
+            .map_or(String::new(), |k| format!(" · {k}"));
+        format!("{} · {} · {touching}{kept}", self.title, still.text)
     }
 
     /// Which state to look at.
