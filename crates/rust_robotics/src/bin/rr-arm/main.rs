@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
+use rust_robotics::manipulation::constrained::{ConstrainedRrtConnect, ToolConstraint};
 use rust_robotics::manipulation::explain::{explain, ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::moveit;
@@ -41,7 +42,11 @@ Options:
                        [m, rad], as seen from the base; without angles, the
                        tool keeps its orientation
   --to NAME            plan to this pose of the SRDF
-  --from NAME          start there, and not at home
+  --upright DEG        keep the tool as upright on the way as it is at the start:
+                       it may tilt by this much, as with a cup in the hand. The
+                       robot is taken to stand on level ground
+  --from X,Y,Z[,R,P,Y] or --from NAME
+                       start there, and not at home
   --urdf OUT           only write the URDF that a xacro file makes, - for here
   --check              only say what is wrong with the robot and its settings for
                        MoveIt, of all robots that the folder is for, and end with
@@ -77,7 +82,9 @@ struct Options {
     fix: Option<PathBuf>,
     check: bool,
     strict: bool,
-    from: Option<String>,
+    /// Largest tilt on the way \[rad\].
+    upright: Option<f64>,
+    from: Option<To>,
     to: Option<To>,
     save: Option<PathBuf>,
     tries: usize,
@@ -90,6 +97,31 @@ fn numbers(text: &str) -> Result<Vec<f64>> {
         Ok(all) if all.iter().all(|v| v.is_finite()) => Ok(all),
         _ => Err(format!("'{text}' is not a list of numbers like 0.4,0,0.3").into()),
     }
+}
+
+/// The name of a pose, or numbers.
+fn place(value: &str, option: &str) -> Result<To> {
+    if value.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        return Ok(To::Pose(value.to_owned()));
+    }
+    match numbers(value)?[..] {
+        [x, y, z] => Ok(To::Place(Vector3::new(x, y, z), None)),
+        [x, y, z, a, b, c] => Ok(To::Place(
+            Vector3::new(x, y, z),
+            Some(Vector3::new(a, b, c)),
+        )),
+        _ => Err(format!("{option} needs three or six numbers, or a name").into()),
+    }
+}
+
+/// Without angles, turned as it is.
+fn pose_at(
+    at: &Vector3<f64>,
+    angles: &Option<Vector3<f64>>,
+    now: &Isometry3<f64>,
+) -> Isometry3<f64> {
+    let turned = angles.map(|a| UnitQuaternion::from_euler_angles(a.x, a.y, a.z));
+    Isometry3::from_parts(Translation3::from(*at), turned.unwrap_or(now.rotation))
 }
 
 fn options() -> Result<Option<Options>> {
@@ -111,7 +143,14 @@ fn options() -> Result<Option<Options>> {
             "--tip" => options.setup.tip = Some(value()?),
             "--moveit" => options.moveit = Some(value()?.into()),
             "--group" => options.setup.group = Some(value()?),
-            "--from" => options.from = Some(value()?),
+            "--upright" => {
+                let degrees: f64 = value()?.parse()?;
+                if !(degrees > 0.0 && degrees < 180.0) {
+                    return Err("--upright needs an angle in degrees, such as 5".into());
+                }
+                options.upright = Some(degrees.to_radians());
+            }
+            "--from" => options.from = Some(place(&value()?, "--from")?),
             "--urdf" => options.urdf = Some(value()?.into()),
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
@@ -126,20 +165,7 @@ fn options() -> Result<Option<Options>> {
                 }
                 options.boxes.push(numbers);
             }
-            "--to" => {
-                let value = value()?;
-                let named = value.starts_with(|c: char| c.is_alphabetic() || c == '_');
-                options.to = Some(match named {
-                    true => To::Pose(value),
-                    false => match numbers(&value)?[..] {
-                        [x, y, z] => To::Place(Vector3::new(x, y, z), None),
-                        [x, y, z, a, b, c] => {
-                            To::Place(Vector3::new(x, y, z), Some(Vector3::new(a, b, c)))
-                        }
-                        _ => return Err("--to needs three or six numbers, or a name".into()),
-                    },
-                });
-            }
+            "--to" => options.to = Some(place(&value()?, "--to")?),
             _ if word.starts_with('-') && !word.contains(":=") => {
                 return Err(format!("unknown option {word}").into())
             }
@@ -249,7 +275,13 @@ fn list(values: &[f64]) -> String {
 }
 
 /// A program that does the same.
-fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f64>) -> String {
+fn program(
+    options: &Options,
+    urdf: &Path,
+    setup: &ArmSetup,
+    start: &[f64],
+    goal: &Isometry3<f64>,
+) -> String {
     let (roll, pitch, yaw) = goal.rotation.euler_angles();
     let at = goal.translation.vector;
     let mut config = String::new();
@@ -302,6 +334,41 @@ fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f6
             all.join(", ")
         );
     }
+    let (planners, planner, timed) = match options.upright {
+        Some(tilt) => (
+            "ConstrainedRrtConnect, ConstrainedRrtConnectConfig, IkConfig",
+            format!(
+                "// Whatever points up at the start stays up, but for {:.1} degrees.\n    \
+                 let from = setup.scene.chain().forward_kinematics(&start);\n    \
+                 let upright = ToolConstraint::keep_upright(&from, {tilt:?});\n    \
+                 let config = ConstrainedRrtConnectConfig::default();\n    \
+                 let planner = ConstrainedRrtConnect::new(&setup.scene, vec![upright], config)?;",
+                tilt.to_degrees()
+            ),
+            "planner.parameterize(&path, &setup.timing())?",
+        ),
+        None => (
+            "IkConfig, RrtConnect, RrtConnectConfig",
+            "let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;".to_owned(),
+            "parameterize_collision_free(&setup.scene, &path, &setup.timing())?",
+        ),
+    };
+    let mut objects = String::new();
+    if !options.boxes.is_empty() {
+        objects.push_str(", Shape");
+    }
+    if options.upright.is_some() {
+        objects.push_str(", ToolConstraint");
+    }
+    if !options.boxes.is_empty() {
+        objects.push_str(", WorldObject");
+    }
+    let timing = match options.upright {
+        Some(_) => "",
+        None => {
+            "use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;\n"
+        }
+    };
     let changed = !limits.is_empty() || !boxes.is_empty();
     format!(
         r#"// Made by rr-arm. In Cargo.toml:
@@ -309,8 +376,7 @@ fn program(options: &Options, urdf: &Path, setup: &ArmSetup, goal: &Isometry3<f6
 //   nalgebra = "0.33"
 use nalgebra::{{Isometry3, Translation3, UnitQuaternion{vector}}};
 use rust_robotics::manipulation::setup::{{ArmSetup, SetupConfig}};
-use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
-use rust_robotics::manipulation::{{IkConfig, RrtConnect, RrtConnectConfig{objects}}};
+{timing}use rust_robotics::manipulation::{{{planners}{objects}}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {{
     let config = SetupConfig {{{config}
@@ -328,9 +394,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
         position_only: {position_only},
         ..Default::default()
     }};
-    let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;
+    {planner}
     let (path, _) = planner.plan_to_pose(&start, &goal, &ik, 8)?;
-    let (trajectory, _) = parameterize_collision_free(&setup.scene, &path, &setup.timing())?;
+    let (trajectory, _) = {timed};
     for (time, q) in trajectory.times.iter().zip(&trajectory.positions) {{
         println!("{{time:.3}} {{q:?}}");
     }}
@@ -342,14 +408,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
         } else {
             ", Vector3"
         },
-        objects = if options.boxes.is_empty() {
-            ""
-        } else {
-            ", Shape, WorldObject"
-        },
         mutable = if changed { "mut " } else { "" },
         start = match &options.from {
-            Some(name) => format!("setup.state({name:?}).ok_or(\"no such pose\")?.to_vec()"),
+            Some(To::Place(..)) => format!("vec!{start:?}"),
+            Some(To::Pose(name)) =>
+                format!("setup.state({name:?}).ok_or(\"no such pose\")?.to_vec()"),
             None => "setup.home.clone()".to_string(),
         },
         joints = setup.arm.joints.join(", "),
@@ -519,8 +582,30 @@ fn run(options: &Options) -> Result<bool> {
             }
         })
     };
+    let ik = IkConfig {
+        position_only: chain.dof() < 6,
+        ..Default::default()
+    };
     let start = match &options.from {
-        Some(name) => state(name)?,
+        Some(To::Pose(name)) => state(name)?,
+        Some(To::Place(at, angles)) => {
+            let home = chain.forward_kinematics(&setup.home);
+            let there = pose_at(at, angles, &home);
+            let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;
+            match planner.plan_to_pose(&setup.home, &there, &ik, 8) {
+                Ok((path, _)) => path.last().unwrap_or(&setup.home).clone(),
+                Err(e) => {
+                    println!("The arm cannot get from home to where it should start: {e}");
+                    let config = ExplainConfig {
+                        ik,
+                        ..Default::default()
+                    };
+                    let why = explain(&setup.scene, &setup.home, Goal::Tool(&there), &config)?;
+                    println!("{why}");
+                    return Ok(false);
+                }
+            }
+        }
         None => setup.home.clone(),
     };
     let from = chain.forward_kinematics(&start);
@@ -532,40 +617,58 @@ fn run(options: &Options) -> Result<bool> {
             pose = Some(q);
             goal
         }
-        Some(To::Place(at, angles)) => {
-            let turned = angles.map(|a| UnitQuaternion::from_euler_angles(a.x, a.y, a.z));
-            Isometry3::from_parts(Translation3::from(*at), turned.unwrap_or(from.rotation))
-        }
+        Some(To::Place(at, angles)) => pose_at(at, angles, &from),
         None => from,
     };
-    let ik = IkConfig {
-        position_only: chain.dof() < 6,
+    let upright = options
+        .upright
+        .map(|tilt| ToolConstraint::keep_upright(&from, tilt));
+    let config = ExplainConfig {
+        ik: ik.clone(),
+        constraints: upright.into_iter().collect(),
         ..Default::default()
     };
     if options.to.is_some() {
         let begin = Instant::now();
-        let planner = RrtConnect::new(&setup.scene, RrtConnectConfig::default())?;
-        let path = match &pose {
-            Some(q) => planner.plan(&start, q).map(|p| p.0),
-            None => planner.plan_to_pose(&start, &goal, &ik, 8).map(|p| p.0),
+        let (scene, timing) = (&setup.scene, setup.timing());
+        let timed = if config.constraints.is_empty() {
+            let planner = RrtConnect::new(scene, RrtConnectConfig::default())?;
+            let path = match &pose {
+                Some(q) => planner.plan(&start, q),
+                None => planner.plan_to_pose(&start, &goal, &ik, 8),
+            };
+            path.and_then(|(path, _)| parameterize_collision_free(scene, &path, &timing))
+        } else {
+            let keep = config.constraints.clone();
+            let planner = ConstrainedRrtConnect::new(scene, keep, Default::default())?;
+            let path = match &pose {
+                Some(q) => planner.plan(&start, q),
+                None => planner.plan_to_pose(&start, &goal, &ik, 8),
+            };
+            path.and_then(|(path, _)| planner.parameterize(&path, &timing))
         };
-        let timed = path
-            .and_then(|path| parameterize_collision_free(&setup.scene, &path, &setup.timing()))
-            .map(|(trajectory, _)| trajectory);
+        let timed = timed.map(|(trajectory, _)| trajectory);
         let took = begin.elapsed().as_secs_f64() * 1e3;
         match timed {
-            Ok(trajectory) => println!(
-                "Planned in {took:.0} ms: a motion of {:.2} s to {}",
-                trajectory.duration(),
-                list(trajectory.positions.last().map_or(&[][..], |q| q))
-            ),
+            Ok(trajectory) => {
+                println!(
+                    "Planned in {took:.0} ms: a motion of {:.2} s to {}",
+                    trajectory.duration(),
+                    list(trajectory.positions.last().map_or(&[][..], |q| q))
+                );
+                if options.upright.is_some() {
+                    let up = from.rotation.inverse() * Vector3::z();
+                    let tilt = |q: &Vec<f64>| {
+                        let now = chain.forward_kinematics(q).rotation * up;
+                        now.angle(&Vector3::z()).to_degrees()
+                    };
+                    let most = trajectory.positions.iter().map(tilt).fold(0.0, f64::max);
+                    println!("  the tool tilts by {most:.1} deg at most");
+                }
+            }
             Err(e) => {
                 fine = false;
                 println!("No plan: {e}");
-                let config = ExplainConfig {
-                    ik: ik.clone(),
-                    ..Default::default()
-                };
                 let goal = pose.as_deref().map_or(Goal::Tool(&goal), Goal::Joints);
                 let why = explain(&setup.scene, &start, goal, &config)?;
                 println!("{why}");
@@ -580,13 +683,9 @@ fn run(options: &Options) -> Result<bool> {
             // For other programs; the one written here starts from the xacro file.
             std::fs::write(folder.join("robot.urdf"), &urdf)?;
         }
-        let program = program(options, &file, &setup, &goal);
+        let program = program(options, &file, &setup, &start, &goal);
         std::fs::write(folder.join("main.rs"), program)?;
         std::fs::write(folder.join("robot.srdf"), setup.to_srdf())?;
-        let config = ExplainConfig {
-            ik,
-            ..Default::default()
-        };
         let record = PlanRecord::new(&setup.scene, &start, Goal::Tool(&goal), config);
         record.write(std::fs::File::create(folder.join("plan.rrarm"))?)?;
         println!(

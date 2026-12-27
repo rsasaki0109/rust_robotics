@@ -237,6 +237,16 @@ impl PlanRecord {
         };
         let (chain, ik) = (self.scene.chain(), &self.config.ik);
         let all = 0..self.config.postures;
+        let keep = &self.config.constraints;
+        if ik.position_only && !keep.is_empty() {
+            let settings = self.config.constrained.clone();
+            let planner = ConstrainedRrtConnect::new(&self.scene, keep.clone(), settings);
+            let kept = |q: &[f64]| self.broken_at(q).is_empty();
+            let found = planner.map(|p| p.goals(&self.start, pose, ik, all.clone(), kept));
+            if let Some(found) = found.ok().filter(|f| !f.is_empty()) {
+                return found;
+            }
+        }
         let found = ik_goals(chain, &self.start, pose, ik, all, |_| true);
         if !found.is_empty() {
             return found;
@@ -1261,6 +1271,51 @@ mod tests {
                     assert!(fixed.scene.is_path_valid(&path), "{name}, {fix}");
                 }
             }
+        }
+    }
+
+    /// Four joints: the place of the tool is asked for, and how it is turned
+    /// only by the constraint.
+    #[test]
+    fn arms_with_few_joints_keep_constraints() {
+        let model = RobotModel::from_urdf_str(ARM6_URDF).unwrap();
+        let mut scene = PlanningScene::new(model.chain("base_link", "link4").unwrap());
+        scene.generate_collision_matrix(2_000, 0.95, 1);
+        let start = &LEFT[..4];
+        let from = scene.chain().forward_kinematics(start);
+        let mut config = ExplainConfig {
+            constraints: vec![ToolConstraint::keep_upright(&from, 0.05)],
+            ..Default::default()
+        };
+        config.ik.position_only = true;
+        let to = nalgebra::UnitQuaternion::new(Vector3::z() * 1.4) * from;
+        let plan = |goal: &Isometry3<f64>| {
+            let goal = Goal::Tool(goal);
+            PlanRecord::new(&scene, start, goal, config.clone())
+        };
+        let record = plan(&to);
+        let (path, _) = record.plan().unwrap();
+        assert!(path.iter().all(|q| record.broken_at(q).is_empty()));
+        let kept = |q: &Vec<f64>| record.broken_at(q).is_empty();
+        assert!(record.goal_states().iter().all(kept));
+        assert!(record.explained().unwrap().why.unwrap().problems.is_empty());
+
+        // It gets there as well, but not upright.
+        let mut far = to;
+        far.translation.vector.z -= 0.15;
+        let record = plan(&far).explained().unwrap();
+        let why = record.why.as_ref().unwrap();
+        println!("{why}");
+        assert!(matches!(
+            why.problems[..],
+            [Problem {
+                reason: Reason::GoalBreaks(_),
+                ..
+            }]
+        ));
+        assert!(!why.problems[0].fixes.is_empty());
+        for n in 0..why.problems[0].fixes.len() {
+            assert!(record.fixed(why, 0, n).unwrap().plan().is_ok(), "{n}");
         }
     }
 

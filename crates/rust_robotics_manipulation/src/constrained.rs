@@ -376,6 +376,7 @@ impl Default for ConstrainedRrtConnectConfig {
 }
 
 /// RRT-Connect among the motions that keep the constraints.
+#[derive(Clone)]
 pub struct ConstrainedRrtConnect<'a> {
     scene: &'a PlanningScene,
     constraints: Vec<ToolConstraint>,
@@ -753,25 +754,17 @@ impl<'a> ConstrainedRrtConnect<'a> {
         goal_candidates: usize,
     ) -> RoboticsResult<(Vec<Vec<f64>>, PlanStats)> {
         let deadline = Deadline::after(self.config.max_time);
-        let chain = self.scene.chain();
-        let valid = |q: &[f64]| self.is_state_valid(q);
         if !self.is_state_valid(start) {
             return self.plan_to_any(start, &[start.to_vec()]);
         }
         // Most often one of the first solutions can be reached directly.
         let some = FIRST_GOALS.min(goal_candidates.max(1));
-        let mut goals = ik_goals(chain, start, target, ik, 0..some, valid);
+        let mut goals = self.goals(start, target, ik, 0..some, |q| self.is_state_valid(q));
         if let Some(path) = goals.iter().find_map(|goal| self.follow(start, goal)) {
             return Ok(self.finish(path, PlanStats::default(), deadline));
         }
-        goals.extend(ik_goals(
-            chain,
-            start,
-            target,
-            ik,
-            some..goal_candidates.max(some),
-            valid,
-        ));
+        let more = some..goal_candidates.max(some);
+        goals.extend(self.goals(start, target, ik, more, |q| self.is_state_valid(q)));
         let mut different: Vec<Vec<f64>> = Vec::new();
         for goal in goals {
             if different.iter().all(|g| max_norm(g, &goal) > 1e-3) {
@@ -785,6 +778,39 @@ impl<'a> ConstrainedRrtConnect<'a> {
             ));
         }
         self.plan_until(start, &different, deadline)
+    }
+
+    /// States with the tool at `target`, from the IK seeds numbered `candidates`.
+    /// `valid` is to say whether they keep the constraints, too.
+    pub(crate) fn goals(
+        &self,
+        start: &[f64],
+        target: &Isometry3<f64>,
+        ik: &IkConfig,
+        candidates: std::ops::Range<usize>,
+        valid: impl Fn(&[f64]) -> bool,
+    ) -> Vec<Vec<f64>> {
+        let chain = self.scene.chain();
+        let turns = |c: &ToolConstraint| !matches!(c, ToolConstraint::Position { .. });
+        if !ik.position_only || !self.constraints.iter().any(turns) {
+            return ik_goals(chain, start, target, ik, candidates, valid);
+        }
+        // Such solutions have the tool turned in any way. From there it is brought
+        // to one that is allowed, without leaving the place.
+        let mut held = self.clone();
+        held.constraints.push(ToolConstraint::Position {
+            centre: Isometry3::from(target.translation),
+            half_extents: Vector3::repeat(ik.position_tolerance.max(5e-4)),
+        });
+        held.config.projection_iterations = held.config.projection_iterations.max(100);
+        let found = ik_goals(chain, start, target, ik, candidates, |_| true);
+        let fine = |q: &Vec<f64>| self.usage(q) <= 1.0;
+        let each = found.into_iter();
+        let mut goals: Vec<_> = each
+            .filter_map(|q| if fine(&q) { Some(q) } else { held.project(&q) })
+            .collect();
+        goals.retain(|q| valid(q));
+        goals
     }
 
     /// Time the waypoints of [`plan`](Self::plan). Rounded corners leave its

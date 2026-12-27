@@ -49,6 +49,45 @@ fn plans_with_nothing_but_a_urdf() {
 }
 
 #[test]
+fn keeps_the_tool_upright() {
+    let folder = folder("upright");
+    let to = |place, more: &[&str]| {
+        let all = ["robot.urdf", "--upright", "5", "--to", place];
+        run(&folder, &[&all[..], more].concat())
+    };
+    let (code, said) = to("0.4,0.3,0.4", &["--save", "out"]);
+    assert_eq!(code, Some(0), "{said}");
+    let tilt = said.split("the tool tilts by ").nth(1).unwrap();
+    let tilt: f64 = tilt.split(' ').next().unwrap().parse().unwrap();
+    assert!(tilt <= 5.1, "{said}");
+    let record = std::fs::read(folder.join("out/plan.rrarm")).unwrap();
+    let record = PlanRecord::read(&record[..]).unwrap();
+    assert_eq!(record.config.constraints.len(), 1);
+    assert!(record.plan().is_ok());
+    let program = std::fs::read_to_string(folder.join("out/main.rs")).unwrap();
+    assert!(
+        program.contains("ToolConstraint::keep_upright"),
+        "{program}"
+    );
+
+    // From one place to another, with the tool pointing down.
+    let from = ["--from", "0.4,-0.3,0.4,3.14159,0,0", "--save", "down"];
+    let (code, said) = to("0.4,0.3,0.4,3.14159,0,1", &from);
+    assert_eq!(code, Some(0), "{said}");
+    let program = std::fs::read_to_string(folder.join("down/main.rs")).unwrap();
+    assert!(program.contains("let start = vec!["), "{program}");
+    let (code, said) = to("0.4,0.3,0.4", &["--from", "4,0,0"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("where it should start") && said.contains("out of reach"));
+
+    // Tilted at the end, which it says, and by how much.
+    let (code, said) = to("0.4,0.3,0.4,1.0,0,0", &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("The goal breaks a constraint"), "{said}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn says_what_is_wrong_with_the_call() {
     let folder = folder("call");
     for (arguments, wanted) in [
@@ -57,6 +96,7 @@ fn says_what_is_wrong_with_the_call() {
         (&["robot.urdf", "--box", "0,0,0,1,1,0"], "positive"),
         (&["robot.urdf", "--tip", "nowhere"], "nowhere"),
         (&["robot.urdf", "--frob"], "--frob"),
+        (&["robot.urdf", "--upright", "0"], "an angle in degrees"),
     ] {
         let (code, said) = run(&folder, arguments);
         assert_eq!(code, Some(2), "{said}");

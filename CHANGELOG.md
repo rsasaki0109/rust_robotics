@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by how much, and changes that were tried, such as the tilt that would do. The Plan
   Replay tab has two of them. `ConstrainedRrtConnect` says in its errors what is wrong.
 
+- `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
+  place.
+- `ConstrainedRrtConnect::plan_to_pose` finds goals for arms with fewer than six joints
+  (`IkConfig::position_only`), whose inverse kinematics leaves open how the tool is turned.
+
 ### Breaking
 - `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
