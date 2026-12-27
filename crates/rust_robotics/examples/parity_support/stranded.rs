@@ -46,7 +46,7 @@ const LONGEST: f64 = 120.0;
 type Block = [f64; 4];
 
 #[derive(Debug, Clone)]
-struct Case {
+pub struct Case {
     kind: &'static str,
     known: Vec<Block>,
     hidden: Vec<Block>,
@@ -59,12 +59,12 @@ struct Case {
     /// Added to the time of the scans \[s\].
     scan_shift: f64,
     /// Scans stop at this time.
-    scans_until: f64,
+    pub scans_until: f64,
     /// The base does these shares of what it is told.
-    base: (f64, f64),
+    pub base: (f64, f64),
     words: Vec<Vec<&'static str>>,
     /// The radius that the navigator is told, and the robot has.
-    radius: f64,
+    pub radius: f64,
 }
 
 impl Case {
@@ -104,9 +104,14 @@ fn room(cells: &[bool], x: f64, y: f64) -> f64 {
 
 /// Two rooms with furniture and a door between them.
 fn case(kind: &'static str, rng: &mut StdRng) -> Case {
-    loop {
+    case_of(&[kind], rng)
+}
+
+/// With all of these wrong at once.
+pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
+    'again: loop {
         let door = rng.random_range(1.0..5.0);
-        let wide = if kind == "narrow" {
+        let wide = if kinds.contains(&"narrow") {
             rng.random_range(0.24..0.36)
         } else {
             0.9
@@ -131,7 +136,7 @@ fn case(kind: &'static str, rng: &mut StdRng) -> Case {
         );
         let goal = Point2D::new(rng.random_range(6.2..9.3), rng.random_range(0.7..5.3));
         let mut case = Case {
-            kind,
+            kind: kinds[0],
             known,
             hidden: vec![],
             start,
@@ -150,49 +155,51 @@ fn case(kind: &'static str, rng: &mut StdRng) -> Case {
         }
         let side = |rng: &mut StdRng| if rng.random_bool(0.5) { 1.0 } else { -1.0 };
         let around = |p: Point2D, w: f64, h: f64| [p.x - w, p.y - h, p.x + w, p.y + h];
-        match kind {
-            "goal_on_map" => {
-                let block = around(goal, 0.8, 0.8);
-                if block[0] < 6.0 {
-                    continue;
+        for kind in kinds {
+            match *kind {
+                "goal_on_map" => {
+                    let block = around(goal, 0.8, 0.8);
+                    if block[0] < 6.0 {
+                        continue 'again;
+                    }
+                    case.known.push(block);
                 }
-                case.known.push(block);
-            }
-            "goal_seen" => {
-                let (w, h) = (rng.random_range(0.25..0.4), rng.random_range(0.25..0.4));
-                case.hidden.push(around(goal, w, h));
-            }
-            "shut" => {
-                let half = rng.random_range(0.4..0.6);
-                let at = Point2D::new(5.0 + rng.random_range(0.0..0.2), (low + high) / 2.0);
-                case.hidden.push(around(at, 0.2, half));
-            }
-            "scans_stop" => case.scans_until = 3.0,
-            "clock" => case.scan_shift = side(rng) * rng.random_range(3.0..30.0),
-            "laser_turned" => {
-                case.laser_yaw =
-                    [1.0, 2.0, -1.0][rng.random_range(0..3)] * std::f64::consts::FRAC_PI_2;
-            }
-            "wrong_pose" => {
-                let turn = side(rng) * rng.random_range(0.6..2.0);
-                let way = rng.random_range(-3.1..3.1f64);
-                let far = rng.random_range(0.8..1.6);
-                case.pose_error = [far * way.cos(), far * way.sin(), turn];
-                // It must be a place where the robot could be.
-                if room(
-                    &cells,
-                    start.x + case.pose_error[0],
-                    start.y + case.pose_error[1],
-                ) < 0.4
-                {
-                    continue;
+                "goal_seen" => {
+                    let (w, h) = (rng.random_range(0.25..0.4), rng.random_range(0.25..0.4));
+                    case.hidden.push(around(goal, w, h));
                 }
+                "shut" => {
+                    let half = rng.random_range(0.4..0.6);
+                    let at = Point2D::new(5.0 + rng.random_range(0.0..0.2), (low + high) / 2.0);
+                    case.hidden.push(around(at, 0.2, half));
+                }
+                "scans_stop" => case.scans_until = 3.0,
+                "clock" => case.scan_shift = side(rng) * rng.random_range(3.0..30.0),
+                "laser_turned" => {
+                    case.laser_yaw =
+                        [1.0, 2.0, -1.0][rng.random_range(0..3)] * std::f64::consts::FRAC_PI_2;
+                }
+                "wrong_pose" => {
+                    let turn = side(rng) * rng.random_range(0.6..2.0);
+                    let way = rng.random_range(-3.1..3.1f64);
+                    let far = rng.random_range(0.8..1.6);
+                    case.pose_error = [far * way.cos(), far * way.sin(), turn];
+                    // It must be a place where the robot could be.
+                    if room(
+                        &cells,
+                        start.x + case.pose_error[0],
+                        start.y + case.pose_error[1],
+                    ) < 0.4
+                    {
+                        continue 'again;
+                    }
+                }
+                "base_dead" => case.base = (0.0, 0.0),
+                "base_reversed" => case.base = (1.0, -1.0),
+                _ => {}
             }
-            "base_dead" => case.base = (0.0, 0.0),
-            "base_reversed" => case.base = (1.0, -1.0),
-            _ => {}
         }
-        case.words = match kind {
+        case.words = match kinds[0] {
             "goal_on_map" | "goal_seen" => vec![
                 vec!["goal", "lethal"],
                 vec!["goal", "occupied"],
@@ -237,10 +244,10 @@ fn case(kind: &'static str, rng: &mut StdRng) -> Case {
     }
 }
 
-struct Run {
-    status: NavigationStatus,
-    navigator: Recorder<BufWriter<File>>,
-    truth: Pose2D,
+pub struct Run {
+    pub status: NavigationStatus,
+    pub navigator: Recorder<BufWriter<File>>,
+    pub truth: Pose2D,
 }
 
 fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
@@ -248,7 +255,7 @@ fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
 }
 
 /// `file` gets the recording.
-fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
+pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
     let (known, all) = (case.cells(false), case.cells(true));
     let occupancy: Vec<i8> = known.iter().map(|&o| 100 * i8::from(o)).collect();
     let map = OccupancyMap {
@@ -346,17 +353,27 @@ fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
     })
 }
 
-/// Whether the robot arrives with this. `None` if it cannot be tried.
+/// Whether the robot arrives with this.
 fn helps(case: &Case, first: &Run, fix: &Fix) -> Result<bool> {
     let mut case = case.clone();
+    Ok(follow(&mut case, first.truth, fix) && arrives(&case, &run(&case, None)?))
+}
+
+pub fn arrives(case: &Case, run: &Run) -> bool {
+    let away = (run.truth.x - case.goal.x).hypot(run.truth.y - case.goal.y);
+    run.status == NavigationStatus::Reached && away < 0.4
+}
+
+/// Does what is suggested to a robot that ended up at `truth`. False if it cannot be tried.
+pub fn follow(case: &mut Case, truth: Pose2D, fix: &Fix) -> bool {
     match fix {
         Fix::ShiftScanTimes(by) => case.scan_shift += by,
         Fix::TurnSensor { by, .. } => case.laser_yaw -= by,
-        Fix::FlipSensor { .. } => return Ok(false),
+        Fix::FlipSensor { .. } => return false,
         Fix::MoveEstimate { pose, .. } => {
             // Started again from there with the pose put right.
-            case.start = first.truth;
-            let t = first.truth;
+            case.start = truth;
+            let t = truth;
             case.pose_error = [
                 pose.x - t.x,
                 pose.y - t.y,
@@ -374,9 +391,7 @@ fn helps(case: &Case, first: &Run, fix: &Fix) -> Result<bool> {
         Fix::SmallerRadius(r) => case.radius = *r,
         Fix::TryAgain => {}
     }
-    let run = run(&case, None)?;
-    let away = (run.truth.x - case.goal.x).hypot(run.truth.y - case.goal.y);
-    Ok(run.status == NavigationStatus::Reached && away < 0.4)
+    true
 }
 
 pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
