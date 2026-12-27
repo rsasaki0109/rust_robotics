@@ -48,6 +48,11 @@ Found by `cargo semver-checks` against 0.3.0:
 - `calc_spline_course` no longer clones the spline three times per sample
   (about 12x faster).
 
+### Fixed
+- `rust_robotics_nearest_neighbor` 0.1.1, which `rust_robotics_slam` uses: building
+  the KD-tree never ended and took all memory when points shared a coordinate, such
+  as three points at a right angle.
+
 ### Added
 - [`actions/check-moveit`](actions/check-moveit/README.md), a GitHub Action that
   checks the MoveIt configurations of a repository without ROS and marks the lines

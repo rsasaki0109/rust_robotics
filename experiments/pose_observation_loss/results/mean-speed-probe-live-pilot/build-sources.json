@@ -2,9 +2,9 @@
   "base_main": "836697cebf36041de0c7d57d3f1add9f40f83d13",
   "generator_sha256": "58cc880ef86c955e82862b8a508c6c91d27971271b3a1ea814cc4cdd7c626d13",
   "protocol_sha256": "928a66cfd56f47597de45acf02d0cfb1b094f64db121ddf66575598592c22dab",
-  "freeze_sha256": "08b0fd8649763461cdd998259411a95976a960753455f77ac56887f598aec0fa",
+  "freeze_sha256": "f24526900ab63f80671917c723b2a0723f95833325cf1c4e5affbcd167f02eb5",
   "input_sha256": {
-    "Cargo.lock": "697e4f04d44fb399376a1a33779e5fcf4db4f2d29fec9928fcf4fb0777d7b2ee",
+    "Cargo.lock": "34041da697fd84d92568b719d5dc5eeaea5dd037a7973e26ec009b776549186a",
     "Cargo.toml": "18eb478ad5a412f42dc2013674fdba94db391506bba01810ca8f8d25c53dcd6e",
     "crates/rust_robotics_control/Cargo.toml": "b363ae0a9a7008d501a74810a653dc5b6ff547322d36bc88f059037beaa17c2f",
     "crates/rust_robotics_control/examples/pose_observation_loss.rs": "81711bb44ae1741c5f0e1f71180b047284bf098066f9b1246915130b094f9228",

@@ -1,8 +1,8 @@
 {
   "reason": "The provenance checker retained the predecessor generator key build_mean_guard_preview.py instead of using the current generator name. The first audit stopped during provenance validation before any case or query. Correct metadata binding and add a complete synthetic provenance/export pipeline test; no controller, runner, native evaluator, input, seed, trial or endpoint change. The complete synthetic pipeline also exposed an early-bound default obstacle-map path. Pass the configured map explicitly to native replay, matching the Python collision auditor; the real pilot uses the same original map in both versions.",
   "original_implementation_commit": "68b29bc9fa8445f85d262ca58bcbda7dbb240ebc",
-  "raw_provenance_sha256": "c34fe1a092fcec7ababa120e47274052a79d56bd5169985a15ad925f7c4d4a26",
-  "raw_manifest_sha256": "308e7c69474240655927c4e116d4795677b2fe2e28dda0090b422dae13a867e8",
+  "raw_provenance_sha256": "899e38d6f0fe962afde851fb36d6e6fdfd25c076aac86b24170d073f41b6c97d",
+  "raw_manifest_sha256": "29a6b3b8d038c60b99b7315534cd4e78375dac1ee1308108106e407a6562f2a8",
   "failure_log_sha256": "03ebcdb18a1d0ace245bff62db60f476b1683a07699754223cd1d65337217738",
   "original_script_sha256": {
     "analyze_release_mean_handoff.py": "aec7070db5f31eaaf5f09267debc4c52e0cb82786bff31e3e95b504b97cdf139",
