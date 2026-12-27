@@ -1936,7 +1936,6 @@ mod tests {
             "{:#?}\n{:?}, given {:?}",
             demo.robots, demo.error, demo.given
         );
-        let case = demo.replay.case.as_ref().unwrap();
         demo.upright = Some(5.0);
         let (mut found, mut longest) = (0, Duration::ZERO);
         for _ in 0..10 {
