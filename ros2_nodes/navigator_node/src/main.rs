@@ -13,8 +13,8 @@ use localizer::{compose, yaw_of, Localizer, Odometry};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
-    record::Recorder, tiles::TileFiles, zones::Zones, Goal, NavigationStatus, Navigator, NavigatorConfig,
-    OccupancyMap, RobotState, Scan,
+    record::Recorder, tiles::TileFiles, zones::Zones, Footprint, Goal, NavigationStatus, Navigator,
+    NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
 use safe_drive::{
     context::Context,
@@ -57,7 +57,14 @@ fn number(name: &str, default: f64) -> Result<f64, DynError> {
 fn configuration() -> Result<NavigatorConfig, DynError> {
     let d = NavigatorConfig::default();
     let c = d.controller.clone();
+    let footprint = match text("NAVIGATOR_FOOTPRINT", "").trim() {
+        "" => None,
+        corners => {
+            Some(Footprint::from_nav2(corners).map_err(|e| format!("NAVIGATOR_FOOTPRINT: {e}"))?)
+        }
+    };
     Ok(NavigatorConfig {
+        footprint,
         robot_radius: number("NAVIGATOR_ROBOT_RADIUS", d.robot_radius)?,
         goal_tolerance: number("NAVIGATOR_GOAL_TOLERANCE", d.goal_tolerance)?,
         yaw_tolerance: number("NAVIGATOR_YAW_TOLERANCE", d.yaw_tolerance)?,
@@ -153,7 +160,11 @@ impl Node {
             Ok(mut new) => {
                 if let Err(e) = new.set_zones(self.zones.clone()) {
                     // Rather stand still than go where it must not.
-                    pr_warn!(self.logger, "ignoring a map: its zones are not usable: {}", e);
+                    pr_warn!(
+                        self.logger,
+                        "ignoring a map: its zones are not usable: {}",
+                        e
+                    );
                     return;
                 }
                 let goals = self.navigator.iter().flat_map(|n| n.goals().copied());

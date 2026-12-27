@@ -16,6 +16,8 @@ use std::fmt;
 
 use super::*;
 
+mod corners;
+
 /// Commands compared with what the base did, and how many it takes.
 const DRIVES: (usize, usize) = (200, 30);
 /// Scans kept to find out how late they are, and how many it takes.
@@ -104,6 +106,19 @@ pub enum Reason {
         width: f64,
         needed: f64,
     },
+    /// The robot is not round, and at its heading a corner or side of it is where
+    /// something stands.
+    CornerBlocked { by: Obstacle, at: Point2D },
+    /// It is not round, and does not fit at the goal with this heading, or with
+    /// any.
+    HeadingBlocked {
+        yaw: Option<f64>,
+        by: Obstacle,
+        at: Point2D,
+    },
+    /// It is not round: the way to the goal is wide enough, but the robot cannot
+    /// turn there as it would have to.
+    NoRoomToTurn { by: Obstacle, at: Point2D },
     /// The base was told to go this far \[m\] and turn this much \[rad\], and did
     /// so much less.
     BaseDoesNotFollow {
@@ -145,6 +160,8 @@ pub enum Fix {
     MoveRobot(Point2D),
     /// Use this goal, the nearest that can be reached.
     MoveGoal(Point2D),
+    /// Arrive at the goal with this heading \[rad\].
+    TurnGoal(f64),
     /// Clear the way at these places.
     Clear(Vec<Point2D>),
     /// Take away the zones to keep out of at these places.
@@ -203,6 +220,16 @@ impl fmt::Display for Reason {
                     false => write!(f, "There is no way to the goal: it is closed by {} at ({x:.2}, {y:.2}).", what(by)),
                 }
             }
+            Self::CornerBlocked { by, at } => write!(f, "The robot's outline touches {} at ({:.2}, {:.2}).", what(by), at.x, at.y),
+            Self::HeadingBlocked { yaw, by, at } => {
+                write!(f, "The robot does not fit at the goal")?;
+                match yaw {
+                    Some(yaw) => write!(f, " with heading {:.0} deg", deg(*yaw))?,
+                    None => write!(f, ", whatever its heading")?,
+                }
+                write!(f, ": its outline would touch {} at ({:.2}, {:.2}).", what(by), at.x, at.y)
+            }
+            Self::NoRoomToTurn { by, at } => write!(f, "The robot cannot get round at ({:.2}, {:.2}): the way is wide enough, but not for turning there, next to {}.", at.x, at.y, what(by)),
             Self::BaseDoesNotFollow { told, done, reported } => {
                 write!(f, "The base does not follow: it was told to go {:.2} m and turn {:.0} deg, and went {:.2} m and turned {:.0} deg.", told.0, deg(told.1), done.0, deg(done.1))?;
                 if *reported {
@@ -230,6 +257,7 @@ impl fmt::Display for Fix {
             Self::MoveEstimate { pose, share } => write!(f, "tell the localizer that the robot is at ({:.2}, {:.2}) with heading {:.0} deg: {:.0} % of the points fit there", pose.x, pose.y, pose.yaw.to_degrees(), 100.0 * share),
             Self::MoveRobot(p) => write!(f, "drive it by hand to ({:.2}, {:.2}); there is a way on from there", p.x, p.y),
             Self::MoveGoal(p) => write!(f, "use ({:.2}, {:.2}), the nearest goal that can be reached", p.x, p.y),
+            Self::TurnGoal(yaw) => write!(f, "arrive with heading {:.0} deg", yaw.to_degrees()),
             Self::Clear(places) | Self::OpenZones(places) => {
                 let zones = matches!(self, Self::OpenZones(_));
                 write!(f, "{}", if zones { "take away the zone to keep out of at" } else { "clear the way at" })?;
@@ -568,6 +596,9 @@ impl Navigator {
             if let Some((_, seen)) = watch.shut.as_ref().filter(|s| s.0 == corner) {
                 self.look_at_map(goal.position, here, Some(seen), true, problems);
             }
+        }
+        if problems.len() == found {
+            self.look_at_corners(goal, pose, layer, problems);
         }
         if problems.len() > found {
             return;
@@ -914,7 +945,8 @@ impl Navigator {
         let smaller = |room: u32| {
             let radius = (f64::from(room).sqrt() - 0.5) * known.resolution() - 0.02;
             let radius = (radius * 100.0 + 1e-6).floor() / 100.0;
-            (radius >= 0.5 * self.config.robot_radius).then_some(radius)
+            let round = self.config.footprint.is_none();
+            (round && radius >= 0.5 * self.config.robot_radius).then_some(radius)
         };
         let on_map = ways.widest(&ways.room(&fixed), first, last);
         let mut fixes = Vec::new();

@@ -1,3 +1,4 @@
+use super::explain::{Explanation, Fix, Obstacle, Reason};
 use super::zones::SpeedUnit;
 use super::*;
 use rust_robotics_control::regulated_pure_pursuit::unicycle_step;
@@ -532,7 +533,6 @@ fn goes_through_a_doorway_behind_what_goes_up_and_down_in_it() {
 }
 
 mod why {
-    use super::super::explain::{Fix, Obstacle, Reason};
     use super::super::record::{Recorder, Replay};
     use super::*;
 
@@ -1140,7 +1140,6 @@ fn a_mask_says_the_same_as_a_filter_of_nav2() {
 
 #[test]
 fn tells_which_zone_is_in_the_way() {
-    use explain::{Fix, Obstacle, Reason};
     let ask = |hidden: &[Block], zones: &[Block], goal: (f64, f64)| {
         let mut world = World::new(&[], hidden, 0);
         world.navigator.set_zones(closed(zones)).unwrap();
@@ -1296,4 +1295,95 @@ fn a_long_robot_parks_backwards() {
     let start = Pose2D::new(1.0, 1.0, 0.0);
     let goal = Goal::pose(Pose2D::new(4.5, 2.0, std::f64::consts::PI));
     drive_long(&walls, &[], start, goal);
+}
+
+fn long_why(known: &[Block], hidden: &[Block], goal: Goal) -> Explanation {
+    let mut world = World::with_footprint(known, hidden, 1, long());
+    world.navigator.set_goal(goal).unwrap();
+    world.run(60.0);
+    let why = world.navigator.explain();
+    println!("{why}");
+    why
+}
+
+/// With the first fix the robot gets there.
+fn long_gets_there(known: &[Block], hidden: &[Block], goal: Goal) {
+    drive_long(known, hidden, Pose2D::new(1.0, 2.0, 0.0), goal);
+}
+
+#[test]
+fn a_long_robot_tells_that_a_heading_does_not_fit() {
+    // Along the bay it fits, but not across.
+    let walls = [[2.5, 0.0, 6.0, 1.55], [2.5, 2.4, 6.0, 4.0]];
+    let up = Goal::pose(Pose2D::new(4.5, 2.0, std::f64::consts::FRAC_PI_2));
+    let why = long_why(&walls, &[], up);
+    assert_eq!(why.problems.len(), 1);
+    let problem = &why.problems[0];
+    assert!(matches!(
+        problem.reason,
+        Reason::HeadingBlocked {
+            yaw: Some(_),
+            by: Obstacle::OnMap,
+            ..
+        }
+    ));
+    let Fix::TurnGoal(yaw) = problem.fixes[0] else {
+        panic!("{why}")
+    };
+    long_gets_there(&walls, &[], Goal::pose(Pose2D::new(4.5, 2.0, yaw)));
+}
+
+#[test]
+fn a_long_robot_tells_where_it_cannot_turn() {
+    // An alley 0.8 m wide with a right angle; a box narrows the corner, but not
+    // so much that something round and as wide as the robot could not pass.
+    let walls = [
+        [2.0, 0.0, 6.0, 1.6],
+        [2.0, 2.4, 3.6, 4.0],
+        [4.4, 1.6, 6.0, 4.0],
+    ];
+    let box_ = [3.6, 2.2, 3.8, 2.4];
+    let goal = Goal::position(4.0, 3.4);
+    long_gets_there(&walls, &[], goal);
+    let why = long_why(&walls, &[box_], goal);
+    assert_eq!(why.problems.len(), 1);
+    let problem = &why.problems[0];
+    let Reason::NoRoomToTurn { at, .. } = problem.reason else {
+        panic!("{why}")
+    };
+    assert!((at.x - 4.0).hypot(at.y - 2.0) < 0.8, "{why}");
+    let Fix::Clear(places) = &problem.fixes[0] else {
+        panic!("{why}")
+    };
+    assert_eq!(places.len(), 1);
+    assert!((places[0].x - 3.7).hypot(places[0].y - 2.3) < 0.2, "{why}");
+}
+
+#[test]
+fn a_long_robot_tells_that_a_corner_touches_something() {
+    // The map says that a wall is where its front left corner is.
+    let mut world = World::with_footprint(&[[1.3, 2.15, 1.6, 2.5]], &[], 1, long());
+    world.navigator.set_goal(Goal::position(4.0, 2.0)).unwrap();
+    let state = RobotState {
+        pose: world.pose,
+        linear: 0.0,
+        angular: 0.0,
+        time: 0.0,
+    };
+    world.navigator.observe_scan(&world.scan());
+    // The base is stuck.
+    for k in 0..200 {
+        let time = 0.05 * f64::from(k);
+        world.navigator.update(&RobotState { time, ..state });
+        let scan = Scan {
+            time,
+            ..world.scan()
+        };
+        world.navigator.observe_scan(&scan);
+    }
+    let why = world.navigator.explain();
+    println!("{why}");
+    let touches = |p: &&explain::Problem| matches!(p.reason, Reason::CornerBlocked { .. });
+    let problem = why.problems.iter().find(touches).unwrap();
+    assert!(matches!(problem.fixes[..], [Fix::MoveRobot(_)]), "{why}");
 }

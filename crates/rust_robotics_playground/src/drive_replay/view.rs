@@ -181,7 +181,16 @@ impl DriveReplayDemo {
             let p = at(&goal.position);
             let fade = if k == 0 { 1.0 } else { 0.5 };
             let stroke = Stroke::new(2.0_f32, GOAL.gamma_multiply(fade));
-            painter.circle_stroke(p, radius.max(5.0), stroke);
+            match goal.yaw {
+                Some(yaw) if !timeline.corners.is_empty() => {
+                    let pose = Pose2D::new(0.0, 0.0, yaw);
+                    let points = outline(p, pose, &timeline.corners, scale);
+                    painter.add(egui::Shape::closed_line(points, stroke));
+                }
+                _ => {
+                    painter.circle_stroke(p, radius.max(5.0), stroke);
+                }
+            }
             painter.circle_filled(p, 3.5, stroke.color);
             if let Some(yaw) = goal.yaw {
                 let (sin, cos) = (yaw as f32).sin_cos();
@@ -189,7 +198,8 @@ impl DriveReplayDemo {
             }
         }
         if let Some(pose) = frame.pose {
-            robot(&painter, at(&Point2D::new(pose.x, pose.y)), pose, radius);
+            let middle = at(&Point2D::new(pose.x, pose.y));
+            robot(&painter, middle, pose, radius, &timeline.corners, scale);
         }
         if let Some((_, answer)) = timeline.answer(self.cursor) {
             let (wrong, better) = places(answer);
@@ -321,10 +331,34 @@ impl DriveReplayDemo {
     }
 }
 
-fn robot(painter: &egui::Painter, at: Pos2, pose: Pose2D, radius: f32) {
+/// The robot's corners on the screen.
+fn outline(at: Pos2, pose: Pose2D, corners: &[Point2D], scale: f32) -> Vec<Pos2> {
+    let (sin, cos) = (pose.yaw as f32).sin_cos();
+    let corners = corners.iter().map(|c| (c.x as f32, c.y as f32));
+    corners
+        .map(|(x, y)| at + Vec2::new(cos * x - sin * y, -(sin * x + cos * y)) * scale)
+        .collect()
+}
+
+fn robot(
+    painter: &egui::Painter,
+    at: Pos2,
+    pose: Pose2D,
+    radius: f32,
+    corners: &[Point2D],
+    scale: f32,
+) {
     let radius = radius.max(6.0);
     let stroke = Stroke::new(2.0_f32, ROBOT);
-    painter.circle(at, radius, ROBOT.gamma_multiply(0.35), stroke);
+    let fill = ROBOT.gamma_multiply(0.35);
+    if corners.is_empty() {
+        painter.circle(at, radius, fill, stroke);
+    } else {
+        // Drawn as a line, for it may have corners that go inwards.
+        painter.circle_filled(at, radius, fill);
+        let points = outline(at, pose, corners, scale);
+        painter.add(egui::Shape::closed_line(points, stroke));
+    }
     let (sin, cos) = (pose.yaw as f32).sin_cos();
     painter.line_segment([at, at + Vec2::new(cos, -sin) * radius * 1.3], stroke);
 }
