@@ -787,6 +787,7 @@ impl Navigator {
             hits: fixed_points(&hits, &shuttling, MOVING_MARGIN),
             misses,
         };
+        self.show_walls_in_zones();
         mark(&mut self.local, &seen, s);
         self.scan = Some(seen);
     }

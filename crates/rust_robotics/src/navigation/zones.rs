@@ -306,12 +306,23 @@ pub(super) struct ZoneLayer {
     config: InflationLayerConfig,
     /// Costs round each zone.
     drawn: Vec<Costmap2D>,
+    /// No more than this. A little less than usual while the robot is in a
+    /// zone, or it could not tell the walls there from the zone.
+    most: u8,
 }
 
 impl ZoneLayer {
     pub(super) fn new(config: InflationLayerConfig) -> Self {
-        let drawn = Vec::new();
-        Self { config, drawn }
+        Self {
+            config,
+            drawn: Vec::new(),
+            most: INSCRIBED_INFLATED_OBSTACLE,
+        }
+    }
+
+    fn covers(&self, x: f64, y: f64) -> bool {
+        let covers = |z: &Costmap2D| z.cost_at_world(x, y) == Some(INSCRIBED_INFLATED_OBSTACLE);
+        self.drawn.iter().any(covers)
     }
 
     /// The costmap needs a full update afterwards.
@@ -400,7 +411,7 @@ impl Layer for ZoneLayer {
                     // Next to a zone nothing more is known than before.
                     let known = *cell != NO_INFORMATION;
                     if known && cost > *cell || !known && cost == INSCRIBED_INFLATED_OBSTACLE {
-                        *cell = cost;
+                        *cell = cost.min(self.most).max(if known { *cell } else { 0 });
                     }
                 }
             }
@@ -425,6 +436,8 @@ struct WithZones {
 
 /// A robot in a zone looks for the way out this far \[m\].
 const WAY_OUT: f64 = 5.0;
+/// and if it can, this much farther from walls than it must be \[m\].
+const ROOM_TO_SPARE: f64 = 0.1;
 
 impl TileSource for WithZones {
     fn layout(&self) -> &TileLayout {
@@ -500,14 +513,9 @@ impl Navigator {
     /// place outside to which it can drive straight without meeting anything
     /// else.
     pub(super) fn way_out(&self, here: Point2D) -> Option<Point2D> {
-        let zones = &self.global.layer::<ZoneLayer>()?.drawn;
+        let zones = self.global.layer::<ZoneLayer>()?;
         let map = self.global.costmap();
-        let in_zone = |x: f64, y: f64| {
-            let blocked =
-                |z: &Costmap2D| z.cost_at_world(x, y) == Some(INSCRIBED_INFLATED_OBSTACLE);
-            zones.iter().any(blocked)
-        };
-        if !in_zone(here.x, here.y) {
+        if !zones.covers(here.x, here.y) {
             return None;
         }
         let (x, y) = map.world_to_map(here.x, here.y)?;
@@ -520,24 +528,44 @@ impl Navigator {
             .map(|(i, j)| (i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2), i, j))
             .collect();
         free.sort_unstable();
-        // What stands in a zone is not drawn apart from it, but obstacles are.
-        let clear = |to: Point2D| {
+        // Costs near a wall are the same as those of a zone, so measure.
+        let walls: Vec<bool> = map.data().iter().map(|&c| c == LETHAL_OBSTACLE).collect();
+        let radius = self.config.inflation.inscribed_radius;
+        let room = Ways::new(map, radius).room(&walls);
+        let room = |x: f64, y: f64| {
+            let cell = map.world_to_map(x, y).map(|(i, j)| j * map.width() + i);
+            cell.map_or(0.0, |c| f64::from(room[c]).sqrt() * map.resolution())
+        };
+        let now = room(here.x, here.y);
+        let clear = |to: Point2D, spare: f64| {
             let length = (to.x - here.x).hypot(to.y - here.y);
             let steps = (length / (0.5 * map.resolution())).ceil() as usize;
             (0..=steps).all(|k| {
                 let t = k as f64 / steps.max(1) as f64;
                 let (x, y) = (here.x + t * (to.x - here.x), here.y + t * (to.y - here.y));
-                let cost = map.cost_at_world(x, y);
-                cost.is_some_and(|c| {
-                    c < LETHAL_OBSTACLE && (c < INSCRIBED_INFLATED_OBSTACLE || in_zone(x, y))
-                })
+                let known = map.cost_at_world(x, y).is_some_and(|c| c != NO_INFORMATION);
+                known && room(x, y) > (radius + spare).min(now - 1e-9)
             })
         };
-        let places = free.iter().map(|&(_, i, j)| {
-            let (x, y) = map.map_to_world(i, j);
-            Point2D::new(x, y)
-        });
-        places.into_iter().find(|&p| clear(p))
+        [ROOM_TO_SPARE, 0.0].iter().find_map(|&spare| {
+            let mut places = free.iter().map(|&(_, i, j)| {
+                let (x, y) = map.map_to_world(i, j);
+                Point2D::new(x, y)
+            });
+            places.find(|&p| clear(p, spare))
+        })
+    }
+
+    /// Let the controller see walls in a zone that the robot has to get out of.
+    pub(super) fn show_walls_in_zones(&mut self) {
+        let Some(pose) = self.pose else { return };
+        if let Some(layer) = self.local.layer_mut::<ZoneLayer>() {
+            let inside = layer.covers(pose.x, pose.y);
+            let most = INSCRIBED_INFLATED_OBSTACLE - u8::from(inside);
+            if std::mem::replace(&mut layer.most, most) != most {
+                self.local.request_full_update();
+            }
+        }
     }
 
     /// The speed allowed now \[m/s\]: that of the place, or less if a slower one

@@ -12,11 +12,12 @@ goal on, with warnings and errors from before.
 Writes stranded/results_nav2.json. With `--double` it takes those of
 `export --double-stranded` instead, in double_stranded/.
 
-With `--zones` it takes those of `export --zones`, and Nav2 gets the keepout or
-speed filter in both costmaps, or the global one, as in its tutorials. Also with
-`--inflate` an inflation layer follows the keepout filter, and the speed filter is
-in the local costmap, which is updated more often; Nav2 leaves both to its user.
-The answers go to results_nav2_inflated.json.
+With `--zones` it takes those of `export --zones`, and Nav2 gets the keepout filter
+in both costmaps or the speed filter in the global one, as in its tutorials. Also
+with `--inflate` an inflation layer follows the keepout filter, which gets
+`override_lethal_cost` too, for a robot to leave a zone, and the speed filter is in
+the local costmap, which is updated more often. Nav2 leaves all this to its user.
+The answers go to results_nav2_inflated.json then.
 """
 
 import argparse
@@ -81,6 +82,8 @@ def filter_params(folder, case, inflate):
         if inflate and case["kind"] != "slow":
             p["filters"].append("filter_inflation")
             p["filter_inflation"] = dict(p["inflation_layer"])
+            # Lets a robot leave a zone that it is in.
+            p[name]["override_lethal_cost"] = True
     path = os.path.join(folder, "nav2_params.yaml")
     with open(path, "w") as f:
         yaml.safe_dump(params, f)

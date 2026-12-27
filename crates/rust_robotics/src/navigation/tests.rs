@@ -1007,6 +1007,31 @@ fn leaves_a_zone_that_it_is_in() {
 }
 
 #[test]
+fn leaves_a_zone_next_to_a_wall_without_touching_it() {
+    // Once it turned towards the wall, as costs in a zone hid it.
+    let cases = [
+        (
+            (0.73, 1.0, 2.77),
+            [0.1, 0.55, 1.4, 1.45],
+            [1.95, 2.45, 2.3, 3.05],
+        ),
+        (
+            (0.73, 2.32, 2.58),
+            [0.2, 1.65, 1.25, 3.0],
+            [1.15, 3.25, 1.45, 3.9],
+        ),
+    ];
+    for ((x, y, yaw), zone, block) in cases {
+        let mut world = World::new(&[block], &[], 0);
+        world.pose = Pose2D::new(x, y, yaw);
+        world.navigator.set_zones(closed(&[zone])).unwrap();
+        world.navigator.set_goal(Goal::position(4.5, 3.0)).unwrap();
+        assert_eq!(world.run(40.0), NavigationStatus::Reached, "{zone:?}");
+        assert_eq!(world.navigator.recoveries(), 0, "{zone:?}");
+    }
+}
+
+#[test]
 fn goes_slowly_where_it_has_to_and_brakes_in_time() {
     for (limit, delay) in [(0.2, 0), (0.2, 4), (0.05, 0)] {
         let zone = [2.0, 0.0, if limit < 0.1 { 2.8 } else { 4.0 }, 4.0];

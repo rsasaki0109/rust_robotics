@@ -41,7 +41,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `VoxelLayer` | — | todo |
 | Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
 | Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too** |
-| Keepout / speed filters | — | todo |
+| Keepout / speed filters | `navigation::zones::Zones`, also from the filters' parameter files | done, see [Zones](#zones); no binary filter |
 | `nav2_smac_planner` 2D (`cost_penalty`, `allow_unknown`, `tolerance`) | `CostmapPlanner` | done |
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
 | `nav2_regulated_pure_pursuit_controller` | `control::RegulatedPurePursuit` | done; runs on `no_std` |
@@ -685,6 +685,61 @@ be looked at meanwhile. Reasons are asked for when the status changes, every 5 t
 while the robot stays in one place, and at the end.
 
 The start of a file has a checksum, so that a broken one is told instead of believed.
+
+## Zones
+
+Places to keep out of and places to go slowly in, though nothing is there to see:
+
+```rust
+let mut zones = Zones::new();
+zones.add_keep_out_area(&corners)?;
+zones.add_slow_area(&others, 0.2)?; // m/s
+navigator.set_zones(zones)?; // or Zones::from_nav2("nav2_params.yaml")?
+```
+
+`from_nav2` takes the parameter file of Nav2's filters with the masks that it names, so
+zones drawn for Nav2 can be used as they are. They may change at any time, are kept in
+recordings, and `explain` tells which one shuts the way and whether there is one without it:
+
+```text
+There is no way to the goal: it is closed by a zone to keep out of at (2.83, 2.62).
+  - take away the zone to keep out of at (3.10, 2.00); there is a way then
+```
+
+25 drives in rooms with furniture, five of each kind and a seed not used before, with the
+same masks and parameter files for all (`parity_benchmark export target/parity --zones
+--queries 25 --seed 2`, then `nav2_stranded.py --zones`). Nav2 1.3.14 is set up as in its
+tutorials, and once more with what its options offer: an inflation layer after the
+keepout filter, `override_lethal_cost`, and the speed filter in the local costmap:
+
+| | Nav2 | Nav2, more set up | **ours** |
+|---|---|---|---|
+| Zone to keep out of on the way: arrived | 5 of 5 | 5 of 5 | 5 of 5 |
+| its body reached into the zone by up to | 0.21 m | **0** | **0** |
+| median time | 25.0 s | 26.6 s | **20.4 s** |
+| Slow zone, 0.2 instead of 0.5 m/s: arrived | 5 of 5 | 5 of 5 | 5 of 5 |
+| fastest in it | 0.50 m/s | 0.50 m/s | **0.18 m/s** |
+| way in it driven too fast, median | 0.35 m | 0.15 m | **0** |
+| Robot starts in a zone to keep out of: arrived | 0 of 5 | 0 of 5, or 5 | 5 of 5 |
+| Goal in such a zone: told | 0 of 5 | 0 of 5 | **5 of 5** |
+| Only door closed by one: told | 0 of 5 | 0 of 5 | **5 of 5** |
+
+- **Keeping out.** Nav2 keeps the robot's centre out, unless zones are inflated. We keep the whole robot out.
+- **Slowing down.** Nav2 slows down once it is in the zone and its costmap has been updated. We brake before it.
+- **Starting inside.** With `override_lethal_cost` alone Nav2 left the zone and arrived in all five. With
+  the inflation as well it got out and then stood still in the margin around the zone. So one
+  has to choose; we need neither option.
+- **What Nav2 says** is `Failed to create plan with tolerance of: 0.500000` in the last two rows. Its filters'
+  messages that a mask has arrived come in every drive and do not count.
+- **On 200 more cases** (`--queries 100` with seeds 3 and 4, ours only) it arrived in all 120 that can be
+  solved, never with its body in a zone nor too fast in a slow one, and named the zone in the other 80. Two of
+  the first 100 had failed: costs in a zone hid a wall in it, which is mended.
+- **Not every run of Nav2 is alike.** Three of the 25 with more set up did not start and were
+  repeated. In a run while the computer was also compiling, one that arrived otherwise gave up.
+- **Limits.** This is no safety function. Slow zones count for the robot's centre, as in Nav2. Masks have to
+  be PGM images. Shades between free and closed count as costs nearby, but not in the graph for
+  far routes on large maps. After a change, that graph is made anew, which takes seconds on a very large map.
+  There is no counterpart to Nav2's binary filter.
 
 ## In Gazebo, against all of Nav2
 
