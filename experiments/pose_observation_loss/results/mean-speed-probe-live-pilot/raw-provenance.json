@@ -6,9 +6,9 @@
   "runner_sha256": "e305225ba769f7c10417a150e4dc124d4682f72b7e0119059c1205775d85e3ec",
   "generator_sha256": "58cc880ef86c955e82862b8a508c6c91d27971271b3a1ea814cc4cdd7c626d13",
   "protocol_sha256": "928a66cfd56f47597de45acf02d0cfb1b094f64db121ddf66575598592c22dab",
-  "freeze_sha256": "08b0fd8649763461cdd998259411a95976a960753455f77ac56887f598aec0fa",
+  "freeze_sha256": "f24526900ab63f80671917c723b2a0723f95833325cf1c4e5affbcd167f02eb5",
   "input_sha256": {
-    "Cargo.lock": "697e4f04d44fb399376a1a33779e5fcf4db4f2d29fec9928fcf4fb0777d7b2ee",
+    "Cargo.lock": "34041da697fd84d92568b719d5dc5eeaea5dd037a7973e26ec009b776549186a",
     "Cargo.toml": "18eb478ad5a412f42dc2013674fdba94db391506bba01810ca8f8d25c53dcd6e",
     "crates/rust_robotics_control/Cargo.toml": "b363ae0a9a7008d501a74810a653dc5b6ff547322d36bc88f059037beaa17c2f",
     "crates/rust_robotics_control/examples/pose_observation_loss.rs": "81711bb44ae1741c5f0e1f71180b047284bf098066f9b1246915130b094f9228",
@@ -36,7 +36,7 @@
     "experiments/pose_observation_loss/verify_restart_consistency.py": "f1872ab6a5e4485de5cec92c8976528f53576109eddfc975d0d314e24fcf72b8",
     "experiments/pose_observation_loss/verify_stopping_preview.py": "e5e75cf130dce0731eedde475b515d34a9931ba2f480827c6b9a1099a8f2bfca"
   },
-  "build_sources_sha256": "ccf5c1ba6504ec7b71ed54dbb2c0163e191e49e0c38d16e50339f3554ebee13a",
+  "build_sources_sha256": "7b10ab9a5c586d420e3ffd3b28cc6f82ffb07562e92bb5196f17e411944d7d79",
   "generated_source_sha256": "b3fd243bc9b70981cec5b2d8682bbafcb45d8920e1a421fe45e4747f5c5f86c3",
   "candidate_binary_sha256": "e4b543fa7296aec9477930ccc5469b3e9fb41bbb93858411c380f8ebf263071a",
   "original_binary_sha256": "3cf64cd3c2e68ca901d209c881c6586ce0c3b36d3e50b751808eefa98994b1fe",
