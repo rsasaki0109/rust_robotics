@@ -47,9 +47,11 @@ impl Default for CollisionMonitorConfig {
 }
 
 /// Slows the robot down in front of sensor points.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CollisionMonitor {
     config: CollisionMonitorConfig,
+    /// Corners of a robot that is not round.
+    outline: Vec<Point2D>,
 }
 
 impl CollisionMonitor {
@@ -65,7 +67,32 @@ impl CollisionMonitor {
                 "collision monitor parameters must be positive and finite".into(),
             ));
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            outline: Vec::new(),
+        })
+    }
+
+    /// For a robot that is not round: its corners in order, in its own frame.
+    /// `robot_radius` should be that of the largest circle inside. Fails unless
+    /// there are three finite ones or more.
+    pub fn with_outline(mut self, corners: &[Point2D]) -> RoboticsResult<Self> {
+        if corners.len() < 3 || !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return Err(RoboticsError::InvalidParameter(
+                "an outline needs three finite corners".into(),
+            ));
+        }
+        self.outline = corners.to_vec();
+        Ok(self)
+    }
+
+    /// Distance of a point from the centre of the robot. If it is not round, that
+    /// of a round one of `robot_radius` as far from the point.
+    pub(crate) fn distance(&self, p: Point2D) -> f64 {
+        if self.outline.is_empty() {
+            return p.x.hypot(p.y);
+        }
+        distance_to_outline(&self.outline, p) + self.config.robot_radius
     }
 
     /// Seconds until `points` (robot frame) are inside the robot at these
@@ -76,8 +103,8 @@ impl CollisionMonitor {
 
     /// The same, except that if some points already are inside, it is the
     /// time until they come closer still, so that the robot can drive away
-    /// from them. Turning on the spot then counts as a collision, since a
-    /// robot is rarely quite round.
+    /// from them. Turning on the spot then counts as a collision for a round
+    /// robot, since it is rarely quite round.
     pub fn time_to_deeper_collision(
         &self,
         linear: f64,
@@ -85,7 +112,9 @@ impl CollisionMonitor {
         points: &[Point2D],
     ) -> Option<f64> {
         let radius = match self.depth(points) {
-            Some(_) if linear.abs() < MIN_ESCAPE_SPEED => return Some(0.0),
+            Some(_) if self.outline.is_empty() && linear.abs() < MIN_ESCAPE_SPEED => {
+                return Some(0.0)
+            }
             Some(distance) => (distance - ESCAPE_MARGIN).max(0.0),
             None => self.config.robot_radius,
         };
@@ -101,8 +130,17 @@ impl CollisionMonitor {
     ) -> Option<f64> {
         let c = &self.config;
         let r2 = radius * radius;
+        // Farther away it cannot be inside.
+        let corners = self.outline.iter().map(|p| p.x.powi(2) + p.y.powi(2));
+        let around = corners.fold(0.0, f64::max);
         let hit = |pose: Pose2D| {
-            let inside = |p: &&Point2D| (p.x - pose.x).powi(2) + (p.y - pose.y).powi(2) <= r2;
+            let inside = |p: &&Point2D| {
+                let d2 = (p.x - pose.x).powi(2) + (p.y - pose.y).powi(2);
+                if self.outline.is_empty() || d2 > around {
+                    return d2 <= r2;
+                }
+                self.distance_from(pose, **p) <= radius
+            };
             points.iter().filter(inside).take(c.min_points).count() == c.min_points
         };
         let mut pose = Pose2D::new(0.0, 0.0, 0.0);
@@ -125,7 +163,7 @@ impl CollisionMonitor {
         let c = &self.config;
         let mut inside: Vec<f64> = points
             .iter()
-            .map(|p| p.x.hypot(p.y))
+            .map(|&p| self.distance(p))
             .filter(|&d| d <= c.robot_radius)
             .collect();
         (inside.len() >= c.min_points).then(|| {
@@ -133,6 +171,17 @@ impl CollisionMonitor {
                 .select_nth_unstable_by(c.min_points - 1, f64::total_cmp)
                 .1
         })
+    }
+
+    /// [`distance`](Self::distance) of a point that is given in the same frame
+    /// as the pose of the robot.
+    pub(crate) fn distance_from(&self, pose: Pose2D, p: Point2D) -> f64 {
+        let (dx, dy) = (p.x - pose.x, p.y - pose.y);
+        if self.outline.is_empty() {
+            return dx.hypot(dy);
+        }
+        let (sin, cos) = pose.yaw.sin_cos();
+        self.distance(Point2D::new(cos * dx + sin * dy, cos * dy - sin * dx))
     }
 
     /// The command, scaled down if needed.
@@ -157,6 +206,27 @@ impl CollisionMonitor {
     fn scale(&self, time: Option<f64>, linear: f64, angular: f64) -> (f64, f64) {
         let scale = time.map_or(1.0, |t| t / self.config.time_before_collision);
         (scale * linear, scale * angular)
+    }
+}
+
+/// Distance of a point from the edge of a polygon, negative inside \[m\].
+pub(crate) fn distance_to_outline(outline: &[Point2D], p: Point2D) -> f64 {
+    let (mut inside, mut edge) = (false, f64::INFINITY);
+    for (k, a) in outline.iter().enumerate() {
+        let b = outline[(k + 1) % outline.len()];
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let (x, y) = (p.x - a.x, p.y - a.y);
+        let t = ((x * dx + y * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
+        edge = edge.min((x - t * dx).powi(2) + (y - t * dy).powi(2));
+        if (a.y > p.y) != (b.y > p.y) && x < y / dy * dx {
+            inside = !inside;
+        }
+    }
+    let edge = edge.sqrt();
+    if inside {
+        -edge
+    } else {
+        edge
     }
 }
 
@@ -211,5 +281,39 @@ mod tests {
         ] {
             assert!(CollisionMonitor::new(config).is_err());
         }
+    }
+
+    #[test]
+    fn a_long_robot_minds_its_corners() {
+        // 0.9 m x 0.5 m.
+        let corners = [(0.45, 0.25), (-0.45, 0.25), (-0.45, -0.25), (0.45, -0.25)];
+        let corners = corners.map(|(x, y)| Point2D::new(x, y));
+        let config = CollisionMonitorConfig {
+            robot_radius: 0.25,
+            ..Default::default()
+        };
+        let monitor = CollisionMonitor::new(config).unwrap();
+        let monitor = monitor.with_outline(&corners).unwrap();
+        let post = |x: f64, y: f64| vec![Point2D::new(x, y); 6];
+        assert!((monitor.distance(Point2D::new(0.55, 0.0)) - 0.35).abs() < 1e-12);
+        // In front of it, beside it, and where a corner turns through.
+        assert!(
+            monitor
+                .time_to_collision(0.5, 0.0, &post(0.6, 0.0))
+                .unwrap()
+                < 0.45
+        );
+        assert_eq!(monitor.time_to_collision(0.5, 0.0, &post(0.3, 0.3)), None);
+        assert_eq!(monitor.time_to_collision(0.0, 1.0, &post(0.0, 0.55)), None);
+        assert!(monitor
+            .time_to_collision(0.0, 1.0, &post(0.3, 0.3))
+            .is_some());
+        // Something at the left of its front: it may turn away from it.
+        let near = post(0.3, 0.24);
+        assert_eq!(monitor.limit(0.0, -0.4, &near), (0.0, 0.0));
+        assert!(monitor.limit_escape(0.0, -0.4, &near).1 < -0.3);
+        assert_eq!(monitor.limit_escape(0.0, 0.4, &near).1, 0.0);
+        let monitor = CollisionMonitor::new(config).unwrap();
+        assert!(monitor.with_outline(&corners[..2]).is_err());
     }
 }

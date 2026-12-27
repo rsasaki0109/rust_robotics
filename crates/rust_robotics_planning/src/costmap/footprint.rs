@@ -44,6 +44,28 @@ impl Footprint {
         Ok(Self::Polygon(vertices))
     }
 
+    /// Read a polygon as Nav2's `footprint` parameter gives it, such as
+    /// `"[[0.4, 0.25], [0.4, -0.25], [-0.4, -0.25], [-0.4, 0.25]]"`.
+    pub fn from_nav2(text: &str) -> RoboticsResult<Self> {
+        let bad = || {
+            RoboticsError::InvalidParameter(format!(
+                "a footprint must look like [[x, y], [x, y], [x, y]], not {text:?}"
+            ))
+        };
+        let plain: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let plain = plain.trim_matches(|c| c == '"' || c == '\'');
+        let list = plain
+            .strip_prefix("[[")
+            .and_then(|t| t.strip_suffix("]]"))
+            .ok_or_else(bad)?;
+        let corners = list.split("],[").map(|pair| {
+            let (x, y) = pair.split_once(',').ok_or_else(bad)?;
+            let number = |t: &str| t.parse::<f64>().map_err(|_| bad());
+            Ok(Point2D::new(number(x)?, number(y)?))
+        });
+        Self::polygon(corners.collect::<RoboticsResult<_>>()?)
+    }
+
     /// Axis-aligned rectangle: `front` ahead of and `rear` behind the robot
     /// origin, `width` across.
     pub fn rectangle(front: f64, rear: f64, width: f64) -> RoboticsResult<Self> {
@@ -98,6 +120,33 @@ impl Footprint {
         match self {
             Self::Circle(r) => *r,
             Self::Polygon(points) => points.iter().map(|p| p.x.hypot(p.y)).fold(0.0, f64::max),
+        }
+    }
+
+    /// Whether `p`, in the robot's frame, is inside.
+    pub fn contains(&self, p: Point2D) -> bool {
+        self.distance(p) <= 0.0
+    }
+
+    /// Distance from `p`, in the robot's frame, to the edge \[m\]; negative
+    /// inside.
+    pub fn distance(&self, p: Point2D) -> f64 {
+        let points = match self {
+            Self::Circle(r) => return p.x.hypot(p.y) - r,
+            Self::Polygon(points) => points,
+        };
+        let (mut inside, mut edge) = (false, f64::INFINITY);
+        for (k, &a) in points.iter().enumerate() {
+            let b = points[(k + 1) % points.len()];
+            edge = edge.min(point_segment_distance(p, a, b));
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                inside = !inside;
+            }
+        }
+        if inside {
+            -edge
+        } else {
+            edge
         }
     }
 
@@ -268,6 +317,26 @@ mod tests {
         assert!(Footprint::polygon(vec![Point2D::origin(); 2]).is_err());
         assert!(Footprint::rectangle(0.0, 0.0, 1.0).is_err());
         assert!(Footprint::circle(-1.0).is_err());
+    }
+
+    #[test]
+    fn reads_nav2_footprints() {
+        let text = "[ [0.4, 0.25], [0.4,-0.25],[-0.3, -0.25], [-0.3, 0.25] ]";
+        let fp = Footprint::from_nav2(text).unwrap();
+        assert!((fp.inscribed_radius() - 0.25).abs() < 1e-12);
+        assert_eq!(fp, Footprint::from_nav2(&format!("\"{text}\"")).unwrap());
+        assert!(fp.contains(Point2D::new(0.39, 0.24)));
+        assert!((fp.distance(Point2D::new(0.7, 0.65)) - 0.5).abs() < 1e-12);
+        assert!((fp.distance(Point2D::new(0.3, 0.0)) + 0.1).abs() < 1e-12);
+        for bad in [
+            "",
+            "[[1, 2]]",
+            "[[1, 2], [3, 4], [5]]",
+            "[[a, 1], [1, 2], [3, 1]]",
+            "[1, 2]",
+        ] {
+            assert!(Footprint::from_nav2(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

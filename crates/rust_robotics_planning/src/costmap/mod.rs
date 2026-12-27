@@ -62,8 +62,10 @@
 
 mod costmap_2d;
 mod footprint;
+mod heading_mask;
 mod inflation;
 mod layers;
+mod oriented;
 mod planner;
 mod route_graph;
 mod route_keeper;
@@ -75,10 +77,12 @@ pub use costmap_2d::{
     MAX_NON_OBSTACLE, NO_INFORMATION,
 };
 pub use footprint::{Footprint, FootprintCollisionChecker};
+pub use heading_mask::{HeadingMask, HEADINGS};
 pub use inflation::{InflationLayer, InflationLayerConfig};
 pub use layers::{
     Layer, LayeredCostmap, ObstacleLayer, ObstacleLayerConfig, StaticLayer, StaticLayerConfig,
 };
+pub use oriented::{OrientedPlanner, OrientedPlannerConfig};
 pub use planner::{CostmapPlanner, CostmapPlannerConfig, CostmapPlannerStats};
 pub use route_graph::{GoalRoutes, RouteExit, RouteGraph};
 pub use route_keeper::{RouteKeeper, RouteKeeperConfig};

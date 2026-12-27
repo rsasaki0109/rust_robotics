@@ -70,7 +70,7 @@ pub struct MotionState<'a> {
 type Outcome = (f64, f64);
 
 /// Keeps a command from running into fixed points and moving obstacles.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EvasiveMonitor {
     config: EvasiveMonitorConfig,
     fixed: CollisionMonitor,
@@ -100,6 +100,20 @@ impl EvasiveMonitor {
             config,
             fixed: CollisionMonitor::new(config.fixed)?,
         })
+    }
+
+    /// For a robot that is not round; see [`CollisionMonitor::with_outline`].
+    pub fn with_outline(mut self, corners: &[Point2D]) -> RoboticsResult<Self> {
+        self.fixed = self.fixed.with_outline(corners)?;
+        Ok(self)
+    }
+
+    /// Whether at least one of `points` is within `margin` \[m\] of a robot at
+    /// `pose`.
+    pub fn is_near(&self, pose: Pose2D, points: &[Point2D], margin: f64) -> bool {
+        let reach = self.config.fixed.robot_radius + margin;
+        let points = to_robot(pose, points);
+        points.iter().any(|&p| self.fixed.distance(p) < reach)
     }
 
     /// The configuration in use.
@@ -192,8 +206,8 @@ impl EvasiveMonitor {
             let time = (k + 1) as f64 * c.dt;
             for o in moving {
                 let there = o.at(time);
-                let gap =
-                    (there.x - pose.x).hypot(there.y - pose.y) - o.radius - c.fixed.robot_radius;
+                let away = self.fixed.distance_from(pose, there);
+                let gap = away - o.radius - c.fixed.robot_radius;
                 closest = closest.min(gap);
                 if gap < 0.0 {
                     first = first.min(time);
