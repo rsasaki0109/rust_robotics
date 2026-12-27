@@ -10,9 +10,11 @@ permissions:
   pages: write
   id-token: write
 
+# An update that has begun is finished: when each merge cancelled the one before, the
+# pages stayed old for hours. Of those that wait only the newest is kept.
 concurrency:
   group: github-pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:

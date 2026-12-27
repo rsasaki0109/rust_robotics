@@ -40,6 +40,14 @@ on:
         required: false
         default: "0"
 
+# A newer push to a branch or pull request takes the place of the older run. On main a run
+# that has begun is finished, as with many merges in a row none would be otherwise; of
+# those that wait only the newest is kept.
+# Runs started by hand are left alone.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   ROS_DISTROS: jazzy
