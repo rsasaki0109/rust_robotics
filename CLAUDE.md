@@ -91,6 +91,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ## CI
 
 - GitHub Actions: `.github/workflows/ci.yml`
+- 同じブランチ・PR に新しい push が来ると古い CI / ROS2 Smoke は取り消される。`main` では始まったものは最後まで走り、待ちは最新の1件だけ残る (Pages も同じ)。続けてマージすると途中のコミットの結果は残らないことがある
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
 - `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF) で実際に動かす (全ブランチ)
