@@ -114,6 +114,19 @@ impl PRMPlanner {
         goal: (f64, f64),
         robot_radius: f64,
     ) -> Self {
+        Self::with_rng(ox, oy, start, goal, robot_radius, &mut rand::rng())
+    }
+
+    /// Like [`PRMPlanner::new`], with samples from this source: the same ones
+    /// again if it is seeded.
+    pub fn with_rng(
+        ox: &[f64],
+        oy: &[f64],
+        start: (f64, f64),
+        goal: (f64, f64),
+        robot_radius: f64,
+        rng: &mut impl Rng,
+    ) -> Self {
         let obstacle_tree = KDTree::new(ox.iter().zip(oy.iter()).map(|(&x, &y)| (x, y)).collect());
 
         // Sample over the obstacles' bounding box, grown to include the start
@@ -145,6 +158,7 @@ impl PRMPlanner {
             max_y,
             robot_radius,
             &obstacle_tree,
+            rng,
         );
 
         let road_map = Self::generate_road_map(&sample_x, &sample_y, robot_radius, &obstacle_tree);
@@ -165,8 +179,8 @@ impl PRMPlanner {
         max_y: f64,
         robot_radius: f64,
         obstacle_tree: &KDTree,
+        rng: &mut impl Rng,
     ) -> (Vec<f64>, Vec<f64>) {
-        let mut rng = rand::rng();
         let mut sample_x = Vec::new();
         let mut sample_y = Vec::new();
 
@@ -382,6 +396,27 @@ mod tests {
             }
         }
         (ox, oy)
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_road_map() {
+        use rand::{rngs::StdRng, SeedableRng};
+        let make = |seed| {
+            let (start, goal) = ((1.0, 1.0), (9.0, 9.0));
+            let mut rng = StdRng::seed_from_u64(seed);
+            PRMPlanner::with_rng(
+                &[0.0, 5.0, 10.0],
+                &[0.0, 5.0, 10.0],
+                start,
+                goal,
+                0.5,
+                &mut rng,
+            )
+        };
+        let path = make(3).plan();
+        assert!(path.is_some());
+        assert_eq!(make(3).plan(), path);
+        assert_ne!(make(4).plan(), path);
     }
 
     #[test]

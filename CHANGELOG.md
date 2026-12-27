@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The playground's PRM uses its seed (`PRMPlanner::with_rng`), so its test no longer fails now and then.
 - The ROS 2 demo no longer downloads the ground and the sun from fuel.gazebosim.org at each start, so it also starts when that is down.
 
 ## [0.4.0] - 2026-12-26
