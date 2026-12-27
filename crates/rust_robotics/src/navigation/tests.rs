@@ -876,7 +876,21 @@ mod why {
         recorder.set_goal(Goal::position(4.5, 2.0)).unwrap();
         world.navigator.set_goal(Goal::position(4.5, 2.0)).unwrap();
         let mut updates = Vec::new();
-        for _ in 0..200 {
+        for k in 0..200 {
+            // Zones may come and go on the way.
+            if k == 60 || k == 120 {
+                let mut zones = Zones::new();
+                if k == 60 {
+                    zones
+                        .add_keep_out_area(&rectangle([2.0, 0.6, 2.6, 1.4]))
+                        .unwrap();
+                    zones
+                        .add_slow_area(&rectangle([1.0, 0.5, 4.0, 3.5]), 0.15)
+                        .unwrap();
+                }
+                recorder.set_zones(zones.clone()).unwrap();
+                world.navigator.set_zones(zones).unwrap();
+            }
             let (pose, speed, step) = (world.pose, world.speed, world.step);
             if step % 4 == 0 {
                 recorder.observe_scan(&world.scan());
@@ -893,9 +907,12 @@ mod why {
         assert!(recorder.error().is_none());
         drop(recorder);
         let mut replay = Replay::new(&file[..]).unwrap();
-        for update in &updates {
+        for (k, update) in updates.iter().enumerate() {
             let step = replay.step().unwrap().unwrap();
             assert!(step.same && step.update == *update);
+            let zones = replay.navigator().zones();
+            assert_eq!(zones.is_empty(), !(60..120).contains(&k));
+            assert_eq!(zones.is_closed(Point2D::new(2.3, 1.0)), !zones.is_empty());
         }
         assert_eq!(replay.step().unwrap(), None);
         assert_eq!(replay.navigator().path(), world.navigator.path());
@@ -1016,7 +1033,7 @@ fn goes_slowly_where_it_has_to_and_brakes_in_time() {
         }
         assert!(fastest <= limit + 0.02, "{limit}, {delay}: {fastest}");
         assert!(outside > 0.45, "{outside}");
-        assert!(hardest < 1.5, "{limit}, {delay}: {hardest}");
+        assert!(hardest < 1.0, "{limit}, {delay}: {hardest}");
         assert_eq!(world.navigator.recoveries(), 0);
     }
 }

@@ -1176,6 +1176,36 @@ mod tests {
     }
 
     #[test]
+    fn keeps_to_a_speed_limit() {
+        let data = grid_with_box(None);
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+        for bad in [0.0, -0.2, f64::NAN] {
+            assert!(mppi.set_speed_limit(bad).is_err());
+        }
+        let path = (0..90).map(|k| Point2D::new(0.5 + 0.05 * k as f64, 3.0));
+        mppi.set_path(&path.collect::<Vec<_>>()).unwrap();
+        let (mut pose, mut v, mut w) = (Pose2D::new(0.5, 3.0, 0.0), 0.0, 0.0);
+        let mut fastest = [0.0f64; 3];
+        for k in 0..180 {
+            match k {
+                60 => mppi.set_speed_limit(0.2).unwrap(),
+                120 => mppi.set_speed_limit(f64::INFINITY).unwrap(),
+                _ => {}
+            }
+            let command = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+            (v, w) = (command.linear, command.angular);
+            pose = unicycle_step(pose, v, w, 0.05);
+            // Give it time to brake.
+            if k % 60 >= 20 {
+                fastest[k / 60] = fastest[k / 60].max(v.abs());
+            }
+        }
+        assert!(fastest[0] > 0.4 && fastest[2] > 0.4, "{fastest:?}");
+        assert!(fastest[1] <= 0.2 + 1e-9 && fastest[1] > 0.15, "{fastest:?}");
+    }
+
+    #[test]
     fn a_whole_batch_reads_the_same_cells() {
         // Every cell its own cost, looked up at its middle and edges, and
         // just outside the grid.

@@ -558,7 +558,14 @@ impl Navigator {
         let mut least = allowed(here, 0.0);
         // Along the path, and straight on if it is not quite on it.
         let (mut away, mut before) = (0.0, here);
-        for &p in &self.path[self.nearest_on_path(here)..] {
+        let mut ahead = &self.path[self.nearest_on_path(here)..];
+        // Not back to a point it has passed.
+        if let [p, next, ..] = ahead {
+            if (next.x - p.x) * (here.x - p.x) + (next.y - p.y) * (here.y - p.y) > 0.0 {
+                ahead = &ahead[1..];
+            }
+        }
+        for &p in ahead {
             away += (p.x - before.x).hypot(p.y - before.y);
             if away > reach {
                 break;
@@ -567,9 +574,9 @@ impl Navigator {
             before = p;
         }
         let (sin, cos) = pose.yaw.sin_cos();
-        let near = (0.3 / CELL) as usize;
-        for k in 1..=near {
-            let away = k as f64 * CELL;
+        // In small steps, or the limit would drop in large ones.
+        for k in 1..=30 {
+            let away = k as f64 * 0.01;
             let p = Point2D::new(here.x + away * cos, here.y + away * sin);
             least = least.min(allowed(p, away));
         }
