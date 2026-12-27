@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by how much, and changes that were tried, such as the tilt that would do. The Plan
   Replay tab has two of them. `ConstrainedRrtConnect` says in its errors what is wrong.
 
+- `explain` copes with several things wrong at once, such as a goal in contact behind a wall:
+  a problem for each, whose first fixes together give a path, and `Fix::Together` where only several changes help.
 - `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
   place.
 - The Your Arm tab keeps the tool upright as well, and starts from any place.
@@ -22,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Breaking
 - `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
-  variants `MorePostures` and `Constraint`.
+  variants `MorePostures`, `Constraint` and `Together`.
 
 ### Fixed
 

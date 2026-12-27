@@ -39,7 +39,7 @@ fn tells(kind: usize, reason: &Reason) -> bool {
 }
 
 /// The straight motions of the path keep the constraints and touch nothing.
-fn plans(record: &PlanRecord) -> bool {
+pub fn plans(record: &PlanRecord) -> bool {
     let config = record.config.clone();
     let planner = ConstrainedRrtConnect::new(&record.scene, config.constraints, config.constrained);
     record.plan().is_ok_and(|(path, _)| {
@@ -47,14 +47,14 @@ fn plans(record: &PlanRecord) -> bool {
     })
 }
 
-fn reseeded(mut record: PlanRecord, seed: u64) -> PlanRecord {
+pub fn reseeded(mut record: PlanRecord, seed: u64) -> PlanRecord {
     record.config.constrained.seed = seed;
     record.config.ik.seed = seed;
     record
 }
 
 /// A motion that works, over the divider, or `None` if this one does not.
-fn sound(scene: &PlanningScene, scale: f64, rng: &mut StdRng) -> Option<PlanRecord> {
+pub fn sound(scene: &PlanningScene, scale: f64, rng: &mut StdRng) -> Option<PlanRecord> {
     let mut place = |side: f64| {
         let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), rng.random_range(-0.8..0.8));
         let down = turn * UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI);

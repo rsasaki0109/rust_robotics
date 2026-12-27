@@ -216,6 +216,7 @@ impl PlanRecord {
             }
             Fix::MorePostures(n) => self.config.postures = self.config.postures.max(*n),
             Fix::Constraint { .. } => change(&mut self.config.constraints, fix),
+            Fix::Together(all) => all.iter().for_each(|fix| self.follow(reason, fix)),
         }
     }
 
@@ -602,9 +603,19 @@ macro_rules! structs {
     )*};
 }
 
-/// Enums likewise, each variant with its number.
+macro_rules! read {
+    ($from:ident) => {
+        Code::get($from)?
+    };
+    ($from:ident $by:ident) => {
+        $by($from)?
+    };
+}
+
+/// Enums likewise, each variant with its number. A field can be read `by` a
+/// function of its own.
 macro_rules! enums {
-    ($($t:ident { $($n:literal $variant:ident { $($field:tt: $name:ident),* })* })*) => {$(
+    ($($t:ident { $($n:literal $variant:ident { $($field:tt: $name:ident $(by $by:ident)?),* })* })*) => {$(
         impl Code for $t {
             fn put(&self, to: &mut Vec<u8>) {
                 match self {
@@ -617,12 +628,23 @@ macro_rules! enums {
 
             fn get(from: &mut &[u8]) -> io::Result<Self> {
                 Ok(match u8::get(from)? {
-                    $($n => Self::$variant { $($field: Code::get(from)?),* },)*
+                    $($n => Self::$variant { $($field: read!(from $($by)?)),* },)*
                     _ => return Err(broken()),
                 })
             }
         }
     )*};
+}
+
+/// None of them is itself several, or a broken file could go on like that until
+/// the stack is full.
+fn single_fixes(from: &mut &[u8]) -> io::Result<Vec<Fix>> {
+    let several = 11;
+    let one = |from: &mut &[u8]| match from.first() == Some(&several) {
+        true => Err(broken()),
+        false => Fix::get(from),
+    };
+    (0..usize::get(from)?).map(|_| one(from)).collect()
 }
 
 numbers!(u8, i16, u32, u64, f64);
@@ -940,6 +962,7 @@ enums! {
         8 MoreIterations { 0: iterations }
         9 MorePostures { 0: postures }
         10 Constraint { index: index, was: was, now: now }
+        11 Together { 0: all by single_fixes }
     }
     ToolConstraint {
         0 Axis { axis: axis, direction: direction, tolerance: tolerance }
@@ -1034,6 +1057,31 @@ mod tests {
         let mut file = Vec::new();
         record.write(&mut file).unwrap();
         PlanRecord::read(&file[..]).unwrap()
+    }
+
+    #[test]
+    fn several_at_once_come_back_but_not_in_each_other() {
+        let remove = Fix::Remove(vec!["table".into()]);
+        let both = Fix::Together(vec![remove.clone(), Fix::MorePostures(32)]);
+        let read = |fix: &Fix| {
+            let mut bytes = Vec::new();
+            fix.put(&mut bytes);
+            Fix::get(&mut &bytes[..])
+        };
+        assert_eq!(read(&both).unwrap(), both);
+        assert!(read(&Fix::Together(vec![both.clone()])).is_err());
+
+        let mut record = PlanRecord::new(&scene(), &HOME, Goal::Joints(&HOME), Default::default());
+        record.why = Some(Explanation {
+            problems: vec![Problem {
+                reason: Reason::NoWay { iterations: 1 },
+                fixes: vec![both],
+            }],
+        });
+        let record = again(&record);
+        let why = record.why.as_ref().unwrap();
+        let fixed = record.fixed(why, 0, 0).unwrap();
+        assert!(fixed.scene.objects().is_empty() && fixed.config.postures == 32);
     }
 
     #[test]

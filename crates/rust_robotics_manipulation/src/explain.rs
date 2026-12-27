@@ -10,6 +10,11 @@
 //! it valid, one for the unit brings the goal within reach, and with all others
 //! a path was found.
 //!
+//! Several things can be wrong at once, such as a goal in contact behind a wall.
+//! Then there is a problem for each, and following the first fix of all of them
+//! gives a path ([`PlanRecord::fixed`](crate::PlanRecord::fixed)). Where only
+//! several changes together help with one problem, it is a [`Fix::Together`].
+//!
 //! ```
 //! # use nalgebra::{Isometry3, UnitQuaternion, Vector3};
 //! # use rust_robotics_manipulation::{sample_robots::ARM6_URDF, *};
@@ -56,6 +61,10 @@ const APART: usize = 5;
 
 /// How much longer to look for a way that was not found.
 const MORE: usize = 5;
+
+/// A goal that has to be moved this much more likely has something else in the
+/// way \[m\].
+const FAR: f64 = 0.05;
 
 /// Room that suggested states and goals have around them, if there is any \[m\].
 const ROOM: f64 = 1e-3;
@@ -202,6 +211,8 @@ pub enum Fix {
         was: ToolConstraint,
         now: ToolConstraint,
     },
+    /// All of these at once. With any of them left out it does not work.
+    Together(Vec<Fix>),
 }
 
 /// One thing that is wrong, and what helps, the least change first. Nothing is
@@ -409,6 +420,22 @@ impl fmt::Display for Fix {
                 "take away {}, without which there is a path",
                 listed(objects.iter().map(|o| format!("'{o}'")))
             ),
+            Self::Together(all) => {
+                for (k, fix) in all.iter().enumerate() {
+                    if k > 0 {
+                        write!(f, ", and ")?;
+                    }
+                    match fix {
+                        // Not without the others.
+                        Self::Remove(objects) => {
+                            let names = objects.iter().map(|o| format!("'{o}'"));
+                            write!(f, "take away {}", listed(names))?;
+                        }
+                        _ => write!(f, "{fix}")?,
+                    }
+                }
+                Ok(())
+            }
             Self::MoreIterations(n) => write!(f, "allow {n} iterations"),
             Self::MorePostures(n) => write!(f, "look for {n} postures at the goal"),
             Self::Constraint { was, now, .. } => match (was, now) {
@@ -488,11 +515,16 @@ impl fmt::Display for Explanation {
                 writeln!(f)?;
             }
             write!(f, "{}", problem.reason)?;
-            if problem.fixes.is_empty() {
-                write!(f, "\n  Nothing that was tried helped.")?;
-            } else {
-                write!(f, "\n  Any of these helps, as was tried:")?;
-            }
+            let enough = self.problems.iter().all(|p| !p.fixes.is_empty());
+            let says = match (problem.fixes.is_empty(), self.problems.len(), enough) {
+                (true, ..) => "Nothing that was tried helped.",
+                (_, 1, _) => "Any of these helps, as was tried:",
+                (_, _, true) => {
+                    "Any of these helps, together with the first one for all the rest, as was tried:"
+                }
+                (_, _, false) => "Any of these helps with this, but is not enough:",
+            };
+            write!(f, "\n  {says}")?;
             for fix in &problem.fixes {
                 write!(f, "\n  - {fix}")?;
             }
@@ -555,7 +587,7 @@ pub fn explain(
     ConstrainedRrtConnect::new(scene, constraints.clone(), constrained.clone())?;
     let mut search = Search {
         scene: scene.clone(),
-        config,
+        config: config.clone(),
         constraints: constraints.clone(),
         target: None,
         start: start.to_vec(),
@@ -595,10 +627,11 @@ pub(crate) fn allow(scene: &mut PlanningScene, first: &str, second: &str) {
     debug_assert!(allowed.is_ok(), "the names come from the scene");
 }
 
-struct Search<'a> {
+#[derive(Clone)]
+struct Search {
     /// With the first fix of each problem so far.
     scene: PlanningScene,
-    config: &'a ExplainConfig,
+    config: ExplainConfig,
     /// Likewise.
     constraints: Vec<ToolConstraint>,
     start: Vec<f64>,
@@ -609,19 +642,93 @@ struct Search<'a> {
 
 type States = Vec<Vec<f64>>;
 
-impl Search<'_> {
-    /// The same with one constraint changed.
+impl Search {
+    /// The same with one thing changed.
     fn with(&self, fix: &Fix) -> Self {
-        let mut other = Self {
-            scene: self.scene.clone(),
-            config: self.config,
-            constraints: self.constraints.clone(),
-            start: self.start.clone(),
-            target: self.target,
-            problems: Vec::new(),
-        };
-        change(&mut other.constraints, fix);
+        let mut other = self.clone();
+        other.problems.clear();
+        other.follow(fix);
         other
+    }
+
+    /// Follows a suggestion other than for the start or a goal state.
+    fn follow(&mut self, fix: &Fix) {
+        match fix {
+            Fix::GoalPose { pose, .. } => self.target = Some(*pose),
+            Fix::AllowContact(first, second) => allow(&mut self.scene, first, second),
+            Fix::Remove(objects) => {
+                for name in objects {
+                    self.scene.remove_object(name);
+                }
+            }
+            Fix::MoreIterations(n) => {
+                self.config.rrt.max_iterations = *n;
+                self.config.constrained.max_iterations = *n;
+            }
+            Fix::MorePostures(n) => self.config.postures = *n,
+            Fix::Constraint { .. } => change(&mut self.constraints, fix),
+            Fix::Together(all) => all.iter().for_each(|fix| self.follow(fix)),
+            _ => {}
+        }
+    }
+
+    /// Postures at the pose that is the goal now.
+    fn at_target(&self) -> States {
+        let there = |pose| self.postures(&self.scene, &pose, self.config.postures);
+        self.target.map(there).unwrap_or_default()
+    }
+
+    /// The least of `changes` with which it is `fine`, if it is with all of them.
+    /// Those that come first are done without if possible.
+    fn together(&self, mut changes: Vec<Fix>, fine: impl Fn(&Self) -> bool) -> Option<Fix> {
+        let with = |all: &[Fix]| {
+            let mut other = self.with(&Fix::Together(all.to_vec()));
+            // Each says what it was before, not after the others.
+            other.problems.clear();
+            other
+        };
+        if !fine(&with(&changes)) {
+            return None;
+        }
+        let mut k = 0;
+        while k < changes.len() {
+            let change = changes.remove(k);
+            if !fine(&with(&changes)) {
+                changes.insert(k, change);
+                k += 1;
+            }
+        }
+        // More tolerance may do instead of none at all.
+        for k in 0..changes.len() {
+            let Fix::Constraint { index, was, .. } = changes[k].clone() else {
+                continue;
+            };
+            let wider = [2.0, 4.0, 8.0].map(|share| was.tightened(share));
+            for now in wider.into_iter().filter(|c| c.says_something()) {
+                let was = was.clone();
+                let mut less = changes.clone();
+                less[k] = Fix::Constraint { index, was, now };
+                if fine(&with(&less)) {
+                    changes = less;
+                    break;
+                }
+            }
+        }
+        match changes.len() {
+            0 | 1 => changes.pop(),
+            _ => Some(Fix::Together(changes)),
+        }
+    }
+
+    /// Doing without each of the constraints.
+    fn freed(&self) -> impl Iterator<Item = Fix> + '_ {
+        let bound = self.constraints.iter().enumerate();
+        let bound = bound.filter(|(_, c)| !c.is_free());
+        bound.map(|(index, was)| Fix::Constraint {
+            index,
+            was: was.clone(),
+            now: was.tightened(f64::INFINITY),
+        })
     }
 
     /// Whether the tool is where the constraints want it.
@@ -971,11 +1078,20 @@ impl Search<'_> {
         let mut fixes = Vec::new();
         let mut pulled = self.pulled(goal);
         let mut is_enough = pulled.is_some();
-        if let Some(pose) = pulled {
+        // Another thing that is wrong, if the goal is in contact as it is.
+        let free = self.with(&Fix::Together(self.freed().collect()));
+        let touches = || {
+            let all = free.states_at(&free.scene, goal, &self.config.ik, 0..4, |_| true);
+            !all.is_empty()
+                && free
+                    .postures(&free.scene, goal, self.config.postures)
+                    .is_empty()
+        };
+        if let Some(pose) = pulled.filter(|_| !touches()) {
             let there = self.postures(&self.scene, &pose, self.config.postures);
             if !self.surely(&self.scene, &there) {
                 // What is wrong with that one is of no interest if another will do.
-                let near = self.goals_near(&pose, None).into_iter();
+                let near = self.goals_near(&pose, None, true).into_iter();
                 let mut near = near.filter_map(|fix| match fix {
                     Fix::GoalPose { pose, .. } => Some(pose),
                     _ => None,
@@ -1004,6 +1120,17 @@ impl Search<'_> {
         if !is_enough && pulled.is_some() && fixes.len() > 1 {
             fixes.remove(0);
         }
+        if fixes.is_empty() {
+            // They cannot all be kept there, nor near by.
+            let each = broken
+                .iter()
+                .map(|one| one.widened(goal).unwrap_or(one.dropped()));
+            let mut each: Vec<Fix> = each.collect();
+            fixes.extend(match each.len() {
+                1 => each.pop(),
+                _ => Some(Fix::Together(each)),
+            });
+        }
         let first = fixes.first().cloned();
         self.problems.push(Problem {
             reason: Reason::GoalBreaks(broken),
@@ -1012,7 +1139,7 @@ impl Search<'_> {
         match first? {
             Fix::GoalPose { pose, .. } => self.goal_pose(&pose),
             fix => {
-                change(&mut self.constraints, &fix);
+                self.follow(&fix);
                 self.goal_pose(goal)
             }
         }
@@ -1097,7 +1224,7 @@ impl Search<'_> {
             let angle = self.turned(goal, any(goal, &position_only));
             Reason::CannotTurnThatWay { angle }
         };
-        let fixes = self.goals_near(goal, Some(&nearest));
+        let fixes = self.goals_near(goal, Some(&nearest), true);
         if let Reason::CannotTurnThatWay { angle } = &mut reason {
             for fix in &fixes {
                 match fix {
@@ -1108,8 +1235,64 @@ impl Search<'_> {
                 }
             }
         }
-        self.problems.push(Problem { reason, fixes });
+        self.settle(reason, fixes, |search| {
+            search.goals_near(goal, Some(&nearest), false)
+        });
         None
+    }
+
+    /// Adds a problem of the goal. If nothing helps, or only a goal far away,
+    /// there may be something else in the way: then it is one of the `others`,
+    /// which are good for the goal itself, and what helps after that.
+    fn settle(&mut self, reason: Reason, mut fixes: Vec<Fix>, others: impl Fn(&Self) -> Vec<Fix>) {
+        let far = |fix: &Fix| match fix {
+            Fix::GoalPose { moved, .. } => moved.norm(),
+            _ => 0.0,
+        };
+        let one_is_near = fixes.iter().any(|fix| far(fix) < FAR);
+        let others = match one_is_near {
+            true => Vec::new(),
+            false => others(self),
+        };
+        let after = |fix: &Fix| {
+            let mut then = self.with(fix);
+            let goals = then.at_target();
+            if goals.is_empty() {
+                return None;
+            }
+            then.way(goals);
+            Some(then.problems)
+        };
+        let mut nearer = others.iter().filter(|_| !one_is_near);
+        // The least is good enough for the goal, but not all can be tried.
+        let tried: Vec<_> = nearer
+            .by_ref()
+            .take(3)
+            .filter_map(|fix| Some((fix.clone(), after(fix)?)))
+            .collect();
+        let solved = |problems: &[Problem]| problems.iter().all(|p| !p.fixes.is_empty());
+        let found = tried.iter().find(|(_, then)| solved(then));
+        let found = match fixes.is_empty() {
+            true => found.or(tried.first()),
+            // What is less than the way there with one change only.
+            false => found.filter(|(fix, _)| fixes.iter().all(|f| 2.0 * far(fix) < far(f))),
+        };
+        let Some((first, then)) = found.cloned() else {
+            self.problems.push(Problem { reason, fixes });
+            return;
+        };
+        // The rest has to work with what is said after this.
+        let also = |fix: &&Fix| {
+            let mut all = self.with(fix);
+            then.iter()
+                .filter_map(|p| p.fixes.first())
+                .for_each(|f| all.follow(f));
+            **fix != first && (!solved(&then) || all.surely(&all.scene, &all.at_target()))
+        };
+        let rest = others.iter().chain(&fixes).filter(also).cloned();
+        fixes = [first.clone()].into_iter().chain(rest).collect();
+        self.problems.push(Problem { reason, fixes });
+        self.problems.extend(then);
     }
 
     /// The smallest angle to the goal among the orientations that the tool can
@@ -1153,7 +1336,8 @@ impl Search<'_> {
         let worst = |b: &[BrokenConstraint]| b.iter().map(|b| b.off).fold(0.0, f64::max);
         let least = each.min_by(|a, b| worst(a).total_cmp(&worst(b)));
         let broken = least.unwrap_or_default();
-        let mut fixes = self.goals_near(goal, None);
+        let mut fixes = self.goals_near(goal, None, true);
+        let mut others = Vec::new();
         if let [one] = &broken[..] {
             let near = all.iter().map(|q| chain.forward_kinematics(q));
             let near = near.min_by(|a, b| one.constraint.off(a).total_cmp(&one.constraint.off(b)));
@@ -1163,12 +1347,19 @@ impl Search<'_> {
                 let there = other.postures(&self.scene, goal, self.config.postures);
                 if other.surely(&self.scene, &there) {
                     fixes.push(fix);
+                } else if !there.is_empty() {
+                    others.push(fix);
                 }
             }
         }
-        self.problems.push(Problem {
-            reason: Reason::GoalBreaks(broken),
-            fixes,
+        self.settle(Reason::GoalBreaks(broken), fixes, |search| {
+            let mut near = search.goals_near(goal, None, false);
+            near.extend(others.iter().cloned());
+            if near.is_empty() {
+                let changes = search.freed().collect();
+                near.extend(search.together(changes, |other| !other.at_target().is_empty()));
+            }
+            near
         });
     }
 
@@ -1181,35 +1372,55 @@ impl Search<'_> {
         }
         let mut pairs: Vec<_> = pairs.into_iter().map(|((a, b), n)| (a, b, n)).collect();
         pairs.sort_by_key(|p| std::cmp::Reverse(p.2));
-        let mut fixes = self.goals_near(goal, None);
-        for (first, second, _) in &pairs {
-            let mut scene = self.scene.clone();
-            allow(&mut scene, first, second);
-            if self.surely(&scene, &self.postures(&scene, goal, self.config.postures)) {
-                fixes.push(Fix::AllowContact(first.clone(), second.clone()));
-            }
-        }
+        let mut fixes = self.goals_near(goal, None, true);
+        let pair = |p: &(String, String, usize)| Fix::AllowContact(p.0.clone(), p.1.clone());
+        let mut changes: Vec<Fix> = pairs.iter().map(pair).collect();
         for object in self.scene.objects() {
             if pairs.iter().any(|p| p.1 == object.name) {
-                let mut scene = self.scene.clone();
-                scene.remove_object(&object.name);
-                if self.surely(&scene, &self.postures(&scene, goal, self.config.postures)) {
-                    fixes.push(Fix::Remove(vec![object.name.clone()]));
-                }
+                changes.push(Fix::Remove(vec![object.name.clone()]));
             }
         }
-        self.problems.push(Problem {
-            reason: Reason::GoalTouches {
-                postures: all.len(),
-                pairs,
-            },
-            fixes,
+        let mut others = Vec::new();
+        for fix in &changes {
+            let other = self.with(fix);
+            let there = other.at_target();
+            if other.surely(&other.scene, &there) {
+                fixes.push(fix.clone());
+            } else if !there.is_empty() {
+                others.push(fix.clone());
+            }
+        }
+        let postures = all.len();
+        self.settle(Reason::GoalTouches { postures, pairs }, fixes, |search| {
+            let mut near = search.goals_near(goal, None, false);
+            near.extend(others.iter().cloned());
+            if near.is_empty() {
+                // Contacts between links come last: they are rarely meant to be.
+                let object = |fix: &Fix| matches!(fix, Fix::Remove(_));
+                let links = |fix: &Fix| match fix {
+                    Fix::AllowContact(_, second) => {
+                        !search.scene.objects().iter().any(|o| o.name == *second)
+                    }
+                    _ => false,
+                };
+                let all = changes.iter().filter(|f| links(f));
+                let all = all.chain(changes.iter().filter(|f| object(f)));
+                let all = search.freed().chain(all.cloned()).collect();
+                near.extend(search.together(all, |other| !other.at_target().is_empty()));
+            }
+            near
         });
     }
 
     /// The nearest goals that work: moved along an axis, or towards where the
-    /// tool is in the state `reached`, and turned.
-    fn goals_near(&self, goal: &Isometry3<f64>, reached: Option<&Vec<f64>>) -> Vec<Fix> {
+    /// tool is in the state `reached`, and turned. If not `with_way`, it is enough
+    /// that the arm can stand there.
+    fn goals_near(
+        &self,
+        goal: &Isometry3<f64>,
+        reached: Option<&Vec<f64>>,
+        with_way: bool,
+    ) -> Vec<Fix> {
         // Moved in the base frame, or turned about an axis of the tool.
         enum Way {
             Move(Vector3<f64>, f64),
@@ -1312,7 +1523,8 @@ impl Search<'_> {
                     }
                 }
                 let pose = at(way, high);
-                if high * length < nearest && self.surely(&self.scene, &stands(&pose)) {
+                let works = || !with_way || self.surely(&self.scene, &stands(&pose));
+                if high * length < nearest && works() {
                     let fix = Fix::GoalPose {
                         pose,
                         moved: pose.translation.vector - goal.translation.vector,
@@ -1401,7 +1613,32 @@ impl Search<'_> {
             };
             fixes.insert(0, Fix::MoreIterations(iterations));
         }
+        if fixes.is_empty() {
+            fixes = self.ways_together(&goals);
+        }
         self.problems.push(Problem { reason, fixes });
+    }
+
+    /// Objects and constraints that only together keep it from getting there:
+    /// as few constraints as possible, then as few objects.
+    fn ways_together(&self, goals: &States) -> Vec<Fix> {
+        let objects = self.scene.objects().iter();
+        let objects: Vec<Fix> = objects.map(|o| Fix::Remove(vec![o.name.clone()])).collect();
+        let bound: Vec<Fix> = self.freed().collect();
+        if objects.is_empty() && bound.is_empty() {
+            return Vec::new();
+        }
+        let fine = |other: &Self| match other.target {
+            Some(_) => other.surely(&other.scene, &other.at_target()),
+            None => other.surely(&other.scene, goals),
+        };
+        let mut fixes: Vec<Fix> = Vec::new();
+        for (first, then) in [(&bound, &objects), (&objects, &bound)] {
+            let changes = first.iter().chain(then).cloned().collect();
+            let found = self.together(changes, fine);
+            fixes.extend(found.filter(|fix| !fixes.contains(fix)));
+        }
+        fixes
     }
 
     /// Whether there is a way if the tool may do as it likes.
@@ -1421,7 +1658,11 @@ impl Search<'_> {
                 was: was.clone(),
                 now,
             };
-            let helps = |fix: &Fix| self.with(fix).surely(&self.scene, goals);
+            // Once more, as what comes first here is only just enough.
+            let helps = |fix: &Fix| {
+                let other = self.with(fix);
+                other.surely(&self.scene, goals) && other.way_to(&self.scene, goals, 1, 2).is_some()
+            };
             let without = to(was.tightened(f64::INFINITY));
             if was.is_free() || !helps(&without) {
                 continue;
@@ -1683,5 +1924,96 @@ mod tests {
             ]
         ));
         assert!(problems.iter().all(|p| !p.fixes.is_empty()));
+    }
+
+    /// A wall beside the arm and a lid above it.
+    fn shut(scene: &mut PlanningScene) {
+        let half_extents = [0.4, 0.005, 1.0].into();
+        let turn = Isometry3::rotation(Vector3::z() * 0.6);
+        let wall = turn * Isometry3::translation(0.52, 0.0, 1.0);
+        scene.add_object(WorldObject::new("wall", Shape::Box { half_extents }, wall));
+        add(scene, "lid", [1.0, 1.0, 0.01], [0.0, 0.0, 0.85]);
+    }
+
+    #[test]
+    fn a_goal_in_contact_behind_a_wall() {
+        let mut scene = scene();
+        shut(&mut scene);
+        // Nor round the other side.
+        let half_extents = [0.4, 0.005, 1.0].into();
+        let back =
+            Isometry3::rotation(Vector3::z() * 0.6) * Isometry3::translation(-0.52, 0.0, 1.0);
+        scene.add_object(WorldObject::new("back", Shape::Box { half_extents }, back));
+        add(&mut scene, "part", [0.04; 3], [0.2, 0.45, 0.42]);
+        let config = ExplainConfig {
+            rrt: RrtConnectConfig {
+                max_iterations: 300,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let goal = down(0.2, 0.45, 0.44);
+        let record = crate::PlanRecord::new(&scene, &HOME, Goal::Tool(&goal), config);
+        let record = record.explained().unwrap();
+        let why = record.why.as_ref().unwrap();
+        println!("{why}");
+        assert!(matches!(
+            why.problems[..],
+            [
+                Problem {
+                    reason: Reason::GoalTouches { .. },
+                    ..
+                },
+                Problem {
+                    reason: Reason::NoWay { .. },
+                    ..
+                }
+            ]
+        ));
+        for (k, problem) in why.problems.iter().enumerate() {
+            assert!(!problem.fixes.is_empty());
+            for n in 0..problem.fixes.len() {
+                let fixed = record.fixed(why, k, n).unwrap();
+                assert!(fixed.plan().is_ok(), "{k} {n}");
+            }
+        }
+        assert!(why.to_string().contains("together with the first one"));
+    }
+
+    #[test]
+    fn only_what_is_needed_together() {
+        let mut scene = scene();
+        shut(&mut scene);
+        let pose = scene.chain().forward_kinematics(&HOME);
+        let search = Search {
+            scene,
+            config: ExplainConfig::default(),
+            constraints: vec![ToolConstraint::keep_upright(&pose, 0.1)],
+            start: HOME.to_vec(),
+            target: None,
+            problems: Vec::new(),
+        };
+        let remove = |name: &str| Fix::Remove(vec![name.into()]);
+        let mut all: Vec<Fix> = search.freed().collect();
+        all.extend(["table", "wall", "lid"].map(remove));
+        let tilt = |s: &Search| match s.constraints[0] {
+            ToolConstraint::Axis { tolerance, .. } => tolerance,
+            _ => 0.0,
+        };
+        let without_wall = |s: &Search| s.scene.objects().iter().all(|o| o.name != "wall");
+        let found = search.together(all.clone(), |s| without_wall(s) && tilt(s) > 0.3);
+        let Some(Fix::Together(both)) = &found else {
+            panic!("{found:?}")
+        };
+        assert!(both.len() == 2 && both[1] == remove("wall"));
+        let text = found.as_ref().unwrap().to_string();
+        assert_eq!(
+            text,
+            "let the tool tilt by 22.9 deg, not 5.7, and take away 'wall'"
+        );
+        // One is no longer several, and nothing helps with what is not among them.
+        let one = search.together(all.clone(), without_wall);
+        assert_eq!(one, Some(remove("wall")));
+        assert_eq!(search.together(all, |_| false), None);
     }
 }

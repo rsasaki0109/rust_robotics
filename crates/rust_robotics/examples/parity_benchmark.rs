@@ -28,7 +28,8 @@
 //! tasks spoiled in one known way), `--failures` (likewise
 //! motions that cannot be planned, and whether the reason is told),
 //! `--constraint-failures` (likewise motions that have to keep a constraint, printed at
-//! once and only for us), `--stranded`
+//! once and only for us), `--double-failures` (likewise, but each spoiled in two ways at
+//! once), `--stranded`
 //! (likewise drives that do not arrive). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
@@ -62,6 +63,8 @@ use serde_json::{json, Value};
 mod constraint_failures;
 #[path = "parity_support/control.rs"]
 mod control;
+#[path = "parity_support/double_failures.rs"]
+mod double_failures;
 #[path = "parity_support/failures.rs"]
 mod failures;
 #[path = "parity_support/navigation.rs"]
@@ -93,6 +96,7 @@ struct Options {
     only_tasks: bool,
     only_failures: bool,
     only_constraint_failures: bool,
+    only_double_failures: bool,
     only_task_failures: bool,
     only_stranded: bool,
     runs: usize,
@@ -114,6 +118,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_tasks: false,
         only_failures: false,
         only_constraint_failures: false,
+        only_double_failures: false,
         only_task_failures: false,
         only_stranded: false,
         runs: 12,
@@ -180,6 +185,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--servo" => options.only_servo = true,
             "--tasks" => options.only_tasks = true,
             "--failures" => options.only_failures = true,
+            "--double-failures" => options.only_double_failures = true,
             "--constraint-failures" => options.only_constraint_failures = true,
             "--task-failures" => options.only_task_failures = true,
             "--stranded" => options.only_stranded = true,
@@ -1397,6 +1403,9 @@ fn export(options: &Options) -> Result<()> {
     }
     if options.only_stranded {
         return stranded::export(&options.dir, options.queries, options.seed);
+    }
+    if options.only_double_failures {
+        return double_failures::run(&options.robot, options.queries, options.seed);
     }
     if options.only_constraint_failures {
         return constraint_failures::run(&options.robot, options.queries, options.seed);

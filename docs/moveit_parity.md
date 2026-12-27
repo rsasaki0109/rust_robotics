@@ -916,9 +916,46 @@ in one known way each: 20 of each kind on the example arm (`--constraint-failure
   of a constraint on the way is tried twice before it is suggested; for the start it is only
   checked that the start itself is fine with it. With nothing wrong, nothing was found fault with in 40 of 40.
 - **The longest took 2.7 s.**
-- **Limits:** the cases are made up, one thing wrong in each. Nothing was compared with MoveIt here. One
-  constraint is changed at a time; if two are in the way at once, it may only
-  suggest to take something away.
+- **Limits:** the cases are made up, one thing wrong in each. Nothing was compared with MoveIt here.
+
+### When two things are wrong at once
+
+Then there is a problem for each, and the first suggestions for all of them together were
+tried. Where a single change does not get past one of them, it looks for the fewest that do together
+(`Fix::Together`). This goal is inside a part, and behind a wall:
+
+```text
+The goal cannot be reached without touching something. In all 2 postures found there is contact, between 'gripper' and 'part' (2).
+  Any of these helps, together with the first one for all the rest, as was tried:
+  - move the goal by 1.0 mm along +z
+  - allow 'gripper' and 'part' to touch, if they are meant to
+  - take away 'part', without which there is a path
+Start and goal are fine, but no way between them was found in 300 iterations.
+  Any of these helps, together with the first one for all the rest, as was tried:
+  - allow 971 iterations
+  - take away 'wall', without which there is a path
+  - take away 'lid', without which there is a path
+```
+
+Motions with the tool upright, spoiled in two of seven ways at once, each of which is enough on
+its own: 10 of each of 20 pairs on the example arm (`--double-failures --queries 200 --seed 31`), 5
+of each of 14 on the Panda (`--queries 100 --seed 32`), where the wall does not fit beside the
+base. Not used to develop this. "Before" is the same with only one thing looked for at a time.
+
+| | Before | Now |
+|---|---|---|
+| Both reasons told | 187/270 | 252/270 |
+| Works with the first suggestions | 231/270 | **268/270** |
+| Works with some suggestion | 236/270 | **270/270** |
+| Suggestions that work | 787 of 802 | 1060 of 1067 |
+| Time, example arm / Panda (median) | 292 / 243 ms | 518 / 278 ms |
+
+- **What it could not help with before:** a goal in contact with the way shut as well, 0 of 25, now 25 of 25.
+- **Only one reason told:** mostly where one change puts both right, such as a goal that is moved
+  back within reach and turned upright at once.
+- **The longest took 4.4 s.** One thing wrong takes as long as before and gives the same suggestions,
+  but for a goal out of reach, which takes about twice as long (0.3 s).
+- **Limits:** the cases are made up, and nothing was compared with MoveIt. Three things at once were not measured.
 
 ### When a task fails
 

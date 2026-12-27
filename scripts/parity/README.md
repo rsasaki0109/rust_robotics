@@ -35,7 +35,7 @@ arm with fingers: `--robot /opt/ros/jazzy/share/moveit_resources_panda_descripti
 not have them.
 
 `--constraint-failures` prints a table of motions with constraints that fail, which has no
-counterpart for MoveIt. `--task-failures` likewise leaves out everything but the tasks that fail, of step 2i, with the same
+counterpart for MoveIt. `--double-failures` does so for motions with two things wrong at once. `--task-failures` likewise leaves out everything but the tasks that fail, of step 2i, with the same
 `--robot` and `--chain` as `--tasks`.
 
 `--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
