@@ -1006,11 +1006,39 @@ stage keeps when introspection is on. 12 cases of each kind, not used to develop
   12 tasks were planned by both.
 - **Time** is that of finding the reasons and trying the changes, 5.3 s at most. The Task
   Constructor only plans in its time.
-- **Limits:** the cases are made up, one thing wrong in each, and the words to look for were
+- **Limits:** the cases are made up, and the words to look for were
   chosen by us. The changes tried are of a few kinds (distances, lengths, turns, objects,
-  contacts, tilt, effort); a task that needs two of them at once at the same step gets none. For an
+  contacts, tilt, effort); two at once at the same step are only tried for grasps. For an
   object too wide for any grasp it says only that there is nothing to try. "Take away" is not
   suggested for what the parts stand on. RViz, which shows the Task Constructor's failures, is not counted.
+
+With two of these things wrong at once, `explain` goes on step by step with its first suggestion,
+and takes another one if that leads nowhere. If the fingers are closed and beside the part, or the
+right grasp is blocked, no single change helps, so it tries two:
+
+```text
+Step 2 fails: grasp 'part'. Of 14 ways
+   14: the fingers do not hold it: 0 of 2 touch it when they close
+  This helps, as was tried:
+  - grasp elsewhere, with the tool 21.0 mm along +z of its own, and open the fingers before step 1
+With that there is a plan.
+```
+
+246 tasks, six for each of the 41 pairs that go together, not used to develop this
+(`export target/parity --double-task-failures --queries 246 --seed 9` with the Panda); each fault
+alone spoils its task. The suggestions were tried with other random numbers:
+
+| | Before | Now |
+|---|---|---|
+| Both told | 241 | 246 |
+| Works with the first suggestion for each problem | 210 | 240 |
+| Suggestions that work | 215 of 237 | 250 of 254 |
+| Time, median / longest | 2.0 / 13.7 s | 2.6 / 15.3 s |
+
+Four of the six left have a suggestion that worked when it was tried but not with other random
+numbers. In the other two a start in contact was put right with another start that leads nowhere.
+We have not given these tasks to the Task Constructor. With one thing wrong, 80 of 80 new tasks got a suggestion that
+works, before 79.
 
 A failing plan also ends sooner now: if the lift was forgotten, so that a held part still
 touches the table, that took 10.7 s to give up on and takes 0.03 s.

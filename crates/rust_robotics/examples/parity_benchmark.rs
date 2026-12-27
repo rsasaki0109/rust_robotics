@@ -31,7 +31,7 @@
 //! once and only for us), `--double-failures` (likewise, but each spoiled in two ways at
 //! once), `--stranded`
 //! (likewise drives that do not arrive), `--double-stranded` (drives with two things wrong at
-//! once, only for us). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! once, only for us), `--double-task-failures` (likewise tasks). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -102,6 +102,7 @@ struct Options {
     only_double_failures: bool,
     only_double_stranded: bool,
     only_task_failures: bool,
+    only_double_task_failures: bool,
     only_stranded: bool,
     runs: usize,
     map: Option<PathBuf>,
@@ -125,6 +126,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_double_failures: false,
         only_double_stranded: false,
         only_task_failures: false,
+        only_double_task_failures: false,
         only_stranded: false,
         runs: 12,
         map: None,
@@ -193,6 +195,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--double-stranded" => options.only_double_stranded = true,
             "--double-failures" => options.only_double_failures = true,
             "--constraint-failures" => options.only_constraint_failures = true,
+            "--double-task-failures" => options.only_double_task_failures = true,
             "--task-failures" => options.only_task_failures = true,
             "--stranded" => options.only_stranded = true,
             "--jerk" => {
@@ -1412,6 +1415,9 @@ fn export(options: &Options) -> Result<()> {
     }
     if options.only_double_stranded {
         return double_stranded::run_all(options.queries, options.seed);
+    }
+    if options.only_double_task_failures {
+        return task_failures::run_double(&options.robot, options.queries, options.seed);
     }
     if options.only_double_failures {
         return double_failures::run(&options.robot, options.queries, options.seed);

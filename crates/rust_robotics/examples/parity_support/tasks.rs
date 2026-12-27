@@ -30,12 +30,14 @@ pub(super) const REACH: f64 = 0.1034;
 pub(super) const APPROACH: (f64, f64) = (0.03, 0.1);
 pub(super) const LIFT: (f64, f64) = (0.02, 0.05);
 
+#[derive(Clone)]
 pub(super) struct Part {
     pub(super) name: String,
     pub(super) half_extents: Vector3<f64>,
     pub(super) pose: Isometry3<f64>,
 }
 
+#[derive(Clone)]
 pub(super) struct Problem {
     pub(super) parts: Vec<Part>,
     /// Which part goes where, one after the other.

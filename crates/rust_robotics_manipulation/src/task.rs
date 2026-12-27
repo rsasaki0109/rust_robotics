@@ -1747,9 +1747,17 @@ impl Gripper {
         Ok(Ok((end, action)))
     }
 
+    pub(crate) fn is_open(&self, scene: &PlanningScene) -> bool {
+        let fingers = scene.chain().other_joints();
+        self.open.iter().all(|(name, at)| {
+            let there = fingers.iter().find(|f| f.0 == *name);
+            there.is_some_and(|f| (f.1 - at).abs() < 1e-6)
+        })
+    }
+
     /// Where the fingers are once closing makes them touch the object, if
     /// enough of them do. Otherwise how many do.
-    fn until_touching(
+    pub(crate) fn until_touching(
         &self,
         scene: &PlanningScene,
         q: &[f64],

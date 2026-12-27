@@ -4,7 +4,9 @@
 //! looks at every way to do it again: a grasp or a place out of reach, one
 //! where something touches, a straight motion without enough room, fingers that
 //! do not get hold of the object. Then it changes the task a little at a time.
-//! What it suggests was tried on the whole task, not just on that step.
+//! What it suggests was tried on the whole task, not just on that step. If one
+//! change is not enough for that, it tries two, and if the first suggestion leads
+//! nowhere later on, it goes back and takes another.
 //!
 //! ```
 //! # use nalgebra::{Isometry3, Vector3};
@@ -61,6 +63,15 @@ const PLANS: usize = 6;
 
 /// States from which a changed step is tried before the whole task is.
 const QUICK: usize = 4;
+
+/// Suggestions that are followed further after the first one has led nowhere.
+const OTHERS: usize = 4;
+
+/// Steps of 5 mm for which a grasp is moved.
+const GRIP: i32 = 24;
+
+/// A straight motion that is longer than those near objects \[m\].
+const LONG_WAY: f64 = 0.1;
 
 /// Longest search that is worth a try with four times as many iterations.
 const LONG: usize = 20_000;
@@ -358,6 +369,8 @@ pub enum Change {
     Remove(Vec<String>),
     /// Try more arm postures for each target, and longer for each way.
     TryHarder { postures: usize, iterations: usize },
+    /// All of these, one after the other. None of them is enough.
+    Together(Vec<TaskFix>),
 }
 
 /// A step that cannot be done, and what gets past it.
@@ -408,6 +421,10 @@ impl fmt::Display for TaskFix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let step = place_of(&self.at);
         match &self.change {
+            Change::Together(all) => {
+                let all: Vec<String> = all.iter().map(ToString::to_string).collect();
+                write!(f, "{}", all.join(", and "))
+            }
             Change::OpenFingers => write!(f, "open the fingers before {step}"),
             Change::BackOff(way) => write!(
                 f,
@@ -586,6 +603,7 @@ pub(crate) fn follow(task: &mut TaskRecord, fix: &TaskFix) {
             return;
         }
         Change::MoveObject(object, by) => return move_object(&mut task.scene, object, by),
+        Change::Together(all) => return all.iter().for_each(|fix| follow(task, fix)),
         Change::TryHarder {
             postures,
             iterations,
@@ -730,68 +748,169 @@ impl Task<'_> {
                 return Ok(why);
             }
         }
-        for _ in 0..ROUNDS {
-            let whole = task.task()?;
-            let search = Search::new(&whole, &task.start)?;
-            if !search.plans(1, &[FIRST_TRY, 1])?.is_empty() {
-                why.enough = true;
-                return Ok(why);
-            }
-            let (furthest, stuck) = search.stuck()?;
-            let left = task.steps.len() - furthest;
-            let mut problem = TaskProblem {
-                causes: Vec::new(),
-                fixes: Vec::new(),
-            };
-            let mut found: Vec<(usize, TaskFix)> = Vec::new();
-            for stuck in stuck {
-                let Some(at) = locate(&whole.steps, stuck.step) else {
-                    continue;
-                };
-                let obstacles = summed_up(stuck.attempts.clone());
-                let tries = Tries {
-                    task: &task,
-                    left,
-                    at: &at,
-                    stuck: &stuck,
-                };
-                for fix in tries.fixes(&obstacles) {
-                    if !found.iter().any(|(_, f)| f.change == fix.1.change) {
-                        found.push(fix);
-                    }
-                }
-                problem.causes.push(Cause {
-                    name: stuck.step.name(),
-                    obstacles,
-                    at,
-                });
-            }
-            if problem.causes.is_empty() {
-                problem.causes.push(Cause {
-                    at: vec![furthest],
-                    name: whole.steps[furthest].name(),
-                    obstacles: Vec::new(),
-                });
-            }
-            // Those that are enough, if any are.
-            let least = found.iter().map(|f| f.0).min();
-            found.retain(|f| Some(f.0) == least);
-            problem.fixes = found.into_iter().map(|f| f.1).collect();
-            drop(search);
-            drop(whole);
-            let first = problem.fixes.first().cloned();
-            why.problems.push(problem);
-            match first {
-                Some(fix) => follow(&mut task, &fix),
-                None => return Ok(why),
-            }
-            if least == Some(0) {
-                why.enough = true;
-                return Ok(why);
-            }
+        if left(&task, &[FIRST_TRY, 1]) == Some(0) {
+            why.enough = true;
+            return Ok(why);
         }
+        let mut others = OTHERS;
+        let (problems, end) = look(&task, ROUNDS, &mut others)?;
+        why.problems = problems;
+        why.enough = end != End::Stuck;
         Ok(why)
     }
+}
+
+/// How a task ends with the first fix of each problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Stuck,
+    /// There is a plan, but it takes luck.
+    Lucky,
+    Planned,
+}
+
+/// Whether a plan is found with other random numbers too.
+fn end_of(task: &TaskRecord) -> End {
+    let mut task = task.clone();
+    for seed in [
+        &mut task.config.rrt.seed,
+        &mut task.config.constrained.seed,
+        &mut task.config.ik.seed,
+    ] {
+        *seed = seed.wrapping_add(1);
+    }
+    match left(&task, &[FIRST_TRY, 1]) {
+        Some(0) => End::Planned,
+        _ => End::Lucky,
+    }
+}
+
+/// What is wrong with a task that has no plan, one step after the other.
+fn look(
+    task: &TaskRecord,
+    rounds: usize,
+    others: &mut usize,
+) -> RoboticsResult<(Vec<TaskProblem>, End)> {
+    let (causes, mut found) = stuck_at(task, None)?;
+    // Those that are enough, if any are.
+    let least = found.iter().map(|f| f.0).min();
+    found.retain(|f| Some(f.0) == least);
+    let fixes = found.into_iter().map(|f| f.1).collect();
+    let mut problem = TaskProblem { causes, fixes };
+    let mut best: Option<(usize, Vec<TaskProblem>, End)> = None;
+    for (n, fix) in problem.fixes.iter().enumerate() {
+        if n > 0 {
+            if *others == 0 {
+                break;
+            }
+            *others -= 1;
+        }
+        let mut changed = task.clone();
+        follow(&mut changed, fix);
+        let (rest, end) = match least {
+            Some(0) => (Vec::new(), end_of(&changed)),
+            _ if rounds > 1 => look(&changed, rounds - 1, others)?,
+            _ => (Vec::new(), End::Stuck),
+        };
+        if best.as_ref().map_or(true, |best| end > best.2) {
+            best = Some((n, rest, end));
+        }
+        if end == End::Planned {
+            break;
+        }
+    }
+    let Some((n, rest, end)) = best else {
+        return Ok((vec![problem], End::Stuck));
+    };
+    problem.fixes[..=n].rotate_right(1);
+    let mut problems = vec![problem];
+    problems.extend(rest);
+    Ok((problems, end))
+}
+
+/// The steps that a task gets no further than, and what gets past them, or leaves
+/// fewer steps than this.
+fn stuck_at(task: &TaskRecord, fewer: Option<usize>) -> RoboticsResult<(Vec<Cause>, Vec<Found>)> {
+    let whole = task.task()?;
+    let search = Search::new(&whole, &task.start)?;
+    // It goes on from what was planned before.
+    if !search.plans(1, &[FIRST_TRY, 1])?.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let (furthest, stuck) = search.stuck()?;
+    let left = fewer.unwrap_or(task.steps.len() - furthest);
+    let mut causes = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let mut grips = Vec::new();
+    for stuck in stuck {
+        let Some(at) = locate(&whole.steps, stuck.step) else {
+            continue;
+        };
+        let obstacles = summed_up(stuck.attempts.clone());
+        let tries = Tries {
+            task,
+            left,
+            at: &at,
+            stuck: &stuck,
+        };
+        for fix in tries.fixes(&obstacles) {
+            if !found.iter().any(|(_, f)| f.change == fix.1.change) {
+                found.push(fix);
+            }
+        }
+        if fewer.is_none() && found.is_empty() {
+            grips.extend(tries.grip(&obstacles)?);
+        }
+        causes.push(Cause {
+            name: stuck.step.name(),
+            obstacles,
+            at,
+        });
+    }
+    if causes.is_empty() {
+        causes.push(Cause {
+            at: vec![furthest],
+            name: whole.steps[furthest].name(),
+            obstacles: Vec::new(),
+        });
+    }
+    if found.is_empty() {
+        for first in grips {
+            found.extend(two_at_once(task, &first, left)?);
+        }
+    }
+    Ok((causes, found))
+}
+
+/// Changes that get past a step together with this one, which does not alone.
+fn two_at_once(task: &TaskRecord, first: &TaskFix, fewer: usize) -> RoboticsResult<Vec<Found>> {
+    let mut changed = task.clone();
+    follow(&mut changed, first);
+    let mut found = Vec::new();
+    for (_, mut second) in stuck_at(&changed, Some(fewer))?.1 {
+        let all = match first.change {
+            Change::OpenFingers => {
+                // The steps have the numbers of before then.
+                let last = first.at.len() - 1;
+                let is_after = second.at.get(last) > first.at.get(last);
+                if is_after && second.at[..last] == first.at[..last] {
+                    second.at[last] -= 1;
+                }
+                vec![second, first.clone()]
+            }
+            _ => vec![first.clone(), second],
+        };
+        let fix = TaskFix {
+            at: first.at.clone(),
+            change: Change::Together(all),
+        };
+        let mut both = task.clone();
+        follow(&mut both, &fix);
+        if let Some(now) = left(&both, &[FIRST_TRY]).filter(|now| *now < fewer) {
+            found.push((now, fix));
+        }
+    }
+    Ok(found)
 }
 
 /// Changes to try because of one step.
@@ -943,12 +1062,7 @@ impl Tries<'_> {
 
         // Things that are easily forgotten.
         let hand = &self.task.gripper;
-        let fingers = state.now.chain().other_joints();
-        let is_open = hand.open.iter().all(|(name, at)| {
-            let there = fingers.iter().find(|f| f.0 == *name);
-            there.is_some_and(|f| (f.1 - at).abs() < 1e-6)
-        });
-        if hand.model.is_some() && !is_open && state.held.is_none() {
+        if hand.model.is_some() && !hand.is_open(&state.now) && state.held.is_none() {
             let is_grasp = matches!(
                 step,
                 Step::Grasp(_)
@@ -1023,6 +1137,62 @@ impl Tries<'_> {
         found
     }
 
+    /// What makes the fingers hold the object, if it does not matter how the arm
+    /// gets there and what else is in the way.
+    fn grip(&self, obstacles: &[Seen]) -> RoboticsResult<Option<TaskFix>> {
+        let hand = &self.task.gripper;
+        let none = |s: &Seen| matches!(s.obstacle, Obstacle::NoGrip { .. });
+        let (Step::Grasp(object), Some(_)) = (self.stuck.step, &hand.model) else {
+            return Ok(None);
+        };
+        if !obstacles.iter().any(none) {
+            return Ok(None);
+        }
+        let mut best: Option<(f64, Vector3<f64>)> = None;
+        for state in self.stuck.states.iter().take(QUICK) {
+            if !hand.is_open(&state.now) {
+                let at = grasp_before(&mut self.task.steps.clone(), self.at);
+                let change = Change::OpenFingers;
+                return Ok(at.map(|at| TaskFix { at, change }));
+            }
+            let mut scene = (*state.now).clone();
+            let Some(item) = scene.remove_object(object) else {
+                continue;
+            };
+            let others: Vec<String> = scene.objects().iter().map(|o| o.name.clone()).collect();
+            for other in others {
+                scene.remove_object(&other);
+            }
+            let tool = scene.chain().forward_kinematics(&state.q);
+            let mut holds = |by: Vector3<f64>| -> RoboticsResult<bool> {
+                let pose = Translation3::from(tool.rotation * -by) * item.pose;
+                scene.add_object(WorldObject {
+                    pose,
+                    ..item.clone()
+                });
+                for link in &hand.links {
+                    scene.allow_object_collision(link, object)?;
+                }
+                Ok(hand.until_touching(&scene, &state.q, object)?.is_ok())
+            };
+            for k in 0..6 {
+                let axis = Vector3::ith(k / 2, if k % 2 == 0 { 1.0 } else { -1.0 });
+                for far in (1..=GRIP).map(|n| 0.005 * f64::from(n)) {
+                    if best.is_some_and(|best| far >= best.0) {
+                        break;
+                    }
+                    if holds(axis * far)? {
+                        // Not just at the edge.
+                        let more = far + 0.01;
+                        let by = if holds(axis * more)? { more } else { far };
+                        best = Some((far, axis * by));
+                    }
+                }
+            }
+        }
+        Ok(best.map(|(_, by)| self.fix(Change::MoveGrasps(by))))
+    }
+
     /// Other lengths of the straight motion.
     fn lengths(&self, obstacles: &[Seen], found: &mut Vec<Found>) {
         let (Step::Straight(way)
@@ -1037,8 +1207,10 @@ impl Tries<'_> {
             Obstacle::StopsShort { reached, .. } => reached,
             _ => 0.0,
         });
-        // A little less, in tenths of a millimetre.
+        // A little less, in tenths of a millimetre. How far the arm gets on a long
+        // way depends on its posture.
         let mut reached: Vec<f64> = reached
+            .map(|r| if r > LONG_WAY { 0.9 * r } else { r })
             .map(|r| (1e4 * r - 0.5).floor() * 1e-4)
             .filter(|r| *r >= 1e-3 && *r < least)
             .collect();
@@ -1458,6 +1630,65 @@ mod tests {
         let (cause, changes) = only(&why);
         assert_eq!(cause.at, [2]);
         assert!(matches!(changes[0], Change::MoveGrasps(by) if by.z > 0.01));
+    }
+
+    #[test]
+    fn two_things_wrong_with_one_grasp_are_changed_together() {
+        let off = Translation3::new(0.0, 0.0, -0.05);
+        // Closed fingers beside the object.
+        let why = explained(record(|r| {
+            r.steps.remove(0);
+            grasps(r, |g| g.iter_mut().for_each(|g| *g *= off));
+        }));
+        println!("{why}");
+        let Change::Together(all) = &why.problems[0].fixes[0].change else {
+            panic!("{why}")
+        };
+        let has = |is: fn(&Change) -> bool| all.iter().any(|f| is(&f.change));
+        assert!(has(|c| matches!(c, Change::OpenFingers)), "{why}");
+        assert!(has(|c| matches!(c, Change::MoveGrasps(by) if by.z > 0.01)));
+        assert!(why.to_string().contains(", and "));
+
+        // The right grasp is blocked.
+        let why = explained(record(|r| {
+            grasps(r, |g| g.iter_mut().for_each(|g| *g *= off));
+            for (name, x, y) in [
+                ("left", 0.0, 0.06),
+                ("right", 0.0, -0.06),
+                ("front", -0.05, 0.0),
+                ("back", 0.05, 0.0),
+            ] {
+                let half = match y == 0.0 {
+                    true => [0.01, 0.07, 0.09],
+                    false => [0.03, 0.01, 0.09],
+                };
+                add(&mut r.scene, name, half, [0.5 + x, -0.3 + y, 0.29]);
+            }
+        }));
+        println!("{why}");
+        let last = why.problems.last().unwrap();
+        assert!(matches!(last.fixes[0].change, Change::Together(_)));
+    }
+
+    #[test]
+    fn another_suggestion_is_taken_if_the_first_leads_nowhere() {
+        // Without the shelf the fingers still have to be opened; a grasp that is
+        // only held back from the shelf never gets hold of the part.
+        let why = explained(record(|r| {
+            r.steps.remove(0);
+            add(&mut r.scene, "shelf", [0.1, 0.1, 0.01], [0.5, -0.3, 0.325]);
+            let above = |g: &Isometry3<f64>| (g.rotation * Vector3::z()).z.abs() > 0.9;
+            grasps(r, |g| g.retain(above));
+        }));
+        println!("{why}");
+        assert_eq!(why.problems.len(), 2);
+        // The one that led on is the first now.
+        let fixes = &why.problems[0].fixes;
+        assert!(!matches!(fixes[0].change, Change::MoveGrasps(_)));
+        assert!(fixes
+            .iter()
+            .any(|f| matches!(f.change, Change::MoveGrasps(_))));
+        assert_eq!(why.problems[1].fixes[0].change, Change::OpenFingers);
     }
 
     #[test]

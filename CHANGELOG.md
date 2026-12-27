@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a problem for each, whose first fixes together give a path, and `Fix::Together` where only several changes help.
 - `Navigator::explain` does so too: a sensor, clock or pose that is wrong no longer hides
   that the goal is blocked or the way too narrow, nor a blocked goal that the way is.
+- `Task::explain` goes back to another suggestion if the first one leads nowhere at a later
+  step, tries two changes at once for a grasp that nothing else helps (`Change::Together`),
+  and prefers suggestions that also work with other random numbers.
 - `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
   place.
 - The Your Arm tab keeps the tool upright as well, and starts from any place.
@@ -26,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Breaking
 - `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
-  variants `MorePostures`, `Constraint` and `Together`.
+  variants `MorePostures`, `Constraint` and `Together`, `Change` the variant `Together`.
 
 ### Fixed
 
