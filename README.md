@@ -64,6 +64,10 @@ arms to robots with two arms, it chose the right arm on 42, took 0.3 s to set on
 2085 of 2091 random motions, all in simulation
 ([how this was measured](docs/moveit_parity.md#from-a-urdf-to-a-plan)).
 
+To carry a cup, say from where to where, and how far it may tilt on the way:
+`rr-arm robot.urdf --from 0.4,-0.3,0.4 --to 0.4,0.3,0.4 --upright 5`. If that cannot be done, it says
+why, and what would help.
+
 To have `rr-arm` as a command, without a copy of this repository:
 
 ```bash

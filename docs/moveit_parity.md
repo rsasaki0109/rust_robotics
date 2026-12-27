@@ -278,6 +278,13 @@ Planned in 1 ms: a motion of 1.30 s to 0.130, -0.974, 0.755, 1.790, 1.571, 1.701
   not within 5 mm when they are brought together on purpose. Random states alone, as the Setup
   Assistant uses them, are not enough: that way the UR10e's base and wrist were taken for a pair
   that never touches, and they do in 1 of 7000 states.
+- **`--upright 5`** keeps the tool as upright on the way as it is at the start, up to 5°, and
+  `--from X,Y,Z` starts at a place. If there is no way, it says why, see
+  [below](#when-the-tool-has-to-keep-to-something). On 58 URDF files of the kind below (some of
+  them twice, from different packages) it was asked for four places around the home state of
+  each, 0.2 to 0.3 of the way from the base to the tool away. Without `--upright` 205 of the 232 could be planned,
+  with it 204 (0 to 51 ms, tilt 5.0° at most), among them 27 of 28 for arms with four or
+  five joints. "Upright" takes the base to stand level.
 - **`--save`** writes a program to start from, an SRDF, and the plan for the
   [browser](#looking-at-it-in-the-browser).
 

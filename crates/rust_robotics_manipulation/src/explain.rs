@@ -626,24 +626,45 @@ impl Search<'_> {
 
     /// Whether the tool is where the constraints want it.
     fn keeps(&self, q: &[f64]) -> bool {
-        self.constraints.is_empty() || self.keeps_at(&self.scene.chain().forward_kinematics(q))
+        let pose = || self.scene.chain().forward_kinematics(q);
+        self.constraints.is_empty() || broken(&self.constraints, &pose()).is_empty()
     }
 
     fn keeps_at(&self, pose: &Isometry3<f64>) -> bool {
-        self.constraints.iter().all(|c| c.usage(pose) <= 1.0)
+        self.broken_by(pose).is_empty()
     }
 
     /// Postures without contact at a tool pose.
     fn postures(&self, scene: &PlanningScene, pose: &Isometry3<f64>, most: usize) -> States {
         let valid = |q: &[f64]| self.keeps(q) && scene.is_motion_valid(q, q);
-        ik_goals(
-            scene.chain(),
-            &self.start,
-            pose,
-            &self.config.ik,
-            0..most,
-            valid,
-        )
+        self.states_at(scene, pose, &self.config.ik, 0..most, valid)
+    }
+
+    fn states_at(
+        &self,
+        scene: &PlanningScene,
+        pose: &Isometry3<f64>,
+        ik: &IkConfig,
+        candidates: std::ops::Range<usize>,
+        valid: impl Fn(&[f64]) -> bool,
+    ) -> States {
+        if self.constraints.is_empty() {
+            return ik_goals(scene.chain(), &self.start, pose, ik, candidates, valid);
+        }
+        let config = self.config.constrained.clone();
+        let planner = ConstrainedRrtConnect::new(scene, self.constraints.clone(), config);
+        let goals = planner.map(|p| p.goals(&self.start, pose, ik, candidates, valid));
+        goals.unwrap_or_default()
+    }
+
+    /// The constraints that do not hold at a pose asked for, as far as it says
+    /// something: how the tool is turned there may be left open.
+    fn broken_by(&self, goal: &Isometry3<f64>) -> Vec<BrokenConstraint> {
+        let mut broken = broken(&self.constraints, goal);
+        if self.config.ik.position_only {
+            broken.retain(|b| matches!(b.constraint, ToolConstraint::Position { .. }));
+        }
+        broken
     }
 
     /// Whether there is a way to one of these states, and after how many
@@ -1000,7 +1021,7 @@ impl Search<'_> {
     fn goal_pose(&mut self, goal: &Isometry3<f64>) -> Option<States> {
         // Those in another unit are told apart below.
         if goal.translation.vector.norm() < 10.0 {
-            let broken = broken(&self.constraints, goal);
+            let broken = self.broken_by(goal);
             if !broken.is_empty() {
                 return self.goal_breaks(goal, broken);
             }
@@ -1034,6 +1055,16 @@ impl Search<'_> {
             if !more.is_empty() {
                 return Some(more);
             }
+            let kept = |q: &[f64]| self.keeps(q);
+            let kept = self.states_at(scene, goal, ik, 0..4 * self.config.postures, kept);
+            if kept.is_empty() {
+                self.goal_leans(goal, &all);
+                return None;
+            }
+            let all = match self.constraints.is_empty() {
+                true => all,
+                false => kept,
+            };
             self.goal_touches(goal, &all);
             return None;
         }
@@ -1109,6 +1140,36 @@ impl Search<'_> {
             best = best.min(angle * (1.0 - low));
         }
         best
+    }
+
+    /// The tool gets there, but in no way that keeps the constraints. Only if it
+    /// may be turned as it likes: otherwise the pose itself breaks them.
+    fn goal_leans(&mut self, goal: &Isometry3<f64>, all: &States) {
+        let chain = self.scene.chain();
+        let each = all.iter().map(|q| {
+            let pose = chain.forward_kinematics(q);
+            broken(&self.constraints, &pose)
+        });
+        let worst = |b: &[BrokenConstraint]| b.iter().map(|b| b.off).fold(0.0, f64::max);
+        let least = each.min_by(|a, b| worst(a).total_cmp(&worst(b)));
+        let broken = least.unwrap_or_default();
+        let mut fixes = self.goals_near(goal, None);
+        if let [one] = &broken[..] {
+            let near = all.iter().map(|q| chain.forward_kinematics(q));
+            let near = near.min_by(|a, b| one.constraint.off(a).total_cmp(&one.constraint.off(b)));
+            let wide = near.and_then(|pose| one.widened(&pose));
+            for fix in wide.into_iter().chain([one.dropped()]) {
+                let other = self.with(&fix);
+                let there = other.postures(&self.scene, goal, self.config.postures);
+                if other.surely(&self.scene, &there) {
+                    fixes.push(fix);
+                }
+            }
+        }
+        self.problems.push(Problem {
+            reason: Reason::GoalBreaks(broken),
+            fixes,
+        });
     }
 
     fn goal_touches(&mut self, goal: &Isometry3<f64>, all: &States) {
@@ -1213,7 +1274,7 @@ impl Search<'_> {
             let valid = |q: &[f64]| {
                 self.keeps(q) && self.scene.is_state_valid(q) && self.scene.has_clearance(q, ROOM)
             };
-            ik_goals(self.scene.chain(), &self.start, pose, &config, 0..4, valid)
+            self.states_at(&self.scene, pose, &config, 0..4, valid)
         };
         type Found = Vec<(f64, Fix)>;
         let (mut moved, mut turned) = (Found::new(), Found::new());
