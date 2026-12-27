@@ -1037,8 +1037,27 @@ alone spoils its task. The suggestions were tried with other random numbers:
 
 Four of the six left have a suggestion that worked when it was tried but not with other random
 numbers. In the other two a start in contact was put right with another start that leads nowhere.
-We have not given these tasks to the Task Constructor. With one thing wrong, 80 of 80 new tasks got a suggestion that
-works, before 79.
+With one thing wrong, 80 of 80 new tasks got a suggestion that works, before 79.
+
+The Task Constructor got 82 more, two of each pair and another unused seed (`--queries 82 --seed 33`, then
+`moveit_tasks.py --double --limit 120`), judged as above by the words in its log and comments:
+
+| | Task Constructor | **ours** |
+|---|---|---|
+| Both told | 13 | **82** |
+| One told | 41 | 0 |
+| None told | 20 | **0** |
+| Planned all the same | 8 | **0** |
+| Time, median | **0.7 s** | 3.3 s |
+
+- **Planned all the same:** closed fingers, grasps beside the part or a place inside the table, two at a
+  time or with blocks around the part. As above, nobody notices then.
+- **It tells most often** that something is out of reach (22 of 28), that blocks or a shelf are in the
+  way of the hand (24 of 30), and never that a place is inside the table (0 of 12).
+- **A start in contact** it calls "in collision" in all 18, without what touches, which counts as not
+  told. If it did count, it would be 13 with both and 59 with one.
+- **It is faster**, but only plans in its time, while ours tries what helps: its first suggestions worked for 79 of the 82.
+- The Task Constructor crashes now and then; such a task was tried again, up to three times.
 
 A failing plan also ends sooner now: if the lift was forgotten, so that a held part still
 touches the table, that took 10.7 s to give up on and takes 0.03 s.

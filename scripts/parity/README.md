@@ -37,11 +37,12 @@ not have them.
 `--constraint-failures` prints a table of motions with constraints that fail, which has no
 counterpart for MoveIt. `--double-failures` does so for motions with two things wrong at once. `--task-failures` likewise leaves out everything but the tasks that fail, of step 2i, with the same
 `--robot` and `--chain` as `--tasks`. `--double-task-failures` prints a table of tasks with two
-things wrong at once, only for ours, and needs those two as well.
+things wrong at once, and needs those two as well; `moveit_tasks.py --double` gives the same ones to
+the Task Constructor, and `compare --double-task-failures` counts who tells both.
 
 `--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
 1 to 3 minutes for each, two at a time. `--double-stranded` prints a table of drives with two
-things wrong at once, only for ours.
+things wrong at once, and works likewise with `nav2_stranded.py --double`.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or

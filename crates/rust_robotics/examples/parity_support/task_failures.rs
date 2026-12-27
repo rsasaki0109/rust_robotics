@@ -15,15 +15,16 @@ use rust_robotics::manipulation::collision::{PlanningScene, Shape, WorldObject};
 use rust_robotics::manipulation::robot_model::RobotModel;
 use rust_robotics::manipulation::task::{pick, put, Gripper, Step, Task, TaskConfig};
 use rust_robotics::manipulation::{TaskExplanation, TaskRecord};
-use serde_json::json;
+use serde_json::{json, Value};
 
+use super::double_stranded::{numbered, write_answers};
 use super::failures::report;
 use super::tasks::{
     grasps, pose_json, problems, turned, Part, Problem, APPROACH, FINGER, HAND, HOME, LIFT, OPEN,
 };
 use super::{write, Result, Robot};
 
-const KINDS: [(&str, &str); 11] = [
+pub const KINDS: [(&str, &str); 11] = [
     ("closed", "Fingers not opened first"),
     ("far_part", "Part out of reach"),
     ("hemmed", "Part between others"),
@@ -62,6 +63,26 @@ impl Case {
             words: Vec::new(),
             problem,
         }
+    }
+
+    fn json(&self, id: usize) -> Value {
+        let parts = self.problem.parts.iter().map(|p| {
+            json!({"name": p.name, "size": (2.0 * p.half_extents).as_slice(),
+                   "pose": pose_json(&p.pose),
+                   "grasps": self.grasps.iter().map(pose_json).collect::<Vec<_>>()})
+        });
+        let boxes = self.boxes.iter().map(|p| {
+            json!({"name": p.name, "size": (2.0 * p.half_extents).as_slice(),
+                   "pose": pose_json(&p.pose)})
+        });
+        let moves = self.problem.moves.iter();
+        let moves = moves.map(|(k, to)| json!({"part": k, "to": pose_json(to)}));
+        json!({
+            "id": id, "kind": self.kind, "words": self.words, "start": self.start,
+            "open_first": self.open_first, "lift": self.lift,
+            "parts": parts.collect::<Vec<_>>(), "boxes": boxes.collect::<Vec<_>>(),
+            "moves": moves.collect::<Vec<_>>(),
+        })
     }
 
     fn scene(&self, scene: &PlanningScene) -> PlanningScene {
@@ -253,6 +274,23 @@ fn suggestions(record: &TaskRecord, why: &TaskExplanation) -> Result<(usize, usi
     Ok(count)
 }
 
+/// For `scripts/parity/moveit_tasks.py`.
+fn write_problems(
+    dir: &Path,
+    robot: &Robot,
+    finger_speed: f64,
+    problems: Vec<Value>,
+) -> Result<()> {
+    write(
+        &dir.join("problems.json"),
+        serde_json::to_string(&json!({
+            "robot": robot.to_json(), "start": HOME, "hand": HAND, "hand_link": robot.tip,
+            "finger": FINGER, "finger_speed": finger_speed, "open": OPEN,
+            "approach": APPROACH, "lift": LIFT, "problems": problems,
+        }))?,
+    )
+}
+
 pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> {
     let file = robot
         .urdf
@@ -269,23 +307,7 @@ pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> 
     let mut problems = Vec::new();
     let mut results = Vec::new();
     for (id, case) in cases.iter().enumerate() {
-        let parts = case.problem.parts.iter().map(|p| {
-            json!({"name": p.name, "size": (2.0 * p.half_extents).as_slice(),
-                   "pose": pose_json(&p.pose),
-                   "grasps": case.grasps.iter().map(pose_json).collect::<Vec<_>>()})
-        });
-        let boxes = case.boxes.iter().map(|p| {
-            json!({"name": p.name, "size": (2.0 * p.half_extents).as_slice(),
-                   "pose": pose_json(&p.pose)})
-        });
-        let moves = case.problem.moves.iter();
-        let moves = moves.map(|(k, to)| json!({"part": k, "to": pose_json(to)}));
-        problems.push(json!({
-            "id": id, "kind": case.kind, "words": case.words, "start": case.start,
-            "open_first": case.open_first, "lift": case.lift,
-            "parts": parts.collect::<Vec<_>>(), "boxes": boxes.collect::<Vec<_>>(),
-            "moves": moves.collect::<Vec<_>>(),
-        }));
+        problems.push(case.json(id));
         let record = case.record(&scene, &gripper)?;
         record.write(fs::File::create(dir.join(format!("task_{id}.rrtask")))?)?;
         let t = Instant::now();
@@ -297,14 +319,7 @@ pub fn export(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> 
         results.push(json!({"id": id, "solved": solved, "text": why.to_string(),
                             "time_ms": time, "suggested": suggested, "good": good}));
     }
-    write(
-        &dir.join("problems.json"),
-        serde_json::to_string(&json!({
-            "robot": robot.to_json(), "start": HOME, "hand": HAND, "hand_link": robot.tip,
-            "finger": FINGER, "finger_speed": finger_speed, "open": OPEN,
-            "approach": APPROACH, "lift": LIFT, "problems": problems,
-        }))?,
-    )?;
+    write_problems(&dir, robot, finger_speed, problems)?;
     write(
         &dir.join("results_rust.json"),
         serde_json::to_string_pretty(
@@ -334,6 +349,8 @@ struct Row {
     suggested: usize,
     good: usize,
     times: Vec<f64>,
+    /// Each problem with what was said, to be compared with others.
+    said: Vec<(Value, Value)>,
 }
 
 impl Row {
@@ -395,6 +412,13 @@ fn double(
             sets.iter().any(all)
         };
         let told = words.iter().all(is_told);
+        let faults = pair.iter().zip(&words);
+        let faults = faults.map(|(kind, words)| json!({"kind": kind, "words": words}));
+        let mut problem = both.json(0);
+        problem["both"] = faults.collect();
+        let answer = json!({"solved": false, "text": why.to_string(),
+                            "time_ms": 1e3 * row.times[row.times.len() - 1]});
+        row.said.push((problem, answer));
         let (suggested, good) = suggestions(&record, why)?;
         let first = match &why.problems[..] {
             [] => !why.start.is_empty() && plans(&record.started(why)),
@@ -414,10 +438,12 @@ fn double(
 }
 
 /// Tasks with two things wrong at once.
-pub fn run_double(robot: &Robot, count: usize, seed: u64) -> Result<()> {
+pub fn run_double(dir: &Path, robot: &Robot, count: usize, seed: u64) -> Result<()> {
     let file = robot.urdf.as_ref();
     let file = file.ok_or("this needs an arm with fingers")?;
     let model = RobotModel::from_urdf_file(file, &[&robot.packages])?;
+    let limits = model.joint(FINGER).and_then(|j| j.limits);
+    let finger_speed = limits.ok_or("this needs an arm with fingers")?.velocity;
     let gripper = Gripper::new(&model, &HAND, &[(FINGER, OPEN)], &[(FINGER, 0.0)])?;
     let scene = robot.scene()?;
     let kinds: Vec<&str> = KINDS
@@ -465,7 +491,11 @@ pub fn run_double(robot: &Robot, count: usize, seed: u64) -> Result<()> {
         sum.times.extend(&row.times);
     }
     sum.print("Together");
-    Ok(())
+    let (problems, results) = numbered(rows.into_iter().flat_map(|(_, r)| r.said));
+    let dir = dir.join("double_task_failures");
+    fs::create_dir_all(&dir)?;
+    write_problems(&dir, robot, finger_speed, problems)?;
+    write_answers(&dir, "RustRobotics Task::explain", results)
 }
 
 pub fn compare(dir: &Path) -> Result<String> {

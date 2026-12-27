@@ -5,6 +5,7 @@
 use web_time::Instant;
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke};
+use rand::{rngs::StdRng, SeedableRng};
 use rust_robotics_planning::rrt_star::RrtStarSearchTrace;
 use rust_robotics_planning::{
     AreaBounds, CircleObstacle, InformedRRTStar, PRMPlanner, RRTConfig, RRTPlanner, RRTStar,
@@ -269,12 +270,13 @@ fn plan(
         }
         SamplingKind::Prm => {
             let (ox, oy) = obstacle_points(obstacles);
-            let planner = PRMPlanner::new(
+            let planner = PRMPlanner::with_rng(
                 &ox,
                 &oy,
                 (start[0], start[1]),
                 (goal[0], goal[1]),
                 ROBOT_RADIUS,
+                &mut StdRng::seed_from_u64(u64::from(seed)),
             );
             let path = planner
                 .plan()

@@ -15,7 +15,8 @@ Writes tasks/results_mtc_<ik time>.json.
 With `--failed` it runs those of `export --task-failures`, which are spoiled in
 one known way, and also keeps all that can be read about why they fail: the
 log and the comments of the failures that each stage keeps. They are in
-task_failures/.
+task_failures/. `--double` does so with those of `export --double-task-failures`,
+with two things wrong at once, in double_task_failures/.
 """
 
 import argparse
@@ -200,9 +201,12 @@ def main():
     parser.add_argument("--only", type=int, help="run just this task and write it to --out")
     parser.add_argument("--out")
     parser.add_argument("--failed", action="store_true", help="the tasks that are spoiled")
+    parser.add_argument("--double", action="store_true", help="those spoiled in two ways, implies --failed")
     args = parser.parse_args()
+    args.failed |= args.double
     moveit_dir = os.path.join(os.path.abspath(args.dir), "moveit")
-    out_dir = os.path.join(os.path.abspath(args.dir), "task_failures" if args.failed else "tasks")
+    out_dir = os.path.join(os.path.abspath(args.dir), "double_task_failures" if args.double
+                           else "task_failures" if args.failed else "tasks")
     with open(os.path.join(out_dir, "problems.json")) as f:
         spec = json.load(f)
 
@@ -214,12 +218,13 @@ def main():
         sys.stdout.flush()
         os._exit(0)
 
-    def run(problem):
+    def run(problem, tries=3):
         k = problem["id"]
         with tempfile.TemporaryDirectory() as folder:
             out = os.path.join(folder, "result.json")
             command = [sys.executable, os.path.abspath(__file__), args.dir, "--only", str(k),
-                       "--out", out, "--ik-time", str(args.ik_time)] + ["--failed"] * args.failed
+                       "--out", out, "--ik-time", str(args.ik_time)] + ["--failed"] * args.failed \
+                + ["--double"] * args.double
             log = os.path.join(folder, "log")
             try:
                 with open(log, "w") as f:
@@ -231,6 +236,9 @@ def main():
                     with open(log) as f:
                         entry |= {"solved": False, "text": f.read(), "time_ms": args.limit * 1e3}
             except subprocess.CalledProcessError:
+                # It crashes now and then, and works the next time.
+                if tries > 1:
+                    return run(problem, tries - 1)
                 with open(log) as f:
                     raise SystemExit(f"task {k} failed:\n{f.read()[-3000:]}")
             else:

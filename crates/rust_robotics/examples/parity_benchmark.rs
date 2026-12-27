@@ -31,7 +31,7 @@
 //! once and only for us), `--double-failures` (likewise, but each spoiled in two ways at
 //! once), `--stranded`
 //! (likewise drives that do not arrive), `--double-stranded` (drives with two things wrong at
-//! once, only for us), `--double-task-failures` (likewise tasks). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! once), `--double-task-failures` (likewise tasks). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -1414,10 +1414,16 @@ fn export(options: &Options) -> Result<()> {
         return stranded::export(&options.dir, options.queries, options.seed);
     }
     if options.only_double_stranded {
-        return double_stranded::run_all(options.queries, options.seed);
+        return double_stranded::run_all(&options.dir, options.queries, options.seed);
     }
     if options.only_double_task_failures {
-        return task_failures::run_double(&options.robot, options.queries, options.seed);
+        export_moveit(&options.dir, options)?;
+        return task_failures::run_double(
+            &options.dir,
+            &options.robot,
+            options.queries,
+            options.seed,
+        );
     }
     if options.only_double_failures {
         return double_failures::run(&options.robot, options.queries, options.seed);
@@ -1488,6 +1494,28 @@ fn compare(options: &Options) -> Result<()> {
     if options.only_failures {
         println!("{}", failures::compare(dir)?);
         return Ok(());
+    }
+    for (only, folder, title, kinds) in [
+        (
+            options.only_double_stranded,
+            "double_stranded",
+            "Why a robot does not arrive, with two things wrong",
+            &stranded::KINDS[..],
+        ),
+        (
+            options.only_double_task_failures,
+            "double_task_failures",
+            "Why a task cannot be planned, with two things wrong",
+            &task_failures::KINDS[..],
+        ),
+    ] {
+        if only {
+            println!(
+                "{}",
+                double_stranded::compare(&dir.join(folder), title, kinds)?
+            );
+            return Ok(());
+        }
     }
     if options.only_task_failures {
         println!("{}", task_failures::compare(dir)?);

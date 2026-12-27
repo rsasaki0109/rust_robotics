@@ -618,7 +618,37 @@ a seed not used before). The first suggestion for each reason was followed, what
   the goal behind a door it did not get through, or a base that was never told to move because no
   scan came. The second question finds those.
 - **If nobody knows where the robot is**, only the goal is looked at, on the map alone.
-- We have not given these drives to Nav2. On those with one fault what is told is as before.
+- On drives with one fault what is told is as before.
+
+All of Nav2 got 40 more such drives, one of each pair and another unused seed (`--queries 40 --seed 31`,
+then `nav2_stranded.py --double`), judged as above by the words in the text:
+
+| | Nav2, result and log | **ours**, asked once |
+|---|---|---|
+| Both told | 2 | **27** |
+| One told | 17 | 13 |
+| None told | 21 | **0** |
+
+| What is wrong (8 drives each) | Nav2 told | Ours told |
+|---|---|---|
+| Goal inside furniture on the map | 0 | **8** |
+| Goal under a box not on the map | 0 | 0 |
+| Door too narrow | 0 | **8** |
+| Box not on the map in the only door | 0 | **7** |
+| Scans stop | 8 | 8 |
+| Scans carry another clock | 8 | 8 |
+| Laser mounted the wrong way | 0 | **8** |
+| Robot not where it is said to be | 0 | **8** |
+| Base does not move | 5 | 6 |
+| Base turns the wrong way | 0 | **6** |
+
+- **Nav2 is as good for sensors:** scans that stop or carry another clock show in its log each time,
+  also with something else wrong. Its two cases with both told are those with a base that does not move.
+- **Neither tells of a box on the goal** when something else is wrong as well: ours tells the other fault
+  first, and the box when asked again.
+- In all 40 neither arrived. Those in which ours arrives in spite of the faults were not taken.
+- For Nav2 `Failed to make progress` counts as telling that the base does not move, though it logs that
+  for other reasons too. Two drives in which Nav2 did not start up were done again.
 
 ### The same drive again
 

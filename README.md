@@ -149,7 +149,8 @@ In 120 tasks spoiled on purpose it named the reason and had a suggestion that wo
 The MoveIt Task Constructor named it for 72, without saying what to change, and planned 33 that
 would not work, such as with fingers that hold nothing
 ([how this was measured](docs/moveit_parity.md#when-a-task-fails)). In 246 more with two things wrong at
-once it named both every time, and following its first suggestions worked for 240.
+once it named both every time, and following its first suggestions worked for 240. Of 82 such tasks
+the Task Constructor named both for 13.
 
 The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
 
@@ -163,7 +164,7 @@ wrong pose, a base that does not obey) it named the fault in 39, and in the othe
 all the same. Nav2's result and log named it in 12
 ([how this was measured](docs/nav2_parity.md#when-a-drive-fails)). With two faults at once it names
 both if the robot has met both: in 120 such drives that was so in 71, and for 44 of the others it took
-a second question ([more](docs/nav2_parity.md#when-two-things-are-wrong-at-once)). A drive can also be
+a second question. Nav2 got 40 of that kind and named both in 2, ours in 27 ([more](docs/nav2_parity.md#when-two-things-are-wrong-at-once)). A drive can also be
 recorded and done again, bit for bit, without a robot, simulator or ROS, and
 [looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay),
 where nothing needs to be installed and the file stays on your computer:

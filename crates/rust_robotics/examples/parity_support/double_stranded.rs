@@ -1,6 +1,9 @@
 //! Drives that do not arrive for two reasons at once: are both told, and how often
 //! does the robot have to be asked until it arrives, if what it says is done?
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -8,9 +11,10 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rust_robotics::navigation::explain::{Explanation, Obstacle, Reason};
 use rust_robotics::navigation::NavigationStatus;
+use serde_json::{json, Value};
 
-use super::stranded::{arrives, case_of, follow, run, Case, KINDS};
-use super::{median, Result};
+use super::stranded::{arrives, case_of, follow, run, words, write_problems, Case, KINDS};
+use super::{median, results_files, write, Result};
 
 /// Times that it is asked at most.
 const ROUNDS: usize = 4;
@@ -54,6 +58,8 @@ struct Row {
     /// Arrived after asking this often.
     rounds: [usize; ROUNDS],
     times: Vec<f64>,
+    /// Each problem with what was said at first, to be compared with others.
+    said: Vec<(Value, Value)>,
 }
 
 /// Does all that is said, the first suggestion for each. What has none is repaired.
@@ -85,11 +91,16 @@ fn row(pair: [&'static str; 2], cases: usize, seed: u64) -> Result<Row> {
             continue;
         }
         row.cases += 1;
+        let mut problem = case.json(0);
+        problem["both"] = json!(pair.map(|k| json!({"kind": k, "words": words(k)})));
         for round in 0..ROUNDS {
             let clock = Instant::now();
             let why = last.navigator.explain();
             row.times.push(clock.elapsed().as_secs_f64() * 1e3);
             if round == 0 {
+                let answer = json!({"solved": false, "text": why.to_string(),
+                                    "time_ms": row.times[row.times.len() - 1]});
+                row.said.push((problem.take(), answer));
                 let mut reasons = why.problems.iter().map(|p| &p.reason);
                 let told = |k: &&str| why.problems.iter().any(|p| is_told(k, &p.reason));
                 row.told += usize::from(pair.iter().all(told));
@@ -110,7 +121,7 @@ fn row(pair: [&'static str; 2], cases: usize, seed: u64) -> Result<Row> {
     Ok(row)
 }
 
-pub fn run_all(count: usize, seed: u64) -> Result<()> {
+pub fn run_all(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let kinds: Vec<&str> = KINDS
         .iter()
         .map(|k| k.0)
@@ -159,5 +170,83 @@ pub fn run_all(count: usize, seed: u64) -> Result<()> {
         sum.times.extend(&r.times);
     }
     print("Together", &sum);
-    Ok(())
+    let (problems, results) = numbered(rows.into_iter().flat_map(|(_, r)| r.said));
+    let dir = dir.join("double_stranded");
+    fs::create_dir_all(&dir)?;
+    write_problems(&dir, problems)?;
+    write_answers(&dir, "RustRobotics explain", results)
+}
+
+/// Problems and answers with the same numbers.
+pub fn numbered(said: impl Iterator<Item = (Value, Value)>) -> (Vec<Value>, Vec<Value>) {
+    let each = said.enumerate().map(|(id, (mut problem, mut answer))| {
+        (problem["id"], answer["id"]) = (json!(id), json!(id));
+        (problem, answer)
+    });
+    each.unzip()
+}
+
+pub fn write_answers(dir: &Path, planner: &str, results: Vec<Value>) -> Result<()> {
+    write(
+        &dir.join("results_rust.json"),
+        serde_json::to_string_pretty(&json!({"planner": planner, "results": results}))?,
+    )
+}
+
+/// How often each planner tells both of the two things, by the words for them.
+pub fn compare(dir: &Path, title: &str, kinds: &[(&str, &str)]) -> Result<String> {
+    if !dir.join("problems.json").exists() {
+        return Ok(String::new());
+    }
+    let spec: Value = serde_json::from_str(&fs::read_to_string(dir.join("problems.json"))?)?;
+    let problems = spec["problems"].as_array().ok_or("no problems")?;
+    let mut report = format!("## {title}\n");
+    for file in results_files(dir)? {
+        let data: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        // Problems where none, one or both are told.
+        let mut told = [0; 3];
+        let (mut cases, mut solved) = (0, 0);
+        let mut times = Vec::new();
+        // With and without a reason, of those that it did not succeed with.
+        let mut each: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for r in data["results"].as_array().into_iter().flatten() {
+            let id = r["id"].as_u64().ok_or("a result without id")? as usize;
+            let problem = problems.get(id).ok_or("a result for no problem")?;
+            cases += 1;
+            times.extend(r["time_ms"].as_f64());
+            if r["solved"] == true {
+                solved += 1;
+                continue;
+            }
+            let text = r["text"].as_str().unwrap_or_default().to_lowercase();
+            let has = |word: &Value| {
+                let word = word.as_str().unwrap_or_default().to_lowercase();
+                text.contains(&word)
+            };
+            let mut count = 0;
+            for fault in problem["both"].as_array().into_iter().flatten() {
+                let mut sets = fault["words"].as_array().into_iter().flatten();
+                let is_told = sets.any(|s| s.as_array().is_some_and(|s| s.iter().all(has)));
+                let of = each
+                    .entry(fault["kind"].as_str().unwrap_or("?"))
+                    .or_default();
+                of.0 += usize::from(is_told);
+                of.1 += 1;
+                count += usize::from(is_told);
+            }
+            told[count.min(2)] += 1;
+        }
+        let [none, one, both] = told;
+        let middle = median(&times);
+        report.push_str(&format!(
+            "\n{}: {cases} cases, {solved} succeeded all the same, {both} both told, {one} one, {none} none, median {middle:.0} ms\n\n| What is wrong | Told |\n|---|---|\n",
+            data["planner"].as_str().unwrap_or("?")
+        ));
+        for (kind, title) in kinds {
+            if let Some((told, of)) = each.get(kind) {
+                report.push_str(&format!("| {title} | {told} of {of} |\n"));
+            }
+        }
+    }
+    Ok(report)
 }
