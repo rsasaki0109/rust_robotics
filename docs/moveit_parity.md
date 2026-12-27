@@ -316,7 +316,8 @@ arms, and robots with two arms.
   does the same with a folder that is dropped on the page, or a .zip. It shows the arm in 3D with
   the list of what is wrong, plans to wherever the tool is dragged, says why when there is no way,
   and saves the SRDF and the plan. Nothing is sent anywhere. If the meshes are missing, their folder
-  can be dropped afterwards. 19 folders with robots, most of them from the lists above, opened with
+  can be dropped afterwards. *Keep the tool upright* does what `--upright` does, and *Start from
+  there* makes the goal the start. 19 folders with robots, most of them from the lists above, opened with
   the arm moving 2.8 s after the drop (median) in Chromium, without a graphics card; 18 took less
   than 5 s and the Romeo 15 s, as it is slow to plan for. In programs: `ArmSetup::from_files`.
 - **Limits:** acceleration limits and grasps are not in a URDF and stay up to you, unless there are

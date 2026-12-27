@@ -8,6 +8,9 @@ use std::time::Duration;
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
+use rust_robotics::manipulation::constrained::{
+    ConstrainedRrtConnect, ConstrainedRrtConnectConfig, ToolConstraint,
+};
 use rust_robotics::manipulation::explain::{ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
 use rust_robotics::manipulation::moveit::{self, MoveItError, MoveItFiles};
@@ -30,6 +33,8 @@ use crate::ui_kit::{hint, section};
 const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 200, 90);
 /// Random goals to try.
 const TRIES: usize = 50;
+/// How far the tool may tilt at first, and at most \[deg\].
+const TILT: [f64; 2] = [5.0, 45.0];
 /// Robots that can be chosen without a list to open.
 const CHIPS: usize = 6;
 
@@ -226,7 +231,12 @@ pub struct YourArmDemo {
     setup: Option<ArmSetup>,
     /// How long that took.
     took: Duration,
+    /// Where it starts, if not at home.
+    start: Option<Vec<f64>>,
     aim: Option<Aim>,
+    /// How far the tool may tilt from how it is at the start \[deg\], if it is
+    /// not to do as it likes.
+    upright: Option<f64>,
     /// Something in the way.
     obstacle: Option<WorldObject>,
     /// Put it there once the arm is set up.
@@ -266,7 +276,9 @@ impl Default for YourArmDemo {
             links: None,
             setup: None,
             took: Duration::ZERO,
+            start: None,
             aim: None,
+            upright: None,
             obstacle: None,
             box_next: false,
             seed: 0,
@@ -284,7 +296,9 @@ impl YourArmDemo {
         // Files are not shared: only their owner has them.
         let sample = self.sample.unwrap_or(Sample::Six).slug();
         let boxed = u8::from(self.obstacle.is_some());
-        format!("tab=urdf&urdf_sample={sample}&urdf_box={boxed}")
+        let upright = self.upright.map(|tilt| format!("&urdf_upright={tilt:.0}"));
+        let upright = upright.unwrap_or_default();
+        format!("tab=urdf&urdf_sample={sample}&urdf_box={boxed}{upright}")
     }
 
     pub fn apply_share_query(&mut self, query: &str) {
@@ -293,6 +307,9 @@ impl YourArmDemo {
         if let Some(sample) = sample {
             self.choose(sample);
             self.box_next = crate::share::boolean(query, "urdf_box") == Some(true);
+            let upright = crate::share::value(query, "urdf_upright");
+            let upright = upright.and_then(|v| v.parse::<f64>().ok());
+            self.upright = upright.map(|tilt| tilt.clamp(1.0, TILT[1]));
         }
     }
 
@@ -328,7 +345,8 @@ impl YourArmDemo {
     /// The robot stays, what was made of it does not.
     fn drop_setup(&mut self) {
         self.step = Step::Idle;
-        (self.setup, self.aim, self.obstacle) = (None, None, None);
+        (self.setup, self.start, self.aim) = (None, None, None);
+        self.obstacle = None;
         (self.trial, self.trying, self.saved) = (None, false, None);
         self.error = None;
         self.seen = None;
@@ -707,21 +725,116 @@ impl YourArmDemo {
         }
     }
 
-    /// A state in which nothing touches and that is not close to home.
-    fn random_goal(&mut self) {
-        self.seed += 1;
-        let (Some(setup), Some(scene)) = (&self.setup, self.scene()) else {
+    /// Where the arm starts.
+    fn begin(&self) -> Option<&[f64]> {
+        let home = self.setup.as_ref().map(|s| &s.home);
+        self.start.as_ref().or(home).map(|q| &q[..])
+    }
+
+    /// What the tool has to keep to.
+    fn keep(&self) -> Vec<ToolConstraint> {
+        let (Some(setup), Some(start), Some(tilt)) = (&self.setup, self.begin(), self.upright)
+        else {
+            return Vec::new();
+        };
+        let from = setup.scene.chain().forward_kinematics(start);
+        vec![ToolConstraint::keep_upright(&from, tilt.to_radians())]
+    }
+
+    /// Turns the tool at the goal so that it is as upright as at the start.
+    fn level(&mut self) {
+        let (keep, ik) = (self.keep(), self.ik());
+        let (Some(setup), Some(aim)) = (&self.setup, &self.aim) else {
             return;
         };
+        let Some(ToolConstraint::Axis {
+            axis, direction, ..
+        }) = keep.first()
+        else {
+            return;
+        };
+        let scene = &setup.scene;
+        let fits = |q: &[f64]| {
+            let tool = scene.chain().forward_kinematics(q);
+            let tilt = (tool.rotation * axis).angle(direction).to_degrees();
+            self.upright.is_some_and(|most| tilt <= most) && scene.is_state_valid(q)
+        };
+        if fits(&aim.q) {
+            return;
+        }
+        // Where it is, if that can be.
+        let mut there = None;
+        if !ik.position_only {
+            let now = aim.pose.rotation * axis;
+            let turn = UnitQuaternion::rotation_between(&now, direction)
+                .unwrap_or_else(|| UnitQuaternion::new(Vector3::x() * std::f64::consts::PI));
+            let pose = Isometry3::from_parts(aim.pose.translation, turn * aim.pose.rotation);
+            there = solve_ik(scene.chain(), &pose, &aim.q, &ik).ok();
+        }
+        let planner = ConstrainedRrtConnect::new(scene, keep.clone(), Default::default());
+        let near = || planner.ok()?.project(&aim.q);
+        let q = there.map(|found| found.q).filter(|q| fits(q));
+        match q.or_else(|| near().filter(|q| fits(q))) {
+            Some(q) => {
+                self.aim = Some(Aim {
+                    by_joints: false,
+                    ..Aim::at(scene, q)
+                });
+            }
+            None => self.random_goal(),
+        }
+    }
+
+    /// Whether a way is found without much ado.
+    fn finds(&self, scene: &PlanningScene, from: &[f64], to: &[f64]) -> bool {
+        let keep = self.keep();
+        if keep.is_empty() {
+            let config = RrtConnectConfig {
+                max_iterations: 2_000,
+                shortcut_iterations: 0,
+                ..Default::default()
+            };
+            return RrtConnect::new(scene, config).is_ok_and(|p| p.plan(from, to).is_ok());
+        }
+        let config = ConstrainedRrtConnectConfig {
+            max_iterations: 500,
+            shortcut_iterations: 0,
+            ..Default::default()
+        };
+        let planner = ConstrainedRrtConnect::new(scene, keep, config);
+        // Asked for as the plan will be, by the place of the tool.
+        let goal = scene.chain().forward_kinematics(to);
+        let postures = ExplainConfig::default().postures;
+        planner.is_ok_and(|p| p.plan_to_pose(from, &goal, &self.ik(), postures).is_ok())
+    }
+
+    /// A state in which nothing touches and that is not close to the start.
+    fn random_goal(&mut self) {
+        self.seed += 1;
+        let (Some(start), Some(scene)) = (self.begin(), self.scene()) else {
+            return;
+        };
+        let keep = self.keep();
+        let upright = (!keep.is_empty())
+            .then(|| ConstrainedRrtConnect::new(&scene, keep, Default::default()).ok())
+            .flatten();
         let chain = scene.chain();
         let mut rng = StdRng::seed_from_u64(self.seed);
         let any = (0..2_000).map(|_| chain.random_state(&mut rng));
+        let any = any.filter_map(|q| match &upright {
+            Some(planner) => planner.project(&q),
+            None => Some(q),
+        });
         let free = any.filter(|q| scene.is_state_valid(q)).take(5);
         let at = |q: &[f64]| chain.forward_kinematics(q).translation.vector;
-        let home = at(&setup.home);
-        let far = |q: &Vec<f64>| (at(q) - home).norm();
-        let furthest = free.max_by(|a, b| far(a).total_cmp(&far(b)));
-        let q = furthest.unwrap_or_else(|| setup.home.clone());
+        let from = at(start);
+        let far = |q: &Vec<f64>| (at(q) - from).norm();
+        let mut free: Vec<_> = free.collect();
+        free.sort_by(|a, b| far(b).total_cmp(&far(a)));
+        // A tool that has to stay upright does not get everywhere.
+        let gets_there = |q: &&Vec<f64>| upright.is_none() || self.finds(&scene, start, q);
+        let first = free.iter().find(gets_there).or(free.first());
+        let q = first.cloned().unwrap_or_else(|| start.to_vec());
         // As asked for by its place, as that is what can be dragged.
         self.aim = Some(Aim {
             by_joints: false,
@@ -749,16 +862,17 @@ impl YourArmDemo {
     }
 
     fn record(&self) -> Option<PlanRecord> {
-        let (setup, aim) = (self.setup.as_ref()?, self.aim.as_ref()?);
+        let (start, aim) = (self.begin()?, self.aim.as_ref()?);
         let goal = match aim.by_joints {
             true => Goal::Joints(&aim.q),
             false => Goal::Tool(&aim.pose),
         };
         let config = ExplainConfig {
             ik: self.ik(),
+            constraints: self.keep(),
             ..Default::default()
         };
-        Some(PlanRecord::new(&self.scene()?, &setup.home, goal, config))
+        Some(PlanRecord::new(&self.scene()?, start, goal, config))
     }
 
     /// Shows where the arm is to go.
@@ -771,7 +885,11 @@ impl YourArmDemo {
             (true, false) => "goal",
         };
         let fits = |case: &&mut Case| {
-            let same = |r: &PlanRecord| r.scene.objects() == record.scene.objects();
+            let same = |r: &PlanRecord| {
+                r.scene.objects() == record.scene.objects()
+                    && r.start == record.start
+                    && r.config.constraints == record.config.constraints
+            };
             case.is_preview() && matches!(&case.record, Record::Plan(r) if same(r))
         };
         let (q, pose) = (aim.q.clone(), aim.pose);
@@ -794,19 +912,14 @@ impl YourArmDemo {
     /// A box where the tool would come along on the direct way to the goal, if
     /// there is another way.
     fn put_box(&mut self) {
-        let (Some(setup), Some(aim)) = (&self.setup, &self.aim) else {
+        let (Some(setup), Some(start), Some(aim)) = (&self.setup, self.begin(), &self.aim) else {
             return;
         };
         let size = f64::from(self.replay.case.as_ref().map_or(1.0, view::reach));
-        let config = RrtConnectConfig {
-            max_iterations: 2_000,
-            shortcut_iterations: 0,
-            ..Default::default()
-        };
         let mut first = None;
         for part in [0.12, 0.08, 0.05] {
             for share in [0.5, 0.35, 0.65] {
-                let each = setup.home.iter().zip(&aim.q);
+                let each = start.iter().zip(&aim.q);
                 let q: Vec<f64> = each.map(|(a, b)| a + share * (b - a)).collect();
                 let tool = setup.scene.chain().forward_kinematics(&q);
                 let half_extents = Vector3::repeat(part * size);
@@ -816,11 +929,10 @@ impl YourArmDemo {
                 let mut scene = setup.scene.clone();
                 scene.add_object(obstacle.clone());
                 first.get_or_insert(obstacle.clone());
-                if !scene.is_state_valid(&setup.home) || !scene.is_state_valid(&aim.q) {
+                if !scene.is_state_valid(start) || !scene.is_state_valid(&aim.q) {
                     continue;
                 }
-                let planner = RrtConnect::new(&scene, config.clone());
-                if planner.is_ok_and(|p| p.plan(&setup.home, &aim.q).is_ok()) {
+                if self.finds(&scene, start, &aim.q) {
                     self.obstacle = Some(obstacle);
                     return;
                 }
@@ -1110,6 +1222,8 @@ impl YourArmDemo {
                 }
             });
         }
+        wants_plan |= self.start_ui(ui);
+        wants_plan |= self.upright_ui(ui);
         let mut boxed = self.obstacle.is_some();
         let toggle = ui.checkbox(&mut boxed, "A box in the way");
         self.replay.place("box", &toggle);
@@ -1185,6 +1299,72 @@ impl YourArmDemo {
                 turned,
             );
         }
+    }
+
+    /// Whether it starts somewhere else now.
+    fn start_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut start = None;
+        ui.horizontal_wrapped(|ui| {
+            let there = ui
+                .add_enabled(self.can_start(), egui::Button::new("Start from there"))
+                .on_hover_text("Makes the goal the start, and looks for another goal");
+            self.replay.place("start_there", &there);
+            if there.clicked() {
+                start = Some(self.aim.as_ref().map(|a| a.q.clone()));
+            }
+            if self.start.is_some() {
+                let home = ui.button("Start at home");
+                self.replay.place("start_home", &home);
+                if home.clicked() {
+                    start = Some(None);
+                }
+            }
+        });
+        let Some(start) = start else { return false };
+        self.start = start;
+        self.random_goal();
+        true
+    }
+
+    /// Whether the arm can be where it is to go.
+    fn can_start(&self) -> bool {
+        let there = self.aim.as_ref().filter(|a| a.reached);
+        there.is_some_and(|a| self.scene().is_some_and(|s| s.is_state_valid(&a.q)))
+    }
+
+    /// Whether the tool has to keep to something else now.
+    fn upright_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut on = self.upright.is_some();
+        let toggle = ui
+            .checkbox(&mut on, "Keep the tool upright")
+            .on_hover_text("As it is at the start, as with a cup in the hand. The robot is taken to stand on level ground.");
+        self.replay.place("upright", &toggle);
+        if toggle.changed() {
+            self.upright = on.then_some(TILT[0]);
+            self.level();
+            self.look();
+            return true;
+        }
+        let Some(mut tilt) = self.upright else {
+            return false;
+        };
+        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(80.0, 260.0);
+        let slider = egui::Slider::new(&mut tilt, 1.0..=TILT[1])
+            .fixed_decimals(0)
+            .suffix("°")
+            .text("tilt");
+        let slider = ui.add(slider);
+        self.replay.place("tilt", &slider);
+        hint(
+            ui,
+            "What points up at the start stays up, but for this much.",
+        );
+        if slider.changed() {
+            self.upright = Some(tilt);
+            self.look();
+        }
+        // Not at every step of the way.
+        slider.drag_stopped() || (slider.changed() && !slider.dragged())
     }
 
     fn trial_ui(&mut self, ui: &mut egui::Ui) {
@@ -1274,6 +1454,13 @@ impl YourArmDemo {
                         (aim.pose, aim.angles) = (pose, angles(&pose));
                     }
                     aim.q = case.goals[0].q.clone();
+                    let tilt = record.config.constraints.first().map(|c| match c {
+                        ToolConstraint::Axis { tolerance, .. } => tolerance.to_degrees(),
+                        _ => f64::INFINITY,
+                    });
+                    self.upright = tilt.filter(|&tilt| tilt < 180.0);
+                    let home = self.setup.as_ref().map(|s| &s.home);
+                    self.start = Some(record.start.clone()).filter(|q| home != Some(q));
                 }
             }
         }
@@ -1322,6 +1509,17 @@ impl YourArmDemo {
         set("poses", poses.join(" "));
         set("robots", self.robots.len().to_string());
         set("took", self.took.as_millis().to_string());
+        let upright = self.upright.map(|tilt| format!("{tilt:.0}"));
+        set("upright", upright.unwrap_or_default());
+        set(
+            "start",
+            if self.start.is_some() {
+                "there"
+            } else {
+                "home"
+            }
+            .into(),
+        );
         let trial = self.trial.as_ref();
         let trial = trial.map(|t| format!("{}/{}", t.planned, t.plans));
         set("trial", trial.unwrap_or_default());
@@ -1469,6 +1667,61 @@ mod tests {
             found += usize::from(path(&demo));
         }
         assert!(found >= 9 && blocked >= 8, "{found}, {blocked} blocked");
+    }
+
+    fn tilts(demo: &YourArmDemo) -> bool {
+        let case = demo.replay.case.as_ref().unwrap();
+        let Record::Plan(record) = &case.record else {
+            return true;
+        };
+        assert_eq!(record.config.constraints.len(), 1);
+        let path = case.path.as_ref().unwrap();
+        let mut each = (0..=100).map(|k| path.at(path.end() * f64::from(k) / 100.0));
+        // Between two states it may be off by 2 % more.
+        let most = 1.03 * 5f64.to_radians();
+        each.any(|(_, q)| record.broken_at(&q).iter().any(|b| b.off > most))
+    }
+
+    #[test]
+    fn keeps_the_tool_upright() {
+        let mut demo = YourArmDemo::default();
+        screen(&mut demo, SIZE);
+        demo.upright = Some(5.0);
+        demo.level();
+        demo.look();
+        demo.plan();
+        screen(&mut demo, SIZE);
+        assert!(path(&demo) && !tilts(&demo));
+        let mut past = 0;
+        for k in 0..10 {
+            if k % 3 == 1 && demo.can_start() {
+                demo.start = demo.aim.as_ref().map(|a| a.q.clone());
+            }
+            demo.obstacle = None;
+            demo.random_goal();
+            let boxed = k % 2 == 1;
+            if boxed {
+                demo.put_box();
+            }
+            demo.plan();
+            screen(&mut demo, SIZE);
+            let found = path(&demo);
+            assert!(!found || !tilts(&demo), "{k}");
+            assert!(found || boxed && demo.replay.has_reasons(), "{k}");
+            past += usize::from(boxed && found);
+        }
+        assert!(past >= 3, "{past}");
+        assert!(demo.share_query().ends_with("&urdf_upright=5"));
+
+        // Tilted on purpose: it says so, and what helps is taken over.
+        let aim = demo.aim.as_ref().unwrap();
+        let turn = UnitQuaternion::new(Vector3::x() * 0.5);
+        let pose = aim.pose * turn;
+        demo.obstacle = None;
+        demo.aim_at(pose, angles(&pose));
+        demo.plan();
+        screen(&mut demo, SIZE);
+        assert!(!path(&demo) && demo.replay.has_reasons());
     }
 
     /// One arm of six joints, the third link of which is a mesh.
@@ -1674,8 +1927,8 @@ mod tests {
     #[ignore = "needs a file"]
     fn draws_a_robot() {
         let mut demo = YourArmDemo::default();
-        let path = std::env::var("ROBOT").unwrap();
-        demo.open(files::around(path.as_ref()).unwrap());
+        let file = std::env::var("ROBOT").unwrap();
+        demo.open(files::around(file.as_ref()).unwrap());
         let clock = web_time::Instant::now();
         screen(&mut demo, SIZE);
         println!("{:?}, of which {:?} to set up", clock.elapsed(), demo.took);
@@ -1683,6 +1936,17 @@ mod tests {
             "{:#?}\n{:?}, given {:?}",
             demo.robots, demo.error, demo.given
         );
+        demo.upright = Some(5.0);
+        let (mut found, mut longest) = (0, Duration::ZERO);
+        for _ in 0..10 {
+            demo.random_goal();
+            let clock = web_time::Instant::now();
+            demo.plan();
+            screen(&mut demo, SIZE);
+            longest = longest.max(clock.elapsed());
+            found += usize::from(path(&demo));
+        }
+        println!("upright {found} of 10, {longest:?} at most");
         let case = demo.replay.case.as_ref().unwrap();
         for _ in 0..5 {
             println!("{:?}", view::time_to_draw(case, [700, 500]));

@@ -104,6 +104,28 @@ export async function checkYourArm(page, shots, touch) {
   await press(page, 'srdf', touch);
   assert.equal((await saving).suggestedFilename(), 'robot.srdf');
 
+  // With a cup in the hand, from here to there.
+  const planned = async () => {
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.planWorking === '0', null, { timeout: 60000 });
+    return state(page);
+  };
+  await press(page, 'box', touch);
+  await planned();
+  await press(page, 'upright', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfUpright === '5');
+  await page.waitForTimeout(300);
+  assert(Number((await planned()).planWaypoints) >= 2, 'upright');
+  await press(page, 'start_there', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfStart === 'there');
+  await page.waitForTimeout(300);
+  d = await planned();
+  assert(Number(d.planWaypoints) >= 2, 'from there');
+  await page.waitForTimeout(500);
+  await shot('upright');
+  await press(page, 'upright', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfUpright === '');
+  await planned();
+
   // What is wrong with a file.
   await press(page, 'mistakes', touch);
   d = await ready(page, 'mistakes.urdf');

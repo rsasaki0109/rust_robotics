@@ -95,8 +95,9 @@ your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/READ
 ```
 
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
-and the same happens in the browser. Drag the tool, and the arm plans its way there. The files stay on
-your computer.
+and the same happens in the browser. Drag the tool, and the arm plans its way there;
+[with a cup in the hand](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf&urdf_sample=arm&urdf_upright=5)
+it keeps it upright, or says why it cannot. The files stay on your computer.
 
 [![An arm set up from its URDF in the browser, on its way past a box](docs/assets/playground/your-arm.png)](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf&urdf_sample=arm&urdf_box=1)
 
