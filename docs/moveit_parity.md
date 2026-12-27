@@ -904,8 +904,9 @@ in one known way each: 20 of each kind on the example arm (`--constraint-failure
 | Box too low to get over the divider | 40/40 | 40/40 | 119 of 122 | 399 / 1385 ms |
 
 - **6 of 678 suggestions did not help** a planner with other random numbers: ways that keep a
-  constraint can be so narrow that finding one is a matter of luck. Each is tried twice
-  before it is suggested. With nothing wrong, nothing was found fault with in 40 of 40.
+  constraint can be so narrow that finding one is a matter of luck. Each change of the goal or
+  of a constraint on the way is tried twice before it is suggested; for the start it is only
+  checked that the start itself is fine with it. With nothing wrong, nothing was found fault with in 40 of 40.
 - **The longest took 2.7 s.**
 - **Limits:** the cases are made up, one thing wrong in each. Nothing was compared with MoveIt here. One
   constraint is changed at a time; if two are in the way at once, it may only
