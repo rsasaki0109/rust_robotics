@@ -313,7 +313,11 @@ fn helps(scene: &PlanningScene, case: &Case, fixes: &[&Fix]) -> bool {
         Target::Tool(p) => pose = Some(*p),
         Target::Joints(q) => joints = Some(q.clone()),
     }
-    for fix in fixes {
+    let each = fixes.iter().flat_map(|fix| match fix {
+        Fix::Together(all) => all.iter().collect(),
+        _ => vec![*fix],
+    });
+    for fix in each {
         let allow = |scene: &mut PlanningScene, a: &str, b: &str| {
             let _ = scene
                 .allow_link_collision(a, b)
@@ -340,7 +344,10 @@ fn helps(scene: &PlanningScene, case: &Case, fixes: &[&Fix]) -> bool {
                 }
             }
             // Only with constraints, of which there are none here.
-            Fix::MoreIterations(_) | Fix::MorePostures(_) | Fix::Constraint { .. } => {}
+            Fix::MoreIterations(_)
+            | Fix::MorePostures(_)
+            | Fix::Constraint { .. }
+            | Fix::Together(_) => {}
         }
     }
     let goal = match (&joints, &pose) {

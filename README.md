@@ -124,6 +124,10 @@ cargo run --release -p rust_robotics --example headless_arm_explain \
   --features manipulation
 ```
 
+Two things wrong at once, such as a goal in contact behind a wall, get a reason each. In 270 such plans
+the first suggestions together led to a path for 268
+([how this was measured](docs/moveit_parity.md#when-two-things-are-wrong-at-once)).
+
 A plan that failed goes into a file with robot, scene, start and goal, and can be
 [looked at in the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=plan) in 3D, without the
 robot's URDF or meshes. What was suggested can be tried there with a click:
