@@ -5,6 +5,11 @@
 //! goal, the way there and the base, and tells what is wrong in numbers and
 //! places on the map. Each [`Fix`] about the map was tried: with it there is a
 //! way.
+//!
+//! Several things can be wrong at once, such as a sensor mounted the wrong way and
+//! a goal inside of a cupboard. What comes later is looked at as it would be with
+//! the first fix for all before it, as far as the last scan tells: then each
+//! problem is told, and it takes the first fix of all of them.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
@@ -21,6 +26,8 @@ const LATE: (f64, f64, f64) = (0.08, 0.1, 0.5);
 /// A scan with a smaller share of its points on the map's walls does not fit.
 /// Elsewhere it must fit this well, and this much better.
 const FITS: (f64, f64, f64) = (0.5, 0.7, 0.25);
+/// Shares that differ by less are about the same.
+const ABOUT: f64 = 0.1;
 /// How far round the robot to look for where a scan fits, and in what steps
 /// \[m\]. With a wrong heading the error grows as it drives.
 const SEARCH: (f64, f64) = (5.0, 0.25);
@@ -36,6 +43,12 @@ const FOLLOWS: (f64, f64, f64) = (0.2, 0.4, 0.2);
 
 /// A goal that can be reached from no more than this is closed in \[m²\].
 const ENCLOSED: f64 = 0.5;
+/// A goal or place that is suggested although there is no way to it yet has at
+/// least this much space around \[m²\], and is this much nearer than one to
+/// which there is \[m\].
+const OPEN: (f64, f64) = (2.0, 1.0);
+/// What a scan shows this close to walls of the map is taken for them \[m\].
+const BESIDE: f64 = 0.2;
 
 /// What stands somewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +238,22 @@ impl fmt::Display for Fix {
     }
 }
 
+impl Explanation {
+    /// Whether the first goal suggested for this problem was only looked at by
+    /// itself: there is no way to it yet, or nobody knows from where.
+    fn no_way_after(&self, k: usize) -> bool {
+        let lost =
+            |p: &Problem| matches!(p.reason, Reason::ScanOffMap { .. }) && p.fixes.is_empty();
+        let shut = |p: &Problem| {
+            matches!(
+                p.reason,
+                Reason::TooNarrow { .. } | Reason::GoalEnclosed { .. }
+            )
+        };
+        self.problems[..k].iter().any(lost) || self.problems[k + 1..].iter().any(shut)
+    }
+}
+
 impl fmt::Display for Explanation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.problems.is_empty() {
@@ -235,9 +264,23 @@ impl fmt::Display for Explanation {
                 writeln!(f)?;
             }
             write!(f, "{}", problem.reason)?;
-            for fix in &problem.fixes {
-                write!(f, "\n  - {fix}")?;
+            let no_way = self.no_way_after(k);
+            for (n, fix) in problem.fixes.iter().enumerate() {
+                match fix {
+                    Fix::MoveGoal(p) if no_way && n == 0 => write!(
+                        f,
+                        "\n  - use ({:.2}, {:.2}), the nearest goal where the robot can stand",
+                        p.x, p.y
+                    )?,
+                    _ => write!(f, "\n  - {fix}")?,
+                }
             }
+        }
+        if self.problems.iter().filter(|p| !p.fixes.is_empty()).count() > 1 {
+            write!(
+                f,
+                "\nThese are wrong at once: it takes the first suggestion for each of them."
+            )?;
         }
         Ok(())
     }
@@ -458,41 +501,66 @@ impl Navigator {
             return;
         };
         let behind = state.time - scan.time;
-        if behind.abs() > self.config.scan_timeout {
+        let late = behind.abs() > self.config.scan_timeout;
+        let mut layer = self.global.layer::<ObstacleLayer>().and_then(|l| l.costs());
+        if late {
             let ago = came.map_or(0.0, |t| state.time - t);
             let behind = came.map_or(behind, |t| t - scan.time);
             problems.push(match ago > self.config.scan_timeout {
                 true => (Reason::ScansStopped { ago }, vec![]),
-                false => (
-                    Reason::ClocksDiffer { behind },
-                    vec![Fix::ShiftScanTimes(behind)],
-                ),
+                false => {
+                    // None of them was used.
+                    layer = None;
+                    (
+                        Reason::ClocksDiffer { behind },
+                        vec![Fix::ShiftScanTimes(behind)],
+                    )
+                }
             });
-            return;
-        }
-        if let Some(by) = watch.lateness() {
+        } else if let Some(by) = watch.lateness() {
             problems.push((Reason::ScansLate { by }, vec![Fix::ShiftScanTimes(-by)]));
         }
-        let pose = self.pose.unwrap_or(p);
-        if let Some(off) = self.scan_off_map(scan) {
-            // Obstacles are not where they seem to be then.
-            problems.push(off);
-            return;
+        let mut pose = self.pose.unwrap_or(p);
+        let off = self.scan_off_map(scan);
+        let is_off = off.is_some();
+        let mut again = None;
+        if let Some(off) = off {
+            // Obstacles are not where they seem to be then, but where the first
+            // fix puts them.
+            if let Some((sensor, flipped)) = off.sensor {
+                again = Some(self.seen_from(sensor, flipped, scan));
+            }
+            if let Some(Fix::MoveEstimate { pose: there, .. }) = off.fixes.first() {
+                pose = *there;
+            }
+            problems.push((off.reason, off.fixes));
+        } else if late && layer.is_none() {
+            again = Some(self.seen_from(scan.sensor, false, scan));
         }
         problems.extend(watch.base().map(|reason| (reason, vec![])));
         if watch.turn_failed {
             problems.push((Reason::TurnTooSlow, vec![]));
         }
+        if late || is_off {
+            let here = Point2D::new(pose.x, pose.y);
+            if is_off && again.is_none() {
+                // Nobody knows where it is, but the goal can be on the map.
+                self.look_at_goal(goal.position, problems);
+            } else {
+                let seen = again.as_deref().or(layer);
+                self.look_at_map(goal.position, here, seen, false, problems);
+            }
+            return;
+        }
         let found = problems.len();
         let here = Point2D::new(pose.x, pose.y);
-        let seen = self.global.layer::<ObstacleLayer>().and_then(|l| l.costs());
-        self.look_at_map(goal.position, here, seen, problems);
+        self.look_at_map(goal.position, here, layer, true, problems);
         if problems.len() == found && self.nearest.1 > 0 {
             // It has cleared the map since, and has not come nearer.
             let map = self.global.costmap();
             let corner = (map.origin_x(), map.origin_y());
             if let Some((_, seen)) = watch.shut.as_ref().filter(|s| s.0 == corner) {
-                self.look_at_map(goal.position, here, Some(seen), problems);
+                self.look_at_map(goal.position, here, Some(seen), true, problems);
             }
         }
         if problems.len() > found {
@@ -519,7 +587,47 @@ impl Navigator {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    fn scan_off_map(&self, scan: &Scan) -> Option<(Reason, Vec<Fix>)> {
+    /// Costs of what the scan shows and the map does not, if the sensor was there.
+    fn seen_from(&self, sensor: Pose2D, flipped: bool, scan: &Scan) -> Vec<u8> {
+        let known = self.known();
+        let walls: Vec<bool> = known.data().iter().map(|&c| c == LETHAL_OBSTACLE).collect();
+        let ways = Ways::new(&known, BESIDE);
+        let room = ways.room(&walls);
+        let mut costs = vec![0; walls.len()];
+        let (sin, cos) = sensor.yaw.sin_cos();
+        for hit in &scan.hits {
+            let (x, y) = (hit.x, if flipped { -hit.y } else { hit.y });
+            let at = Point2D::new(sensor.x + cos * x - sin * y, sensor.y + sin * x + cos * y);
+            if let Some(cell) = ways.cell(at).filter(|&c| ways.fits(room[c])) {
+                costs[cell] = LETHAL_OBSTACLE;
+            }
+        }
+        costs
+    }
+
+    /// Whether the robot could stand at the goal by the map alone.
+    fn look_at_goal(&self, goal: Point2D, problems: &mut Vec<(Reason, Vec<Fix>)>) {
+        let known = self.known();
+        let fixed: Vec<bool> = known.data().iter().map(|&c| c == LETHAL_OBSTACLE).collect();
+        let ways = Ways::new(&known, self.config.robot_radius);
+        let room = ways.room(&fixed);
+        let Some(end) = ways.cell(goal) else { return };
+        let tolerance = self.config.planner.tolerance;
+        if ways.nearest(&room, end, tolerance, |_| true).is_none() {
+            let (cell, distance) = ways.obstacle(&fixed, end);
+            let instead = ways.roomy(&room, end, &ways.open(&room));
+            let (by, at) = (Obstacle::OnMap, ways.point(cell));
+            problems.push((
+                Reason::GoalBlocked { by, at, distance },
+                instead
+                    .map(|c| Fix::MoveGoal(ways.point(c)))
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+    }
+
+    fn scan_off_map(&self, scan: &Scan) -> Option<OffMap> {
         let map = MapAligner::new(&grid(&self.known()).ok()?);
         let points = alignment::thinned(&scan.hits);
         // The best near by, as the navigator corrects small errors.
@@ -539,7 +647,8 @@ impl Navigator {
         let good = |s: f64| s >= FITS.1 && s >= share + FITS.2;
         let mut fixes = Vec::new();
         let mirrored: Vec<Point2D> = points.iter().map(|p| Point2D::new(p.x, -p.y)).collect();
-        let (_, flipped) = near(scan.sensor, &mirrored);
+        let (mirror, flipped) = near(scan.sensor, &mirrored);
+        let mut sensor = None;
         // All headings here and round here, with a third of the points first.
         let few: Vec<Point2D> = points.iter().step_by(3).copied().collect();
         let mut starts = Vec::new();
@@ -573,6 +682,22 @@ impl Navigator {
             .into_iter()
             .map(|at| near(at, &points))
             .max_by(|a, b| (a.1 - 0.01 * away(&a.0)).total_cmp(&(b.1 - 0.01 * away(&b.0))));
+        // One that is only turned is likelier than one elsewhere, as things that are
+        // not on the map can fit there by chance.
+        let turned = (0..24).map(|k| {
+            let yaw = scan.sensor.yaw + f64::from(k) * std::f64::consts::TAU / 24.0;
+            near(
+                Pose2D::new(scan.sensor.x, scan.sensor.y, normalize_angle(yaw)),
+                &points,
+            )
+        });
+        let turned = turned
+            .filter(|(at, _)| away(at) < SAME)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let best = match (best, turned) {
+            (Some(best), Some(turned)) if turned.1 >= best.1 - ABOUT => Some(turned),
+            (best, _) => best,
+        };
         if let Some((at, fit)) = best.filter(|b| good(b.1)) {
             let by = normalize_angle(at.yaw - scan.sensor.yaw);
             if away(&at) < SAME && by.abs() > 0.35 {
@@ -582,11 +707,17 @@ impl Navigator {
             let robot = self.watch.state.map_or(scan.sensor, |s| s.pose);
             let pose = alignment::moved_along(scan.sensor, at, robot);
             fixes.push(Fix::MoveEstimate { pose, share: fit });
+            sensor = Some((at, false));
         }
         if good(flipped) {
             fixes.insert(0, Fix::FlipSensor { share: flipped });
+            sensor = Some((mirror, true));
         }
-        (!fixes.is_empty() || share < 0.5 * FITS.0).then_some((Reason::ScanOffMap { share }, fixes))
+        (!fixes.is_empty() || share < 0.5 * FITS.0).then_some(OffMap {
+            reason: Reason::ScanOffMap { share },
+            fixes,
+            sensor,
+        })
     }
 
     /// The map without anything seen, as far as the global costmap reaches.
@@ -602,12 +733,14 @@ impl Navigator {
         known
     }
 
-    /// `seen` are the costs of what the scans have shown.
+    /// `seen` are the costs of what the scans have shown. Whether the robot itself
+    /// stands too close to something is only said if it is `sure` where it is.
     fn look_at_map(
         &self,
         goal: Point2D,
         here: Point2D,
         seen: Option<&[u8]>,
+        sure: bool,
         problems: &mut Vec<(Reason, Vec<Fix>)>,
     ) {
         let known = self.known();
@@ -654,61 +787,92 @@ impl Navigator {
         // Where the planner would begin.
         let planner = &self.config.planner;
         let first = ways.nearest(&room, start, planner.start_tolerance, |_| true);
-        let Some(first) = first else {
-            problems.push(self.robot_blocked(&ways, &room, &both, start, end, what));
-            return;
+        let first = match first {
+            Some(first) => first,
+            None if sure => {
+                let blocked = self.robot_blocked(&ways, &room, &both, start, end, what);
+                // On from where it is to be driven.
+                let there = match blocked.1.first() {
+                    Some(Fix::MoveRobot(p)) => ways.cell(*p),
+                    _ => None,
+                };
+                problems.push(blocked);
+                let Some(there) = there else { return };
+                there
+            }
+            None => {
+                let near = ways.nearest(&room, start, OPEN.1, |_| true);
+                let Some(near) = near else { return };
+                near
+            }
         };
         let reached = ways.reachable(&room, first);
         if exits.iter().any(|&c| reached[c]) {
             return;
         }
-        let Some(last) = ways.nearest(&room, end, planner.tolerance, |_| true) else {
-            let free = ways.reachable(&room, first);
-            let instead = ways.roomy(&room, end, &free);
-            let (cell, distance) = ways.obstacle(&both, end);
-            let mut fixes: Vec<Fix> = instead
-                .map(|c| Fix::MoveGoal(ways.point(c)))
-                .into_iter()
-                .collect();
-            if what(cell) == Obstacle::Seen {
-                fixes.extend(self.clearing(&ways, &fixed, &both, first, end));
-            }
-            problems.push((
-                Reason::GoalBlocked {
-                    by: what(cell),
-                    at: ways.point(cell),
-                    distance,
-                },
-                fixes,
-            ));
-            return;
+        // The nearest goal with a way to it, and one much nearer without, if there
+        // is such a one: then something else is in the way as well.
+        let instead = || {
+            let there = ways.roomy(&room, end, &reached);
+            let near = ways.roomy(&room, end, &ways.open(&room));
+            let near = near.filter(|&c| {
+                let far = there.map_or(f64::INFINITY, |t| ways.away(end, t));
+                !reached[c] && far > ways.away(end, c) + OPEN.1
+            });
+            let both = near.into_iter().chain(there);
+            let fixes: Vec<Fix> = both.map(|c| Fix::MoveGoal(ways.point(c))).collect();
+            (fixes, near)
         };
-        let way = ways.widest(&room, first, last);
+        let mut last = match ways.nearest(&room, end, planner.tolerance, |_| true) {
+            Some(last) => last,
+            None => {
+                let (cell, distance) = ways.obstacle(&both, end);
+                let (mut fixes, near) = instead();
+                if what(cell) == Obstacle::Seen {
+                    let after = fixes.len().min(1);
+                    let clear = self.clearing(&ways, &fixed, &both, first, end);
+                    fixes.splice(after..after, clear);
+                }
+                let (by, at) = (what(cell), ways.point(cell));
+                problems.push((Reason::GoalBlocked { by, at, distance }, fixes));
+                let Some(near) = near else { return };
+                near
+            }
+        };
+        let mut way = ways.widest(&room, first, last);
         if ways.fits(way.1) {
             // It may start from nearby, but if it does not get away from there
             // that is the reason.
-            if !ways.fits(room[start]) && self.standing_still() {
-                problems.push(self.robot_blocked(&ways, &room, &both, start, end, what));
+            if sure && !ways.fits(room[start]) && self.standing_still() {
+                let told = |p: &(Reason, Vec<Fix>)| matches!(p.0, Reason::RobotBlocked { .. });
+                if !problems.iter().any(told) {
+                    problems.push(self.robot_blocked(&ways, &room, &both, start, end, what));
+                }
             }
             return;
         }
         let inside = ways.reachable(&room, last).iter().filter(|&&c| c).count();
         if (inside as f64) * known.resolution().powi(2) < ENCLOSED {
-            let free = ways.reachable(&room, first);
-            let instead = ways.roomy(&room, end, &free);
             let (cell, _) = ways.obstacle(&both, end);
-            let mut fixes: Vec<Fix> =
-                (instead.map(|c| Fix::MoveGoal(ways.point(c))).into_iter()).collect();
-            fixes.extend(self.clearing(&ways, &fixed, &both, first, last));
+            let (mut fixes, near) = instead();
+            let after = fixes.len().min(1);
+            let clear = self.clearing(&ways, &fixed, &both, first, last);
+            fixes.splice(after..after, clear);
             let (by, at) = (what(cell), ways.point(cell));
             problems.push((Reason::GoalEnclosed { by, at }, fixes));
-            return;
+            let Some(near) = near else { return };
+            last = near;
+            way = ways.widest(&room, first, last);
         }
         // To the edge of the cells, with some room to drive, rounded down.
-        let radius = ((way.1 as f64).sqrt() - 0.5) * known.resolution() - 0.02;
-        let smaller = (radius * 100.0 + 1e-6).floor() / 100.0;
+        let smaller = |room: u32| {
+            let radius = (f64::from(room).sqrt() - 0.5) * known.resolution() - 0.02;
+            let radius = (radius * 100.0 + 1e-6).floor() / 100.0;
+            (radius >= 0.5 * self.config.robot_radius).then_some(radius)
+        };
         let on_map = ways.widest(&ways.room(&fixed), first, last);
         let mut fixes = Vec::new();
+        let mut also = None;
         let (by, at, width);
         if ways.fits(on_map.1) {
             // Where the best way through the map alone is shut, or else where
@@ -726,8 +890,24 @@ impl Navigator {
             by = what_is_known(known.data()[ways.obstacle(&fixed, at).0]);
             let open = on_map.1 > 0;
             width = if open { ways.width(&fixed, at) } else { 0.0 };
-            if smaller >= 0.5 * self.config.robot_radius {
-                fixes.push(Fix::SmallerRadius(smaller));
+            if let Some(radius) = smaller(way.1) {
+                fixes.push(Fix::SmallerRadius(radius));
+            } else if let Some(radius) = smaller(on_map.1) {
+                // Something that is not on the map shuts it somewhere else.
+                let small = Ways::new(&known, radius);
+                let shut = on_map.2.iter().copied().find(|&c| !small.fits(room[c]));
+                let shut = shut.filter(|&c| ways.away(c, at) > 0.5);
+                if let Some(shut) = shut {
+                    let fixes = self.clearing(&small, &fixed, &both, first, last);
+                    let reason = Reason::TooNarrow {
+                        by: Obstacle::Seen,
+                        at: ways.point(shut),
+                        width: 0.0,
+                        needed: 2.0 * radius,
+                    };
+                    also = Some((reason, fixes.into_iter().collect()));
+                }
+                fixes.push(Fix::SmallerRadius(radius));
             }
         }
         problems.push((
@@ -739,6 +919,7 @@ impl Navigator {
             },
             fixes,
         ));
+        problems.extend(also);
     }
 
     /// The goal is beyond the part of the map that is held.
@@ -770,6 +951,7 @@ impl Navigator {
     ) -> (Reason, Vec<Fix>) {
         let free = ways.reachable(room, end);
         let out = ways.roomy(room, start, &free);
+        let out = out.or_else(|| ways.roomy(room, start, &ways.open(room)));
         let (cell, distance) = ways.obstacle(both, start);
         let (by, at) = (what(cell), ways.point(cell));
         let fixes = out.map(|c| Fix::MoveRobot(ways.point(c)));
@@ -827,6 +1009,15 @@ fn what_is_known(cost: u8) -> Obstacle {
         NO_INFORMATION => Obstacle::Unknown,
         _ => Obstacle::OnMap,
     }
+}
+
+/// A scan that does not fit the map.
+struct OffMap {
+    reason: Reason,
+    fixes: Vec<Fix>,
+    /// Where the sensor is with the first fix, and whether its scans have to be
+    /// mirrored.
+    sensor: Option<(Pose2D, bool)>,
 }
 
 /// Room and ways on a grid. Room is the square of the distance to the nearest
@@ -945,6 +1136,31 @@ impl Ways {
             }
         }
         seen
+    }
+
+    /// All places that the robot can move about in, not just turn.
+    fn open(&self, room: &[u32]) -> Vec<bool> {
+        let least = OPEN.0 / self.resolution.powi(2);
+        let (mut seen, mut open) = (vec![false; room.len()], vec![false; room.len()]);
+        for from in 0..room.len() {
+            if seen[from] || !self.fits(room[from]) {
+                continue;
+            }
+            seen[from] = true;
+            let (mut all, mut k) = (vec![from], 0);
+            while k < all.len() {
+                for n in self.steps(all[k]) {
+                    if self.fits(room[n]) && !std::mem::replace(&mut seen[n], true) {
+                        all.push(n);
+                    }
+                }
+                k += 1;
+            }
+            if all.len() as f64 >= least {
+                all.iter().for_each(|&c| open[c] = true);
+            }
+        }
+        open
     }
 
     /// The way with the most room at its narrowest cell: that cell, the room

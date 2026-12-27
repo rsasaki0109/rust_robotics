@@ -39,7 +39,8 @@ counterpart for MoveIt. `--double-failures` does so for motions with two things 
 `--robot` and `--chain` as `--tasks`.
 
 `--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
-1 to 3 minutes for each, two at a time.
+1 to 3 minutes for each, two at a time. `--double-stranded` prints a table of drives with two
+things wrong at once, only for ours.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or

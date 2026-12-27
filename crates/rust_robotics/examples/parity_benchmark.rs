@@ -30,7 +30,8 @@
 //! `--constraint-failures` (likewise motions that have to keep a constraint, printed at
 //! once and only for us), `--double-failures` (likewise, but each spoiled in two ways at
 //! once), `--stranded`
-//! (likewise drives that do not arrive). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! (likewise drives that do not arrive), `--double-stranded` (drives with two things wrong at
+//! once, only for us). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -65,6 +66,8 @@ mod constraint_failures;
 mod control;
 #[path = "parity_support/double_failures.rs"]
 mod double_failures;
+#[path = "parity_support/double_stranded.rs"]
+mod double_stranded;
 #[path = "parity_support/failures.rs"]
 mod failures;
 #[path = "parity_support/navigation.rs"]
@@ -97,6 +100,7 @@ struct Options {
     only_failures: bool,
     only_constraint_failures: bool,
     only_double_failures: bool,
+    only_double_stranded: bool,
     only_task_failures: bool,
     only_stranded: bool,
     runs: usize,
@@ -119,6 +123,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_failures: false,
         only_constraint_failures: false,
         only_double_failures: false,
+        only_double_stranded: false,
         only_task_failures: false,
         only_stranded: false,
         runs: 12,
@@ -185,6 +190,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--servo" => options.only_servo = true,
             "--tasks" => options.only_tasks = true,
             "--failures" => options.only_failures = true,
+            "--double-stranded" => options.only_double_stranded = true,
             "--double-failures" => options.only_double_failures = true,
             "--constraint-failures" => options.only_constraint_failures = true,
             "--task-failures" => options.only_task_failures = true,
@@ -1403,6 +1409,9 @@ fn export(options: &Options) -> Result<()> {
     }
     if options.only_stranded {
         return stranded::export(&options.dir, options.queries, options.seed);
+    }
+    if options.only_double_stranded {
+        return double_stranded::run_all(options.queries, options.seed);
     }
     if options.only_double_failures {
         return double_failures::run(&options.robot, options.queries, options.seed);

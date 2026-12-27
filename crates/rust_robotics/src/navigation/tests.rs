@@ -772,6 +772,92 @@ mod why {
         assert_eq!(drive(|v| v, |v| v), None);
     }
 
+    /// The room of `with_scans`, with a goal inside of the block at the bottom.
+    fn to_the_block(world: &mut World, change: impl Fn(&mut Scan)) {
+        world.pose = Pose2D::new(1.2, 1.3, 0.5);
+        world.scanning = false;
+        world.navigator.set_goal(Goal::position(5.0, 0.7)).unwrap();
+        for k in 0..20 {
+            if k % 4 == 0 {
+                let mut scan = world.scan();
+                change(&mut scan);
+                world.navigator.observe_scan(&scan);
+            }
+            world.tick();
+        }
+    }
+
+    const ROOM: [[f64; 4]; 3] = [
+        [0.0, 3.0, 1.5, 4.0],
+        [4.5, 0.0, 6.0, 1.0],
+        [3.0, 3.2, 3.4, 4.0],
+    ];
+
+    #[test]
+    fn a_bad_sensor_and_a_bad_goal_at_once() {
+        let yaw = |scan: &mut Scan| scan.sensor.yaw = normalize_angle(scan.sensor.yaw + 2.0);
+        let clock = |scan: &mut Scan| scan.time -= 7.5;
+        for sensor in [0, 1, 2] {
+            let mut world = World::new(&ROOM, &[], 0);
+            to_the_block(&mut world, |scan| {
+                if sensor != 1 {
+                    yaw(scan);
+                }
+                if sensor != 0 {
+                    clock(scan);
+                }
+            });
+            let why = world.navigator.explain();
+            println!("{why}\n");
+            let mut problems = why.problems.iter();
+            if sensor != 0 {
+                let clock = problems.next().unwrap();
+                assert!(matches!(clock.reason, Reason::ClocksDiffer { .. }), "{why}");
+            }
+            if sensor != 1 {
+                let turned = problems.next().unwrap();
+                assert!(matches!(turned.reason, Reason::ScanOffMap { .. }));
+                let Fix::TurnSensor { by, .. } = turned.fixes[0] else {
+                    panic!("{why}");
+                };
+                assert!((by + 2.0).abs() < 0.1);
+            }
+            // Walls seen from the wrong place are not told as obstacles.
+            let goal = problems.next().unwrap();
+            let by = Obstacle::OnMap;
+            assert!(matches!(goal.reason, Reason::GoalBlocked { by: b, .. } if b == by));
+            assert_eq!(problems.next(), None);
+            assert!(why.to_string().contains("wrong at once"));
+            let Fix::MoveGoal(p) = goal.fixes[0] else {
+                panic!("{why}");
+            };
+            let mut world = World::new(&ROOM, &[], 0);
+            world.navigator.set_goal(Goal::position(p.x, p.y)).unwrap();
+            assert_eq!(world.run(60.0), NavigationStatus::Reached);
+        }
+    }
+
+    #[test]
+    fn a_goal_in_something_behind_a_door_too_narrow() {
+        let blocks = [
+            [3.0, 0.0, 3.2, 1.8],
+            [3.0, 2.2, 3.2, 4.0],
+            [4.5, 0.0, 6.0, 1.0],
+        ];
+        let mut world = World::new(&blocks, &[], 0);
+        world.navigator.set_goal(Goal::position(5.0, 0.7)).unwrap();
+        assert_ne!(world.run(240.0), NavigationStatus::Reached);
+        let why = world.navigator.explain();
+        println!("{why}");
+        assert_eq!(why.problems.len(), 2);
+        assert!(matches!(why.problems[0].reason, Reason::GoalBlocked { .. }));
+        // Beyond the door, where there is no way yet.
+        assert!(matches!(why.problems[0].fixes[0], Fix::MoveGoal(p) if p.x > 4.0));
+        assert!(why.to_string().contains("where the robot can stand"));
+        assert!(matches!(why.problems[1].reason, Reason::TooNarrow { .. }));
+        assert!(matches!(why.problems[1].fixes[0], Fix::SmallerRadius(_)));
+    }
+
     #[test]
     fn a_recorded_drive_is_the_same_again() {
         let mut world = World::new(&[], &[[2.5, 1.7, 2.8, 2.3]], 2);

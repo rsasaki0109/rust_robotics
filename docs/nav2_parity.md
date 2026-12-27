@@ -575,7 +575,7 @@ seed not used before, 120 s at most:
   one left, a box on the goal was reported as a way too narrow next to something that is
   not on the map. All eight suggestions that failed are the other reading of a turned laser:
   that the robot stands elsewhere, which one scan cannot rule out.
-- **Not found:** more than one fault at a time was not tested, nor a real robot. A
+- **Not found:** three faults at a time were not tested, nor a real robot. A
   symmetric room or a hall without features leaves the pose open. Too narrow a door
   mostly has no remedy. Scans that are late by a little (0.35 s) are found while
   driving with turns; this and an upside-down laser are only covered by tests.
@@ -584,6 +584,41 @@ seed not used before, 120 s at most:
 - **Driving is the same.** On 90 runs over three maps every state is identical to
   before. The one change concerns goals under an unmapped box: the navigator used to go
   round it for ever, since it cleared its costmap each time it had seen all sides. It now gives up.
+
+### When two things are wrong at once
+
+A laser mounted the wrong way used to hide that the goal was inside a cupboard: that was
+only told once the laser was put right. Now what comes later is looked at as it would be
+with the first suggestion for all before it, as far as the last scan tells:
+
+```text
+The scan does not fit the map: 17 % of its points lie on walls. The robot is not where it is said to be, or the sensor or the map is not as given.
+  - turn the sensor's mounting by -114 deg: 100 % of the points fit then
+  - tell the localizer that the robot is at (1.19, 1.29) with heading -47 deg: 100 % of the points fit there
+The robot cannot stand at the goal: it is inside something on the map.
+  - use (5.03, 1.28), the nearest goal that can be reached
+These are wrong at once: it takes the first suggestion for each of them.
+```
+
+120 drives with two of the ten faults above, three for each of the 40 pairs that go
+together (`parity_benchmark export target/parity --double-stranded --queries 120 --seed 7`,
+a seed not used before). The first suggestion for each reason was followed, what has none
+(a dead base, stopped scans, a door too narrow for any radius) was repaired, and the drive done again:
+
+| | Before | Now |
+|---|---|---|
+| Both told at once | 13 | 71 |
+| Arrives after asking once | 15 | 71 |
+| after asking twice | 98 | 44 |
+| after asking more often | 2 | 2 |
+| Does not arrive after asking four times | 5 | 3 |
+| Something told that is not wrong | 1 | 1 |
+
+- **Most of the other 49 cannot be told at once**, since the robot has not met the second fault yet: a box on
+  the goal behind a door it did not get through, or a base that was never told to move because no
+  scan came. The second question finds those.
+- **If nobody knows where the robot is**, only the goal is looked at, on the map alone.
+- We have not given these drives to Nav2. On those with one fault what is told is as before.
 
 ### The same drive again
 
