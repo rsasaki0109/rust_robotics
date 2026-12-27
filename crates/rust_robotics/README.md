@@ -7,7 +7,7 @@ commands (features `planning` and `control`).
 
 ```toml
 [dependencies]
-rust_robotics = "0.4"
+rust_robotics = { git = "https://github.com/rsasaki0109/rust_robotics" }
 ```
 
 ```rust
@@ -19,7 +19,7 @@ It comes with `rr-arm`, which sets up motion planning for an arm from its URDF, 
 or MoveIt configuration, without ROS:
 
 ```bash
-cargo install rust_robotics
+cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
 rr-arm robot.urdf --to 0.4,0.2,0.4
 rr-arm my_moveit_config --check
 ```

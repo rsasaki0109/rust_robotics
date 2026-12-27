@@ -6,7 +6,7 @@ planning utilities.
 
 ```toml
 [dependencies]
-rust_robotics_planning = "0.4"
+rust_robotics_planning = { git = "https://github.com/rsasaki0109/rust_robotics" }
 ```
 
 ```rust

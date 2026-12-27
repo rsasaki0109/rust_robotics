@@ -11,17 +11,16 @@ repository root unless a section says otherwise.
 
 ## Use As A Library
 
-Add the latest published umbrella crate from crates.io:
+Add the umbrella crate, 0.4.0, from GitHub:
 
 ```bash
-cargo add rust_robotics --features "planning,localization,control"
+cargo add rust_robotics --git https://github.com/rsasaki0109/rust_robotics
 ```
 
-If you need changes that have not reached crates.io yet:
+crates.io still has 0.3.0, without the Navigator and arm planning:
 
-```toml
-[dependencies]
-rust_robotics = { git = "https://github.com/rsasaki0109/rust_robotics" }
+```bash
+cargo add rust_robotics
 ```
 
 Import the domain crate you need:
