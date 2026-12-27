@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription, LaunchService
@@ -94,6 +95,75 @@ def sensorless_turtlebot3_model(model_name: str) -> str:
     return output_path
 
 
+# What the world of turtlebot3_gazebo downloads each time it is started, which
+# fails whenever fuel.gazebosim.org is down. The friction is that of the original:
+# without it the wheels slip, and the heading by odometry is off by up to 0.8 rad.
+LOCAL_MODELS = {
+    "Ground Plane": """
+        <model name="ground_plane">
+          <static>true</static>
+          <link name="link">
+            <collision name="collision">
+              <geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry>
+              <surface>
+                <friction><ode><mu>100</mu><mu2>50</mu2></ode></friction>
+              </surface>
+            </collision>
+            <visual name="visual">
+              <geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry>
+              <material>
+                <ambient>0.8 0.8 0.8 1</ambient>
+                <diffuse>0.8 0.8 0.8 1</diffuse>
+                <specular>0.8 0.8 0.8 1</specular>
+              </material>
+            </visual>
+          </link>
+        </model>""",
+    "Sun": """
+        <light type="directional" name="sun">
+          <cast_shadows>true</cast_shadows>
+          <pose>0 0 10 0 0 0</pose>
+          <diffuse>0.8 0.8 0.8 1</diffuse>
+          <specular>0.2 0.2 0.2 1</specular>
+          <attenuation>
+            <range>1000</range>
+            <constant>0.9</constant>
+            <linear>0.01</linear>
+            <quadratic>0.001</quadratic>
+          </attenuation>
+          <direction>-0.5 0.1 -0.9</direction>
+        </light>""",
+}
+
+
+def offline_world(source_path: str) -> str:
+    """Return a path to the world with ``LOCAL_MODELS`` in place of downloads.
+
+    Falls back to the original world if it downloads none of them.
+    """
+    tree = ET.parse(source_path)
+    replaced = 0
+    for world in tree.getroot().findall("world"):
+        for index, child in enumerate(list(world)):
+            uri = (child.findtext("uri") or "").strip()
+            if child.tag != "include" or not uri.startswith(("http://", "https://")):
+                continue
+            name = unquote(uri).rstrip("/").rsplit("/", 1)[-1]
+            if name in LOCAL_MODELS:
+                world[index] = ET.fromstring(LOCAL_MODELS[name].strip())
+                replaced += 1
+
+    if replaced == 0:
+        return source_path
+
+    output_path = os.path.join(
+        tempfile.gettempdir(),
+        f"rust_robotics_offline_{os.path.basename(source_path)}",
+    )
+    tree.write(output_path, encoding="unicode", xml_declaration=True)
+    return output_path
+
+
 def generate_launch_description() -> LaunchDescription:
     ros2_nodes_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     default_rviz_config = os.path.join(ros2_nodes_dir, "launch", "navigation_demo.rviz")
@@ -121,10 +191,8 @@ def generate_launch_description() -> LaunchDescription:
         "launch",
         "gz_sim.launch.py",
     )
-    turtlebot3_world = os.path.join(
-        turtlebot3_share,
-        "worlds",
-        "turtlebot3_world.world",
+    turtlebot3_world = offline_world(
+        os.path.join(turtlebot3_share, "worlds", "turtlebot3_world.world")
     )
     sensorless_model = sensorless_turtlebot3_model(turtlebot3_model)
     bridge_params = os.path.join(
