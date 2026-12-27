@@ -5,7 +5,7 @@ shared by the RustRobotics domain crates.
 
 ```toml
 [dependencies]
-rust_robotics_core = "0.2"
+rust_robotics_core = "0.4"
 ```
 
 Use this crate when building integrations that need common geometry, pose, and

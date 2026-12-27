@@ -8,7 +8,7 @@ packet, not a new treatment, seed, simulation or causal success estimate.
 
 Bind the entire previous study, its implementation, original simulator,
 dependencies, fixtures and inherited diagnostic functions by hashes. Bind raw
-provenance c895560daf491f54f1a4f15ed3543252f6fb3659e44ea69cb27d81e5193f08d3
+provenance 3fc5fcf3f5e26b1c64797a0f13408ddf69cb1217e39e2f69ab6bb49ef775a082
 and its complete 111-file manifest. Retain all108 cases/54 pairs and all799688
 decisions, including all no-loss controls, successful holds and timeouts.
 Keep raw trajectories, binaries, previous files and all controller defaults

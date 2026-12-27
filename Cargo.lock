@@ -3033,9 +3033,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dora-node-api",
  "eyre",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_control"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clarabel",
  "gnuplot",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "num-traits",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_localization"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "num-traits",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_manipulation"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "nalgebra",
@@ -3501,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_mapping"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
  "rand",
@@ -3521,14 +3521,14 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_optimization"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nalgebra",
 ]
 
 [[package]]
 name = "rust_robotics_planning"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "itertools 0.13.0",
@@ -3541,7 +3541,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_playground"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "console_error_panic_hook",
  "eframe",
@@ -3568,7 +3568,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_slam"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gnuplot",
  "nalgebra",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "rust_robotics_viz"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gif",
  "gnuplot",

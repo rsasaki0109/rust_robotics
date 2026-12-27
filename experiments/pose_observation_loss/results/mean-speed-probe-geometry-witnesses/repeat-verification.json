@@ -27,14 +27,14 @@
     "representative-native.csv": "97e071755f69ee7d54bd55b2fbf0fe31d66b232ee4949c120090f39e0923bd14",
     "representative-witnesses.csv": "52457f52640ce2e8179104dbf86d6880d5d520277f8f86e18c3a2d89d477b77f",
     "representatives.csv": "f10d047f9fe1df3bbe610077ea95167ce5b9f6c90c1f2c688e2794de5d3cfc8c",
-    "sources.json": "cd79b9580bf946619432042b8aded648b18f9f8b7c28172287558b1085a6f642"
+    "sources.json": "c2e59c1d70b83dcb48ad2605bb5163d9504e94e4ef1193c77e3011ff6eb46111"
   },
   "render_runs": 2,
   "figure_files": 3,
   "figure_sha256": {
     "geometry.png": "0180a29388a22882fc5dd81605e062cbfb11a3f8754928149cdcccd2303a6b4a",
     "geometry.svg": "c0da54b0cd4f871dd677d7bc52a1791da8f613b3ccd45822ecee5c86c3682f01",
-    "plot-sources.json": "17ef9e7a3d7620dbc2173bf2542ba59ae1c1219dd4cded47b7ca7182f5908814"
+    "plot-sources.json": "ce3aeffa7ba74d1648ff459494e17eaf6e539547f703ed6871e2c53bb76edd7e"
   },
   "png_visually_inspected": true
 }

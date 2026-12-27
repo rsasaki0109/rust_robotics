@@ -6,7 +6,7 @@ and mission state machines.
 
 ```toml
 [dependencies]
-rust_robotics_control = "0.1"
+rust_robotics_control = "0.4"
 ```
 
 ```rust

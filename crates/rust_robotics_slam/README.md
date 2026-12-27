@@ -7,7 +7,7 @@ ICP, and correlative scan matching.
 
 ```toml
 [dependencies]
-rust_robotics_slam = "0.2"
+rust_robotics_slam = "0.4"
 ```
 
 The advanced estimation modules share `rust_robotics_optimization` for
