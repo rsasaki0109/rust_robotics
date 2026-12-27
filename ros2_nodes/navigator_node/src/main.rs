@@ -13,7 +13,7 @@ use localizer::{compose, yaw_of, Localizer, Odometry};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
-    record::Recorder, tiles::TileFiles, Goal, NavigationStatus, Navigator, NavigatorConfig,
+    record::Recorder, tiles::TileFiles, zones::Zones, Goal, NavigationStatus, Navigator, NavigatorConfig,
     OccupancyMap, RobotState, Scan,
 };
 use safe_drive::{
@@ -87,6 +87,7 @@ fn planar(pose: &geometry_msgs::msg::Pose) -> Option<Pose2D> {
 
 struct Node {
     config: NavigatorConfig,
+    zones: Zones,
     /// Laser on the robot.
     laser: Pose2D,
     localizer: Localizer,
@@ -150,6 +151,11 @@ impl Node {
         };
         match new {
             Ok(mut new) => {
+                if let Err(e) = new.set_zones(self.zones.clone()) {
+                    // Rather stand still than go where it must not.
+                    pr_warn!(self.logger, "ignoring a map: its zones are not usable: {}", e);
+                    return;
+                }
                 let goals = self.navigator.iter().flat_map(|n| n.goals().copied());
                 let goals: Vec<Goal> = goals.collect();
                 if !goals.is_empty() && new.set_goals(goals).is_err() {
@@ -349,6 +355,11 @@ fn main() -> Result<(), DynError> {
     let use_sim_time = text("NAVIGATOR_USE_SIM_TIME", "false") == "true";
     let pose_topic = text("NAVIGATOR_POSE_TOPIC", "/amcl_pose");
 
+    let zones = match text("NAVIGATOR_ZONES", "") {
+        file if file.is_empty() => Zones::new(),
+        file => Zones::from_nav2(file)?,
+    };
+
     // A map cut into tiles, read from disk as the robot goes, instead of one
     // from a map server.
     let tiles = text("NAVIGATOR_MAP_TILES", "");
@@ -356,7 +367,11 @@ fn main() -> Result<(), DynError> {
         true => None,
         false => {
             let files = Arc::new(TileFiles::open(&tiles)?);
-            Some(Recorder::off(Navigator::with_tiles(config.clone(), files)?))
+            let mut navigator = Navigator::with_tiles(config.clone(), files)?;
+            if !zones.is_empty() {
+                navigator.set_zones(zones.clone())?;
+            }
+            Some(Recorder::off(navigator))
         }
     };
 
@@ -379,6 +394,7 @@ fn main() -> Result<(), DynError> {
     };
     let state = Rc::new(RefCell::new(Node {
         config,
+        zones,
         laser: Pose2D::new(
             number("NAVIGATOR_LASER_X", 0.0)?,
             number("NAVIGATOR_LASER_Y", 0.0)?,

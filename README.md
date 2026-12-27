@@ -40,7 +40,7 @@ to try in your browser.
   and we wrote the tests ourselves. Nav2 had the parameters it is shipped with, only ours were tuned.
 - **Where Nav2 is ahead:** it stops closer to the goal, turns a little more smoothly among moving
   obstacles, and keeps more room to walls. It is also as good at naming stopped scans and wrong clocks.
-  It has behavior trees in XML, 3-D voxel layers, keepout and speed zones, and robots that do not drive
+  It has behavior trees in XML, 3-D voxel layers, and robots that do not drive
   like a TurtleBot; [we do not](docs/nav2_parity.md#component-map).
 - **Where MoveIt is ahead:** two arms in one task, planners to choose from, and controllers around it.
   Its Task Constructor ends sooner on a task that fails, 0.7 against 3.3 s, as ours also tries what helps.

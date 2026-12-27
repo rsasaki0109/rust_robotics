@@ -77,6 +77,9 @@ cargo test --workspace --lib --tests
     points 5 times a second. `cargo run --release -p rust_robotics --example
     replay_drive -- FILE` goes through it again, without ROS. Not with
     `NAVIGATOR_MAP_TILES`
+  - `NAVIGATOR_ZONES`: a parameter file made for Nav2's keepout and speed filters,
+    with its `costmap_filter_info_server`s and the map servers of the masks. File
+    and masks (PGM) are read directly, at the start; those servers need not run
   - `NAVIGATOR_MAP_WINDOW` (50): of a larger map only this many metres around
     the robot are held at full detail
   - `NAVIGATOR_MAP_TILES`: folder of a map cut into tiles with

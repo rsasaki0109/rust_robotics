@@ -13,6 +13,7 @@ use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{normalize_angle, Point2D, Pose2D, RoboticsResult};
 use rust_robotics::navigation::explain::Fix;
 use rust_robotics::navigation::record::{Recorder, Replay};
+use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::{
     Goal, NavigationStatus, NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
@@ -39,6 +40,8 @@ struct Case {
     goal: Point2D,
     /// Not on the map.
     boxes: Vec<[f64; 4]>,
+    /// To keep out of, with nothing there to see.
+    zones: Zones,
     /// The laser is mounted turned by this, and nobody knows.
     laser_yaw: f64,
     /// Added to the time of the scans.
@@ -66,6 +69,7 @@ fn drive(case: &Case, file: &mut Vec<u8>) -> RoboticsResult<(NavigationStatus, O
         cells: &cells,
     };
     let mut navigator = Recorder::new(NavigatorConfig::default(), &map, file)?;
+    navigator.set_zones(case.zones.clone())?;
     navigator.set_goal(Goal {
         position: case.goal,
         yaw: None,
@@ -115,9 +119,13 @@ fn main() -> RoboticsResult<()> {
     let good = Case {
         goal: Point2D::new(7.0, 3.2),
         boxes: vec![],
+        zones: Zones::new(),
         laser_yaw: 0.0,
         scan_shift: 0.0,
     };
+    let mut across = Zones::new();
+    let corners = [(2.6, 0.0), (3.4, 0.0), (3.4, 4.0), (2.6, 4.0)];
+    across.add_keep_out_area(&corners.map(|(x, y)| Point2D::new(x, y)))?;
     let cases = [
         (
             "a goal in a cupboard",
@@ -130,6 +138,13 @@ fn main() -> RoboticsResult<()> {
             "a box in the only door",
             Case {
                 boxes: vec![[3.9, 1.6, 4.3, 2.3]],
+                ..good.clone()
+            },
+        ),
+        (
+            "a zone to keep out of across the room",
+            Case {
+                zones: across,
                 ..good.clone()
             },
         ),
@@ -174,6 +189,11 @@ fn main() -> RoboticsResult<()> {
         match fix {
             Some(Fix::MoveGoal(p)) => case.goal = p,
             Some(Fix::Clear(_)) => case.boxes.clear(),
+            Some(Fix::OpenZones(places)) => {
+                for p in places {
+                    case.zones.open_nearest(p);
+                }
+            }
             Some(Fix::TurnSensor { by, .. }) => {
                 case.laser_yaw = normalize_angle(case.laser_yaw - by);
             }

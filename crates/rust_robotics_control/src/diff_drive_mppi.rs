@@ -364,6 +364,8 @@ pub struct DiffDriveMppi {
     az_now: f64,
     /// Top speed of this cycle.
     vx_now: f64,
+    /// Top speed asked for where the robot is.
+    speed_limit: f64,
     pending: Vec<(f64, f64)>,
     /// Current solution, one entry per step.
     v_plan: Vec<f32>,
@@ -408,6 +410,7 @@ impl DiffDriveMppi {
             moving: Vec::new(),
             az_now: config.az_max,
             vx_now: config.vx_max,
+            speed_limit: f64::INFINITY,
             pending: Vec::new(),
             v_plan: vec![0.0; steps],
             w_plan: vec![0.0; steps],
@@ -501,6 +504,20 @@ impl DiffDriveMppi {
         Ok(())
     }
 
+    /// Go no faster than this for now \[m/s\], as in a zone where people work;
+    /// `f64::INFINITY` lifts it. It stays in force until the next call. A robot
+    /// that is faster brakes as hard as `ax_max` allows. Fails unless it is
+    /// positive.
+    pub fn set_speed_limit(&mut self, limit: f64) -> RoboticsResult<()> {
+        if limit.is_nan() || limit <= 0.0 {
+            return Err(RoboticsError::InvalidParameter(
+                "a speed limit must be positive".into(),
+            ));
+        }
+        self.speed_limit = limit;
+        Ok(())
+    }
+
     /// Commands sent to the base but not yet carried out, oldest first, one
     /// per `model_dt`. With a base that reacts late, the controller then
     /// plans from where the robot will be when its command takes effect.
@@ -543,7 +560,8 @@ impl DiffDriveMppi {
         let c = &self.config;
         let blend = |calm: f64, alarmed: f64| calm + alert * (alarmed - calm);
         self.az_now = blend(c.az_max.min(c.calm_az_max), c.az_max);
-        self.vx_now = blend(limit, c.vx_max);
+        let braked = linear - c.ax_max * c.model_dt;
+        self.vx_now = blend(limit, c.vx_max).min(self.speed_limit.max(braked));
         let smoothness = blend(c.smoothness_weight, c.moving_smoothness_weight);
         let temperature = blend(c.temperature, c.moving_temperature);
         // An obstacle or a jump in localization may have put the robot inside
@@ -637,7 +655,8 @@ impl DiffDriveMppi {
         let dt = c.model_dt as f32;
         let (std_v, std_w) = (c.vx_std as f32, c.wz_std as f32);
         let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
-        let (v_lo, v_hi, w_hi) = (c.vx_min as f32, self.vx_now as f32, c.wz_max as f32);
+        let v_lo = c.vx_min.max(-self.speed_limit) as f32;
+        let (v_hi, w_hi) = (self.vx_now as f32, c.wz_max as f32);
         let keep = c.noise_correlation as f32;
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
@@ -1154,6 +1173,36 @@ mod tests {
             poses.push(pose);
         }
         (poses, false)
+    }
+
+    #[test]
+    fn keeps_to_a_speed_limit() {
+        let data = grid_with_box(None);
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+        for bad in [0.0, -0.2, f64::NAN] {
+            assert!(mppi.set_speed_limit(bad).is_err());
+        }
+        let path = (0..90).map(|k| Point2D::new(0.5 + 0.05 * k as f64, 3.0));
+        mppi.set_path(&path.collect::<Vec<_>>()).unwrap();
+        let (mut pose, mut v, mut w) = (Pose2D::new(0.5, 3.0, 0.0), 0.0, 0.0);
+        let mut fastest = [0.0f64; 3];
+        for k in 0..180 {
+            match k {
+                60 => mppi.set_speed_limit(0.2).unwrap(),
+                120 => mppi.set_speed_limit(f64::INFINITY).unwrap(),
+                _ => {}
+            }
+            let command = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+            (v, w) = (command.linear, command.angular);
+            pose = unicycle_step(pose, v, w, 0.05);
+            // Give it time to brake.
+            if k % 60 >= 20 {
+                fastest[k / 60] = fastest[k / 60].max(v.abs());
+            }
+        }
+        assert!(fastest[0] > 0.4 && fastest[2] > 0.4, "{fastest:?}");
+        assert!(fastest[1] <= 0.2 + 1e-9 && fastest[1] > 0.15, "{fastest:?}");
     }
 
     #[test]

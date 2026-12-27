@@ -31,7 +31,8 @@
 //! once and only for us), `--double-failures` (likewise, but each spoiled in two ways at
 //! once), `--stranded`
 //! (likewise drives that do not arrive), `--double-stranded` (drives with two things wrong at
-//! once), `--double-task-failures` (likewise tasks). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! once), `--double-task-failures` (likewise tasks), `--zones` (drives with places to keep
+//! out of or to go slowly in). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
@@ -84,6 +85,8 @@ mod stranded;
 mod task_failures;
 #[path = "parity_support/tasks.rs"]
 mod tasks;
+#[path = "parity_support/zones.rs"]
+mod zones;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -104,6 +107,7 @@ struct Options {
     only_task_failures: bool,
     only_double_task_failures: bool,
     only_stranded: bool,
+    only_zones: bool,
     runs: usize,
     map: Option<PathBuf>,
     /// Arm to plan for.
@@ -128,6 +132,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_task_failures: false,
         only_double_task_failures: false,
         only_stranded: false,
+        only_zones: false,
         runs: 12,
         map: None,
         upright: None,
@@ -198,6 +203,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--double-task-failures" => options.only_double_task_failures = true,
             "--task-failures" => options.only_task_failures = true,
             "--stranded" => options.only_stranded = true,
+            "--zones" => options.only_zones = true,
             "--jerk" => {
                 let jerk = args.get(i + 1).ok_or("--jerk needs a number")?;
                 options.robot.jerk = Some(jerk.parse()?);
@@ -1410,6 +1416,9 @@ fn export(options: &Options) -> Result<()> {
             options.seed,
         );
     }
+    if options.only_zones {
+        return zones::export(&options.dir, options.queries, options.seed);
+    }
     if options.only_stranded {
         return stranded::export(&options.dir, options.queries, options.seed);
     }
@@ -1485,6 +1494,10 @@ fn compare(options: &Options) -> Result<()> {
     let dir = &options.dir;
     if options.only_tasks {
         println!("{}", tasks::compare(dir)?);
+        return Ok(());
+    }
+    if options.only_zones {
+        println!("{}", zones::compare(dir)?);
         return Ok(());
     }
     if options.only_stranded {

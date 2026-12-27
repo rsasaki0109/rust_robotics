@@ -1,3 +1,4 @@
+use super::zones::SpeedUnit;
 use super::*;
 use rust_robotics_control::regulated_pure_pursuit::unicycle_step;
 
@@ -875,7 +876,21 @@ mod why {
         recorder.set_goal(Goal::position(4.5, 2.0)).unwrap();
         world.navigator.set_goal(Goal::position(4.5, 2.0)).unwrap();
         let mut updates = Vec::new();
-        for _ in 0..200 {
+        for k in 0..200 {
+            // Zones may come and go on the way.
+            if k == 60 || k == 120 {
+                let mut zones = Zones::new();
+                if k == 60 {
+                    zones
+                        .add_keep_out_area(&rectangle([2.0, 0.6, 2.6, 1.4]))
+                        .unwrap();
+                    zones
+                        .add_slow_area(&rectangle([1.0, 0.5, 4.0, 3.5]), 0.15)
+                        .unwrap();
+                }
+                recorder.set_zones(zones.clone()).unwrap();
+                world.navigator.set_zones(zones).unwrap();
+            }
             let (pose, speed, step) = (world.pose, world.speed, world.step);
             if step % 4 == 0 {
                 recorder.observe_scan(&world.scan());
@@ -892,9 +907,12 @@ mod why {
         assert!(recorder.error().is_none());
         drop(recorder);
         let mut replay = Replay::new(&file[..]).unwrap();
-        for update in &updates {
+        for (k, update) in updates.iter().enumerate() {
             let step = replay.step().unwrap().unwrap();
             assert!(step.same && step.update == *update);
+            let zones = replay.navigator().zones();
+            assert_eq!(zones.is_empty(), !(60..120).contains(&k));
+            assert_eq!(zones.is_closed(Point2D::new(2.3, 1.0)), !zones.is_empty());
         }
         assert_eq!(replay.step().unwrap(), None);
         assert_eq!(replay.navigator().path(), world.navigator.path());
@@ -934,4 +952,282 @@ mod why {
             }
         }
     }
+}
+
+fn rectangle([x0, y0, x1, y1]: Block) -> [Point2D; 4] {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Point2D::new(x, y))
+}
+
+fn closed(areas: &[Block]) -> Zones {
+    let mut zones = Zones::new();
+    for a in areas {
+        zones.add_keep_out_area(&rectangle(*a)).unwrap();
+    }
+    zones
+}
+
+/// How far the centre is from a zone.
+fn gap(pose: Pose2D, z: Block) -> f64 {
+    let out = |v: f64, low: f64, high: f64| (low - v).max(v - high).max(0.0);
+    out(pose.x, z[0], z[2]).hypot(out(pose.y, z[1], z[3]))
+}
+
+#[test]
+fn drives_round_a_zone_to_keep_out_of() {
+    let zone = [2.5, 0.0, 3.5, 2.8];
+    let mut world = World::new(&[], &[], 2);
+    world.navigator.set_zones(closed(&[zone])).unwrap();
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    let mut least = f64::INFINITY;
+    while world.tick().status != NavigationStatus::Reached {
+        least = least.min(gap(world.pose, zone));
+        assert!(world.step < 800, "too slow");
+    }
+    // The scans show nothing there; a cell of tolerance.
+    assert!(least > RADIUS - RES, "{least}");
+
+    // Without it the way is straight, also when it is lifted on the way.
+    let mut world = World::new(&[], &[], 2);
+    world.navigator.set_zones(closed(&[zone])).unwrap();
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    world.run(0.5);
+    world.navigator.set_zones(Zones::new()).unwrap();
+    assert_eq!(world.run(20.0), NavigationStatus::Reached);
+    assert!(world.navigator.zones().is_empty());
+    assert!(world.step < 300, "{}", world.step);
+}
+
+#[test]
+fn leaves_a_zone_that_it_is_in() {
+    let zone = [0.4, 1.0, 1.8, 3.0];
+    let mut world = World::new(&[], &[], 0);
+    world.navigator.set_zones(closed(&[zone])).unwrap();
+    world.navigator.set_goal(Goal::position(4.0, 2.0)).unwrap();
+    assert_eq!(world.run(30.0), NavigationStatus::Reached);
+}
+
+#[test]
+fn leaves_a_zone_next_to_a_wall_without_touching_it() {
+    // Once it turned towards the wall, as costs in a zone hid it.
+    let cases = [
+        (
+            (0.73, 1.0, 2.77),
+            [0.1, 0.55, 1.4, 1.45],
+            [1.95, 2.45, 2.3, 3.05],
+        ),
+        (
+            (0.73, 2.32, 2.58),
+            [0.2, 1.65, 1.25, 3.0],
+            [1.15, 3.25, 1.45, 3.9],
+        ),
+    ];
+    for ((x, y, yaw), zone, block) in cases {
+        let mut world = World::new(&[block], &[], 0);
+        world.pose = Pose2D::new(x, y, yaw);
+        world.navigator.set_zones(closed(&[zone])).unwrap();
+        world.navigator.set_goal(Goal::position(4.5, 3.0)).unwrap();
+        assert_eq!(world.run(40.0), NavigationStatus::Reached, "{zone:?}");
+        assert_eq!(world.navigator.recoveries(), 0, "{zone:?}");
+    }
+}
+
+#[test]
+fn goes_slowly_where_it_has_to_and_brakes_in_time() {
+    for (limit, delay) in [(0.2, 0), (0.2, 4), (0.05, 0)] {
+        let zone = [2.0, 0.0, if limit < 0.1 { 2.8 } else { 4.0 }, 4.0];
+        let mut zones = Zones::new();
+        zones.add_slow_area(&rectangle(zone), limit).unwrap();
+        let mut world = World::new(&[], &[], delay);
+        world.navigator.set_zones(zones).unwrap();
+        world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+        let (mut fastest, mut hardest, mut outside) = (0.0f64, 0.0f64, 0.0f64);
+        loop {
+            let before = world.speed.0;
+            if world.tick().status == NavigationStatus::Reached {
+                break;
+            }
+            assert!(world.step < 1200, "too slow");
+            if gap(world.pose, zone) == 0.0 {
+                fastest = fastest.max(world.speed.0);
+            } else {
+                outside = outside.max(world.speed.0);
+                if world.pose.x < 2.0 {
+                    hardest = hardest.max((before - world.speed.0) / 0.05);
+                }
+            }
+        }
+        assert!(fastest <= limit + 0.02, "{limit}, {delay}: {fastest}");
+        assert!(outside > 0.45, "{outside}");
+        assert!(hardest < 1.0, "{limit}, {delay}: {hardest}");
+        assert_eq!(world.navigator.recoveries(), 0);
+    }
+}
+
+#[test]
+fn a_mask_says_the_same_as_a_filter_of_nav2() {
+    // Unknown, free, and more; the second row is of 1 m cells further up.
+    let cells = [-1, 0, 50, 100];
+    let mask = OccupancyMap {
+        width: 4,
+        height: 1,
+        resolution: 1.0,
+        origin: Point2D::new(1.0, 1.0),
+        cells: &cells,
+    };
+    let at = |k: usize| Point2D::new(1.5 + k as f64, 1.5);
+    let limits = |base, multiplier, unit| {
+        let mut zones = Zones::new();
+        zones
+            .add_speed_limits(&mask, base, multiplier, unit)
+            .unwrap();
+        [0, 1, 2, 3].map(|k| zones.speed_limit(at(k), 0.5))
+    };
+    let percent = limits(100.0, -1.0, SpeedUnit::Percent);
+    assert_eq!(percent, [None, None, Some(0.25), None]);
+    let speed = limits(0.0, 0.004, SpeedUnit::MetresPerSecond);
+    assert_eq!(speed, [None, None, Some(0.2), Some(0.4)]);
+
+    let mut zones = Zones::new();
+    zones.add_keep_out(&mask).unwrap();
+    assert_eq!(
+        [0, 1, 2, 3].map(|k| zones.is_closed(at(k))),
+        [false, false, false, true]
+    );
+    let mut world = World::new(&[], &[], 0);
+    world.navigator.set_zones(zones.clone()).unwrap();
+    world.navigator.global.update_map(world.pose);
+    let costs = world.navigator.global_costmap();
+    assert_eq!(costs.cost_at_world(3.1, 1.5), Some(127));
+    assert_eq!(
+        costs.cost_at_world(3.9, 1.5),
+        Some(INSCRIBED_INFLATED_OBSTACLE)
+    );
+    assert_eq!(
+        costs.cost_at_world(4.5, 1.5),
+        Some(INSCRIBED_INFLATED_OBSTACLE)
+    );
+    assert_eq!(costs.cost_at_world(1.5, 1.5), Some(0));
+
+    assert!(zones.open_nearest(at(0)));
+    assert!(!zones.is_closed(at(3)) && !zones.open_nearest(at(0)));
+    assert!(Zones::new()
+        .add_slow_area(&rectangle([0.0; 4]), 0.1)
+        .is_err());
+    assert!(Zones::new().add_keep_out_area(&[at(0), at(1)]).is_err());
+}
+
+#[test]
+fn tells_which_zone_is_in_the_way() {
+    use explain::{Fix, Obstacle, Reason};
+    let ask = |hidden: &[Block], zones: &[Block], goal: (f64, f64)| {
+        let mut world = World::new(&[], hidden, 0);
+        world.navigator.set_zones(closed(zones)).unwrap();
+        let goal = Goal::position(goal.0, goal.1);
+        world.navigator.set_goal(goal).unwrap();
+        world.run(100.0);
+        assert_eq!(world.navigator.status(), NavigationStatus::Failed);
+        world
+    };
+    let across = [3.0, 0.0, 3.4, 4.0];
+    let world = ask(&[], &[across, [0.2, 0.2, 0.4, 0.4]], (5.0, 2.0));
+    let answer = world.navigator.explain();
+    let [problem] = &answer.problems[..] else {
+        panic!("{answer}");
+    };
+    let by_zone = |r: &Reason| {
+        matches!(
+            r,
+            Reason::TooNarrow {
+                by: Obstacle::Zone,
+                ..
+            }
+        )
+    };
+    assert!(by_zone(&problem.reason), "{answer}");
+    let Fix::OpenZones(places) = &problem.fixes[0] else {
+        panic!("{answer}");
+    };
+    let mut zones = world.navigator.zones().clone();
+    for p in places {
+        assert!(zones.open_nearest(*p));
+    }
+    assert!(!zones.is_closed(Point2D::new(3.2, 2.0)) && zones.is_closed(Point2D::new(0.3, 0.3)));
+    let mut world = world;
+    world.navigator.set_zones(zones).unwrap();
+    world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+    assert_eq!(world.run(30.0), NavigationStatus::Reached);
+
+    // The goal is in one.
+    let answer = ask(&[], &[[4.0, 1.0, 5.9, 3.0]], (4.9, 2.0))
+        .navigator
+        .explain();
+    let blocked = |r: &Reason| {
+        matches!(
+            r,
+            Reason::GoalBlocked {
+                by: Obstacle::Zone,
+                ..
+            }
+        )
+    };
+    assert!(blocked(&answer.problems[0].reason), "{answer}");
+    let fixes = &answer.problems[0].fixes;
+    assert!(
+        matches!(fixes[..], [Fix::MoveGoal(_), Fix::OpenZones(_)]),
+        "{answer}"
+    );
+
+    // A zone leaves a way only through what was seen.
+    let world = ask(&[[1.9, 0.0, 2.1, 4.0]], &[across], (5.0, 2.0));
+    let answer = world.navigator.explain();
+    let [first, second] = &answer.problems[..] else {
+        panic!("{answer}");
+    };
+    assert!(by_zone(&first.reason), "{answer}");
+    assert!(matches!(first.fixes[..], [Fix::OpenZones(_)]), "{answer}");
+    assert!(matches!(second.fixes[..], [Fix::Clear(_)]), "{answer}");
+}
+
+#[test]
+fn keeps_out_of_zones_beyond_its_window() {
+    // Two corridors of 2 m along x, 80 m long, joined at both ends.
+    let (w, h) = (800, 60);
+    let cells: Vec<i8> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let edge = x == 0 || y == 0 || x == w - 1 || y == h - 1;
+            let middle = (28..32).contains(&y) && (30..w - 30).contains(&x);
+            100 * i8::from(edge || middle)
+        })
+        .collect();
+    let map = OccupancyMap {
+        width: w,
+        height: h,
+        resolution: 0.1,
+        origin: Point2D::new(0.0, 0.0),
+        cells: &cells,
+    };
+    let config = NavigatorConfig {
+        map_window: 30.0,
+        ..Default::default()
+    };
+    let mut navigator = Navigator::new(config, &map).unwrap();
+    let mut side = |zones: Zones| {
+        navigator.set_zones(zones).unwrap();
+        navigator.set_goal(Goal::position(78.0, 1.0)).unwrap();
+        let pose = Pose2D::new(1.5, 1.4, 0.0);
+        let scan = Scan::from_ranges(pose, 0.0, 0.0, 0.1, &[f64::INFINITY; 60], (0.1, 3.5));
+        navigator.observe_scan(&scan);
+        navigator.update(&RobotState {
+            pose,
+            linear: 0.0,
+            angular: 0.0,
+            time: 0.0,
+        });
+        let middle = navigator.path().iter().find(|p| p.x > 20.0);
+        middle.map(|p| p.y > 3.0)
+    };
+    assert_eq!(side(Zones::new()), Some(false));
+    assert_eq!(side(closed(&[[60.0, 0.0, 61.0, 3.0]])), Some(true));
+    assert_eq!(side(Zones::new()), Some(false));
 }

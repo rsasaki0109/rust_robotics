@@ -2,6 +2,7 @@
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
+use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::NavigationStatus;
 use rust_robotics_core::{Point2D, Pose2D};
 
@@ -14,6 +15,8 @@ const SCAN: Color32 = Color32::from_rgb(255, 200, 70);
 const PATH: Color32 = Color32::from_rgb(90, 170, 255);
 const TRAIL: Color32 = Color32::from_rgb(170, 180, 200);
 const ROBOT: Color32 = Color32::from_rgb(120, 205, 225);
+const CLOSED: Color32 = Color32::from_rgb(200, 70, 80);
+const SLOW: Color32 = Color32::from_rgb(215, 160, 50);
 const GOAL: Color32 = Color32::from_rgb(200, 140, 255);
 /// Most texels of the map's picture along a side.
 const PICTURE: usize = 2048;
@@ -22,6 +25,8 @@ const PICTURE: usize = 2048;
 #[derive(Default)]
 pub struct View {
     map: Option<egui::TextureHandle>,
+    /// Drawn over the map, and which of the timeline's.
+    zones: Option<(usize, egui::TextureHandle)>,
     /// 1 shows all.
     zoom: f32,
     /// Shift of the map \[points\].
@@ -57,6 +62,26 @@ fn picture(map: &Map) -> egui::ColorImage {
             });
         }
     }
+    egui::ColorImage { size, pixels }
+}
+
+/// The zones on the same cells, clear where there is none.
+fn picture_of(zones: &Zones, map: &Map, top_speed: f64) -> egui::ColorImage {
+    let by = map.width.max(map.height).div_ceil(PICTURE).max(1);
+    let size = [map.width.div_ceil(by), map.height.div_ceil(by)];
+    let side = map.resolution * by as f64;
+    let pixels = (0..size[0] * size[1]).map(|i| {
+        let (x, y) = ((i % size[0]) as f64 + 0.5, (i / size[0]) as f64 + 0.5);
+        let p = Point2D::new(map.origin.x + x * side, map.origin.y + y * side);
+        if zones.is_closed(p) {
+            CLOSED.gamma_multiply(0.45)
+        } else if zones.speed_limit(p, top_speed).is_some() {
+            SLOW.gamma_multiply(0.3)
+        } else {
+            Color32::TRANSPARENT
+        }
+    });
+    let pixels = pixels.collect();
     egui::ColorImage { size, pixels }
 }
 
@@ -115,6 +140,19 @@ impl DriveReplayDemo {
             crate::ui_kit::overlay_text(ui, rect, "Reading the recording…");
             return;
         };
+        let zones = &timeline.zones[frame.zones];
+        if !zones.is_empty() {
+            let drawn = self.view.zones.take().filter(|z| z.0 == frame.zones);
+            let (_, texture) = self.view.zones.insert(drawn.unwrap_or_else(|| {
+                let picture = picture_of(zones, map, timeline.top_speed);
+                let options = egui::TextureOptions::NEAREST;
+                (
+                    frame.zones,
+                    ui.ctx().load_texture("replay_zones", picture, options),
+                )
+            }));
+            painter.image(texture.id(), corners, turned, Color32::WHITE);
+        }
         let line = |points: Vec<Pos2>, stroke: Stroke| painter.add(Shape::line(points, stroke));
         if self.show_trail {
             let frames = &timeline.frames[..=self.cursor];
@@ -166,6 +204,7 @@ impl DriveReplayDemo {
                 painter.line_segment([p - Vec2::Y * 6.0, p + Vec2::Y * 6.0], stroke);
             }
         }
+        let has_zones = !zones.is_empty();
         let caption = self.caption(timeline);
         let note = self.note(timeline);
         ui.add_space(6.0);
@@ -175,17 +214,18 @@ impl DriveReplayDemo {
         if let Some(note) = note {
             crate::ui_kit::hint(ui, &note);
         }
-        crate::ui_kit::legend(
-            ui,
-            &[
-                (SCAN, "scan"),
-                (PATH, "planned path"),
-                (TRAIL, "driven"),
-                (GOAL, "goal"),
-                (WRONG, "what is wrong"),
-                (BETTER, "would help"),
-            ],
-        );
+        let mut legend = vec![
+            (SCAN, "scan"),
+            (PATH, "planned path"),
+            (TRAIL, "driven"),
+            (GOAL, "goal"),
+            (WRONG, "what is wrong"),
+            (BETTER, "would help"),
+        ];
+        if has_zones {
+            legend.extend([(CLOSED, "keep out"), (SLOW, "go slowly")]);
+        }
+        crate::ui_kit::legend(ui, &legend);
     }
 
     fn caption(&self, timeline: &Timeline) -> String {
@@ -201,6 +241,13 @@ impl DriveReplayDemo {
         }
         let (v, w) = frame.sent;
         text += &format!(" · sent {v:.2} m/s, {:.0} deg/s", w.to_degrees());
+        let limit = frame.pose.and_then(|p| {
+            let zones = &timeline.zones[frame.zones];
+            zones.speed_limit(Point2D::new(p.x, p.y), timeline.top_speed)
+        });
+        if let Some(limit) = limit {
+            text += &format!(" · zone: at most {limit:.2} m/s");
+        }
         text
     }
 
