@@ -148,7 +148,8 @@ Step 5 fails: put the object down. Of 16 ways
 In 120 tasks spoiled on purpose it named the reason and had a suggestion that works every time.
 The MoveIt Task Constructor named it for 72, without saying what to change, and planned 33 that
 would not work, such as with fingers that hold nothing
-([how this was measured](docs/moveit_parity.md#when-a-task-fails)).
+([how this was measured](docs/moveit_parity.md#when-a-task-fails)). In 246 more with two things wrong at
+once it named both every time, and following its first suggestions worked for 240.
 
 The same goes for mobile robots. `Navigator::explain` tells why the robot does not arrive:
 

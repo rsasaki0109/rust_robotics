@@ -647,6 +647,19 @@ fn single_fixes(from: &mut &[u8]) -> io::Result<Vec<Fix>> {
     (0..usize::get(from)?).map(|_| one(from)).collect()
 }
 
+/// Likewise.
+fn single_changes(from: &mut &[u8]) -> io::Result<Vec<TaskFix>> {
+    let several = 11;
+    let one = |from: &mut &[u8]| {
+        let at = Vec::get(from)?;
+        match from.first() == Some(&several) {
+            true => Err(broken()),
+            false => Change::get(from).map(|change| TaskFix { at, change }),
+        }
+    };
+    (0..usize::get(from)?).map(|_| one(from)).collect()
+}
+
 numbers!(u8, i16, u32, u64, f64);
 
 impl Code for usize {
@@ -1022,6 +1035,7 @@ enums! {
         8 Allow { 0: first, 1: second }
         9 Remove { 0: objects }
         10 TryHarder { postures: postures, iterations: iterations }
+        11 Together { 0: all by single_changes }
     }
 }
 
@@ -1070,6 +1084,20 @@ mod tests {
         };
         assert_eq!(read(&both).unwrap(), both);
         assert!(read(&Fix::Together(vec![both.clone()])).is_err());
+
+        let fix = |change| TaskFix {
+            at: vec![2],
+            change,
+        };
+        let read = |change: &Change| {
+            let mut bytes = Vec::new();
+            change.put(&mut bytes);
+            Change::get(&mut &bytes[..])
+        };
+        let changes = [Change::OpenFingers, Change::Tilt(None)].map(fix).to_vec();
+        let changes = Change::Together(changes);
+        assert_eq!(read(&changes).unwrap(), changes);
+        assert!(read(&Change::Together(vec![fix(changes)])).is_err());
 
         let mut record = PlanRecord::new(&scene(), &HOME, Goal::Joints(&HOME), Default::default());
         record.why = Some(Explanation {

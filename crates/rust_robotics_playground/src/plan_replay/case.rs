@@ -530,6 +530,12 @@ fn moved(record: &TaskRecord, fix: &TaskFix, goal: Isometry3<f64>) -> Option<Iso
         }
         Change::MoveObject(_, by) => Some(Translation3::from(*by) * goal),
         Change::MoveGrasps(by) => Some(goal * Translation3::from(*by)),
+        Change::Together(all) => {
+            let all = all.iter();
+            all.fold(None, |there, fix| {
+                moved(record, fix, there.unwrap_or(goal)).or(there)
+            })
+        }
         _ => None,
     }
 }
