@@ -45,7 +45,9 @@ the Task Constructor, and `compare --double-task-failures` counts who tells both
 things wrong at once, and works likewise with `nav2_stranded.py --double`. `--zones` is for
 drives with places to keep out of or to go slowly in, `nav2_stranded.py --zones` for Nav2's
 filters on the same masks, and `--zones --inflate` for them with an inflation layer after the
-keepout filter.
+keepout filter. `--long` is for robots that are not round, `nav2_stranded.py --long` gives
+them to Nav2 with their footprint, and `--long --careful` with the planner and settings that
+its documentation advises for them.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or

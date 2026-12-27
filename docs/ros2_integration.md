@@ -70,6 +70,9 @@ cargo test --workspace --lib --tests
     `NAVIGATOR_MAX_REVERSE_SPEED` (0.35), `NAVIGATOR_MAX_YAW_RATE` (1.9),
     `NAVIGATOR_MAX_ACCEL` (2.5), `NAVIGATOR_MAX_YAW_ACCEL` (3.2): set these to
     what the base can really do
+  - `NAVIGATOR_FOOTPRINT`: corners of a robot that is not round, as Nav2's `footprint`
+    has them: `[[0.45, 0.25], [0.45, -0.25], [-0.45, -0.25], [-0.45, 0.25]]`. The radius
+    is not used then
   - `NAVIGATOR_COMMAND_DELAY` (0): seconds until the base acts on a command, to
     start from; it is then learned from how the odometry follows the commands
   - `NAVIGATOR_GOAL_TOLERANCE` (0.25), `NAVIGATOR_YAW_TOLERANCE` (0.25)

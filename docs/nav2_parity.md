@@ -40,7 +40,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `InflationLayer` (`inflation_radius`, `cost_scaling_factor`, `inflate_unknown`) | `InflationLayer` | done, **exact Euclidean distances** |
 | `VoxelLayer` | — | todo |
 | Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
-| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too** |
+| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too**. `NavigatorConfig::footprint` drives such a robot |
 | Keepout / speed filters | `navigation::zones::Zones`, also from the filters' parameter files | done, see [Zones](#zones); no binary filter |
 | `nav2_smac_planner` 2D (`cost_penalty`, `allow_unknown`, `tolerance`) | `CostmapPlanner` | done |
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
@@ -53,7 +53,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | Error codes, logs | `Navigator::explain`: what is wrong, where, and what helps | see [below](#when-a-drive-fails) |
 | `ros2 bag` | `navigation::record`: the same drive again, bit for bit, without ROS | records what the navigator gets, nothing else |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
-| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
+| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, round or with corners; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
 | `nav2_bt_navigator` (navigate to pose, through poses) | `rust_robotics::navigation::Navigator` | done for the default tree's behavior; the order is fixed in code except for the list of recovery actions, no XML trees. `control::behavior_tree` is generic and separate |
 | `nav2_waypoint_follower` | `Navigator::set_goals`; `ros2_nodes/waypoint_navigator_node` | visits goals in turn; no task to run at each, and it does not skip a goal it cannot reach |
@@ -525,7 +525,7 @@ them. It has no clock, threads or middleware.
   plan time includes the global costmap update (1.45 ms against 0.54 ms). The
   Nav2 columns time the planner and controller calls alone, so this favours
   Nav2. Tables above were made before the change.
-- **Limits:** a round robot with differential drive and one planar laser. The
+- **Limits:** a robot with differential drive and one planar laser. The
   map cannot be replaced while running. It has not driven a real robot.
 
 ## When a drive fails

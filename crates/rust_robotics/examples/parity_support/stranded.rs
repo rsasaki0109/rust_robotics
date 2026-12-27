@@ -452,6 +452,7 @@ pub fn follow(case: &mut Case, truth: Pose2D, fix: &Fix) -> bool {
         }
         Fix::MoveRobot(p) => (case.start.x, case.start.y) = (p.x, p.y),
         Fix::MoveGoal(p) => case.goal = *p,
+        Fix::TurnGoal(yaw) => case.goal_yaw = Some(*yaw),
         Fix::Clear(places) => {
             let near = |b: &Block, p: &Point2D| {
                 p.x > b[0] - 0.2 && p.x < b[2] + 0.2 && p.y > b[1] - 0.2 && p.y < b[3] + 0.2

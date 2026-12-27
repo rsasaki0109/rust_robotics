@@ -32,7 +32,7 @@
 //! once), `--stranded`
 //! (likewise drives that do not arrive), `--double-stranded` (drives with two things wrong at
 //! once), `--double-task-failures` (likewise tasks), `--zones` (drives with places to keep
-//! out of or to go slowly in). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
+//! out of or to go slowly in), `--long` (robots that are not round). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
 use std::fs;
