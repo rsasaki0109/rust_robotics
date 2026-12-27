@@ -7,7 +7,7 @@ See the workspace README for examples and scaling results.
 
 ```toml
 [dependencies]
-rust_robotics_optimization = "0.4"
+rust_robotics_optimization = { git = "https://github.com/rsasaki0109/rust_robotics" }
 ```
 
 Variables may use Euclidean addition or a custom manifold retraction. Factors

@@ -16,6 +16,11 @@ dependency order and wait for the crates.io index to update between layers.
 > a new crate resolves its siblings to the new version instead of the
 > already-published one.
 >
+> Until 0.4.0 is on crates.io, the READMEs and `docs/rust_guide.md` say how to
+> take it from GitHub. Before publishing, put the version back into
+> `crates/*/README.md`, which crates.io shows, and afterwards `cargo add
+> rust_robotics` into the other two.
+>
 > A crate that has never been published (`rust_robotics_manipulation` in
 > 0.4.0) needs a `CARGO_REGISTRY_TOKEN` that may publish new crates, and is
 > subject to the crates.io new-crate rate limit (HTTP 429). `rust_robotics`
@@ -140,5 +145,6 @@ gh release create v0.4.0 --title "v0.4.0" \
 ```
 
 Then verify that `cargo add rust_robotics` resolves the published version and
-that docs.rs has built it. The root README intentionally uses `cargo add`
-instead of hard-coding a version, so no post-release version edit is required.
+that docs.rs has built it. The root README and
+`docs/rust_guide.md` then need `cargo add rust_robotics` again instead of the
+address on GitHub.

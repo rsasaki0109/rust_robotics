@@ -6,7 +6,7 @@ localization.
 
 ```toml
 [dependencies]
-rust_robotics_localization = "0.4"
+rust_robotics_localization = { git = "https://github.com/rsasaki0109/rust_robotics" }
 ```
 
 ```rust

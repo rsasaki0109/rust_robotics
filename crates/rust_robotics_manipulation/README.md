@@ -25,7 +25,7 @@ of what MoveIt provides for a single arm:
 
 ```toml
 [dependencies]
-rust_robotics_manipulation = "0.4"
+rust_robotics_manipulation = { git = "https://github.com/rsasaki0109/rust_robotics" }
 ```
 
 Project site: https://rsasaki0109.github.io/rust_robotics/

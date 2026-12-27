@@ -64,6 +64,12 @@ arms to robots with two arms, it chose the right arm on 42, took 0.3 s to set on
 2085 of 2091 random motions, all in simulation
 ([how this was measured](docs/moveit_parity.md#from-a-urdf-to-a-plan)).
 
+To have `rr-arm` as a command, without a copy of this repository:
+
+```bash
+cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
+```
+
 Xacro files work as they are, without ROS and without Python:
 `rr-arm ur_description/urdf/ur.urdf.xacro ur_type:=ur10e`. If you leave the type out, it lists the 17
 that are there. On 328 real cases it made exactly what the original `xacro` makes
@@ -227,8 +233,10 @@ cargo run --release -p rust_robotics --example headless_arm_servo \
 ## Use As A Library
 
 ```bash
-cargo add rust_robotics --features "planning,localization,control"
+cargo add rust_robotics --git https://github.com/rsasaki0109/rust_robotics
 ```
+
+This takes 0.4.0 from GitHub. crates.io still has 0.3.0, without the Navigator and arm planning.
 
 ```rust
 use rust_robotics::planning::{AStarConfig, AStarPlanner};
