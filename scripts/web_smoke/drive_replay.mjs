@@ -66,6 +66,18 @@ export async function checkDriveReplay(page, base, shots, touch) {
   d = await ready(page, 'Box in the only door (fixed)');
   assert.equal(d.replayEnd, 'reached');
 
+  // A zone to keep out of lies across the room. Without it there is a way, on which
+  // a slow zone is kept to.
+  await press(page, 'zone', touch);
+  d = await ready(page, 'Zone to keep out of');
+  assert.equal(d.replayEnd, 'gave up');
+  assert.match(d.replayLastWhy, /closed by a zone to keep out of/);
+  await visible(page, 'strip');
+  await shot('zone');
+  await press(page, 'try0', touch);
+  d = await ready(page, 'Zone to keep out of (fixed)');
+  assert.equal(d.replayEnd, 'reached');
+
   // A file that was recorded on another kind of computer.
   const choosing = page.waitForEvent('filechooser');
   await press(page, 'open', touch);

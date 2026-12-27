@@ -59,6 +59,8 @@ pub enum Obstacle {
     Seen,
     /// Neither knows what is there.
     Unknown,
+    /// Nothing, but it is a [zone](super::zones) to keep out of.
+    Zone,
 }
 
 /// What is wrong.
@@ -145,6 +147,8 @@ pub enum Fix {
     MoveGoal(Point2D),
     /// Clear the way at these places.
     Clear(Vec<Point2D>),
+    /// Take away the zones to keep out of at these places.
+    OpenZones(Vec<Point2D>),
     /// Set the radius to this, if the robot is that small \[m\].
     SmallerRadius(f64),
     /// Give the goal again.
@@ -171,6 +175,7 @@ impl fmt::Display for Reason {
             Obstacle::OnMap => "something on the map",
             Obstacle::Seen => "something that is not on the map",
             Obstacle::Unknown => "unknown space",
+            Obstacle::Zone => "a zone to keep out of",
         };
         let deg = |a: f64| a.to_degrees();
         match self {
@@ -225,12 +230,13 @@ impl fmt::Display for Fix {
             Self::MoveEstimate { pose, share } => write!(f, "tell the localizer that the robot is at ({:.2}, {:.2}) with heading {:.0} deg: {:.0} % of the points fit there", pose.x, pose.y, pose.yaw.to_degrees(), 100.0 * share),
             Self::MoveRobot(p) => write!(f, "drive it by hand to ({:.2}, {:.2}); there is a way on from there", p.x, p.y),
             Self::MoveGoal(p) => write!(f, "use ({:.2}, {:.2}), the nearest goal that can be reached", p.x, p.y),
-            Self::Clear(places) => {
-                write!(f, "clear the way at")?;
+            Self::Clear(places) | Self::OpenZones(places) => {
+                let zones = matches!(self, Self::OpenZones(_));
+                write!(f, "{}", if zones { "take away the zone to keep out of at" } else { "clear the way at" })?;
                 for (k, p) in places.iter().enumerate() {
                     write!(f, "{} ({:.2}, {:.2})", if k > 0 { " and" } else { "" }, p.x, p.y)?;
                 }
-                write!(f, "; there is one then")
+                write!(f, "; there is {} then", if zones { "a way" } else { "one" })
             }
             Self::SmallerRadius(r) => write!(f, "set robot_radius to {r:.2} m, but only if the robot is that small; there is a way then"),
             Self::TryAgain => write!(f, "give the goal again"),
@@ -608,7 +614,9 @@ impl Navigator {
     /// Whether the robot could stand at the goal by the map alone.
     fn look_at_goal(&self, goal: Point2D, problems: &mut Vec<(Reason, Vec<Fix>)>) {
         let known = self.known();
-        let fixed: Vec<bool> = known.data().iter().map(|&c| c == LETHAL_OBSTACLE).collect();
+        let zone = self.closed(&known);
+        let costs = known.data().iter().zip(&zone);
+        let fixed: Vec<bool> = costs.map(|(&c, z)| c == LETHAL_OBSTACLE || *z).collect();
         let ways = Ways::new(&known, self.config.robot_radius);
         let room = ways.room(&fixed);
         let Some(end) = ways.cell(goal) else { return };
@@ -616,7 +624,11 @@ impl Navigator {
         if ways.nearest(&room, end, tolerance, |_| true).is_none() {
             let (cell, distance) = ways.obstacle(&fixed, end);
             let instead = ways.roomy(&room, end, &ways.open(&room));
-            let (by, at) = (Obstacle::OnMap, ways.point(cell));
+            let by = match known.data()[cell] {
+                LETHAL_OBSTACLE => Obstacle::OnMap,
+                _ => Obstacle::Zone,
+            };
+            let at = ways.point(cell);
             problems.push((
                 Reason::GoalBlocked { by, at, distance },
                 instead
@@ -733,6 +745,20 @@ impl Navigator {
         known
     }
 
+    /// Which cells of `map` are in a zone to keep out of.
+    fn closed(&self, map: &Costmap2D) -> Vec<bool> {
+        let cells = 0..map.data().len();
+        if self.zones.is_empty() {
+            return vec![false; cells.len()];
+        }
+        cells
+            .map(|c| {
+                let (x, y) = map.map_to_world(c % map.width(), c / map.width());
+                self.zones.is_closed(Point2D::new(x, y))
+            })
+            .collect()
+    }
+
     /// `seen` are the costs of what the scans have shown. Whether the robot itself
     /// stands too close to something is only said if it is `sure` where it is.
     fn look_at_map(
@@ -747,14 +773,22 @@ impl Navigator {
         let blocks = |c: u8| {
             c == LETHAL_OBSTACLE || (c == NO_INFORMATION && !self.config.planner.allow_unknown)
         };
-        let fixed: Vec<bool> = known.data().iter().map(|&c| blocks(c)).collect();
-        let mut both = fixed.clone();
-        for (b, &s) in both.iter_mut().zip(seen.unwrap_or_default()) {
+        let walls: Vec<bool> = known.data().iter().map(|&c| blocks(c)).collect();
+        let zone = self.closed(&known);
+        let with = |a: &[bool], b: &[bool]| -> Vec<bool> {
+            a.iter().zip(b).map(|(a, b)| *a || *b).collect()
+        };
+        let mut things = walls.clone();
+        for (b, &s) in things.iter_mut().zip(seen.unwrap_or_default()) {
             *b |= s == LETHAL_OBSTACLE;
         }
+        // What nobody can clear away, and with what was seen.
+        let fixed = with(&walls, &zone);
+        let both = with(&things, &zone);
         let ways = Ways::new(&known, self.config.robot_radius);
         let room = ways.room(&both);
         let what = |cell: usize| match known.data()[cell] {
+            _ if zone[cell] && !walls[cell] => Obstacle::Zone,
             NO_INFORMATION if !both[cell] || !seen.is_some_and(|s| s[cell] == LETHAL_OBSTACLE) => {
                 Obstacle::Unknown
             }
@@ -810,6 +844,16 @@ impl Navigator {
         if exits.iter().any(|&c| reached[c]) {
             return;
         }
+        // The zones that have to go for a way to open.
+        let opening = |ways: &Ways, last: usize| {
+            if !zone.contains(&true) {
+                return None;
+            }
+            match self.clearing(ways, &things, &both, first, last)? {
+                Fix::Clear(places) if !places.is_empty() => Some(Fix::OpenZones(places)),
+                _ => None,
+            }
+        };
         // The nearest goal with a way to it, and one much nearer without, if there
         // is such a one: then something else is in the way as well.
         let instead = || {
@@ -833,6 +877,7 @@ impl Navigator {
                     let clear = self.clearing(&ways, &fixed, &both, first, end);
                     fixes.splice(after..after, clear);
                 }
+                fixes.extend(opening(&ways, end));
                 let (by, at) = (what(cell), ways.point(cell));
                 problems.push((Reason::GoalBlocked { by, at, distance }, fixes));
                 let Some(near) = near else { return };
@@ -858,6 +903,7 @@ impl Navigator {
             let after = fixes.len().min(1);
             let clear = self.clearing(&ways, &fixed, &both, first, last);
             fixes.splice(after..after, clear);
+            fixes.extend(opening(&ways, last));
             let (by, at) = (what(cell), ways.point(cell));
             problems.push((Reason::GoalEnclosed { by, at }, fixes));
             let Some(near) = near else { return };
@@ -883,13 +929,54 @@ impl Navigator {
             at = shut.copied().filter(|_| !open).unwrap_or(way.0);
             width = if open { ways.width(&both, at) } else { 0.0 };
             fixes.extend(self.clearing(&ways, &fixed, &both, first, last));
+            fixes.extend(opening(&ways, last));
+        } else if let Some(way) = zone
+            .contains(&true)
+            .then(|| ways.widest(&ways.room(&walls), first, last))
+            .filter(|w| ways.fits(w.1))
+        {
+            // The map leaves a way, but a zone lies on it.
+            let room = ways.room(&fixed);
+            let shut = way.2.iter().find(|&&c| !ways.fits(room[c]));
+            let open = on_map.1 > 0;
+            by = Obstacle::Zone;
+            let narrow = shut.copied().filter(|_| !open).unwrap_or(on_map.0);
+            width = if open {
+                ways.width(&fixed, narrow)
+            } else {
+                0.0
+            };
+            at = ways.obstacle(&zone, narrow).0;
+            if let Some(open) = opening(&ways, last) {
+                fixes.push(open);
+            } else {
+                // Something that was seen shuts it as well.
+                let zones = self.clearing(&ways, &walls, &fixed, first, last);
+                fixes.extend(zones.and_then(|fix| match fix {
+                    Fix::Clear(places) => Some(Fix::OpenZones(places)),
+                    _ => None,
+                }));
+                let room = ways.room(&things);
+                let shut = way.2.iter().find(|&&c| !ways.fits(room[c]));
+                let clear = self.clearing(&ways, &walls, &things, first, last);
+                also = shut.zip(clear).map(|(&shut, clear)| {
+                    let reason = Reason::TooNarrow {
+                        by: Obstacle::Seen,
+                        at: ways.point(shut),
+                        width: 0.0,
+                        needed: 2.0 * self.config.robot_radius,
+                    };
+                    (reason, vec![clear])
+                });
+            }
         } else {
             // It is the map, whatever else was seen. Walls are seen a little
             // beside where they are on it.
+            let on_map = ways.widest(&ways.room(&walls), first, last);
             at = on_map.0;
-            by = what_is_known(known.data()[ways.obstacle(&fixed, at).0]);
+            by = what_is_known(known.data()[ways.obstacle(&walls, at).0]);
             let open = on_map.1 > 0;
-            width = if open { ways.width(&fixed, at) } else { 0.0 };
+            width = if open { ways.width(&walls, at) } else { 0.0 };
             if let Some(radius) = smaller(way.1) {
                 fixes.push(Fix::SmallerRadius(radius));
             } else if let Some(radius) = smaller(on_map.1) {
@@ -898,9 +985,15 @@ impl Navigator {
                 let shut = on_map.2.iter().copied().find(|&c| !small.fits(room[c]));
                 let shut = shut.filter(|&c| ways.away(c, at) > 0.5);
                 if let Some(shut) = shut {
-                    let fixes = self.clearing(&small, &fixed, &both, first, last);
+                    let clear = self.clearing(&small, &fixed, &both, first, last);
+                    let by = if clear.is_none() && zone[ways.obstacle(&both, shut).0] {
+                        Obstacle::Zone
+                    } else {
+                        Obstacle::Seen
+                    };
+                    let fixes = clear.or_else(|| opening(&small, last));
                     let reason = Reason::TooNarrow {
-                        by: Obstacle::Seen,
+                        by,
                         at: ways.point(shut),
                         width: 0.0,
                         needed: 2.0 * radius,
@@ -930,13 +1023,15 @@ impl Navigator {
         let around = Costmap2D::new(cells, cells, resolution, x, y, 0).ok()?;
         let around = known_part(&large.source, &self.config.map, &around).ok()?;
         let ways = Ways::new(&around, self.config.robot_radius);
-        let on_map: Vec<bool> = around
-            .data()
-            .iter()
-            .map(|&c| c == LETHAL_OBSTACLE)
-            .collect();
-        let (cell, distance) = ways.obstacle(&on_map, ways.cell(goal)?);
-        let (by, at) = (Obstacle::OnMap, ways.point(cell));
+        let zone = self.closed(&around);
+        let costs = around.data().iter().zip(&zone);
+        let blocked: Vec<bool> = costs.map(|(&c, z)| c == LETHAL_OBSTACLE || *z).collect();
+        let (cell, distance) = ways.obstacle(&blocked, ways.cell(goal)?);
+        let by = match around.data()[cell] {
+            LETHAL_OBSTACLE => Obstacle::OnMap,
+            _ => Obstacle::Zone,
+        };
+        let at = ways.point(cell);
         Some((Reason::GoalBlocked { by, at, distance }, vec![]))
     }
 

@@ -4,6 +4,7 @@
 
 use rust_robotics::navigation::explain::Fix;
 use rust_robotics::navigation::record::Recorder;
+use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::{
     Goal, NavigationStatus, NavigationUpdate, Navigator, NavigatorConfig, OccupancyMap, RobotState,
     Scan,
@@ -34,17 +35,25 @@ const WALLS: [[f64; 4]; 8] = [
 pub enum Sample {
     Door,
     Cupboard,
+    Zone,
     Laser,
     Clock,
 }
 
 impl Sample {
-    pub const ALL: [Self; 4] = [Self::Door, Self::Cupboard, Self::Laser, Self::Clock];
+    pub const ALL: [Self; 5] = [
+        Self::Door,
+        Self::Cupboard,
+        Self::Zone,
+        Self::Laser,
+        Self::Clock,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Door => "Box in the only door",
             Self::Cupboard => "Goal in a cupboard",
+            Self::Zone => "Zone to keep out of",
             Self::Laser => "Laser mounted backwards",
             Self::Clock => "Laser with another clock",
         }
@@ -54,6 +63,7 @@ impl Sample {
         match self {
             Self::Door => "door",
             Self::Cupboard => "cupboard",
+            Self::Zone => "zone",
             Self::Laser => "laser",
             Self::Clock => "clock",
         }
@@ -67,12 +77,21 @@ impl Sample {
         let mut case = Case {
             goal: Point2D::new(7.0, 3.2),
             boxes: vec![],
+            zones: Zones::new(),
             laser_yaw: 0.0,
             scan_shift: 0.0,
         };
         match self {
             Self::Door => case.boxes = vec![[3.9, 1.6, 4.3, 2.3]],
             Self::Cupboard => case.goal = Point2D::new(5.9, 2.1),
+            Self::Zone => {
+                let area = |x0: f64, x1: f64| {
+                    [(x0, 0.1), (x1, 0.1), (x1, 3.9), (x0, 3.9)].map(|(x, y)| Point2D::new(x, y))
+                };
+                // Neither can fail, with these corners.
+                let _ = case.zones.add_keep_out_area(&area(2.8, 3.4));
+                let _ = case.zones.add_slow_area(&area(4.8, 6.4), 0.2);
+            }
             Self::Laser => case.laser_yaw = std::f64::consts::PI,
             Self::Clock => case.scan_shift = -4.2,
         }
@@ -85,6 +104,7 @@ pub struct Case {
     goal: Point2D,
     /// Not on the map.
     boxes: Vec<[f64; 4]>,
+    zones: Zones,
     /// The laser is mounted turned by this, and nobody knows \[rad\].
     laser_yaw: f64,
     /// Added to the time of the scans \[s\].
@@ -109,6 +129,11 @@ impl Case {
                     (x - p.x).hypot(y - p.y) < 0.15
                 };
                 case.boxes.retain(|b| !places.iter().any(|p| near(b, p)));
+            }
+            Fix::OpenZones(places) => {
+                for p in places {
+                    case.zones.open_nearest(*p);
+                }
             }
             Fix::TurnSensor { by, .. } => case.laser_yaw = normalize_angle(case.laser_yaw - by),
             Fix::ShiftScanTimes(by) => case.scan_shift += by,
@@ -154,6 +179,9 @@ impl World {
             })
             .collect();
         let mut navigator = navigator(&map(&cells))?;
+        if !case.zones.is_empty() {
+            navigator.set_zones(case.zones.clone())?;
+        }
         navigator.set_goal(Goal {
             position: case.goal,
             yaw: None,

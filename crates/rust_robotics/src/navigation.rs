@@ -42,6 +42,9 @@
 //! When it does not get to its goal, [`Navigator::explain`] says why, and
 //! [`record`] keeps a drive so that it can be gone through again.
 //!
+//! Places to keep out of, or to go slowly in, are given as
+//! [`zones`]; those made for Nav2 can be read from their files.
+//!
 //! The robot is taken to be round. Commands are kept away from what the last
 //! scan shows, so an obstacle the sensor cannot see is not avoided unless it
 //! is on the map; this does not replace a safety-rated stop.
@@ -53,7 +56,11 @@ pub mod tiles {
 
 mod alignment;
 pub mod explain;
+mod files;
 pub mod record;
+pub mod zones;
+
+pub use files::MapFile;
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -74,6 +81,8 @@ use rust_robotics_control::recovery::{
     RecoveryMotionConfig, RecoverySequence,
 };
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
+use zones::{ZoneLayer, Zones};
+
 use rust_robotics_planning::costmap::{
     plan_in_time, CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, GoalRoutes,
     InflationLayer, InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer,
@@ -477,6 +486,12 @@ pub struct Navigator {
     /// Shortest way left so far \[m\], and how often the way has turned out to
     /// be shut since then.
     nearest: (f64, usize),
+    zones: Zones,
+    /// Speed allowed now by the zones \[m/s\].
+    allowed: f64,
+    /// Time that is not counted when looking for progress, as the robot has to go
+    /// very slowly \[s\].
+    slowed: f64,
     watch: explain::Watch,
 }
 
@@ -614,6 +629,7 @@ impl Navigator {
         global.add_layer(StuckPlaces::new(config.robot_radius))?;
         global.add_layer(BusyLines::default())?;
         global.add_layer(InflationLayer::new(config.inflation.clone())?)?;
+        global.add_layer(ZoneLayer::new(config.inflation.clone()))?;
         let side = (config.local_size / known.resolution()).round().max(1.0) as usize;
         let mut local = LayeredCostmap::new(Costmap2D::new(
             side,
@@ -626,6 +642,7 @@ impl Navigator {
         .with_rolling_window(true);
         local.add_layer(ObstacleLayer::new(config.obstacles.clone()))?;
         local.add_layer(InflationLayer::new(config.inflation.clone())?)?;
+        local.add_layer(ZoneLayer::new(config.inflation.clone()))?;
 
         let limits = (config.controller.ax_max, config.controller.az_max);
         let delay = CommandDelay::new(period, limits, config.command_delay)?;
@@ -663,6 +680,9 @@ impl Navigator {
             turning_since: None,
             closest: None,
             nearest: (f64::INFINITY, 0),
+            zones: Zones::new(),
+            allowed: f64::INFINITY,
+            slowed: 0.0,
             watch: explain::Watch::default(),
             config,
         })
@@ -795,14 +815,16 @@ impl Navigator {
         } else if !self.sensors_ready(state) {
             self.status = NavigationStatus::WaitingForSensors;
             if state.pose.x.is_finite() && state.pose.y.is_finite() {
-                self.progress.restart(state.pose, state.time);
+                self.restart_progress(state.pose, state.time);
             }
             (0.0, 0.0)
         } else {
             self.arrive(state);
             match self.goals.front().copied() {
                 Some(goal) => {
+                    self.slow_down(state.pose);
                     let wanted = self.pursue(goal, state, &mut planned);
+                    let wanted = self.keep_to_limit(wanted);
                     let command = self.limit(wanted, state);
                     self.watch.command(wanted, command);
                     command
@@ -953,6 +975,29 @@ impl Navigator {
             .unwrap_or(self.progress)
     }
 
+    fn restart_progress(&mut self, pose: Pose2D, time: f64) {
+        self.progress.restart(pose, time - self.slowed);
+    }
+
+    /// Look up how fast the robot may go.
+    fn slow_down(&mut self, pose: Pose2D) {
+        self.allowed = self.zone_limit(pose);
+        // Half of this would be too slow to count as progress.
+        let least = 2.0 * self.config.progress_radius / self.config.progress_time;
+        self.slowed += self.period() * (1.0 - (self.allowed / least).min(1.0));
+    }
+
+    /// Slower on the same arc, if a zone asks for it.
+    fn keep_to_limit(&self, (v, w): (f64, f64)) -> (f64, f64) {
+        let brake = self.config.controller.ax_max * self.period();
+        let most = self.allowed.max(self.last.0.abs() - brake);
+        if v.abs() <= most {
+            return (v, w);
+        }
+        let share = most / v.abs();
+        (v * share, w * share)
+    }
+
     fn finish(&mut self, status: NavigationStatus) {
         self.goals.clear();
         self.path.clear();
@@ -1072,7 +1117,7 @@ impl Navigator {
         let in_its_way = self.is_in_the_way(pose, time);
         if in_its_way && matches!(self.motion, Some((Movement::Wait(_), _))) {
             self.motion = None;
-            self.progress.restart(pose, time);
+            self.restart_progress(pose, time);
         }
 
         let mut command = (0.0, 0.0);
@@ -1107,7 +1152,7 @@ impl Navigator {
                 command = self.face(heading, state);
                 self.held_for += self.period();
                 if self.held_for < LONGEST_WAIT {
-                    self.progress.restart(pose, time);
+                    self.restart_progress(pose, time);
                 }
                 self.failing = 0.0;
             } else if let Some(c) = self.control(state) {
@@ -1117,7 +1162,7 @@ impl Navigator {
                 self.failing += self.period();
                 failed |= self.failing > self.config.failure_tolerance;
             }
-            match self.progress.update(pose, time) {
+            match self.progress.update(pose, time - self.slowed) {
                 Progress::Moved => {
                     // Seen from the other side, what shuts the way may look
                     // open again. Do not go round it for ever.
@@ -1145,7 +1190,7 @@ impl Navigator {
                 return command;
             }
         } else if self.motion.is_some() {
-            self.progress.restart(pose, time);
+            self.restart_progress(pose, time);
             self.replan = true;
         }
         self.status = match self.motion {
@@ -1185,9 +1230,11 @@ impl Navigator {
     /// Find a path; false if there is none.
     fn plan(&mut self, goal: Point2D, pose: Pose2D, time: f64) -> bool {
         let here = Point2D::new(pose.x, pose.y);
+        let out = self.way_out(here);
+        let start = out.unwrap_or(here);
         let map = self.global.costmap();
         let plan = match &mut self.large {
-            None => self.planner.plan(map, here, goal, time),
+            None => self.planner.plan(map, start, goal, time),
             Some(large) => {
                 if large.routes.as_ref().map_or(true, |r| r.goal() != goal) {
                     large.routes = large.graph.routes_to(goal).ok();
@@ -1198,9 +1245,15 @@ impl Navigator {
                 // Farther in than obstacles beyond the edge would reach.
                 let margin = self.config.inflation.inflation_radius + 2.0 * map.resolution();
                 self.planner
-                    .plan_beyond(map, here, &large.graph, routes, margin, time)
+                    .plan_beyond(map, start, &large.graph, routes, margin, time)
             }
         };
+        let plan = plan.map(|mut path| {
+            if out.is_some() {
+                path.points.insert(0, here);
+            }
+            path
+        });
         if let Some(p) = self.planner.given_up() {
             // A narrow gap may look closed from near and open from afar. Do
             // not go to and fro for it.
@@ -1420,6 +1473,7 @@ impl Navigator {
             .set_moving_obstacles(&self.tracker.obstacles(state.time));
         self.controller
             .set_pending_commands(self.pending.iter().copied());
+        self.controller.set_speed_limit(self.allowed).ok()?;
         let local = grid(self.local.costmap()).ok()?;
         let command = self
             .controller
@@ -1460,7 +1514,7 @@ impl Navigator {
     fn recover(&mut self, state: &RobotState, go_back: bool) -> bool {
         self.failing = 0.0;
         self.standing = 0.0;
-        self.progress.restart(state.pose, state.time);
+        self.restart_progress(state.pose, state.time);
         self.replan = true;
         let before = self.recovery.recoveries();
         // Still where it was when it last tried to go back.

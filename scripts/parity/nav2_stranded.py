@@ -11,6 +11,11 @@ goal on, with warnings and errors from before.
 
 Writes stranded/results_nav2.json. With `--double` it takes those of
 `export --double-stranded` instead, in double_stranded/.
+
+With `--zones` it takes those of `export --zones`, and Nav2 gets the keepout or
+speed filter in both costmaps, or the global one, as in its tutorials. Also with
+`--inflate` an inflation layer follows the keepout filter, which Nav2 leaves to
+its user; the answers go to results_nav2_inflated.json.
 """
 
 import argparse
@@ -53,7 +58,35 @@ def grid(spec, blocks):
     return occupied
 
 
-def run_case(root, index):
+def filter_params(folder, case, inflate):
+    """The parameters of nav2_bringup with the filter of this case."""
+    import yaml
+    from ament_index_python.packages import get_package_share_directory
+
+    with open(os.path.join(get_package_share_directory("nav2_bringup"), "params/nav2_params.yaml")) as f:
+        params = yaml.safe_load(f)
+    if case["kind"] == "slow":
+        name, where = "speed_filter", ["global_costmap"]
+        plugin = {"plugin": "nav2_costmap_2d::SpeedFilter", "enabled": True,
+                  "filter_info_topic": "/costmap_filter_info", "speed_limit_topic": "/speed_limit"}
+        params["controller_server"]["ros__parameters"]["speed_limit_topic"] = "/speed_limit"
+    else:
+        name, where = "keepout_filter", ["global_costmap", "local_costmap"]
+        plugin = {"plugin": "nav2_costmap_2d::KeepoutFilter", "enabled": True,
+                  "filter_info_topic": "/costmap_filter_info"}
+    for costmap in where:
+        p = params[costmap][costmap]["ros__parameters"]
+        p["filters"], p[name] = [name], dict(plugin)
+        if inflate and case["kind"] != "slow":
+            p["filters"].append("filter_inflation")
+            p["filter_inflation"] = dict(p["inflation_layer"])
+    path = os.path.join(folder, "nav2_params.yaml")
+    with open(path, "w") as f:
+        yaml.safe_dump(params, f)
+    return path
+
+
+def run_case(root, index, inflate=False):
     import rclpy
     from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
     from nav2_msgs.action import NavigateToPose
@@ -112,6 +145,7 @@ def run_case(root, index):
     angles = np.arange(spec["beams"]) * 2 * math.pi / spec["beams"]
     reach = np.arange(1, int(spec["range"] / 0.02)) * 0.02
     goal_time = [None]
+    track = []
     step = [0]
 
     def drive():
@@ -136,6 +170,8 @@ def run_case(root, index):
         o.twist.twist.linear.x, o.twist.twist.angular.z = speed
         odom_pub.publish(o)
         step[0] += 1
+        if goal_time[0] and step[0] % 4 == 0:
+            track.append([time.time() - goal_time[0], pose[0], pose[1], speed[0]])
         gone = time.time() - goal_time[0] if goal_time[0] else 0.0
         if step[0] % 4 == 0 and (case["scans_until"] is None or gone < case["scans_until"]):
             way = pose[2] + case["laser_yaw"] + angles
@@ -175,8 +211,24 @@ def run_case(root, index):
         start([*ros2, "run", "nav2_lifecycle_manager", "lifecycle_manager", "--ros-args", "-r",
                "__node:=lifecycle_manager_map", "-p", "autostart:=true", "-p", "node_names:=[map_server]"])
         spin_until(lambda: "Managed nodes are active" in said(), 30)
-        start([*ros2, "launch", "nav2_bringup", "navigation_launch.py", "use_sim_time:=False"])
-        up = lambda: said().count("Managed nodes are active") >= 2
+        extra = []
+        if "filter" in case:
+            # Started in the folder of the mask, whose name is relative.
+            params = os.path.join(root, case["filter"])
+            for package, program, name in (("nav2_map_server", "map_server", "filter_mask_server"),
+                                           ("nav2_map_server", "costmap_filter_info_server", "costmap_filter_info_server")):
+                more = ["-p", "yaml_filename:=" + os.path.join(root, f"mask_{index}.yaml")] * (program == "map_server")
+                start([*ros2, "run", package, program, "--ros-args", "-r", "__node:=" + name,
+                       "--params-file", params, *more])
+            start([*ros2, "run", "nav2_lifecycle_manager", "lifecycle_manager", "--ros-args", "-r",
+                   "__node:=lifecycle_manager_filters", "-p", "autostart:=true",
+                   "-p", "node_names:=[filter_mask_server, costmap_filter_info_server]"])
+            if not spin_until(lambda: said().count("Managed nodes are active") >= 2, 30):
+                raise RuntimeError("the filter servers did not come up, see " + log_file)
+            extra = ["params_file:=" + filter_params(folder, case, inflate)]
+        before_nav2 = said().count("Managed nodes are active")
+        start([*ros2, "launch", "nav2_bringup", "navigation_launch.py", "use_sim_time:=False", *extra])
+        up = lambda: said().count("Managed nodes are active") > before_nav2
         if not spin_until(up, 60):
             raise RuntimeError("Nav2 did not come up, see " + log_file)
         spin_until(lambda: False, 2)
@@ -227,7 +279,9 @@ def run_case(root, index):
             seen.add(line)
             clean.append(line)
     answer = {"id": index, "solved": solved, "text": outcome + "\n" + "\n".join(clean), "time_ms": took * 1e3}
-    with open(os.path.join(root, f"nav2_{index}.json"), "w") as f:
+    if "filter" in case:
+        answer["track"] = [[round(v, 3) for v in t] for t in track if t[0] <= took]
+    with open(os.path.join(root, f"nav2_{'inflated_' * inflate}{index}.json"), "w") as f:
         json.dump(answer, f)
     print(f"#{index} {' + '.join(f['kind'] for f in case.get('both', [case]))}: {outcome}", flush=True)
 
@@ -238,13 +292,17 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--case", type=int)
     parser.add_argument("--double", action="store_true", help="the drives with two things wrong")
+    parser.add_argument("--zones", action="store_true", help="the drives with zones")
+    parser.add_argument("--inflate", action="store_true", help="and zones to keep out of inflated")
     args = parser.parse_args()
-    root = os.path.join(os.path.abspath(args.dir), "double_stranded" if args.double else "stranded")
+    kind = "zones" if args.zones else "double_stranded" if args.double else "stranded"
+    root = os.path.join(os.path.abspath(args.dir), kind)
     if args.case is not None:
-        return run_case(root, args.case)
+        return run_case(root, args.case, args.inflate)
     with open(os.path.join(root, "problems.json")) as f:
         left = [p["id"] for p in json.load(f)["problems"]]
-    answers = {i: os.path.join(root, f"nav2_{i}.json") for i in left}
+    name = "nav2_inflated" if args.inflate else "nav2"
+    answers = {i: os.path.join(root, f"{name}_{i}.json") for i in left}
     for path in answers.values():
         if os.path.exists(path):
             os.remove(path)
@@ -256,12 +314,13 @@ def main():
             if domain not in busy and left:
                 busy[domain] = subprocess.Popen(
                     [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))]
-                    + ["--double"] * args.double,
+                    + ["--double"] * args.double + ["--zones"] * args.zones + ["--inflate"] * args.inflate,
                     env={**os.environ, "ROS_DOMAIN_ID": str(domain)})
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]
-    with open(os.path.join(root, "results_nav2.json"), "w") as f:
-        json.dump({"planner": "Nav2, result and log", "results": results}, f, indent=1)
+    with open(os.path.join(root, f"results_{name}.json"), "w") as f:
+        title = "Nav2, zones inflated" if args.inflate else "Nav2" if args.zones else "Nav2, result and log"
+        json.dump({"planner": title, "results": results}, f, indent=1)
 
 
 if __name__ == "__main__":

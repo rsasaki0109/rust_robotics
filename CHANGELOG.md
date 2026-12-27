@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Task::explain` goes back to another suggestion if the first one leads nowhere at a later
   step, tries two changes at once for a grasp that nothing else helps (`Change::Together`),
   and prefers suggestions that also work with other random numbers.
+- `Navigator::set_zones`: places to keep out of and to go slowly in, from corners, masks or the
+  parameter files made for Nav2's keepout and speed filters (`Zones::from_nav2`). They count for
+  routes, driving, recordings and `explain`, which tells which zone shuts the way.
+  `navigator_node` reads them from `NAVIGATOR_ZONES`, and Drive Replay shows them.
+- `MapFile` reads the maps of ROS's `map_server`.
+- `DiffDriveMppi::set_speed_limit`.
 - `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
   place.
 - The Your Arm tab keeps the tool upright as well, and starts from any place.
@@ -30,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
   variants `MorePostures`, `Constraint` and `Together`, `Change` the variant `Together`.
+- `rust_robotics::navigation::explain`: `Obstacle` has the new variant `Zone`, `Fix` the variant
+  `OpenZones`.
 
 ### Fixed
 

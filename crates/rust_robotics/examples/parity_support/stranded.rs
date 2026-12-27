@@ -12,8 +12,8 @@ use rand::{Rng, SeedableRng};
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{normalize_angle, Point2D, Pose2D};
 use rust_robotics::navigation::{
-    explain::Fix, record::Recorder, Goal, NavigationStatus, Navigator, NavigatorConfig,
-    OccupancyMap, RobotState, Scan,
+    explain::Fix, record::Recorder, zones::Zones, Goal, NavigationStatus, Navigator,
+    NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
 use serde_json::{json, Value};
 
@@ -33,25 +33,25 @@ pub const KINDS: [(&str, &str); 11] = [
     ("nothing", "Nothing wrong"),
 ];
 
-const RES: f64 = 0.05;
-const WIDTH: usize = 200;
-const HEIGHT: usize = 120;
-const RADIUS: f64 = 0.22;
+pub const RES: f64 = 0.05;
+pub const WIDTH: usize = 200;
+pub const HEIGHT: usize = 120;
+pub const RADIUS: f64 = 0.22;
 const DT: f64 = 0.05;
 const RANGE: f64 = 6.0;
 const BEAMS: usize = 180;
 /// Longest drive \[s\]. At 12 % of it scans stop.
 const LONGEST: f64 = 120.0;
 
-type Block = [f64; 4];
+pub type Block = [f64; 4];
 
 #[derive(Debug, Clone)]
 pub struct Case {
     kind: &'static str,
-    known: Vec<Block>,
+    pub known: Vec<Block>,
     hidden: Vec<Block>,
-    start: Pose2D,
-    goal: Point2D,
+    pub start: Pose2D,
+    pub goal: Point2D,
     /// Added to the pose that is said to be the robot's.
     pose_error: [f64; 3],
     /// How far the laser is turned from how it is said to be \[rad\].
@@ -65,6 +65,7 @@ pub struct Case {
     words: Vec<Vec<&'static str>>,
     /// The radius that the navigator is told, and the robot has.
     pub radius: f64,
+    pub zones: Zones,
 }
 
 impl Case {
@@ -206,6 +207,7 @@ pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
             base: (1.0, 1.0),
             words: vec![],
             radius: RADIUS,
+            zones: Zones::new(),
         };
         let cells = case.cells(true);
         if room(&cells, start.x, start.y) < 0.4 || room(&cells, goal.x, goal.y) < 0.45 {
@@ -266,6 +268,8 @@ pub struct Run {
     pub status: NavigationStatus,
     pub navigator: Recorder<BufWriter<File>>,
     pub truth: Pose2D,
+    /// Time since the goal was given, place and speed, five times a second.
+    pub track: Vec<[f64; 4]>,
 }
 
 fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
@@ -307,13 +311,20 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         );
         shifted(at, case.pose_error)
     };
+    if !case.zones.is_empty() {
+        navigator.set_zones(case.zones.clone())?;
+    }
     navigator.set_goal(Goal {
         position: case.goal,
         yaw: None,
     })?;
     let mut speed = (0.0, 0.0);
+    let mut track = Vec::new();
     for k in 0..(LONGEST / DT) as usize {
         let time = 100.0 + k as f64 * DT;
+        if k % 4 == 0 {
+            track.push([time - 100.0, truth.x, truth.y, speed.0]);
+        }
         if k % 4 == 0 && time - 100.0 < case.scans_until {
             let step = std::f64::consts::TAU / BEAMS as f64;
             let ranges: Vec<f64> = (0..BEAMS)
@@ -368,6 +379,7 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         status,
         navigator,
         truth,
+        track,
     })
 }
 
@@ -406,6 +418,7 @@ pub fn follow(case: &mut Case, truth: Pose2D, fix: &Fix) -> bool {
             };
             case.hidden.retain(|b| !places.iter().any(|p| near(b, p)));
         }
+        Fix::OpenZones(_) => return false,
         Fix::SmallerRadius(r) => case.radius = *r,
         Fix::TryAgain => {}
     }

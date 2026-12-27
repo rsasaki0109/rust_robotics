@@ -32,6 +32,7 @@
 use std::io::{self, Read, Write};
 use std::ops::Deref;
 
+use super::zones::{Mask, Rule, SpeedUnit};
 use super::*;
 
 const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x02";
@@ -97,6 +98,13 @@ impl<W: Write> Recorder<W> {
     pub fn cancel(&mut self) {
         self.navigator.cancel();
         self.write(&Event::Cancel);
+    }
+
+    /// See [`Navigator::set_zones`].
+    pub fn set_zones(&mut self, zones: Zones) -> RoboticsResult<()> {
+        self.navigator.set_zones(zones.clone())?;
+        self.write(&Event::Zones(zones));
+        Ok(())
     }
 
     /// See [`Navigator::observe_scan`].
@@ -225,6 +233,7 @@ impl<R: Read> Replay<R> {
             match event {
                 Event::Goals(goals) => self.navigator.set_goals(goals)?,
                 Event::Cancel => self.navigator.cancel(),
+                Event::Zones(zones) => self.navigator.set_zones(zones)?,
                 Event::Scan(scan) => self.navigator.observe_scan(&scan),
                 Event::Update(state, recorded) => {
                     let update = self.navigator.update(&state);
@@ -262,6 +271,7 @@ enum Event {
     Cancel,
     Scan(Scan),
     Update(RobotState, Outcome),
+    Zones(Zones),
 }
 
 #[derive(Clone, Copy)]
@@ -451,6 +461,42 @@ structs! {
     Scan { sensor, time, hits, misses }
     RobotState { pose, linear, angular, time }
     Outcome { linear, angular, status }
+    Zones { masks }
+    Mask { rule, width, height, resolution, origin, cells }
+}
+
+impl Code for Rule {
+    fn put(&self, to: &mut Vec<u8>) {
+        let (kind, base, multiplier) = match *self {
+            Self::KeepOut => (0u8, 0.0, 0.0),
+            Self::Speed {
+                base,
+                multiplier,
+                unit: SpeedUnit::Percent,
+            } => (1, base, multiplier),
+            Self::Speed {
+                base,
+                multiplier,
+                unit: SpeedUnit::MetresPerSecond,
+            } => (2, base, multiplier),
+        };
+        (kind, (base, multiplier)).put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        let (kind, (base, multiplier)) = <(u8, (f64, f64))>::get(from)?;
+        let unit = match kind {
+            0 => return Ok(Self::KeepOut),
+            1 => SpeedUnit::Percent,
+            2 => SpeedUnit::MetresPerSecond,
+            _ => return Err(broken()),
+        };
+        Ok(Self::Speed {
+            base,
+            multiplier,
+            unit,
+        })
+    }
 }
 
 impl Code for RecoverySequence {
@@ -507,6 +553,10 @@ impl Code for Event {
                 state.put(to);
                 outcome.put(to);
             }
+            Self::Zones(zones) => {
+                to.push(5);
+                zones.put(to);
+            }
         }
     }
 
@@ -516,6 +566,7 @@ impl Code for Event {
             2 => Self::Cancel,
             3 => Self::Scan(Code::get(from)?),
             4 => Self::Update(Code::get(from)?, Code::get(from)?),
+            5 => Self::Zones(Code::get(from)?),
             _ => return Err(broken()),
         })
     }

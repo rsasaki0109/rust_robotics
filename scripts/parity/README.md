@@ -42,7 +42,10 @@ the Task Constructor, and `compare --double-task-failures` counts who tells both
 
 `--stranded` likewise leaves out everything but the drives that fail, of step 2h, which takes
 1 to 3 minutes for each, two at a time. `--double-stranded` prints a table of drives with two
-things wrong at once, and works likewise with `nav2_stranded.py --double`.
+things wrong at once, and works likewise with `nav2_stranded.py --double`. `--zones` is for
+drives with places to keep out of or to go slowly in, `nav2_stranded.py --zones` for Nav2's
+filters on the same masks, and `--zones --inflate` for them with an inflation layer after the
+keepout filter.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or

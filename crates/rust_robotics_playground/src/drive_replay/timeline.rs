@@ -4,6 +4,7 @@ use std::io::Cursor;
 
 use rust_robotics::navigation::explain::{Explanation, Fix, Reason};
 use rust_robotics::navigation::record::Replay;
+use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::{
     Goal, NavigationStatus, NavigationUpdate, Navigator, OccupancyMap, RobotState,
 };
@@ -30,6 +31,7 @@ pub struct Frame {
     pub path: usize,
     pub scan: usize,
     pub goals: usize,
+    pub zones: usize,
     pub recoveries: usize,
 }
 
@@ -70,6 +72,8 @@ pub struct Timeline {
     /// Points hit, in map coordinates by the pose that came with them.
     pub scans: Vec<Vec<[f32; 2]>>,
     pub goals: Vec<Vec<Goal>>,
+    pub zones: Vec<Zones>,
+    pub top_speed: f64,
     /// What [`Navigator::explain`] said after a frame.
     pub answers: Vec<(usize, Explanation)>,
     /// Frames with another command than was recorded.
@@ -112,6 +116,8 @@ impl Timeline {
             paths: vec![vec![]],
             scans: vec![vec![]],
             goals: vec![vec![]],
+            zones: vec![Zones::new()],
+            top_speed: 0.0,
             answers: vec![],
             differ: 0,
             off: (0.0, 0.0),
@@ -193,6 +199,10 @@ impl Timeline {
         if !goals.is_empty() && self.goals.last() != Some(&goals) {
             self.goals.push(goals);
         }
+        if self.zones.last() != Some(navigator.zones()) {
+            self.zones.push(navigator.zones().clone());
+        }
+        self.top_speed = navigator.config().controller.vx_max;
         let p = state.pose;
         let known = [p.x, p.y, p.yaw].iter().all(|v| v.is_finite());
         let before = self.frames.last();
@@ -209,6 +219,7 @@ impl Timeline {
             path: self.paths.len() - 1,
             scan: self.scans.len() - 1,
             goals: self.goals.len() - 1,
+            zones: self.zones.len() - 1,
             recoveries: navigator.recoveries(),
         });
 
@@ -303,7 +314,7 @@ pub fn places(answer: &Explanation) -> (Vec<Point2D>, Vec<Point2D>) {
         for fix in &problem.fixes {
             match fix {
                 Fix::MoveRobot(p) | Fix::MoveGoal(p) => better.push(*p),
-                Fix::Clear(places) => better.extend(places),
+                Fix::Clear(places) | Fix::OpenZones(places) => better.extend(places),
                 Fix::MoveEstimate { pose, .. } => better.push(Point2D::new(pose.x, pose.y)),
                 _ => {}
             }
