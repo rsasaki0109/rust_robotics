@@ -39,8 +39,18 @@ fn cells(blocks: &[Block]) -> Vec<bool> {
 impl World {
     /// `known` blocks are on the map, `hidden` ones are not.
     fn new(known: &[Block], hidden: &[Block], delay: usize) -> Self {
+        Self::with_footprint(known, hidden, delay, None)
+    }
+
+    fn with_footprint(
+        known: &[Block],
+        hidden: &[Block],
+        delay: usize,
+        footprint: Option<Footprint>,
+    ) -> Self {
         let occupancy: Vec<i8> = cells(known).iter().map(|&o| 100 * i8::from(o)).collect();
         let config = NavigatorConfig {
+            footprint,
             command_delay: delay as f64 * 0.05,
             controller: DiffDriveMppiConfig {
                 batch_size: 500,
@@ -75,6 +85,16 @@ impl World {
     fn to_post(&self, x: f64, y: f64) -> f64 {
         let post = self.post.map(|at| at(self.step as f64 * 0.05));
         post.map_or(f64::INFINITY, |p| (p.x - x).hypot(p.y - y) - 0.1)
+    }
+
+    /// Distance from the edge of the robot.
+    fn away(&self, p: Point2D) -> f64 {
+        let (sin, cos) = self.pose.yaw.sin_cos();
+        let (dx, dy) = (p.x - self.pose.x, p.y - self.pose.y);
+        match &self.navigator.config().footprint {
+            Some(f) => f.distance(Point2D::new(cos * dx + sin * dy, cos * dy - sin * dx)),
+            None => dx.hypot(dy) - RADIUS,
+        }
     }
 
     fn scan(&self) -> Scan {
@@ -119,10 +139,12 @@ impl World {
         }
         let touching = (0..W * H).any(|i| {
             let (x, y) = ((i % W) as f64 + 0.5, (i / W) as f64 + 0.5);
-            self.cells[i] && (x * RES - self.pose.x).hypot(y * RES - self.pose.y) < RADIUS - 0.02
+            let away = self.away(Point2D::new(x * RES, y * RES));
+            self.cells[i] && away < -0.02
         });
         assert!(!touching, "collision at {:?}", self.pose);
-        let room = self.to_post(self.pose.x, self.pose.y) - RADIUS;
+        let post = self.post.map(|at| at(self.step as f64 * 0.05));
+        let room = post.map_or(1.0, |p| self.away(p) - 0.1);
         assert!(room > 0.0, "hit the post at {:?}", self.pose);
         update
     }
@@ -1230,4 +1252,48 @@ fn keeps_out_of_zones_beyond_its_window() {
     assert_eq!(side(Zones::new()), Some(false));
     assert_eq!(side(closed(&[[60.0, 0.0, 61.0, 3.0]])), Some(true));
     assert_eq!(side(Zones::new()), Some(false));
+}
+
+/// 0.9 m x 0.5 m.
+fn long() -> Option<Footprint> {
+    Some(Footprint::rectangle(0.45, 0.45, 0.5).unwrap())
+}
+
+fn drive_long(known: &[Block], hidden: &[Block], start: Pose2D, goal: Goal) -> World {
+    let mut world = World::with_footprint(known, hidden, 1, long());
+    world.pose = start;
+    world.navigator.set_goal(goal).unwrap();
+    let status = world.run(60.0);
+    println!(
+        "{status:?} after {:.1} s, {} recoveries, at {:?}: {}",
+        world.step as f64 * 0.05,
+        world.navigator.recoveries(),
+        world.pose,
+        world.navigator.explain()
+    );
+    assert_eq!(status, NavigationStatus::Reached);
+    world
+}
+
+#[test]
+fn a_long_robot_goes_through_a_narrow_door() {
+    // 0.75 m wide, while the robot is 1.03 m from corner to corner.
+    let walls = [[3.0, 0.0, 3.2, 1.7], [3.0, 2.45, 3.2, 4.0]];
+    let start = Pose2D::new(1.0, 0.8, std::f64::consts::FRAC_PI_2);
+    drive_long(&walls, &[], start, Goal::pose(Pose2D::new(5.0, 3.0, 3.0)));
+}
+
+#[test]
+fn a_long_robot_backs_out_of_a_dead_end() {
+    let walls = [[2.0, 0.0, 6.0, 1.55], [2.0, 2.4, 6.0, 4.0]];
+    let start = Pose2D::new(5.0, 2.0, 0.0);
+    drive_long(&walls, &[], start, Goal::position(1.0, 3.0));
+}
+
+#[test]
+fn a_long_robot_parks_backwards() {
+    let walls = [[2.0, 0.0, 6.0, 1.55], [2.0, 2.4, 6.0, 4.0]];
+    let start = Pose2D::new(1.0, 1.0, 0.0);
+    let goal = Goal::pose(Pose2D::new(4.5, 2.0, std::f64::consts::PI));
+    drive_long(&walls, &[], start, goal);
 }

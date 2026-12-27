@@ -45,7 +45,9 @@
 //! Places to keep out of, or to go slowly in, are given as
 //! [`zones`]; those made for Nav2 can be read from their files.
 //!
-//! The robot is taken to be round. Commands are kept away from what the last
+//! The robot is round unless its [`footprint`](NavigatorConfig::footprint) says
+//! otherwise. Then its heading matters too: it lines up with a doorway, backs out
+//! where it cannot turn, and turns the way round that is free. Commands are kept away from what the last
 //! scan shows, so an obstacle the sensor cannot see is not avoided unless it
 //! is on the map; this does not replace a safety-rated stop.
 
@@ -58,6 +60,7 @@ mod alignment;
 pub mod explain;
 mod files;
 pub mod record;
+mod shape;
 pub mod zones;
 
 pub use files::MapFile;
@@ -81,8 +84,10 @@ use rust_robotics_control::recovery::{
     RecoveryMotionConfig, RecoverySequence,
 };
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsError, RoboticsResult};
+use shape::Shape;
 use zones::{ZoneLayer, Zones};
 
+pub use rust_robotics_planning::costmap::Footprint;
 use rust_robotics_planning::costmap::{
     plan_in_time, CellBounds, Costmap2D, CostmapPlanner, CostmapPlannerConfig, GoalRoutes,
     InflationLayer, InflationLayerConfig, Layer, LayeredCostmap, ObstacleLayer,
@@ -185,6 +190,10 @@ pub struct NavigatorConfig {
     /// Radius of the robot \[m\]. Replaces the radius in `inflation`,
     /// `controller` and `monitor`.
     pub robot_radius: f64,
+    /// Outline of a robot that is not round, x to the front and y to the left of
+    /// the point it turns about. [`Footprint::from_nav2`] reads that of Nav2.
+    /// Replaces `robot_radius` by that of the largest circle inside.
+    pub footprint: Option<Footprint>,
     /// Close enough to a goal \[m\].
     pub goal_tolerance: f64,
     /// Inside `goal_tolerance` the robot goes on until it is this close \[m\],
@@ -248,6 +257,7 @@ impl Default for NavigatorConfig {
     fn default() -> Self {
         Self {
             robot_radius: 0.22,
+            footprint: None,
             goal_tolerance: 0.25,
             goal_approach: 0.12,
             yaw_tolerance: 0.25,
@@ -487,6 +497,8 @@ pub struct Navigator {
     /// be shut since then.
     nearest: (f64, usize),
     zones: Zones,
+    /// For a robot that is not round.
+    shape: Option<Shape>,
     /// Speed allowed now by the zones \[m/s\].
     allowed: f64,
     /// Time that is not counted when looking for progress, as the robot has to go
@@ -535,6 +547,7 @@ impl Navigator {
         if !(config.map_window.is_finite() && config.map_window >= LEAST_WINDOW) {
             return Err(invalid("map_window must be finite and at least 30 m"));
         }
+        config.settle_footprint()?;
         // The graph must keep the same distance from obstacles.
         config.inflation.inscribed_radius = config.robot_radius;
         let layout = *source.layout();
@@ -574,6 +587,7 @@ impl Navigator {
         large: Option<LargeMap>,
         known: &Costmap2D,
     ) -> RoboticsResult<Self> {
+        config.settle_footprint()?;
         let period = config.controller.model_dt;
         for (name, value) in [
             ("robot_radius", config.robot_radius),
@@ -620,6 +634,13 @@ impl Navigator {
             Pose2D::origin(),
         )?;
 
+        let shape = Shape::new(&config, known.resolution())?;
+        let mut controller = DiffDriveMppi::new(config.controller.clone())?;
+        let mut monitor = EvasiveMonitor::new(config.monitor)?;
+        if shape.is_some() {
+            controller.set_outline(config.corners());
+            monitor = monitor.with_outline(config.corners())?;
+        }
         let tracker = MovingObstacleTracker::new(config.tracker.clone(), &grid(known)?)?;
         let aligner = match config.align_to_map {
             true => Some(MapAligner::new(&grid(known)?)),
@@ -651,10 +672,11 @@ impl Navigator {
             large,
             local,
             planner: RouteKeeper::new(CostmapPlanner::new(config.planner.clone())?, config.route)?,
-            controller: DiffDriveMppi::new(config.controller.clone())?,
+            controller,
             tracker,
             aligner,
-            monitor: EvasiveMonitor::new(config.monitor)?,
+            monitor,
+            shape,
             progress: ProgressChecker::new(config.progress_radius, config.progress_time)?,
             recovery: config.recovery.clone(),
             status: NavigationStatus::Idle,
@@ -789,6 +811,7 @@ impl Navigator {
         };
         self.show_walls_in_zones();
         mark(&mut self.local, &seen, s);
+        self.see_corners();
         self.scan = Some(seen);
     }
 
@@ -1022,6 +1045,10 @@ impl Navigator {
                 let slow = self.last.1.abs() <= TURN_END.0 || error <= TURN_END.1;
                 let still_turning = self.turning_since.is_some() && !slow;
                 if error > self.config.yaw_tolerance || still_turning {
+                    if self.turning_since.is_none() && self.turn_error(yaw, state).is_none() {
+                        // There is no room here; the path arrives with the heading.
+                        return;
+                    }
                     self.motion = None;
                     let since = *self.turning_since.get_or_insert(state.time);
                     if state.time - since > self.config.recovery_motion.time_allowance {
@@ -1068,7 +1095,8 @@ impl Navigator {
     fn pursue(&mut self, goal: Goal, state: &RobotState, planned: &mut bool) -> (f64, f64) {
         if let (Some(yaw), Some(_)) = (goal.yaw, self.turning_since) {
             self.status = NavigationStatus::Turning;
-            let error = self.yaw_error(yaw, state);
+            let error = self.turn_error(yaw, state);
+            let error = error.unwrap_or_else(|| self.yaw_error(yaw, state));
             let (slowest, fastest) = self.config.recovery_motion.spin_speed;
             let accel = self.config.turn_accel;
             let wanted = (2.0 * accel * error.abs())
@@ -1123,12 +1151,15 @@ impl Navigator {
 
         let mut command = (0.0, 0.0);
         let mut hemmed_in = false;
-        if let Some((movement, motion)) = &mut self.motion {
+        if let Some((movement, mut motion)) = self.motion.take() {
             let map = self.local.costmap();
             let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
             let touching = self.monitor.is_touching(pose, fixed);
             let retracing = matches!(movement, Movement::Retrace(_));
             let status = motion.update(pose, self.config.controller.model_dt, |p| {
+                if !retracing && !self.corners_fit(p) {
+                    return false;
+                }
                 // Turning on the spot is safe for a round robot with room.
                 let turning = (p.x, p.y) == (pose.x, pose.y);
                 // It got here this way, however tight the map says it is;
@@ -1141,9 +1172,9 @@ impl Navigator {
                 (turning && (retracing || !touching))
                     || (!turning && map.cost_at_world(p.x, p.y).is_some_and(|c| c < limit))
             });
-            match status {
-                MotionStatus::Running(linear, angular) => command = (linear, angular),
-                _ => self.motion = None,
+            if let MotionStatus::Running(linear, angular) = status {
+                command = (linear, angular);
+                self.motion = Some((movement, motion));
             }
         } else {
             if *planned || time - self.timed.0 >= CROSSING.0 {
@@ -1155,6 +1186,9 @@ impl Navigator {
                 if self.held_for < LONGEST_WAIT {
                     self.restart_progress(pose, time);
                 }
+                self.failing = 0.0;
+            } else if let Some(turn) = self.line_up(state) {
+                command = turn;
                 self.failing = 0.0;
             } else if let Some(c) = self.control(state) {
                 command = self.approach(c, goal.position, state);
@@ -1206,7 +1240,7 @@ impl Navigator {
         let Some(seen) = &self.scan else {
             return;
         };
-        let room = self.config.robot_radius + BUSY_COST.1;
+        let room = self.reach() + BUSY_COST.1;
         if let Some(layer) = self.global.layer_mut::<BusyLines>() {
             layer.lines.clear();
             let lines = self.tracker.lines();
@@ -1233,8 +1267,11 @@ impl Navigator {
         let here = Point2D::new(pose.x, pose.y);
         let out = self.way_out(here);
         let start = out.unwrap_or(here);
+        let with_corners = self.shape.is_some();
+        let plan = with_corners.then(|| self.plan_with_corners(goal, pose, out, time));
         let map = self.global.costmap();
         let plan = match &mut self.large {
+            _ if plan.is_some() => plan.unwrap_or_else(|| Err(invalid(""))),
             None => self.planner.plan(map, start, goal, time),
             Some(large) => {
                 if large.routes.as_ref().map_or(true, |r| r.goal() != goal) {
@@ -1251,6 +1288,7 @@ impl Navigator {
         };
         let plan = plan.map(|mut path| {
             if out.is_some() {
+                // Not found by a planner, but by looking along it.
                 path.points.insert(0, here);
             }
             path
@@ -1266,10 +1304,12 @@ impl Navigator {
             }
         }
         match plan {
-            Ok(path)
-                if path.points.len() >= 2 && self.controller.set_path(&path.points).is_ok() =>
-            {
-                self.path = path.points;
+            Ok(path) if path.points.len() >= 2 => {
+                let before = std::mem::replace(&mut self.path, path.points);
+                if !self.follow_stretch() {
+                    self.path = before;
+                    return false;
+                }
                 let left = self.path.windows(2);
                 let left: f64 = left.map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
                 if left < self.nearest.0 - SHUT.0 {
@@ -1290,6 +1330,10 @@ impl Navigator {
             .controller
             .set_moving_margin(self.config.controller.moving_margin);
         let followed = std::mem::replace(&mut self.timed, (time, false)).1;
+        if !self.is_plain() {
+            self.kept = None;
+            return;
+        }
         if let Some((way, step)) = self.timed_way(pose, time) {
             let same = |p: &Pose2D, q: &Pose2D| (p.x, p.y) == (q.x, q.y);
             let long = (PAUSE / step).ceil() as usize;
@@ -1332,13 +1376,18 @@ impl Navigator {
     fn is_in_the_way(&self, pose: Pose2D, time: f64) -> bool {
         let here = Point2D::new(pose.x, pose.y);
         let moving = self.tracker.obstacles(time);
-        let room = self.config.robot_radius + BUSY_COST.1;
+        let room = self.reach() + BUSY_COST.1;
         moving.iter().any(|o| passes_by(o, here, room))
     }
 
     /// Stop and turn to `heading`.
     fn face(&self, heading: f64, state: &RobotState) -> (f64, f64) {
-        let error = self.yaw_error(heading, state);
+        // Without room it stays as it is.
+        self.face_by(self.turn_error(heading, state).unwrap_or(0.0))
+    }
+
+    /// Stop and turn by `error`.
+    fn face_by(&self, error: f64) -> (f64, f64) {
         let (gain, fastest, accel, enough) = FACING;
         let wanted = if error.abs() > enough {
             (gain * error).clamp(-fastest, fastest)
@@ -1374,7 +1423,7 @@ impl Navigator {
         let ahead = &self.path[self.nearest_on_path(here)..];
         let (mut gone, mut last_in, mut target) = (0.0, None, ahead.len() - 1);
         let mut beyond = false;
-        let room = self.config.robot_radius + BUSY_COST.1;
+        let room = self.reach() + BUSY_COST.1;
         for (k, p) in ahead.iter().enumerate() {
             if k > 0 {
                 gone += away(&ahead[k - 1], p);
@@ -1406,7 +1455,7 @@ impl Navigator {
             Point2D::new(high.x + more, high.y + more),
         );
         let config = TimedPlannerConfig {
-            robot_radius: self.config.robot_radius,
+            robot_radius: self.reach(),
             cost_penalty: self.config.planner.cost_penalty,
             margin: TIMED_ROOM.0,
             comfort: TIMED_ROOM.1,
@@ -1440,7 +1489,7 @@ impl Navigator {
                     && ahead.into_iter().all(|(n, p)| {
                         let cost = map.cost_at_world(p.x, p.y);
                         let clear = |(q, r): &(Point2D, f64)| {
-                            (p.x - q.x).hypot(p.y - q.y) - r - self.config.robot_radius > KEPT.2
+                            (p.x - q.x).hypot(p.y - q.y) - r - self.reach() > KEPT.2
                         };
                         cost.is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
                             && at(n as f64 * k.step).iter().all(clear)
@@ -1457,6 +1506,7 @@ impl Navigator {
                     .or_else(|| kept.filter(|k| k.1 .1).map(|k| k.0))
             }
         };
+        let found = found.filter(|(way, _)| self.corners_fit_along(way));
         self.kept = found.as_ref().map(|(way, step)| KeptWay {
             way: way.clone(),
             step: *step,
@@ -1475,7 +1525,11 @@ impl Navigator {
         self.controller
             .set_pending_commands(self.pending.iter().copied());
         self.controller.set_speed_limit(self.allowed).ok()?;
-        let local = grid(self.local.costmap()).ok()?;
+        let mut local = grid(self.local.costmap()).ok()?;
+        if let Some(shape) = &self.shape {
+            let (blocked, close) = shape.local_headings();
+            local = local.with_headings(blocked, close).ok()?;
+        }
         let command = self
             .controller
             .compute_velocity_commands(state.pose, state.linear, state.angular, &local)
@@ -1489,6 +1543,10 @@ impl Navigator {
         let left = (goal.x - state.pose.x).hypot(goal.y - state.pose.y);
         let c = &self.config.controller;
         let speed = (2.0 * APPROACH_DECEL * left).sqrt().min(c.vx_max);
+        if !self.is_plain() {
+            // It may not be there yet.
+            return command;
+        }
         // Among moving obstacles slowing down may be on purpose.
         if v < STILL.0 || left > APPROACH_REACH || !self.tracker.obstacles(state.time).is_empty() {
             return command;
@@ -1505,6 +1563,9 @@ impl Navigator {
     fn is_hemmed_in(&self, pose: Pose2D) -> bool {
         let reach = self.config.robot_radius + HEMMED_IN.1;
         self.scan.as_ref().is_some_and(|s| {
+            if self.shape.is_some() {
+                return self.monitor.is_near(pose, &s.fixed, HEMMED_IN.1);
+            }
             let near = |p: &Point2D| (p.x - pose.x).hypot(p.y - pose.y) < reach;
             s.fixed.iter().any(near)
         })
@@ -1564,6 +1625,7 @@ impl Navigator {
         if let Some(seen) = &self.scan {
             mark(&mut self.local, seen, state.pose);
         }
+        self.see_corners();
         self.mark_global(state.pose);
         true
     }

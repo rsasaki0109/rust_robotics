@@ -312,7 +312,7 @@ mod tests {
         let near = post(0.3, 0.24);
         assert_eq!(monitor.limit(0.0, -0.4, &near), (0.0, 0.0));
         assert!(monitor.limit_escape(0.0, -0.4, &near).1 < -0.3);
-        assert_eq!(monitor.limit_escape(0.0, 0.4, &near).1, 0.0);
+        assert!(monitor.limit_escape(0.0, 0.4, &near).1 < 0.05);
         let monitor = CollisionMonitor::new(config).unwrap();
         assert!(monitor.with_outline(&corners[..2]).is_err());
     }

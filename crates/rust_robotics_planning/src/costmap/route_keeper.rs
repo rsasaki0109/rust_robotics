@@ -115,7 +115,9 @@ impl RouteKeeper {
         self.keep(costmap, start, routes.goal(), time, plan)
     }
 
-    fn keep(
+    /// The path to follow, given the `plan` that some other planner made from
+    /// `start` to `goal` at `time` \[s\].
+    pub fn keep(
         &mut self,
         costmap: &Costmap2D,
         start: Point2D,
