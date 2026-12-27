@@ -26,7 +26,9 @@
 //! `--queries`; for `compare` as well), `--tasks` (likewise those for a hand
 //! with fingers, which need the Panda as `--robot`), `--task-failures` (such
 //! tasks spoiled in one known way), `--failures` (likewise
-//! motions that cannot be planned, and whether the reason is told), `--stranded`
+//! motions that cannot be planned, and whether the reason is told),
+//! `--constraint-failures` (likewise motions that have to keep a constraint, printed at
+//! once and only for us), `--stranded`
 //! (likewise drives that do not arrive). `replay DIR` compares costmaps on recorded scans. With no subcommand it runs `export` then `compare`.
 
 use std::error::Error;
@@ -56,6 +58,8 @@ use rust_robotics::planning::costmap::{
 };
 use serde_json::{json, Value};
 
+#[path = "parity_support/constraint_failures.rs"]
+mod constraint_failures;
 #[path = "parity_support/control.rs"]
 mod control;
 #[path = "parity_support/failures.rs"]
@@ -88,6 +92,7 @@ struct Options {
     only_servo: bool,
     only_tasks: bool,
     only_failures: bool,
+    only_constraint_failures: bool,
     only_task_failures: bool,
     only_stranded: bool,
     runs: usize,
@@ -108,6 +113,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         only_servo: false,
         only_tasks: false,
         only_failures: false,
+        only_constraint_failures: false,
         only_task_failures: false,
         only_stranded: false,
         runs: 12,
@@ -174,6 +180,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--servo" => options.only_servo = true,
             "--tasks" => options.only_tasks = true,
             "--failures" => options.only_failures = true,
+            "--constraint-failures" => options.only_constraint_failures = true,
             "--task-failures" => options.only_task_failures = true,
             "--stranded" => options.only_stranded = true,
             "--jerk" => {
@@ -1390,6 +1397,9 @@ fn export(options: &Options) -> Result<()> {
     }
     if options.only_stranded {
         return stranded::export(&options.dir, options.queries, options.seed);
+    }
+    if options.only_constraint_failures {
+        return constraint_failures::run(&options.robot, options.queries, options.seed);
     }
     if options.only_failures {
         export_moveit(&options.dir, options)?;

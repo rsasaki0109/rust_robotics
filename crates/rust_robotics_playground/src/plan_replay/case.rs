@@ -340,7 +340,10 @@ impl Case {
         };
         match of_start.map(|p| &p.reason) {
             Some(
-                Reason::StartBeyondLimits(_) | Reason::StartTouches(_) | Reason::AlwaysTouch(_),
+                Reason::StartBeyondLimits(_)
+                | Reason::StartTouches(_)
+                | Reason::StartBreaks(_)
+                | Reason::AlwaysTouch(_),
             ) => Show::Start,
             None if self.path.is_some() => Show::Path,
             _ => Show::Goal(0),
@@ -364,6 +367,25 @@ impl Case {
             }
             _ => self.start.clone(),
         }
+    }
+
+    /// Whether the constraints on the tool hold in a state, if there are any.
+    pub fn kept(&self, still: &Still) -> Option<String> {
+        let Record::Plan(record) = &self.record else {
+            return None;
+        };
+        if record.config.constraints.is_empty() {
+            return None;
+        }
+        let broken: Vec<String> = record
+            .broken_at(&still.q)
+            .iter()
+            .map(|b| b.to_string())
+            .collect();
+        Some(match broken.is_empty() {
+            true => "constraints kept".to_owned(),
+            false => broken.join(", "),
+        })
     }
 
     /// Names of what touches in a state, and of what it touches.

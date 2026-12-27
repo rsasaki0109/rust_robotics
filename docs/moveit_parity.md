@@ -36,7 +36,7 @@ cargo run --release -p rust_robotics --example headless_arm_servo --features man
 # Carry a tray no faster than what lies on it can stand
 cargo run --release -p rust_robotics --example headless_arm_load --features manipulation
 
-# Five plans that fail: why, and what helps
+# Seven plans that fail: why, and what helps
 cargo run --release -p rust_robotics --example headless_arm_explain --features manipulation
 
 # Tasks that fail: which step, why, and what helps
@@ -872,8 +872,45 @@ arm and the Panda, not used to develop this (`--failures --queries 100 --seed 5`
 - **Limits:** the cases are made up, one thing wrong in each, and the words to look
   for were chosen by us. That there is no way is never proven: it means that none was
   found. MoveIt has tools of its own for a closer look, such as RViz; they are not
-  counted. Path constraints on single motions are not explained yet; those of a `Task` are, see
-  the next section.
+  counted.
+
+### When the tool has to keep to something
+
+With `ExplainConfig::constraints` it explains motions of `ConstrainedRrtConnect`: which
+constraint does not hold at the start or the goal and by how much, or that there is a way, but
+none that keeps them. It suggests a state or pose near by that keeps them, the tolerance that
+would do, an axis that points the other way, or another number of postures or iterations.
+
+```text
+The goal breaks a constraint: the tool is tilted by 22.9 deg, 3.0 deg are allowed.
+  Any of these helps, as was tried:
+  - turn the goal by 20.5 deg to roll -3.100, pitch -0.000, yaw 0.000
+  - let the tool tilt by 25.0 deg, not 3.0
+  - do without the constraint on the tilt of the tool
+```
+
+Motions over the divider of the scene above that work with the tool within 5.7° of upright, spoiled
+in one known way each: 20 of each kind on the example arm (`--constraint-failures
+--queries 160 --seed 11`) and on the Panda (`--seed 12`), not used to develop this.
+
+| What is wrong | Reason told | A suggestion works | Suggestions that work | Time, example arm / Panda (median) |
+|---|---|---|---|---|
+| Start tilted too far | 40/40 | 40/40 | 117 of 119 | 9 / 15 ms |
+| Goal pose tilted too far | 40/40 | 40/40 | 108 of 108 | 52 / 86 ms |
+| Goal joints tilted too far | 40/40 | 40/40 | 93 of 93 | 140 / 72 ms |
+| Axis the wrong way round | 40/40 | 40/40 | 80 of 80 | 8 / 15 ms |
+| No turning about the axis either | 40/40 | 40/40 | 91 of 91 | 972 / 78 ms |
+| Goal outside of the box to stay in | 40/40 | 40/40 | 64 of 65 | 228 / 1025 ms |
+| Box too low to get over the divider | 40/40 | 40/40 | 119 of 122 | 399 / 1385 ms |
+
+- **6 of 678 suggestions did not help** a planner with other random numbers: ways that keep a
+  constraint can be so narrow that finding one is a matter of luck. Each change of the goal or
+  of a constraint on the way is tried twice before it is suggested; for the start it is only
+  checked that the start itself is fine with it. With nothing wrong, nothing was found fault with in 40 of 40.
+- **The longest took 2.7 s.**
+- **Limits:** the cases are made up, one thing wrong in each. Nothing was compared with MoveIt here. One
+  constraint is changed at a time; if two are in the way at once, it may only
+  suggest to take something away.
 
 ### When a task fails
 
@@ -952,7 +989,7 @@ the start and in each posture at the goal, what touches there in red, where the 
 where it would work, and the joints between their limits. Try it plans again with a
 suggestion and moves the arm along the path. Of a task it shows
 each thing that stops the failing step, with the fingers and objects where they are by then, and
-plays all steps once they work. Seven failing plans and five failing tasks are built in. The page runs the same Rust code; the file is not
+plays all steps once they work. Nine failing plans and five failing tasks are built in. The page runs the same Rust code; the file is not
 sent anywhere, and needs neither the URDF nor its meshes. In Rust, `PlanRecord::read`,
 `plan` and `fixed` do the same.
 
@@ -966,13 +1003,13 @@ a time) and 7.4 s at most. 43 had
 the same text as natively. For one it suggested another direction to move the place in, as random
 searches part ways with the last digit of a sine.
 
-- **Limits:** a file is for the same version of the library. Constrained plans of single motions and
+- **Limits:** a file is for the same version of the library. Plans of
   two arms cannot be recorded yet. The limit of time (`max_time`) is left out when a file is planned again, as it
   would mean something else on another computer. The arm moves at an even pace there, not
   as it would with TOPP-RA. If no path was found for want of iterations or of a way, the
   page stands still while it searches; with the reasons in the file, as above, it need not.
 
-`headless_arm_explain` shows five plans and `headless_arm_task_explain` 14 tasks, and both write them to
+`headless_arm_explain` shows seven plans and `headless_arm_task_explain` 14 tasks, and both write them to
 files with `-- FOLDER`. To repeat the comparisons see steps 2g and 2i in
 [scripts/parity/README.md](../scripts/parity/README.md).
 
