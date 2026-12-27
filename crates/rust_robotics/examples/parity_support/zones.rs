@@ -181,8 +181,9 @@ struct Score {
     /// How far the robot's body got into the zone, and its centre \[m\].
     body: Vec<f64>,
     centre: Vec<f64>,
-    /// Fastest in the zone \[m/s\].
+    /// Fastest in the zone \[m/s\], and how far in it was faster than allowed \[m\].
     fastest: Vec<f64>,
+    faster: Vec<f64>,
     named: usize,
 }
 
@@ -195,12 +196,11 @@ fn score(kind: &str, problems: &[Value], results: &[Value]) -> Score {
         score.drives += 1;
         let z: Vec<f64> = (0..4).filter_map(|k| problem["zone"][k].as_f64()).collect();
         let (mut body, mut centre, mut fastest) = (0.0f64, 0.0f64, 0.0f64);
-        let mut last = 0.0;
+        let (mut last, mut faster) = (0.0, 0.0f64);
         let mut outside = kind != "inside";
         for step in r["track"].as_array().into_iter().flatten() {
             let v = |k: usize| step[k].as_f64().unwrap_or(0.0);
             let (t, x, y, speed) = (v(0), v(1), v(2), v(3));
-            last = t;
             let out = (z[0] - x).max(x - z[2]).max(0.0);
             let out = out.hypot((z[1] - y).max(y - z[3]).max(0.0));
             let within = (x - z[0]).min(z[2] - x).min(y - z[1]).min(z[3] - y);
@@ -215,8 +215,12 @@ fn score(kind: &str, problems: &[Value], results: &[Value]) -> Score {
                 centre = centre.max(within);
             }
             if within > 0.0 {
+                if speed.abs() > SLOW + 0.02 {
+                    faster += speed.abs() * (t - last);
+                }
                 fastest = fastest.max(speed.abs());
             }
+            last = t;
         }
         if r["solved"] == true {
             score.reached += 1;
@@ -225,7 +229,13 @@ fn score(kind: &str, problems: &[Value], results: &[Value]) -> Score {
         score.body.push(body);
         score.centre.push(centre);
         score.fastest.push(fastest);
-        let text = r["text"].as_str().unwrap_or("").to_lowercase();
+        score.faster.push(faster);
+        // Nav2's filters always say that they got their mask.
+        let lines = r["text"].as_str().unwrap_or("").lines();
+        let text: Vec<_> = lines
+            .filter(|l| !(l.contains("KeepoutFilter: ") || l.contains("SpeedFilter: ")))
+            .collect();
+        let text = text.join("\n").to_lowercase();
         let tells = |words: &[&str]| words.iter().all(|w| text.contains(w));
         score.named +=
             usize::from(tells(&["zone"]) || tells(&["keepout"]) || tells(&["filter", "goal"]));
@@ -249,7 +259,7 @@ pub fn compare(dir: &Path) -> Result<String> {
     let problems = read("problems.json")?;
     let problems = problems["problems"].as_array().cloned().unwrap_or_default();
     let mut text = format!(
-        "### Zones\n\nSlow means {SLOW} m/s of {TOP} m/s.\n\n| | | Arrived | Zone named | Median time | Body in the zone by more than 5 cm | Centre in it | Deepest body | Fastest in it |\n|---|---|---|---|---|---|---|---|---|\n"
+        "### Zones\n\nSlow means {SLOW} m/s of {TOP} m/s.\n\n| | | Arrived | Zone named | Median time | Body in the zone by more than 5 cm | Centre in it | Deepest body | Fastest in it | Driven too fast in it |\n|---|---|---|---|---|---|---|---|---|---|\n"
     );
     let all = [
         "results_rust.json",
@@ -280,9 +290,17 @@ pub fn compare(dir: &Path) -> Result<String> {
                 ),
                 false => String::new(),
             };
+            let faster = match slow {
+                true => format!(
+                    "median {:.2}, most {:.2} m",
+                    median(&s.faster),
+                    most(&s.faster)
+                ),
+                false => String::new(),
+            };
             writeln!(
                 text,
-                "| {title} | {} | {}/{} | {} | {:.1} s | {} | {} | {deepest} | {fastest} |",
+                "| {title} | {} | {}/{} | {} | {:.1} s | {} | {} | {deepest} | {fastest} | {faster} |",
                 results["planner"].as_str().unwrap_or("?"),
                 s.reached,
                 s.drives,

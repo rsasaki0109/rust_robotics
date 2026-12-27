@@ -14,8 +14,9 @@ Writes stranded/results_nav2.json. With `--double` it takes those of
 
 With `--zones` it takes those of `export --zones`, and Nav2 gets the keepout or
 speed filter in both costmaps, or the global one, as in its tutorials. Also with
-`--inflate` an inflation layer follows the keepout filter, which Nav2 leaves to
-its user; the answers go to results_nav2_inflated.json.
+`--inflate` an inflation layer follows the keepout filter, and the speed filter is
+in the local costmap, which is updated more often; Nav2 leaves both to its user.
+The answers go to results_nav2_inflated.json.
 """
 
 import argparse
@@ -66,7 +67,7 @@ def filter_params(folder, case, inflate):
     with open(os.path.join(get_package_share_directory("nav2_bringup"), "params/nav2_params.yaml")) as f:
         params = yaml.safe_load(f)
     if case["kind"] == "slow":
-        name, where = "speed_filter", ["global_costmap"]
+        name, where = "speed_filter", ["local_costmap" if inflate else "global_costmap"]
         plugin = {"plugin": "nav2_costmap_2d::SpeedFilter", "enabled": True,
                   "filter_info_topic": "/costmap_filter_info", "speed_limit_topic": "/speed_limit"}
         params["controller_server"]["ros__parameters"]["speed_limit_topic"] = "/speed_limit"
@@ -293,7 +294,7 @@ def main():
     parser.add_argument("--case", type=int)
     parser.add_argument("--double", action="store_true", help="the drives with two things wrong")
     parser.add_argument("--zones", action="store_true", help="the drives with zones")
-    parser.add_argument("--inflate", action="store_true", help="and zones to keep out of inflated")
+    parser.add_argument("--inflate", action="store_true", help="and Nav2 set up with more care")
     args = parser.parse_args()
     kind = "zones" if args.zones else "double_stranded" if args.double else "stranded"
     root = os.path.join(os.path.abspath(args.dir), kind)
@@ -319,7 +320,7 @@ def main():
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]
     with open(os.path.join(root, f"results_{name}.json"), "w") as f:
-        title = "Nav2, zones inflated" if args.inflate else "Nav2" if args.zones else "Nav2, result and log"
+        title = "Nav2, set up with care" if args.inflate else "Nav2" if args.zones else "Nav2, result and log"
         json.dump({"planner": title, "results": results}, f, indent=1)
 
 
