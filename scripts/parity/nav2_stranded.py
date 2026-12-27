@@ -9,7 +9,8 @@ and pose on the map have the case's fault, and take AMCL's place. Its text is
 all that a user can see: the result of the action and what Nav2 logs from the
 goal on, with warnings and errors from before.
 
-Writes stranded/results_nav2.json.
+Writes stranded/results_nav2.json. With `--double` it takes those of
+`export --double-stranded` instead, in double_stranded/.
 """
 
 import argparse
@@ -228,7 +229,7 @@ def run_case(root, index):
     answer = {"id": index, "solved": solved, "text": outcome + "\n" + "\n".join(clean), "time_ms": took * 1e3}
     with open(os.path.join(root, f"nav2_{index}.json"), "w") as f:
         json.dump(answer, f)
-    print(f"#{index} {case['kind']}: {outcome}", flush=True)
+    print(f"#{index} {' + '.join(f['kind'] for f in case.get('both', [case]))}: {outcome}", flush=True)
 
 
 def main():
@@ -236,8 +237,9 @@ def main():
     parser.add_argument("dir", nargs="?", default="target/parity")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--case", type=int)
+    parser.add_argument("--double", action="store_true", help="the drives with two things wrong")
     args = parser.parse_args()
-    root = os.path.join(os.path.abspath(args.dir), "stranded")
+    root = os.path.join(os.path.abspath(args.dir), "double_stranded" if args.double else "stranded")
     if args.case is not None:
         return run_case(root, args.case)
     with open(os.path.join(root, "problems.json")) as f:
@@ -253,7 +255,8 @@ def main():
                 del busy[domain]
             if domain not in busy and left:
                 busy[domain] = subprocess.Popen(
-                    [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))],
+                    [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))]
+                    + ["--double"] * args.double,
                     env={**os.environ, "ROS_DOMAIN_ID": str(domain)})
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]

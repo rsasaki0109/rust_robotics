@@ -68,6 +68,15 @@ pub struct Case {
 }
 
 impl Case {
+    pub fn json(&self, id: usize) -> Value {
+        json!({"id": id, "kind": self.kind, "known": self.known, "hidden": self.hidden,
+               "start": [self.start.x, self.start.y, self.start.yaw],
+               "goal": [self.goal.x, self.goal.y],
+               "pose_error": self.pose_error, "laser_yaw": self.laser_yaw,
+               "scan_shift": self.scan_shift, "base": self.base, "words": self.words,
+               "scans_until": self.scans_until.is_finite().then_some(self.scans_until)})
+    }
+
     fn cells(&self, hidden: bool) -> Vec<bool> {
         let hidden = if hidden { &self.hidden[..] } else { &[] };
         (0..WIDTH * HEIGHT)
@@ -100,6 +109,55 @@ fn room(cells: &[bool], x: f64, y: f64) -> f64 {
         }
     }
     best
+}
+
+/// Words for each reason: all of one list have to be in the text.
+pub fn words(kind: &str) -> Vec<Vec<&'static str>> {
+    match kind {
+        "goal_on_map" | "goal_seen" => vec![
+            vec!["goal", "lethal"],
+            vec!["goal", "occupied"],
+            vec!["goal", "in collision"],
+            vec!["stand at the goal"],
+            vec!["goal is closed in"],
+        ],
+        "narrow" => vec![vec!["wide"], vec!["narrow"], vec!["gap"]],
+        "shut" => vec![
+            vec!["no way", "not on the map"],
+            vec!["blocked"],
+            vec!["door"],
+        ],
+        "scans_stop" => vec![
+            vec!["scans", "stop"],
+            vec!["scan", "out of date"],
+            vec!["scan", "timeout"],
+            vec!["scan", "not been updated"],
+            vec!["scan", "too old"],
+        ],
+        "clock" => vec![
+            vec!["clock"],
+            vec!["timestamp"],
+            vec!["scan", "extrapolation"],
+        ],
+        "laser_turned" | "wrong_pose" => vec![
+            vec!["fit the map"],
+            vec!["not match"],
+            vec!["localiz", "lost"],
+        ],
+        "base_dead" => vec![
+            vec!["base", "not follow"],
+            vec!["base", "not mov"],
+            vec!["robot", "not mov"],
+            vec!["failed to make progress"],
+        ],
+        "base_reversed" => vec![
+            vec!["other way round"],
+            vec!["wrong way"],
+            vec!["opposite"],
+            vec!["revers", "turn"],
+        ],
+        _ => vec![],
+    }
 }
 
 /// Two rooms with furniture and a door between them.
@@ -199,47 +257,7 @@ pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
                 _ => {}
             }
         }
-        case.words = match kinds[0] {
-            "goal_on_map" | "goal_seen" => vec![
-                vec!["goal", "lethal"],
-                vec!["goal", "occupied"],
-                vec!["goal", "in collision"],
-                vec!["stand at the goal"],
-                vec!["goal is closed in"],
-            ],
-            "narrow" => vec![vec!["wide"], vec!["narrow"], vec!["gap"]],
-            "shut" => vec![vec!["not on the map"], vec!["blocked"], vec!["door"]],
-            "scans_stop" => vec![
-                vec!["scans", "stop"],
-                vec!["scan", "out of date"],
-                vec!["scan", "timeout"],
-                vec!["scan", "not been updated"],
-                vec!["scan", "too old"],
-            ],
-            "clock" => vec![
-                vec!["clock"],
-                vec!["timestamp"],
-                vec!["scan", "extrapolation"],
-            ],
-            "laser_turned" | "wrong_pose" => vec![
-                vec!["fit the map"],
-                vec!["not match"],
-                vec!["localiz", "lost"],
-            ],
-            "base_dead" => vec![
-                vec!["base", "not follow"],
-                vec!["base", "not mov"],
-                vec!["robot", "not mov"],
-                vec!["failed to make progress"],
-            ],
-            "base_reversed" => vec![
-                vec!["other way round"],
-                vec!["wrong way"],
-                vec!["opposite"],
-                vec!["revers", "turn"],
-            ],
-            _ => vec![],
-        };
+        case.words = words(kinds[0]);
         return case;
     }
 }
@@ -394,6 +412,15 @@ pub fn follow(case: &mut Case, truth: Pose2D, fix: &Fix) -> bool {
     true
 }
 
+/// For `scripts/parity/nav2_stranded.py`.
+pub fn write_problems(dir: &Path, problems: Vec<Value>) -> Result<()> {
+    write(
+        &dir.join("problems.json"),
+        serde_json::to_string_pretty(&json!({"resolution": RES, "width": WIDTH, "height": HEIGHT,
+            "radius": RADIUS, "range": RANGE, "beams": BEAMS, "longest": LONGEST, "problems": problems}))?,
+    )
+}
+
 pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let dir = dir.join("stranded");
     std::fs::create_dir_all(&dir)?;
@@ -442,22 +469,9 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
             .flat_map(|t| t.join().expect("no panic"))
             .collect()
     });
-    let problems: Vec<Value> = cases
-        .iter()
-        .enumerate()
-        .map(|(id, c)| {
-            json!({"id": id, "kind": c.kind, "known": c.known, "hidden": c.hidden,
-                   "start": [c.start.x, c.start.y, c.start.yaw], "goal": [c.goal.x, c.goal.y],
-                   "pose_error": c.pose_error, "laser_yaw": c.laser_yaw,
-                   "scan_shift": c.scan_shift, "base": c.base, "words": c.words,
-                   "scans_until": c.scans_until.is_finite().then_some(c.scans_until)})
-        })
-        .collect();
-    write(
-        &dir.join("problems.json"),
-        serde_json::to_string_pretty(&json!({"resolution": RES, "width": WIDTH, "height": HEIGHT,
-            "radius": RADIUS, "range": RANGE, "beams": BEAMS, "longest": LONGEST, "problems": problems}))?,
-    )?;
+    let problems = cases.iter().enumerate();
+    let problems = problems.map(|(id, c)| c.json(id)).collect();
+    write_problems(&dir, problems)?;
     write(
         &dir.join("results_rust.json"),
         serde_json::to_string_pretty(
