@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NavigatorConfig`, and tells what it took, what works differently, what is not used and which names look
   misspelt. The command `rr-nav` prints that and drives a simulated robot with it; `navigator_node`
   takes `NAVIGATOR_NAV2_PARAMS`. The new tab Your Robot does it in the browser, with a file dropped on it.
+- `rr-nav --check` and `navigation::nav2::check::Check` tell those who stay with Nav2 what is wrong with their
+  `nav2_params.yaml`: settings that keep it from starting, those that it ignores without a word, with the
+  right name, and those without effect. [`actions/check-nav2`](actions/check-nav2/README.md) does so on
+  GitHub and marks the lines. The names were asked of Nav2 1.3.14; `--parameters` takes those of another.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.

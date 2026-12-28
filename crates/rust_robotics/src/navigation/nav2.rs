@@ -21,6 +21,8 @@
 //!
 //! The parameters that come with Nav2 give the default [`NavigatorConfig`].
 
+pub mod check;
+
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::path::Path;
@@ -1012,9 +1014,9 @@ impl File {
 
     fn get(&self, node: &str, name: &str) -> Option<&str> {
         // A later one replaces an earlier one, and "/**" is for all nodes.
-        let mut found = self.entries.iter().filter(|e| e.name == name);
-        let own = found.clone().filter(|e| is_node(&e.node, node)).last();
-        match own.or_else(|| found.find(|e| e.node == "**")) {
+        let found = self.entries.iter().filter(|e| e.name == name);
+        let own = found.filter(|e| is_node(&e.node, node) || e.node == "**");
+        match own.last() {
             Some(e) => {
                 for e in self.entries.iter().filter(|o| o.name == name) {
                     if is_node(&e.node, node) || e.node == "**" {
@@ -1358,6 +1360,17 @@ collision_monitor:
         ] {
             assert!(warned(&params, setting, why), "{setting}\n{params}");
         }
+    }
+
+    #[test]
+    fn the_later_one_counts_as_in_nav2() {
+        let everywhere = |speed: f64| {
+            format!("/**:\n  ros__parameters:\n    FollowPath:\n      vx_max: {speed}\n")
+        };
+        let after = parse(&(SHIPPED.to_string() + &everywhere(0.3)));
+        assert_eq!(after.config.controller.vx_max, 0.3);
+        let before = parse(&(everywhere(0.3) + SHIPPED));
+        assert_eq!(before.config, parse(SHIPPED).config);
     }
 
     #[test]

@@ -1,0 +1,59 @@
+name: Check Nav2 parameters
+description: >-
+  Finds settings in nav2_params.yaml that Nav2 ignores without a word, and those that
+  keep it from starting. Needs no ROS.
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  files:
+    description: >-
+      Parameter files, one a line. All in the workspace with parameters for a server of
+      Nav2 by default.
+    default: ""
+  parameters:
+    description: >-
+      A file that scripts/parity/nav2_parameters.py wrote, for another version of Nav2
+      than that of ROS 2 Jazzy.
+    default: ""
+  strict:
+    description: Whether settings that Nav2 ignores let the check fail as well.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Which rr-nav it is
+      id: version
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../check-moveit/check.sh" version
+      env:
+        CHECK_PROGRAM: rr-nav
+
+    - name: Look for one that was built before
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/rr-nav
+        key: rr-nav-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.key }}
+
+    - name: Install Rust
+      if: steps.cache.outputs.cache-hit != 'true' && steps.version.outputs.cargo != 'true'
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build rr-nav
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../check-moveit/check.sh" build
+      env:
+        CHECK_PROGRAM: rr-nav
+
+    - name: Check
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../check-moveit/check.sh" check-nav2
+      env:
+        CHECK_PROGRAM: rr-nav
+        CHECK_FILES: ${{ inputs.files }}
+        CHECK_PARAMETERS: ${{ inputs.parameters }}
+        CHECK_STRICT: ${{ inputs.strict }}
