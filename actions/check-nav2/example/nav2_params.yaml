@@ -1,0 +1,9 @@
+# With three mistakes that people make, for the test of the action.
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    progress_checker_plugin: "progress_checker" # ignored: it is progress_checker_plugins
+    FollowPath:
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 1 # not read: it has to be 1.0
+      lookahed_dist: 0.8 # ignored: a letter is missing

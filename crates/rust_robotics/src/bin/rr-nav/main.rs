@@ -1,6 +1,8 @@
 //! Reads the parameter file of a robot that drives with Nav2 and tries it out,
 //! see `rr-nav --help`.
 
+mod check;
+
 use std::error::Error;
 use std::fs::File;
 use std::io::BufWriter;
@@ -29,8 +31,15 @@ Options:
   --from X,Y[,YAW]   with it: drive a made-up robot from here [m, rad]
   --to X,Y[,YAW]     to there; without YAW any heading will do
   --save FILE        record the drive, to look at in the playground (Drive Replay)
+  --check            only say what is wrong with the file for Nav2 itself: settings
+                     that keep it from starting, those that it ignores without a
+                     word, and those without effect; more files may follow
+  --strict           the same, and end with 1 if there are ignored ones as well
+  --parameters FILE  compare with these, which scripts/parity/nav2_parameters.py
+                     finds, and not with those of ROS 2 Jazzy
 
-Ends with 1 if the robot does not arrive, or with 2 if something could not be read.
+Ends with 1 if the robot does not arrive, or if Nav2 would not start with the file,
+or with 2 if something could not be read.
 ";
 
 /// Longest drive \[s\].
@@ -46,6 +55,11 @@ struct Options {
     from: Option<Vec<f64>>,
     to: Option<Vec<f64>>,
     save: Option<PathBuf>,
+    check: bool,
+    strict: bool,
+    parameters: Option<PathBuf>,
+    /// To check as well.
+    more: Vec<PathBuf>,
 }
 
 fn place(text: &str) -> Result<Vec<f64>> {
@@ -71,19 +85,34 @@ fn options() -> Result<Option<Options>> {
             "--from" => options.from = Some(place(&value()?)?),
             "--to" => options.to = Some(place(&value()?)?),
             "--save" => options.save = Some(value()?.into()),
+            "--check" => options.check = true,
+            "--strict" => (options.check, options.strict) = (true, true),
+            "--parameters" => options.parameters = Some(value()?.into()),
             _ if word.starts_with("--") => return Err(format!("there is no option {word}").into()),
             _ if options.file.as_os_str().is_empty() => options.file = word.into(),
-            _ => return Err(format!("one file is enough, what is {word}?").into()),
+            _ => options.more.push(word.into()),
         }
     }
     if options.file.as_os_str().is_empty() {
         return Ok(None);
+    }
+    if !options.check {
+        if let Some(more) = options.more.first() {
+            let more = more.display();
+            return Err(format!("one file is enough, what is {more}?").into());
+        }
+        if options.parameters.is_some() {
+            return Err("--parameters is for --check".into());
+        }
     }
     let drive = [
         options.map.is_some(),
         options.from.is_some(),
         options.to.is_some(),
     ];
+    if options.check && drive.contains(&true) {
+        return Err("--check does not drive".into());
+    }
     if drive.contains(&true) && drive.contains(&false) {
         return Err("a drive needs all of --map, --from and --to".into());
     }
@@ -194,6 +223,11 @@ fn run() -> Result<bool> {
         print!("{HELP}");
         return Ok(true);
     };
+    if options.check {
+        let mut files = vec![options.file.clone()];
+        files.extend(options.more.iter().cloned());
+        return check::check(&files, options.parameters.as_deref(), options.strict);
+    }
     let params = Nav2Params::read(&options.file)?;
     println!("{params}");
     drive(&options, params)

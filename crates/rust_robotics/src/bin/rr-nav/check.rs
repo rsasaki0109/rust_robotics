@@ -1,0 +1,95 @@
+//! `rr-nav --check`: what is wrong with parameter files for Nav2 itself. On GitHub it
+//! marks the lines.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use rust_robotics::navigation::nav2::check::{Check, Known, Outcome};
+
+use super::Result;
+
+/// On one line, whatever the names in a file are made of.
+fn plain(text: &str) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The name of a file from the top of the checkout on GitHub, for its marks.
+fn on_github(file: &Path) -> Option<String> {
+    let top = std::env::var_os("GITHUB_WORKSPACE")?;
+    let top = Path::new(&top).canonicalize().ok()?;
+    let file = file.canonicalize().ok()?;
+    let name = plain(&file.strip_prefix(top).ok()?.to_string_lossy());
+    let name = name.replace('%', "%25").replace(':', "%3A");
+    Some(name.replace(',', "%2C"))
+}
+
+/// Whether all is well; an error if a file could not be looked at.
+pub fn check(files: &[PathBuf], parameters: Option<&Path>, strict: bool) -> Result<bool> {
+    let known = match parameters {
+        Some(file) => Known::parse(&std::fs::read_to_string(file)?)?,
+        None => Known::default(),
+    };
+    let github = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
+    let mut summary = String::new();
+    let (mut well, mut failed) = (true, 0);
+    for file in files {
+        let name = plain(&file.display().to_string());
+        let looked = std::fs::read_to_string(file).map_err(|e| e.to_string());
+        let looked = looked.and_then(|t| Check::parse(&t, &known).map_err(|e| e.to_string()));
+        println!("{name}:");
+        let _ = writeln!(summary, "\n### {}\n", name.replace('<', "&lt;"));
+        let check = match looked {
+            Ok(check) => check,
+            Err(e) => {
+                println!("could not be checked: {e}\n");
+                let _ = writeln!(summary, "could not be checked");
+                failed += 1;
+                continue;
+            }
+        };
+        println!("{check}\n");
+        well &= check.count(Outcome::Fails) == 0 && !(strict && check.count(Outcome::Ignored) > 0);
+        if !github {
+            continue;
+        }
+        let place = on_github(file);
+        if !check.findings.is_empty() {
+            summary.push_str("| | Line | Setting | |\n|---|---|---|---|\n");
+        }
+        for found in &check.findings {
+            let word = match found.outcome {
+                Outcome::Fails => "error",
+                Outcome::Ignored => "warning",
+                _ => "notice",
+            };
+            let (setting, what) = (plain(&found.setting), plain(&found.what));
+            let cell = |t: &str| {
+                t.replace('|', "\\|")
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+            };
+            let (line, row) = (found.line, (cell(&setting), cell(&what)));
+            let _ = writeln!(summary, "| {word} | {line} | `{}` | {} |", row.0, row.1);
+            if let Some(place) = &place {
+                let text = format!("{setting}: {what}").replace('%', "%25");
+                println!("::{word} file={place},line={line},title=rr-nav::{text}");
+            }
+        }
+        let last = check.to_string();
+        let _ = writeln!(summary, "\n{}", last.lines().last().unwrap_or(""));
+    }
+    let page = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|p| github && !p.is_empty());
+    if let Some(page) = page {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(page);
+        file?.write_all(summary.as_bytes())?;
+    }
+    if failed > 0 {
+        return Err(format!("{failed} could not be checked").into());
+    }
+    Ok(well)
+}

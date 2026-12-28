@@ -580,6 +580,53 @@ with each arrived at each of four goals in the depot map of Nav2, without a reco
 rooms of the browser page, where a box stands that is not on the map. That robot is
 round for the laser, does what it is told, and meets nobody.
 
+## Staying with Nav2: is the file right?
+
+Nav2 takes no notice of a name that it does not know. A setting that is misspelt, left over from an
+older version or one level too far left changes nothing, and nobody is told. A value of the wrong kind,
+`1` for `1.0`, stops a server with a message that names neither the file nor the line. `rr-nav --check`
+says both beforehand, without ROS:
+
+```text
+$ rr-nav nav2_params.yaml --check
+Nav2 does not start with these:
+  line 278, planner_server GridBased.plugin: there is no plugin nav2_navfn_planner/NavfnPlanner, it is nav2_navfn_planner::NavfnPlanner; the node does not start
+Nav2 takes no notice of these, and does not say so:
+  line 116, controller_server progress_checker_plugin: Nav2 has no such setting, it is progress_checker_plugins
+  line 166, controller_server FollowPath.stateful: Nav2 has no such setting there; general_goal_checker has
+Without effect, or less than it looks, because of other settings:
+  line 126, controller_server FollowPath.AckermannConstraints.min_turning_r: it is only read with motion_model: Ackermann, which is DiffDrive
+```
+
+It ends with 1 if something stops Nav2, and with `--strict` also if something is ignored. For every change
+of a repository there is a [GitHub Action](../actions/check-nav2/README.md) that marks the lines. In a
+program it is `navigation::nav2::check::Check::read(file)?`.
+
+**Where the names are from:** Nav2 itself. `scripts/parity/nav2_parameters.py` starts every server with
+every plugin that comes with it, and asks for its parameters: about 950 names with their kinds and
+defaults, for Nav2 1.3.14 of ROS 2 Jazzy. For another version run it there and give its output to
+`--parameters`.
+
+**Against Nav2:** `scripts/parity/nav2_check.py` gives a file to Nav2's servers and notes which of
+them fail to configure and which of the given names they never declared.
+
+| Files | Starts or not: same answer | Names that Nav2 ignores: found |
+|---|---|---|
+| Those of the 9 packages above and of Nav2 itself, 285 servers | 283; the other two use plugins that were not installed | 284 of 284 |
+| 300 with one mistake made at random, never seen before | 299 | 452 of 452 |
+| 300 others, after correcting that | 297 | 329 of 373; the 44 are all of one file, whose list of critics was gone |
+
+What was wrong in those four is corrected. Nothing was called ignored that Nav2 did read, where it can be told:
+the BT navigator lists whatever it is given, so for its names there is only the table.
+
+**What came of it:** each of the 35 published files has at least one setting that Nav2 1.3.14 ignores, the
+one that comes with Nav2 too (`docking_server controller.simulation_step`, which is
+`simulation_time_step`). With 15 of them at least one server does not start; 7 of those are in folders
+for ROS 2 Humble, whose names for plugins Jazzy no longer takes, and 8 are not.
+
+**What it cannot know:** plugins that do not come with Nav2, which it names and leaves alone; values
+that are filled in at launch; whether a good value is a wise one.
+
 ## When a drive fails
 
 `Navigator::explain` can be asked at any time, also after it has given up:

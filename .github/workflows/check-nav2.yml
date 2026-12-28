@@ -1,0 +1,72 @@
+name: Check Nav2 action
+
+# On all branches, as nothing else runs the action itself.
+on:
+  push:
+    paths:
+      - .github/workflows/check-nav2.yml
+      - actions/check-nav2/**
+      - actions/check-moveit/check.sh
+      - crates/rust_robotics/src/bin/rr-nav/**
+      - crates/rust_robotics/src/navigation/nav2/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  example:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: ubuntu-latest
+            container: ros:jazzy
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Finds the value that stops Nav2
+        id: wrong
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+
+      - name: Correct it
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.wrong.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          sed -i 's/desired_linear_vel: 1 /desired_linear_vel: 1.0 /' actions/check-nav2/example/nav2_params.yaml
+
+      - name: Lets the names pass that Nav2 ignores
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+
+      - name: Unless it is to be strict
+        id: strict
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+          strict: "true"
+
+      - name: Correct those as well
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.strict.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          sed -i -e 's/progress_checker_plugin: .*/progress_checker_plugins: ["progress_checker"]/' \
+            -e 's/lookahed_dist/lookahead_dist/' actions/check-nav2/example/nav2_params.yaml
+
+      - name: Nothing left to correct
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+          strict: "true"

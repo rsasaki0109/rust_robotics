@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# The steps of action.yml. To try it anywhere:
+# The steps of action.yml, and of the one in check-nav2. To try them anywhere:
 #   CHECK_CONFIG=my_moveit_config RR_ARM=path/to/rr-arm bash check.sh check
+#   CHECK_FILES=nav2_params.yaml RR_NAV=path/to/rr-nav bash check.sh check-nav2
 set -euo pipefail
 
 # Not a path from GitHub's expressions, which is a wrong one in containers.
 repository="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-program="${RR_ARM:-$HOME/.cache/rr-arm/rr-arm}"
+name="${CHECK_PROGRAM:-rr-arm}"
+if [[ "$name" == "rr-nav" ]]; then
+  program="${RR_NAV:-$HOME/.cache/rr-nav/rr-nav}"
+  features="planning,control"
+  crates=(rust_robotics{,_core,_planning,_control})
+else
+  program="${RR_ARM:-$HOME/.cache/rr-arm/rr-arm}"
+  features="manipulation"
+  crates=(rust_robotics{,_core,_manipulation,_optimization})
+fi
 output="${GITHUB_OUTPUT:-/dev/null}"
 
 # The Bash of macOS is an old one, and has no sha256sum on some machines.
@@ -13,14 +23,14 @@ sums() {
   if command -v sha256sum > /dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# What rr-arm is made of, and the system that it is made for.
+# What the program is made of, and the system that it is made for.
 version() {
   local key
   key="$(
     cd "$repository"
     {
-      find Cargo.toml Cargo.lock crates/rust_robotics{,_core,_manipulation,_optimization} \
-        \( -name '*.rs' -o -name 'Cargo.*' \) -type f | LC_ALL=C sort | while IFS= read -r file; do
+      find Cargo.toml Cargo.lock "${crates[@]/#/crates/}" \
+        \( -name '*.rs' -o -name '*.tsv' -o -name 'Cargo.*' \) -type f | LC_ALL=C sort | while IFS= read -r file; do
           echo "$file"
           cat "$file"
         done
@@ -34,14 +44,14 @@ version() {
 }
 
 build() {
-  local target="${RUNNER_TEMP:-/tmp}/rr-arm-build"
+  local target="${RUNNER_TEMP:-/tmp}/$name-build"
   (
     cd "$repository"
-    CARGO_TARGET_DIR="$target" cargo build --release --locked -p rust_robotics --bin rr-arm \
-      --no-default-features --features manipulation
+    CARGO_TARGET_DIR="$target" cargo build --release --locked -p rust_robotics --bin "$name" \
+      --no-default-features --features "$features"
   )
   mkdir -p "$(dirname "$program")"
-  find "$target/release" -maxdepth 1 -name 'rr-arm*' -type f ! -name '*.d' ! -name '*.pdb' \
+  find "$target/release" -maxdepth 1 -name "$name*" -type f ! -name '*.d' ! -name '*.pdb' \
     -exec cp {} "$(dirname "$program")/" \;
 }
 
@@ -124,7 +134,35 @@ check() {
   exit "$worst"
 }
 
+check_nav2() {
+  workspace="$(cd "${GITHUB_WORKSPACE:-.}" && pwd)"
+  cd "$workspace"
+  local options=(--check)
+  [[ "${CHECK_STRICT:-false}" == "true" ]] && options=(--strict)
+  [[ -n "${CHECK_PARAMETERS:-}" ]] && options+=(--parameters "$CHECK_PARAMETERS")
+  local files=() file given="${CHECK_FILES:-}"
+  if [[ -n "${given//[[:space:]]/}" ]]; then
+    while IFS= read -r file; do
+      [[ -n "${file//[[:space:]]/}" ]] && files+=("$file")
+    done <<< "$given"
+  else
+    # Those with parameters for a server of Nav2.
+    local servers='(controller|planner|smoother|behavior|recoveries|route|docking)_server|bt_navigator'
+    servers+='|(local|global)_costmap|velocity_smoother|collision_monitor|waypoint_follower'
+    while IFS= read -r -d '' file; do
+      ignored "$(dirname "$file")" && continue
+      grep -Eq "^[[:space:]]*/?($servers):" "$file" && grep -q "ros__parameters" "$file" && files+=("${file#"$workspace"/}")
+    done < <(find "$workspace" -name .git -prune -o \( -name '*.yaml' -o -name '*.yml' \) -type f -print0 | LC_ALL=C sort -z)
+    if [[ ${#files[@]} -eq 0 ]]; then
+      echo "::error title=rr-nav::There are no parameters of Nav2 in the workspace. Was it checked out?"
+      exit 2
+    fi
+  fi
+  "$program" "${files[@]}" "${options[@]}"
+}
+
 case "${1:-}" in
   version | build | check) "$1" ;;
-  *) echo "Usage: check.sh version|build|check" >&2; exit 2 ;;
+  check-nav2) check_nav2 ;;
+  *) echo "Usage: check.sh version|build|check|check-nav2" >&2; exit 2 ;;
 esac

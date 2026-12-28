@@ -200,49 +200,8 @@ pub(super) struct Settings(pub(super) Vec<(Vec<String>, String)>);
 
 impl Settings {
     pub(super) fn parse(text: &str) -> Self {
-        let mut found: Vec<(Vec<String>, String)> = Vec::new();
-        let mut path: Vec<(usize, String)> = Vec::new();
-        // The value of the last name goes on in the next line.
-        let mut open = false;
-        for line in text.lines() {
-            let line = without_comment(line);
-            let bare = line.trim();
-            if bare.is_empty() || bare == "---" {
-                continue;
-            }
-            if open {
-                if let Some((_, value)) = found.last_mut() {
-                    value.push(' ');
-                    value.push_str(bare);
-                    open = goes_on(value);
-                    if !open {
-                        *value = plain(value).to_string();
-                    }
-                }
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if let Some(item) = bare.strip_prefix("- ") {
-                // Belongs to the last name, which may be as far in.
-                if let Some((_, value)) = found.last_mut() {
-                    if !value.is_empty() {
-                        value.push(',');
-                    }
-                    value.push_str(plain(item));
-                }
-                continue;
-            }
-            let Some((name, value)) = bare.split_once(':') else {
-                continue;
-            };
-            path.retain(|(i, _)| *i < indent);
-            path.push((indent, plain(name).to_string()));
-            let names = path.iter().map(|(_, n)| n.clone()).collect();
-            let value = value.trim();
-            open = goes_on(value);
-            found.push((names, if open { value } else { plain(value) }.to_string()));
-        }
-        Self(found)
+        let found = lines(text).into_iter();
+        Self(found.map(|l| (l.path, plain(&l.value).into())).collect())
     }
 
     fn get(&self, path: &[&str]) -> Option<&str> {
@@ -251,10 +210,138 @@ impl Settings {
     }
 }
 
+/// A name in a YAML file.
+#[derive(Debug, Clone)]
+pub(super) struct Line {
+    /// Those that lead to it, and itself.
+    pub(super) path: Vec<String>,
+    /// As it is written, in quotes or brackets if it is. A list with an item in
+    /// each line is written in one here.
+    pub(super) value: String,
+    /// From 1.
+    pub(super) number: usize,
+}
+
+pub(super) fn lines(text: &str) -> Vec<Line> {
+    let mut found: Vec<Line> = Vec::new();
+    let mut path: Vec<(usize, String)> = Vec::new();
+    // The value of the last name goes on in the next line.
+    let mut open = false;
+    // Text whose lines are further in than this belongs to the last name.
+    let mut block: Option<usize> = None;
+    for (k, line) in text.lines().enumerate() {
+        let line = without_comment(line);
+        let bare = line.trim();
+        if bare.is_empty() || bare == "---" {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(last) = found.last_mut() {
+            if open {
+                last.value.push(' ');
+                last.value.push_str(bare);
+                open = goes_on(&last.value);
+                continue;
+            }
+            if block.is_some_and(|b| indent > b) {
+                last.value.push(' ');
+                last.value.push_str(bare);
+                continue;
+            }
+        }
+        block = None;
+        if bare == "-" || bare.starts_with("- ") {
+            // Belongs to the last name, which may be as far in.
+            if let Some(last) = found.last_mut() {
+                let item = bare[1..].trim();
+                let before = last.value.strip_suffix(']').unwrap_or("[");
+                let comma = if before == "[" { "" } else { ", " };
+                last.value = format!("{before}{comma}{item}]");
+            }
+            continue;
+        }
+        let named = bare.split_once(':');
+        let Some((name, value)) = named.filter(|_| !bare.starts_with(['[', '{'])) else {
+            // The value may begin below its name.
+            if let Some(last) = found.last_mut().filter(|l| l.value.is_empty()) {
+                last.value = bare.to_string();
+                open = goes_on(bare);
+            }
+            continue;
+        };
+        path.retain(|(i, _)| *i < indent);
+        path.push((indent, plain(name).to_string()));
+        let value = value.trim();
+        open = goes_on(value);
+        if value.starts_with(['|', '>']) {
+            block = Some(indent);
+        }
+        found.push(Line {
+            path: path.iter().map(|(_, n)| n.clone()).collect(),
+            value: value.to_string(),
+            number: k + 1,
+        });
+    }
+    let mut all = Vec::new();
+    found.into_iter().for_each(|l| spread(l, &mut all));
+    all
+}
+
+/// Mappings within one line are like those over several.
+fn spread(line: Line, all: &mut Vec<Line>) {
+    let inside = line.value.strip_prefix('{');
+    let Some(inside) = inside.and_then(|v| v.strip_suffix('}')) else {
+        all.push(line);
+        return;
+    };
+    let below: Vec<Line> = items(inside)
+        .iter()
+        .filter_map(|item| item.split_once(':'))
+        .map(|(name, value)| Line {
+            path: [&line.path[..], &[plain(name).to_string()]].concat(),
+            value: value.trim().to_string(),
+            number: line.number,
+        })
+        .collect();
+    all.push(Line {
+        value: String::new(),
+        ..line
+    });
+    below.into_iter().for_each(|l| spread(l, all));
+}
+
+/// What commas separate, outside of quotes and further brackets.
+pub(super) fn items(list: &str) -> Vec<&str> {
+    let (mut found, mut start) = (Vec::new(), 0);
+    let (mut deep, mut quote) = (0, None);
+    for (i, c) in list.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[' | '{') => deep += 1,
+            (None, ']' | '}') => deep -= 1,
+            (None, ',') if deep == 0 => {
+                found.push(list[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(list[start..].trim());
+    // There may be a comma after the last one.
+    if found.last() == Some(&"") {
+        found.pop();
+    }
+    found
+}
+
 /// Whether a list or text begins here that does not end.
 fn goes_on(value: &str) -> bool {
+    let more = |a: char, b: char| value.matches(a).count() > value.matches(b).count();
     match value.chars().next() {
-        Some('[') => value.matches('[').count() > value.matches(']').count(),
+        Some('[') => more('[', ']'),
+        Some('{') => more('{', '}'),
         Some(quote @ ('"' | '\'')) => value.matches(quote).count() == 1,
         _ => false,
     }
@@ -276,7 +363,7 @@ fn without_comment(line: &str) -> &str {
     line
 }
 
-fn plain(value: &str) -> &str {
+pub(super) fn plain(value: &str) -> &str {
     let value = value.trim();
     let within = |a: char, b: char| value.strip_prefix(a).and_then(|v| v.strip_suffix(b));
     within('"', '"')
@@ -386,6 +473,28 @@ fn read_pgm(data: &[u8], value: impl Fn(f64, bool) -> i8) -> Result<Image, &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_are_read_however_they_are_written() {
+        let text = "a:\n  - 1 # one\n  - 'x, y'\nb: {c: 2, d: {e: [3, 4]}}\nf:\n  [5,\n   6]\ng: |\n  7: 8\nh: \"9\n  10\"\n";
+        let found = lines(text).into_iter();
+        let found: Vec<_> = found
+            .map(|l| (l.path.join("."), l.value, l.number))
+            .collect();
+        let expected = [
+            ("a", "[1, 'x, y']", 1),
+            ("b", "", 4),
+            ("b.c", "2", 4),
+            ("b.d", "", 4),
+            ("b.d.e", "[3, 4]", 4),
+            ("f", "[5, 6]", 5),
+            ("g", "| 7: 8", 8),
+            ("h", "\"9 10\"", 10),
+        ];
+        let expected = expected.map(|(n, v, k)| (n.to_string(), v.to_string(), k));
+        assert_eq!(found, expected);
+        assert_eq!(items("1, [2, 3], 'a, b',"), ["1", "[2, 3]", "'a, b'"]);
+    }
 
     /// A folder that goes away again.
     struct Folder(PathBuf);

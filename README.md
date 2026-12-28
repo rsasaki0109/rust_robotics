@@ -30,6 +30,7 @@ to try in your browser.
 | Two things are wrong, and you find them one by one | Both at once, if the robot has met both | Both named: 27 of 40 drives, Nav2 2; 82 of 82 arm tasks, MoveIt 13 (more for [drives](docs/nav2_parity.md#when-two-things-are-wrong-at-once), [tasks](docs/moveit_parity.md#when-a-task-fails)) |
 | It happened once on the robot and never again | [One file replays the drive](docs/nav2_parity.md#the-same-drive-again), without robot, simulator or ROS | Two recorded drives gave the same commands bit for bit |
 | Moving off Nav2 means setting up the robot again | [`rr-nav nav2_params.yaml`](docs/nav2_parity.md#with-the-parameters-of-nav2) takes its shape, limits and tolerances over, and lists what it does not | All 35 parameter files of 9 published packages read, 140 of 140 simulated drives with them arrived |
+| Nav2 ignores a misspelt setting and says nothing | [`rr-nav nav2_params.yaml --check`](docs/nav2_parity.md#staying-with-nav2-is-the-file-right) names the line and the right spelling, for those who stay with Nav2 | Each of 35 published files had such a setting, and 15 keep a server of Nav2 1.3.14 from starting |
 | A setup assistant before the first motion | [`rr-arm robot.urdf`](#your-arm-from-nothing-but-its-urdf), and it plans | Right arm chosen on 42 of 44 robots it had never seen, 0.3 s each |
 | The SRDF lets the robot hit itself | [It finds the pairs of links and corrects the file](docs/moveit_parity.md#an-srdf-that-misses-collisions), for MoveIt too | 13 of 59 published combinations had this |
 | Navigation takes a whole computer | One process | 30 MB on a map of 100 m x 100 m, Nav2 347 to 701 MB; 8 % of a core on one of 200 m, Nav2 122 % or more ([more](docs/nav2_parity.md#memory)) |
@@ -133,6 +134,9 @@ your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/READ
 - uses: actions/checkout@v4
 - uses: rsasaki0109/rust_robotics/actions/check-moveit@main
 ```
+
+**Staying with Nav2?** The same for its parameters, whose misspelt names it ignores without a word: the
+[GitHub Action](actions/check-nav2/README.md) `rsasaki0109/rust_robotics/actions/check-nav2@main`.
 
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
 and the same happens in the browser. Drag the tool, and the arm plans its way there;
