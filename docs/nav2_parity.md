@@ -787,7 +787,36 @@ critic that prefers going forwards, after Nav2 had failed at bays with it:
   up in a dead end, and one was still going to and fro in an alley after 120 s; left alone it got there after 371 s.
 - **Limits.** Differential drive only. Room is known to about 2 cm, so where less than 3 cm are left
   it may not find a way that exists. An update takes 1.6 ms in the median, about as for a round robot.
-  Nothing here moved, and it has not driven a real robot.
+  Nothing here moved (the next section has people), and it has not driven a real robot.
+
+### Among people
+
+40 drives of such robots, ten of each kind, among people who walk at 0.3 to 0.8 m/s and never
+give way; who runs into the robot stands for a second and turns round (`--long-people --queries 40
+--seed 9`, then `nav2_stranded.py --long-people --jobs 1`, also with `--careful`; that seed was not
+used to choose anything). The robots drive at 0.5 m/s at most, so not every contact can be avoided.
+
+| | Nav2 | Nav2, set up with care | **ours** |
+|---|---|---|---|
+| Arrived | 37 of 40 | 33 of 40 | 38 of 40 |
+| Arrived without touching anyone or anything | 6 of 40 | 5 of 40 | **23 of 40** |
+| – across a room with three people | 0 of 10 | 0 of 10 | 6 of 10 |
+| – along a corridor with two people | 0 of 10 | 1 of 10 | 4 of 10 |
+| – through a door, people on both sides | 5 of 10 | 3 of 10 | 9 of 10 |
+| – out of a dead end, two people pass its mouth | 1 of 10 | 1 of 10 | 4 of 10 |
+| Touched someone while moving, times in all | 97 | 70 | **26** |
+| Someone walked into it while it stood | 17 | 11 | 1 |
+| Median time | **28.2 s** | 37.7 s | 36.4 s |
+
+- **Ours touches people less, but is not safe among them:** 17 of 40 drives still had a contact or
+  did not arrive. Nav2 with its shipped parameters is quicker.
+- **On 240 more drives**, ours only (seeds 1 to 4, 60 each), it arrived in 226, 147 of them without a contact.
+- **What did not help.** Many contacts are grazes of a centimetre or two, and in others the person had just
+  turned round and was expected elsewhere. We tried some 25 changes: looking further ahead, a higher price for
+  coming near, more room, more ways to dodge, a better guess of where a person's middle is. The
+  best one had 44 of 60 drives without a contact, against 37 before, but on 120 other drives it had 68 against
+  72 and arrived less often (109 against 115). None was kept; `Navigator` is as it was.
+- Nav2 did not come up in one drive of each set, which was repeated.
 
 ## In Gazebo, against all of Nav2
 

@@ -47,7 +47,8 @@ drives with places to keep out of or to go slowly in, `nav2_stranded.py --zones`
 filters on the same masks, and `--zones --inflate` for them with an inflation layer after the
 keepout filter. `--long` is for robots that are not round, `nav2_stranded.py --long` gives
 them to Nav2 with their footprint, and `--long --careful` with the planner and settings that
-its documentation advises for them.
+its documentation advises for them. `--long-people` puts such robots among people who do not
+give way, also with `--careful`; use `--jobs 1`, since Nav2's control loop slows down otherwise.
 
 `--servo` likewise leaves out everything but the servo tasks. Step 2e also
 needs the `moveit` folder of a full export, and runs the velocities in `servo/`, or
