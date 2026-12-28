@@ -339,7 +339,7 @@ impl Navigator {
     /// from its outline the robot must keep each.
     fn obstacles_near(&self, p: Pose2D, reach: f64) -> Vec<(f64, f64, f64)> {
         let map = self.local.costmap();
-        let coarse = -1.0 * map.resolution();
+        let coarse = -map.resolution();
         let points = self.scan.iter().flat_map(|s| &s.fixed);
         let points = points.map(|q| (q.x, q.y, PADDING));
         let cells = map.data().iter().enumerate();
