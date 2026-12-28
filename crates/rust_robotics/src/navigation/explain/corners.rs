@@ -268,6 +268,10 @@ impl Navigator {
             blob.iter().for_each(|&c| left[c] = false);
             blobs.push(blob);
         }
+        if blobs.is_empty() {
+            // It is not for these things that it could not turn.
+            return None;
+        }
         // Then what turns out not to matter is put back.
         for k in (0..blobs.len()).rev() {
             let mut with = left.clone();
