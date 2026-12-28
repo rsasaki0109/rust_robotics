@@ -13,8 +13,8 @@ use localizer::{compose, yaw_of, Localizer, Odometry};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
-    record::Recorder, tiles::TileFiles, zones::Zones, Footprint, Goal, NavigationStatus, Navigator,
-    NavigatorConfig, OccupancyMap, RobotState, Scan,
+    nav2::Nav2Params, record::Recorder, tiles::TileFiles, zones::Zones, Footprint, Goal,
+    NavigationStatus, Navigator, NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
 use safe_drive::{
     context::Context,
@@ -54,11 +54,13 @@ fn number(name: &str, default: f64) -> Result<f64, DynError> {
     }
 }
 
-fn configuration() -> Result<NavigatorConfig, DynError> {
-    let d = NavigatorConfig::default();
+/// What is set in the environment, over what is in `d`.
+fn configuration(d: NavigatorConfig) -> Result<NavigatorConfig, DynError> {
     let c = d.controller.clone();
     let footprint = match text("NAVIGATOR_FOOTPRINT", "").trim() {
-        "" => None,
+        // A radius that is given replaces the outline in a file.
+        "" if env::var("NAVIGATOR_ROBOT_RADIUS").is_ok() => None,
+        "" => d.footprint.clone(),
         corners => {
             Some(Footprint::from_nav2(corners).map_err(|e| format!("NAVIGATOR_FOOTPRINT: {e}"))?)
         }
@@ -361,13 +363,33 @@ fn time_of_day() -> Result<f64, DynError> {
 }
 
 fn main() -> Result<(), DynError> {
-    let config = configuration()?;
+    // What the robot had for Nav2 comes first, the environment after it.
+    let nav2 = match text("NAVIGATOR_NAV2_PARAMS", "") {
+        file if file.is_empty() => None,
+        file => Some(Nav2Params::read(file)?),
+    };
+    let of_nav2 = |topic: fn(&Nav2Params) -> &Option<String>, usual: &str| {
+        let topic = nav2.as_ref().and_then(|p| topic(p).clone());
+        topic.unwrap_or(usual.to_string())
+    };
+    let odom_topic = text("NAVIGATOR_ODOM_TOPIC", &of_nav2(|p| &p.odom_topic, "/odom"));
+    let scan_topic = text("NAVIGATOR_SCAN_TOPIC", &of_nav2(|p| &p.scan_topic, "/scan"));
+    let config = configuration(nav2.as_ref().map(|p| p.config.clone()).unwrap_or_default())?;
     let period = config.controller.model_dt;
     let use_sim_time = text("NAVIGATOR_USE_SIM_TIME", "false") == "true";
     let pose_topic = text("NAVIGATOR_POSE_TOPIC", "/amcl_pose");
 
     let zones = match text("NAVIGATOR_ZONES", "") {
-        file if file.is_empty() => Zones::new(),
+        file if file.is_empty() => match &nav2 {
+            Some(p) if p.zones_missing => {
+                return Err(format!(
+                    "NAVIGATOR_NAV2_PARAMS has zones that cannot be read, so that NAVIGATOR_ZONES is needed\n{p}"
+                )
+                .into());
+            }
+            Some(p) => p.zones.clone(),
+            None => Zones::new(),
+        },
         file => Zones::from_nav2(file)?,
     };
 
@@ -403,6 +425,13 @@ fn main() -> Result<(), DynError> {
         reliability: ReliabilityPolicy::BestEffort,
         ..Default::default()
     };
+    let logger = Logger::new("navigator_node");
+    if let Some(p) = &nav2 {
+        pr_info!(logger, "settings made for Nav2\n{}", p);
+        for c in &p.cautions {
+            pr_warn!(logger, "{}: {}", c.setting, c.why);
+        }
+    }
     let state = Rc::new(RefCell::new(Node {
         config,
         zones,
@@ -427,7 +456,7 @@ fn main() -> Result<(), DynError> {
         paths: node.create_publisher("/planned_path", Some(latched()))?,
         statuses: node.create_publisher("/navigation_status", Some(latched()))?,
         explanations: node.create_publisher("/navigation_explanation", Some(latched()))?,
-        logger: Logger::new("navigator_node"),
+        logger,
     }));
 
     let mut selector = ctx.create_selector()?;
@@ -453,13 +482,13 @@ fn main() -> Result<(), DynError> {
     }
     subscribe!(
         nav_msgs::msg::Odometry,
-        &text("NAVIGATOR_ODOM_TOPIC", "/odom"),
+        &odom_topic,
         Some(sensor()),
         |node, msg| node.on_odometry(&msg)
     );
     subscribe!(
         sensor_msgs::msg::LaserScan,
-        &text("NAVIGATOR_SCAN_TOPIC", "/scan"),
+        &scan_topic,
         Some(sensor()),
         |node, msg| node.on_scan(&msg)
     );

@@ -17,6 +17,9 @@ cargo run --release -p rust_robotics --example headless_navigator --features "pl
 # Drives that fail, why, and what helps; recorded and done again
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
 
+# With the parameter file of a robot that has Nav2
+cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map map.yaml --from 0,0 --to 5,2
+
 # Closed loop: costmap + cost-aware A* + Regulated Pure Pursuit
 cargo run --release -p rust_robotics --example headless_costmap_navigation --features "planning,control"
 
@@ -33,6 +36,7 @@ or if the robot body comes closer to an obstacle than its radius.
 
 | Nav2 | RustRobotics | Status |
 |---|---|---|
+| `nav2_params.yaml` | `navigation::nav2::Nav2Params`, `rr-nav`, `NAVIGATOR_NAV2_PARAMS` | done, see [with the parameters of Nav2](#with-the-parameters-of-nav2) |
 | `costmap_2d::Costmap2D` (cost semantics 0/253/254/255) | `planning::costmap::Costmap2D` | done |
 | `LayeredCostmap`, `Layer` plugin API (`updateBounds` / `updateCosts`) | `LayeredCostmap`, `Layer` trait | done |
 | `StaticLayer` (trinary, `lethal_cost_threshold`, `track_unknown_space`, `use_maximum`) | `StaticLayer` | done |
@@ -528,6 +532,49 @@ them. It has no clock, threads or middleware.
 - **Limits:** a robot with differential drive and one planar laser. The
   map cannot be replaced while running. It has not driven a real robot.
 
+## With the parameters of Nav2
+
+A robot that drives with Nav2 has a `nav2_params.yaml` of a few hundred lines. `rr-nav` reads it,
+without ROS, and says what becomes of it:
+
+```text
+$ cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml \
+    --map depot.yaml --from 0,0 --to 5,0,1.5
+Taken over:
+  local_costmap robot_radius: 0.22 -> robot_radius
+  controller_server FollowPath.vx_max: 0.5 -> controller.vx_max
+  velocity_smoother max_accel: 2.5 -> controller.ax_max
+  ...
+Mind:
+  local_costmap inflation_layer.inflation_raduis: this looks like inflation_radius misspelt; Nav2 takes no notice of it either
+Not used:
+  controller_server (81 settings): tuning of Nav2's own; the planner and controller here are others and need none
+  ...
+Arrived at (4.92, -0.01) after 14.9 s and 4.9 m, 0 recoveries
+```
+
+In a program it is `Nav2Params::read(file)?.config`, for `navigator_node` it is
+`NAVIGATOR_NAV2_PARAMS`.
+
+- **Taken:** footprint or radius with padding; limits of MPPI, DWB, Regulated Pure Pursuit,
+  Graceful and what a Rotation Shim turns for, cut off by the velocity smoother; tolerances and the
+  progress checker; inflation; ranges and topic of the scan; unknown space; speeds of the spin; the
+  approach polygon of the collision monitor; keepout and speed zones, if the servers of their masks are
+  in the file. The file that comes with Nav2 (Jazzy) gives our defaults, exactly.
+- **Said under "Mind":** what the robot will do differently (no driving sideways, no depth cameras, one
+  scan, no stop and slowdown polygons, no behavior trees in XML), and what looks wrong: misspelt
+  names, inflation that ends inside the robot, another shape in each costmap.
+- **Everything else** is listed as not used, with the reason. `cost_scaling_factor` is doubled, since
+  costs count differently here.
+- A tolerance below 0.1 m becomes 0.1 m. The robot still tries for 0.05 m, but does not go back and forth
+  for it: with 0.03 m and the shape of a 1 m robot it did so for half an hour.
+
+Tried with all 35 parameter files in 9 packages of ROS 2 Jazzy that bring some (Clearpath, TurtleBot 3
+and 4, Neobotix, Raspberry Pi Mouse, RTAB-Map demos, Vector Pursuit; many of a package are alike). The
+first version failed on 12 of them, over ways to write a footprint. Now all are read, and a simulated robot
+with each arrived at each of four goals in the depot map of Nav2, without a recovery. That robot is
+round for the laser, does what it is told, and meets nobody.
+
 ## When a drive fails
 
 `Navigator::explain` can be asked at any time, also after it has given up:
@@ -810,12 +857,18 @@ used to choose anything). The robots drive at 0.5 m/s at most, so not every cont
 
 - **Ours touches people less, but is not safe among them:** 17 of 40 drives still had a contact or
   did not arrive. Nav2 with its shipped parameters is quicker.
-- **On 240 more drives**, ours only (seeds 1 to 4, 60 each), it arrived in 226, 147 of them without a contact.
+- **On 600 more drives**, ours only (seeds 1 to 4 and 15 to 20, 60 each), it arrived in 572, 367 of them without a contact.
 - **What did not help.** Many contacts are grazes of a centimetre or two, and in others the person had just
   turned round and was expected elsewhere. We tried some 25 changes: looking further ahead, a higher price for
   coming near, more room, more ways to dodge, a better guess of where a person's middle is. The
   best one had 44 of 60 drives without a contact, against 37 before, but on 120 other drives it had 68 against
-  72 and arrived less often (109 against 115). None was kept; `Navigator` is as it was.
+  72 and arrived less often (109 against 115).
+- **Nor did another design.** Commands that leave a way out whether people go on, stop or turn back, and waiting where
+  the way ahead would meet someone, had 156 of 240 drives without a contact against 147 before, but on 360
+  others 216 against 220: 47 better, 51 worse. None of all this was kept; `Navigator` is as it was.
+- **How much there is to gain.** Told where everyone really is and how fast, that design without the waiting
+  had 167 of 240, and told all that they will do, 175. Better sensing and prediction alone would therefore not bring it
+  near 240 either: they walk faster than the robot can get away, and in the corridor there is often no room to pass.
 - Nav2 did not come up in one drive of each set, which was repeated.
 
 ## In Gazebo, against all of Nav2
