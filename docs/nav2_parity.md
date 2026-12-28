@@ -647,7 +647,63 @@ The 35 published files below, changed over without another look:
 | Humble, Lyrical | 64, in 29 files | 0 |
 
 This is about starting, not about driving: whether the robot drives as well as before is to be tried.
-Behavior trees and code of your own are not looked at.
+Code of your own is not looked at. Behavior trees are, see [the next section](#behavior-trees).
+
+### Behavior trees
+
+The same for the trees that Nav2 drives by, `rr-nav tree.xml --check`, with the same options, page and
+GitHub Action:
+
+```text
+$ rr-nav navigate.xml --check
+Nav2 does not take the tree, or a drive ends there:
+  line 14, Spin spin_distance: Spin has no such port, only error_code_id, is_recovery, server_name, server_timeout, spin_dist, time_allowance
+Nav2 takes no notice of these, and does not say so:
+  line 8, ComputePathToPose goal: nothing in the tree writes {gaol}, nor does the navigator; it is {goal}
+  line 16, Wait wait_duration: Nav2 reads only 2 of 2,5
+```
+
+It finds nodes and ports that this version does not have, ports that are missing, values that Nav2 does not
+read as they are meant, variables that nothing writes or that are used for two kinds of things, wrong numbers of nodes
+inside of a node, trees that are not there or use themselves, and tags that do not close. Some things that Nav2 does
+silently, which we did not know before:
+
+- **Jazzy and Kilted drive with another tree** if the one with the name `MainTree` is missing in your file:
+  with the `MainTree` that they have read before, which is the default one. The drive looks normal. Lyrical does the same
+  with the names of the trees that it brings.
+- A number with something behind it, `2,5` or `5 s`, is read up to there. In Humble a value that is no number at all
+  is taken as if it were not there.
+- `_skipif` for `_skipIf`: from Jazzy on, wrong names with `_` in front are ignored.
+
+**Before you change over:** the trees that come with Nav2 for Humble, Jazzy and Kilted, as they are, in the Nav2 of
+Lyrical: it takes 26 of 38. The other 12 have nodes with another name now, such as `IsPathValid`, which is `ValidatePath`. All
+38 load after `--upgrade-from VERSION --nav2 lyrical --fix`. That also writes down what was the default before and
+is not any more: `RoundRobin` started again after its last recovery, and in Lyrical it only does so with
+`wrap_around="true"`. Nav2 takes the old tree without a word, and gives up once each recovery was tried.
+
+**Against Nav2:** which nodes and ports there are was asked of the libraries of each version
+(`scripts/parity/nav2_trees.py`). `scripts/parity/nav2_tree_check.py` then has the real `bt_navigator` drive with a tree,
+with made-up servers around it, and notes whether it takes it. Same answer as the check:
+
+| Trees | Humble | Jazzy | Kilted | Lyrical |
+|---|---|---|---|---|
+| The 54 that come with the four versions, and 246 made by hand | 300 of 300 | 298 | 298 | 298 |
+| 213 with a value or a script to be read | 211 | 209 | 209 | 209 |
+| 150 with one mistake made at random, never seen before | 148 | 148 | 148 | 150 |
+
+In one process Nav2 keeps trees and the kinds of variables of the files before. That is what the six
+differences in the last row are: each tree in a process of its own, Nav2 agrees with the check on all. So are the two in the
+first row. What the check misses in the second are scripts with variables that do not exist. Two earlier rounds with
+random mistakes had shown us rules that we had missed, such as variables for the name of a service, which has to be there when the tree
+is loaded; in the round before the last, 583 of 600 answers were the same before we added those.
+
+1005 trees that `--fix` had written, corrected or changed over, went back to Nav2: 1003 times the same answer, and the other two
+met the same leftovers. The 50 changed over from an older version all load.
+
+**What it cannot know:** nodes of your own, which it names and leaves alone; files that a tree includes;
+whether the servers with those names run on your robot. Scripts (`_skipIf`, `Script`) are only looked at for an
+end that is missing, not for variables that do not exist. A variable is not followed into a subtree to see
+whether both use it for the same kind of thing. And a tree that loads can still be a bad one.
 
 ### How it knows
 

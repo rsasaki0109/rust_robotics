@@ -4,7 +4,7 @@ use std::fmt;
 
 use super::super::super::files::{lines, plain, without_comment};
 use super::RoboticsResult;
-use super::{Check, Finding, Known, Outcome};
+use super::{trees, Check, Finding, Known, Outcome};
 
 /// What to write instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +79,19 @@ impl Check {
     ///
     /// Settings that were ignored so far take effect with that.
     pub fn correct(yaml: &str, known: &Known) -> RoboticsResult<Corrected> {
+        Self::correct_from(yaml, None, known)
+    }
+
+    /// The same for a file that was for another version so far: a behavior tree also
+    /// gets what it needs to do the same as before.
+    pub fn correct_from(
+        yaml: &str,
+        from: Option<&Known>,
+        known: &Known,
+    ) -> RoboticsResult<Corrected> {
+        if trees::is_tree(yaml) {
+            return trees::correct(yaml, from, known);
+        }
         let mut now = Corrected {
             text: yaml.to_string(),
             changes: Vec::new(),

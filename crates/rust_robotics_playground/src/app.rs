@@ -179,7 +179,11 @@ impl PlaygroundApp {
             let mut names = folder.iter().map(|(name, _)| crate::files::ending(name));
             names.any(|end| ends.contains(&&end[..]))
         };
-        let settings = has(&["yaml", "yml"]);
+        // Behavior trees too. Packages have an .xml of their own.
+        let trees = folder
+            .iter()
+            .any(|(name, _)| crate::files::ending(name) == "xml" && !name.ends_with("package.xml"));
+        let settings = has(&["yaml", "yml"]) || trees;
         let described = has(&["urdf", "xacro", "srdf", "zip"]);
         let base = match self.tab {
             PlaygroundTab::YourRobot => settings || !described,
@@ -402,7 +406,7 @@ impl PlaygroundApp {
                 "Drop the folder with the URDF or xacro file of your robot: see what is wrong with it, and let the arm plan."
             }
             PlaygroundTab::YourRobot => {
-                "Does your robot drive with Nav2? Drop its nav2_params.yaml: see what Nav2 itself would refuse or ignore, save it corrected, and watch it drive."
+                "Does your robot drive with Nav2? Drop its nav2_params.yaml or a behavior tree: see what Nav2 itself would refuse or ignore, save it corrected, and watch it drive."
             }
         }
     }

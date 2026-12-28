@@ -1,0 +1,20 @@
+<!-- A tree for Nav2 with some mistakes in it. -->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="1.0">
+          <!-- Nav2 takes this, and the planner gets no goal -->
+          <ComputePathToPose goal="{gaol}" path="{path}" planner_id="GridBased"/>
+        </RateController>
+        <FollowPath path="{path}" controller_id="FollowPath"/>
+      </PipelineSequence>
+      <RoundRobin name="RecoveryActions">
+        <!-- Nav2 does not take the tree with this -->
+        <Spin spin_distance="1.57"/>
+        <Wait wait_duration="2.5"/>
+        <BackUp backup_dist="0.30" backup_speed="0.05"/>
+      </RoundRobin>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

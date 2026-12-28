@@ -88,6 +88,43 @@ jobs:
           nav2: lyrical
           strict: "true"
 
+      - name: Finds what is wrong with a behavior tree
+        id: tree
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/navigate.xml
+
+      - name: Correct it
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.tree.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          sed -i -e 's/spin_distance/spin_dist/' -e 's/{gaol}/{goal}/' actions/check-nav2/example/navigate.xml
+
+      - name: A tree with nothing wrong
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/navigate.xml
+          strict: "true"
+
+      - name: It does something else in a newer one
+        id: newer
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/navigate.xml
+          upgrade-from: jazzy
+          nav2: lyrical
+          strict: "true"
+
+      - name: That was found
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.newer.outcome }}
+        run: test "$OUTCOME" = failure
+
       - name: Nothing left to correct
         uses: ./actions/check-nav2
         with:

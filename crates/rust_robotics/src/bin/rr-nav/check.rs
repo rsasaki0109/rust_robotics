@@ -96,7 +96,7 @@ pub fn check(
         };
         println!("{moved}{check}\n");
         if let Some(out) = fix {
-            let corrected = Check::correct(&text, &known)?;
+            let corrected = Check::correct_from(&text, from.as_ref(), &known)?;
             std::fs::write(out, &corrected.text).map_err(|e| format!("{}: {e}", out.display()))?;
             for change in &corrected.changes {
                 println!("corrected {change}");
