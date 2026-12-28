@@ -45,6 +45,118 @@ const LONGEST: f64 = 120.0;
 
 pub type Block = [f64; 4];
 
+/// Radius of a person \[m\].
+pub const PERSON: f64 = 0.2;
+/// Who ran into the robot stands for so long, as at each place of the way \[s\].
+const STARTLED: f64 = 1.0;
+
+/// Walks from place to place and begins again.
+#[derive(Debug, Clone)]
+pub struct Person {
+    route: Vec<[f64; 2]>,
+    /// \[m/s\]
+    speed: f64,
+    /// Where on the round, from the first place on \[m\].
+    along: f64,
+    way_round: f64,
+    /// Stands until then.
+    waits: f64,
+    touches: bool,
+}
+
+impl Person {
+    /// Begins at this share of the round.
+    pub fn new(route: Vec<[f64; 2]>, speed: f64, share: f64) -> Self {
+        let mut person = Self {
+            route,
+            speed,
+            along: 0.0,
+            way_round: 1.0,
+            waits: 0.0,
+            touches: false,
+        };
+        person.along = share * person.round();
+        person
+    }
+
+    fn legs(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2], f64)> + '_ {
+        let n = self.route.len();
+        (0..n).map(move |k| {
+            let (a, b) = (self.route[k], self.route[(k + 1) % n]);
+            (a, b, (b[0] - a[0]).hypot(b[1] - a[1]))
+        })
+    }
+
+    fn round(&self) -> f64 {
+        self.legs().map(|l| l.2).sum()
+    }
+
+    /// Which one it is there.
+    fn leg(&self, along: f64) -> usize {
+        let mut left = along.rem_euclid(self.round());
+        let before = self.legs().take_while(|l| {
+            left -= l.2;
+            left > 0.0
+        });
+        before.count()
+    }
+
+    fn at(&self, along: f64) -> Point2D {
+        let mut left = along.rem_euclid(self.round());
+        for (a, b, long) in self.legs() {
+            if left <= long && long > 0.0 {
+                let s = left / long;
+                return Point2D::new(a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]));
+            }
+            left -= long;
+        }
+        Point2D::new(self.route[0][0], self.route[0][1])
+    }
+
+    /// Everywhere they come, 5 cm apart.
+    pub fn places(&self) -> impl Iterator<Item = Point2D> + '_ {
+        (0..=(self.round() / 0.05) as usize).map(|k| self.at(0.05 * k as f64))
+    }
+
+    /// Room between them and the robot \[m\].
+    fn gap(&self, along: f64, robot: Pose2D, shape: &Footprint) -> f64 {
+        let p = self.at(along);
+        let (s, c) = robot.yaw.sin_cos();
+        let (dx, dy) = (p.x - robot.x, p.y - robot.y);
+        shape.distance(Point2D::new(c * dx + s * dy, c * dy - s * dx)) - PERSON
+    }
+
+    /// They stand and will turn round. Whether that is news.
+    fn startle(&mut self, time: f64) -> bool {
+        if self.touches {
+            return false;
+        }
+        self.touches = true;
+        self.waits = time + STARTLED;
+        self.way_round = -self.way_round;
+        true
+    }
+
+    /// One step on, unless the robot is there: whether they walked into it.
+    fn walk(&mut self, robot: Pose2D, shape: &Footprint, time: f64) -> bool {
+        if time < self.waits {
+            return false;
+        }
+        let next = self.along + self.way_round * self.speed * DT;
+        let gap = self.gap(next, robot, shape);
+        if gap < 0.0 && gap < self.gap(self.along, robot, shape) {
+            return self.startle(time);
+        }
+        if self.leg(next) != self.leg(self.along) {
+            // Nobody turns at full speed.
+            self.waits = time + STARTLED;
+        }
+        self.along = next;
+        self.touches &= gap < 0.05;
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Case {
     pub kind: &'static str,
@@ -69,6 +181,8 @@ pub struct Case {
     /// Corners if it is not round.
     pub footprint: Option<Footprint>,
     pub zones: Zones,
+    /// Only for robots that are not round.
+    pub people: Vec<Person>,
 }
 
 impl Case {
@@ -78,6 +192,7 @@ impl Case {
                "goal": [self.goal.x, self.goal.y],
                "pose_error": self.pose_error, "laser_yaw": self.laser_yaw,
                "scan_shift": self.scan_shift, "base": self.base, "words": self.words,
+               "people": self.people.iter().map(|p| json!({"route": p.route, "speed": p.speed, "along": p.along})).collect::<Vec<_>>(),
                "scans_until": self.scans_until.is_finite().then_some(self.scans_until)})
     }
 
@@ -233,6 +348,7 @@ pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
             radius: RADIUS,
             footprint: None,
             zones: Zones::new(),
+            people: vec![],
         };
         let cells = case.cells(true);
         if room(&cells, start.x, start.y) < 0.4 || room(&cells, goal.x, goal.y) < 0.45 {
@@ -297,6 +413,8 @@ pub struct Run {
     pub track: Vec<[f64; 5]>,
     /// How many times it ran into something.
     pub bumps: usize,
+    /// Each time it and a person touched, and whether it was moving.
+    pub hits: Vec<Value>,
 }
 
 fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
@@ -346,7 +464,8 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         position: case.goal,
         yaw: case.goal_yaw,
     })?;
-    let mut speed = (0.0, 0.0);
+    let mut speed: (f64, f64) = (0.0, 0.0);
+    let (mut people, mut hits) = (case.people.clone(), Vec::new());
     let mut track = Vec::new();
     let (mut bumps, mut held) = (0, false);
     for k in 0..(LONGEST / DT) as usize {
@@ -354,6 +473,7 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         if k % 4 == 0 {
             track.push([time - 100.0, truth.x, truth.y, speed.0, truth.yaw]);
         }
+        let there: Vec<Point2D> = people.iter().map(|p| p.at(p.along)).collect();
         if k % 4 == 0 && time - 100.0 < case.scans_until {
             let step = std::f64::consts::TAU / BEAMS as f64;
             let ranges: Vec<f64> = (0..BEAMS)
@@ -363,7 +483,8 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
                         .map(|n| 0.02 * n as f64)
                         .find(|r| {
                             let (x, y) = (truth.x + r * c, truth.y + r * s);
-                            all[(y / RES) as usize * WIDTH + (x / RES) as usize]
+                            there.iter().any(|p| (x - p.x).hypot(y - p.y) < PERSON)
+                                || all[(y / RES) as usize * WIDTH + (x / RES) as usize]
                         });
                     hit.unwrap_or(f64::INFINITY)
                 })
@@ -395,12 +516,28 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         speed.0 += (wanted.0 - speed.0).clamp(-0.125, 0.125);
         speed.1 += (wanted.1 - speed.1).clamp(-0.16, 0.16);
         let next = unicycle_step(truth, speed.0, speed.1, DT);
-        // Walls hold it.
+        let hit = |n: usize, person: &Person, moving: bool, truth: Pose2D, speed: (f64, f64)| {
+            let at = person.at(person.along);
+            json!({"time": time - 100.0, "person": n, "moving": moving, "at": [at.x, at.y],
+                   "speed": [speed.0, speed.1], "robot": [truth.x, truth.y, truth.yaw]})
+        };
+        // Walls hold it, and people do.
+        let mut held_by_someone = false;
+        for (n, person) in people.iter_mut().enumerate() {
+            let Some(shape) = &case.footprint else { break };
+            let gap = person.gap(person.along, next, shape);
+            if gap < 0.0 && gap < person.gap(person.along, truth, shape) {
+                held_by_someone = true;
+                if person.startle(time) {
+                    hits.push(hit(n, person, true, truth, speed));
+                }
+            }
+        }
         let free = match &case.footprint {
             Some(shape) => fits(&all, shape, next, -0.02),
             None => room(&all, next.x, next.y) >= case.radius - 0.02,
         };
-        if free {
+        if free && !held_by_someone {
             truth = next;
         } else {
             speed.0 = 0.0;
@@ -412,6 +549,14 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         }
         bumps += usize::from(!free && !held);
         held = !free;
+        if let Some(shape) = &case.footprint {
+            for (n, person) in people.iter_mut().enumerate() {
+                if person.walk(truth, shape, time) {
+                    let moving = speed.0.abs() > 0.05 || speed.1.abs() > 0.1;
+                    hits.push(hit(n, person, moving, truth, speed));
+                }
+            }
+        }
     }
     let status = navigator.status();
     Ok(Run {
@@ -420,6 +565,7 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         truth,
         track,
         bumps,
+        hits,
     })
 }
 

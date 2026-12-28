@@ -28,8 +28,14 @@ const KINDS: [(&str, &str); 5] = [
 /// Room beside the robot that every way has \[m\].
 const SPARE: f64 = 0.03;
 
+pub(super) const RESULTS: [&str; 3] = [
+    "results_rust.json",
+    "results_nav2.json",
+    "results_nav2_careful.json",
+];
+
 /// Whether there is a way, on the map as it really is.
-fn has_way(case: &Case, shape: &Footprint) -> bool {
+pub(super) fn has_way(case: &Case, shape: &Footprint) -> bool {
     let cells: Vec<i8> = case
         .cells(true)
         .iter()
@@ -54,26 +60,36 @@ fn has_way(case: &Case, shape: &Footprint) -> bool {
     plan.is_ok()
 }
 
+/// To the cells.
+pub(super) fn snap(v: f64) -> f64 {
+    (v / RES).round() * RES
+}
+
+/// Its outline, corners, length, width, and how far it reaches forwards.
+pub(super) fn robot(rng: &mut StdRng) -> (Footprint, Vec<Point2D>, f64, f64, f64) {
+    let (length, width) = (rng.random_range(0.7..1.1), rng.random_range(0.4..0.6));
+    // Some turn about a point behind the middle.
+    let front = length * [0.5, 0.65][rng.random_range(0..2)];
+    let half = width / 2.0;
+    let corners = [
+        (front, half),
+        (front, -half),
+        (front - length, -half),
+        (front - length, half),
+    ];
+    let corners =
+        corners.map(|(x, y)| Point2D::new((x * 1e3f64).round() / 1e3, (y * 1e3f64).round() / 1e3));
+    let shape = Footprint::polygon(corners.to_vec()).expect("four corners");
+    (shape, corners.to_vec(), length, width, front)
+}
+
 fn case(kind: &'static str, rng: &mut StdRng) -> (Case, Vec<Point2D>) {
-    let snap = |v: f64| (v / RES).round() * RES;
     let side = |rng: &mut StdRng| if rng.random_bool(0.5) { 1.0 } else { -1.0 };
     loop {
         let mut case = stranded::case_of(&["nothing"], rng);
         case.kind = kind;
         case.known.clear();
-        let (length, width) = (rng.random_range(0.7..1.1), rng.random_range(0.4..0.6));
-        // Some turn about a point behind the middle.
-        let front = length * [0.5, 0.65][rng.random_range(0..2)];
-        let half = width / 2.0;
-        let corners = [
-            (front, half),
-            (front, -half),
-            (front - length, -half),
-            (front - length, half),
-        ];
-        let corners = corners
-            .map(|(x, y)| Point2D::new((x * 1e3f64).round() / 1e3, (y * 1e3f64).round() / 1e3));
-        let shape = Footprint::polygon(corners.to_vec()).expect("four corners");
+        let (shape, corners, length, width, front) = robot(rng);
         case.start.x = rng.random_range(0.8..3.5);
         case.goal.x = rng.random_range(6.5..9.2);
         let wide = snap(width + rng.random_range(0.15..0.4));
@@ -166,21 +182,25 @@ fn case(kind: &'static str, rng: &mut StdRng) -> (Case, Vec<Point2D>) {
         {
             case.radius = shape.inscribed_radius();
             case.footprint = Some(shape);
-            return (case, corners.to_vec());
+            return (case, corners);
         }
         case.goal.y += side(rng);
     }
 }
 
 pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
-    let dir = dir.join("long");
-    std::fs::create_dir_all(&dir)?;
     let each = count.div_ceil(KINDS.len());
     let mut cases = Vec::new();
     for (k, (kind, _)) in KINDS.iter().enumerate() {
         let mut rng = StdRng::seed_from_u64(9700 + 100 * seed + k as u64);
         cases.extend((0..each).map(|_| case(kind, &mut rng)));
     }
+    drive(&dir.join("long"), &cases)
+}
+
+/// Writes these problems and drives them.
+pub(super) fn drive(dir: &Path, cases: &[(Case, Vec<Point2D>)]) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     let mut problems = Vec::new();
     for (id, (case, corners)) in cases.iter().enumerate() {
         let mut problem = case.json(id);
@@ -196,7 +216,7 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
         let steps = run.track.len() * 4;
         Ok(
             json!({"id": id, "solved": run.status == NavigationStatus::Reached,
-            "text": run.navigator.explain().to_string(), "track": run.track, "bumps": run.bumps,
+            "text": run.navigator.explain().to_string(), "track": run.track, "bumps": run.bumps, "hits": run.hits,
             "recoveries": run.navigator.recoveries(),
             "ms_per_step": started.elapsed().as_secs_f64() * 1e3 / steps as f64}),
         )
@@ -204,7 +224,7 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
     let results = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..4)
             .map(|k| {
-                let (one, cases) = (&one, &cases);
+                let one = &one;
                 scope.spawn(move || {
                     let mine = cases.iter().enumerate().skip(k).step_by(4);
                     mine.map(|(id, c)| one(id, &c.0)).collect::<Vec<_>>()
@@ -216,12 +236,12 @@ pub fn export(dir: &Path, count: usize, seed: u64) -> Result<()> {
             .flat_map(|t| t.join().expect("no panic"));
         all.collect::<std::result::Result<Vec<Value>, String>>()
     })?;
-    stranded::write_problems(&dir, problems)?;
+    stranded::write_problems(dir, problems)?;
     write(
         &dir.join("results_rust.json"),
         json!({"planner": "RustRobotics", "results": results}).to_string(),
     )?;
-    println!("long: {} cases -> {}", cases.len(), dir.display());
+    println!("{} cases -> {}", cases.len(), dir.display());
     Ok(())
 }
 
@@ -235,12 +255,7 @@ pub fn compare(dir: &Path) -> Result<String> {
     let problems = read("problems.json")?;
     let problems = problems["problems"].as_array().cloned().unwrap_or_default();
     let mut text = "### Robots that are not round\n\n| | | Arrived | Without running into anything | Median time | Heading at the goal off by, most |\n|---|---|---|---|---|---|\n".to_string();
-    let all = [
-        "results_rust.json",
-        "results_nav2.json",
-        "results_nav2_careful.json",
-    ]
-    .map(read);
+    let all = RESULTS.map(read);
     for (kind, title) in KINDS {
         for results in all.iter().flatten() {
             let (mut drives, mut arrived, mut clean) = (0, 0, 0);
