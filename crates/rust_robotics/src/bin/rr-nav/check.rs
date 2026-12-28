@@ -26,7 +26,12 @@ fn on_github(file: &Path) -> Option<String> {
 }
 
 /// Whether all is well; an error if a file could not be looked at.
-pub fn check(files: &[PathBuf], parameters: Option<&Path>, strict: bool) -> Result<bool> {
+pub fn check(
+    files: &[PathBuf],
+    parameters: Option<&Path>,
+    strict: bool,
+    fix: Option<&Path>,
+) -> Result<bool> {
     let known = match parameters {
         Some(file) => Known::parse(&std::fs::read_to_string(file)?)?,
         None => Known::default(),
@@ -37,10 +42,11 @@ pub fn check(files: &[PathBuf], parameters: Option<&Path>, strict: bool) -> Resu
     for file in files {
         let name = plain(&file.display().to_string());
         let looked = std::fs::read_to_string(file).map_err(|e| e.to_string());
+        let text = looked.as_ref().cloned().unwrap_or_default();
         let looked = looked.and_then(|t| Check::parse(&t, &known).map_err(|e| e.to_string()));
         println!("{name}:");
         let _ = writeln!(summary, "\n### {}\n", name.replace('<', "&lt;"));
-        let check = match looked {
+        let mut check = match looked {
             Ok(check) => check,
             Err(e) => {
                 println!("could not be checked: {e}\n");
@@ -50,6 +56,17 @@ pub fn check(files: &[PathBuf], parameters: Option<&Path>, strict: bool) -> Resu
             }
         };
         println!("{check}\n");
+        if let Some(out) = fix {
+            let corrected = Check::correct(&text, &known)?;
+            std::fs::write(out, &corrected.text).map_err(|e| format!("{}: {e}", out.display()))?;
+            for change in &corrected.changes {
+                println!("corrected {change}");
+            }
+            check = corrected.check;
+            let left = check.to_string();
+            let left = left.lines().last().unwrap_or("");
+            println!("{} written. {left}\n", plain(&out.display().to_string()));
+        }
         well &= check.count(Outcome::Fails) == 0 && !(strict && check.count(Outcome::Ignored) > 0);
         if !github {
             continue;

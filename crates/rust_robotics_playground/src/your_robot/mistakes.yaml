@@ -8,6 +8,7 @@ controller_server:
       yaw_goal_tolerance: 0.25
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "GoalAngleCritic", "PathAlignCritic", "PathFollowCritic"]
       vx_maxx: 0.3             # Nav2 drives with 0.5 and says nothing
       vx_min: -0.35
       wz_max: 1.9
@@ -29,5 +30,5 @@ local_costmap:
           data_type: "PointCloud2"
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 3  # Nav2 does not start: it has to be 3.0
         inflation_raduis: 0.9  # not used either

@@ -601,6 +601,13 @@ Without effect, or less than it looks, because of other settings:
 It ends with 1 if something stops Nav2, and with `--strict` also if something is ignored. For every change
 of a repository there is a [GitHub Action](../actions/check-nav2/README.md) that marks the lines. In a
 program it is `navigation::nav2::check::Check::read(file)?`.
+Nothing to install at all: [drop the file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2).
+
+**Correcting it:** `rr-nav nav2_params.yaml --fix corrected.yaml`, or the button on that page, writes the file
+with what is beyond doubt set right, and says what: a misspelt name that is like only one other, numbers without
+their point, quotes around them, the old way to write plugins, libraries that Nav2 loads by itself. All else
+stays as it is, comments too. Look at what it lists: a setting that was ignored so far takes effect then.
+Whether a number is a sensible one it cannot know, and `026` it leaves to you.
 
 **Where the names are from:** Nav2 itself. `scripts/parity/nav2_parameters.py` starts every server with
 every plugin that comes with it, and asks for its parameters: about 950 names with their kinds and
@@ -623,6 +630,12 @@ the BT navigator lists whatever it is given, so for its names there is only the 
 one that comes with Nav2 too (`docking_server controller.simulation_step`, which is
 `simulation_time_step`). With 15 of them at least one server does not start; 7 of those are in folders
 for ROS 2 Humble, whose names for plugins Jazzy no longer takes, and 8 are not.
+
+**After correcting them:** with the 35 published files, all 35 servers that did not start for a reason that is in
+the file did so then, and none that started before stopped. The two that remain lack their plugin. Of 200 more files
+with a random mistake, 104 kept a server from starting; 42 of those started then, and again none
+stopped. The other mistakes have to be set right by hand, since the file does not say what was there: a value or a
+line that is gone, or a line too far left.
 
 **What it cannot know:** plugins that do not come with Nav2, which it names and leaves alone; values
 that are filled in at launch; whether a good value is a wise one.

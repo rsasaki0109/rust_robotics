@@ -347,7 +347,7 @@ fn goes_on(value: &str) -> bool {
     }
 }
 
-fn without_comment(line: &str) -> &str {
+pub(super) fn without_comment(line: &str) -> &str {
     let mut quote = None;
     let mut before = ' ';
     for (i, c) in line.char_indices() {
