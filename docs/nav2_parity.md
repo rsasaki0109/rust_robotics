@@ -810,12 +810,18 @@ used to choose anything). The robots drive at 0.5 m/s at most, so not every cont
 
 - **Ours touches people less, but is not safe among them:** 17 of 40 drives still had a contact or
   did not arrive. Nav2 with its shipped parameters is quicker.
-- **On 240 more drives**, ours only (seeds 1 to 4, 60 each), it arrived in 226, 147 of them without a contact.
+- **On 600 more drives**, ours only (seeds 1 to 4 and 15 to 20, 60 each), it arrived in 572, 367 of them without a contact.
 - **What did not help.** Many contacts are grazes of a centimetre or two, and in others the person had just
   turned round and was expected elsewhere. We tried some 25 changes: looking further ahead, a higher price for
   coming near, more room, more ways to dodge, a better guess of where a person's middle is. The
   best one had 44 of 60 drives without a contact, against 37 before, but on 120 other drives it had 68 against
-  72 and arrived less often (109 against 115). None was kept; `Navigator` is as it was.
+  72 and arrived less often (109 against 115).
+- **Nor did another design.** Commands that leave a way out whether people go on, stop or turn back, and waiting where
+  the way ahead would meet someone, had 156 of 240 drives without a contact against 147 before, but on 360
+  others 216 against 220: 47 better, 51 worse. None of all this was kept; `Navigator` is as it was.
+- **How much there is to gain.** Told where everyone really is and how fast, that design without the waiting
+  had 167 of 240, and told all that they will do, 175. Better sensing and prediction alone would therefore not bring it
+  near 240 either: they walk faster than the robot can get away, and in the corridor there is often no room to pass.
 - Nav2 did not come up in one drive of each set, which was repeated.
 
 ## In Gazebo, against all of Nav2
