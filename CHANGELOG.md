@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   room, backs out of dead ends and into bays. `explain` tells when a corner touches something, the heading
   at the goal does not fit or there is no room to turn, with what helps. `navigator_node` takes
   `NAVIGATOR_FOOTPRINT`, and Drive Replay shows the outline.
+- `Nav2Params` (`rust_robotics::navigation::nav2`) reads the `nav2_params.yaml` of a robot into a
+  `NavigatorConfig`, and tells what it took, what works differently, what is not used and which names look
+  misspelt. The command `rr-nav` prints that and drives a simulated robot with it; `navigator_node`
+  takes `NAVIGATOR_NAV2_PARAMS`.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.

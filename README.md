@@ -29,6 +29,7 @@ to try in your browser.
 | The robot does not arrive, and the log does not say why | The same for drives: sensors, clocks, pose, map, base | Fault named in 39 of 40 drives, Nav2 12 ([more](docs/nav2_parity.md#when-a-drive-fails)) |
 | Two things are wrong, and you find them one by one | Both at once, if the robot has met both | Both named: 27 of 40 drives, Nav2 2; 82 of 82 arm tasks, MoveIt 13 (more for [drives](docs/nav2_parity.md#when-two-things-are-wrong-at-once), [tasks](docs/moveit_parity.md#when-a-task-fails)) |
 | It happened once on the robot and never again | [One file replays the drive](docs/nav2_parity.md#the-same-drive-again), without robot, simulator or ROS | Two recorded drives gave the same commands bit for bit |
+| Moving off Nav2 means setting up the robot again | [`rr-nav nav2_params.yaml`](docs/nav2_parity.md#with-the-parameters-of-nav2) takes its shape, limits and tolerances over, and lists what it does not | All 35 parameter files of 9 published packages read, 140 of 140 simulated drives with them arrived |
 | A setup assistant before the first motion | [`rr-arm robot.urdf`](#your-arm-from-nothing-but-its-urdf), and it plans | Right arm chosen on 42 of 44 robots it had never seen, 0.3 s each |
 | The SRDF lets the robot hit itself | [It finds the pairs of links and corrects the file](docs/moveit_parity.md#an-srdf-that-misses-collisions), for MoveIt too | 13 of 59 published combinations had this |
 | Navigation takes a whole computer | One process | 30 MB on a map of 100 m x 100 m, Nav2 347 to 701 MB; 8 % of a core on one of 200 m, Nav2 122 % or more ([more](docs/nav2_parity.md#memory)) |
@@ -52,7 +53,8 @@ to try in your browser.
 |---|---|
 | A URDF, xacro or `*_moveit_config` | [Drop its folder on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf), nothing to install; or `cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4` |
 | A robot that you want to keep on MoveIt | `cargo run --release -p rust_robotics --bin rr-arm -- YOUR_moveit_config --check` |
-| A robot with ROS 2, a map, a laser and AMCL | [`navigator_node`](docs/ros2_integration.md#navigator_node) in place of Nav2's servers; `NAVIGATOR_RECORD=drive.rrnav` keeps the drive |
+| The `nav2_params.yaml` of a robot | `cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml`, with `--map map.yaml --from 0,0 --to 5,2` for a drive, no ROS needed |
+| A robot with ROS 2, a map, a laser and AMCL | [`navigator_node`](docs/ros2_integration.md#navigator_node) in place of Nav2's servers, with `NAVIGATOR_NAV2_PARAMS=nav2_params.yaml`; `NAVIGATOR_RECORD=drive.rrnav` keeps the drive |
 | A recorded drive | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay), or look at the ones there first |
 | None of these yet | `cargo run --release -p rust_robotics --example headless_navigator_explain` |
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Runs navigator_node with zones and a footprint made for Nav2, on a made-up robot in ROS 2.
+"""Runs navigator_node with zones, a footprint and parameters made for Nav2, on a made-up robot in ROS 2.
 
     source /opt/ros/jazzy/setup.bash
     cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
     python3 ros2_nodes/launch/navigator_zones_test.py
 
-Five drives at the same time, each in a ROS domain of its own:
+Six drives at the same time, each in a ROS domain of its own:
 
 - none: without zones the robot goes straight on, so that the others mean something
 - zones: it goes round a zone to keep out of (a PNG mask), whole, and keeps to the
@@ -13,6 +13,8 @@ Five drives at the same time, each in a ROS domain of its own:
 - closed: a zone shuts the way; the robot stays out and says which zone it is
 - long: a robot 1 m long goes through a door 0.7 m wide, which is too narrow for it
   across, and no corner touches a wall
+- nav2: the same robot, from nothing but a nav2_params.yaml: its corners, its limit of
+  0.3 m/s and the topics of its scans and odometry are in there
 - broken: a mask is missing; the node ends instead of driving
 """
 
@@ -39,7 +41,35 @@ SLOW, LIMIT = (4.6, 0.0, 6.0, 4.0), 0.2  # 40 % of 0.5 m/s
 CLOSED = (3.0, 0.0, 3.6, 4.0)
 DOOR, WALL_X = (1.0, 1.7), (3.8, 4.0)
 FOOTPRINT = [[0.5, 0.2], [0.5, -0.2], [-0.5, -0.2], [-0.5, 0.2]]
-CASES = ["none", "zones", "closed", "long", "broken"]
+CASES = ["none", "zones", "closed", "long", "nav2", "broken"]
+NAV2_LIMIT, NAV2_ODOM, NAV2_SCAN = 0.3, "/wheels/odom", "/front/scan"
+NAV2_PARAMS = f"""
+bt_navigator:
+  ros__parameters:
+    odom_topic: {NAV2_ODOM}
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      vx_max: 0.5
+      critics: [
+        "ConstraintCritic", "CostCritic"]
+velocity_smoother:
+  ros__parameters:
+    max_velocity: [{NAV2_LIMIT}, 0.0, 1.0]
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      footprint: "{FOOTPRINT}"
+      plugins: ["obstacle_layer"]
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: scan
+        scan:
+          topic: {NAV2_SCAN}
+          data_type: "LaserScan"
+"""
 
 
 def inside(area):
@@ -98,6 +128,11 @@ def drive(case, node_path):
         env = dict(os.environ)
         env.pop("NAVIGATOR_ZONES", None)
         env.pop("NAVIGATOR_FOOTPRINT", None)
+        env.pop("NAVIGATOR_NAV2_PARAMS", None)
+        if case == "nav2":
+            env["NAVIGATOR_NAV2_PARAMS"] = os.path.join(folder, "nav2_params.yaml")
+            with open(env["NAVIGATOR_NAV2_PARAMS"], "w") as f:
+                f.write(NAV2_PARAMS)
         if case == "long":
             env["NAVIGATOR_FOOTPRINT"] = str(FOOTPRINT)
         if text:
@@ -134,7 +169,7 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
            LaserScan, String):
     walls = np.zeros((HEIGHT, WIDTH), bool)
     walls[:2] = walls[-2:] = walls[:, :2] = walls[:, -2:] = True
-    if case == "long":
+    if case in ("long", "nav2"):
         walls |= inside((WALL_X[0], 0.0, WALL_X[1], 4.0)) & ~inside((WALL_X[0], DOOR[0], WALL_X[1], DOOR[1]))
     pose, speed, wanted = list(START), [0.0, 0.0], [0.0, 0.0]
     heard = {"status": "", "why": ""}
@@ -142,8 +177,8 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
     node = rclpy.create_node("made_up_robot")
     maps = node.create_publisher(OccupancyGrid, "/map", latched)
     poses = node.create_publisher(PoseWithCovariance, "/amcl_pose", latched)
-    odometry = node.create_publisher(Odometry, "/odom", 10)
-    scans = node.create_publisher(LaserScan, "/scan", 10)
+    odometry = node.create_publisher(Odometry, NAV2_ODOM if case == "nav2" else "/odom", 10)
+    scans = node.create_publisher(LaserScan, NAV2_SCAN if case == "nav2" else "/scan", 10)
     goals = node.create_publisher(PoseStamped, "/goal_pose", 10)
     node.create_subscription(Twist, "/cmd_vel", lambda m: wanted.__setitem__(slice(None), [m.linear.x, m.angular.z]), 10)
     node.create_subscription(String, "/navigation_status", lambda m: heard.update(status=m.data), latched)
@@ -218,7 +253,7 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
         """How far the robot's body stayed away from an area, less than 0 inside."""
         return min(math.hypot(max(area[0] - x, 0, x - area[2]), max(area[1] - y, 0, y - area[3])) for x, y, _ in track) - RADIUS
 
-    if case == "long":
+    if case in ("long", "nav2"):
         # The body as points 1 cm apart, against the walls.
         bx, by = (a.ravel() for a in np.meshgrid(np.linspace(-0.5, 0.5, 101), np.linspace(-0.2, 0.2, 41)))
         touched = 0
@@ -227,8 +262,10 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
             j = ((y + bx * math.sin(yaw) + by * math.cos(yaw)) / RES).astype(int)
             touched += bool(walls[j, i].any())
         off = math.hypot(pose[0] - GOAL[0], pose[1] - GOAL[1])
-        said = f"{heard['status']}, {off:.2f} m off, touched a wall in {touched} of {len(track)} steps; {heard['why']}"
+        said = f"{heard['status']}, {off:.2f} m off, touched a wall in {touched} of {len(track)} steps, " \
+               f"at most {max(v for _, _, v in track):.2f} m/s; {heard['why']}"
         assert heard["status"] == "Reached" and off < 0.3 and touched == 0, said
+        assert case == "long" or 0.25 < max(v for _, _, v in track) <= NAV2_LIMIT + 0.01, said
         node.destroy_node()
         rclpy.shutdown()
         return said

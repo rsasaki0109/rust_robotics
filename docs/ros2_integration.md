@@ -65,6 +65,10 @@ cargo test --workspace --lib --tests
   - `/navigation_explanation` (`std_msgs/String`): why, when it has failed or
     waited 3 s for sensors, and what would help; also in the log
 - **Configuration** (environment variables):
+  - `NAVIGATOR_NAV2_PARAMS`: the `nav2_params.yaml` of the robot. Shape, limits, tolerances, zones
+    and the topics of scan and odometry [come from there](nav2_parity.md#with-the-parameters-of-nav2);
+    the log says what was taken and what works differently. Whatever is set below goes before it. The
+    node ends if the file has zones that cannot be read. `use_sim_time` is not taken
   - `NAVIGATOR_LASER_X`, `_LASER_Y`, `_LASER_YAW`: laser on the robot
   - `NAVIGATOR_ROBOT_RADIUS` (0.22), `NAVIGATOR_MAX_SPEED` (0.5),
     `NAVIGATOR_MAX_REVERSE_SPEED` (0.35), `NAVIGATOR_MAX_YAW_RATE` (1.9),
@@ -104,7 +108,7 @@ ros2_nodes/navigator_node/target/release/navigator_node
 ```
 
 [`navigator_zones_test.py`](../ros2_nodes/launch/navigator_zones_test.py) runs the node
-with zones on a made-up robot, in half a minute and without Gazebo; CI does so too.
+with zones, a footprint and parameters of Nav2 on a made-up robot, in half a minute and without Gazebo; CI does so too.
 [`scripts/parity/gazebo/drive.py`](../scripts/parity/gazebo/drive.py) does
 this with a simulated TurtleBot3 and scores the drives, or those of Nav2; see
 [its instructions](../scripts/parity/README.md#gazebo).

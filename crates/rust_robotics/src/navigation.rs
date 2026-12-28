@@ -59,6 +59,7 @@ pub mod tiles {
 mod alignment;
 pub mod explain;
 mod files;
+pub mod nav2;
 pub mod record;
 mod shape;
 pub mod zones;

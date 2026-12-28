@@ -62,6 +62,11 @@ name = "rr-arm"
 path = "src/bin/rr-arm/main.rs"
 required-features = ["manipulation"]
 
+[[bin]]
+name = "rr-nav"
+path = "src/bin/rr-nav/main.rs"
+required-features = ["planning", "control"]
+
 [[example]]
 name = "headless_grid_planners"
 path = "examples/headless_grid_planners.rs"

@@ -178,7 +178,7 @@ pub(super) fn zones_of_nav2(yaml: &Path) -> RoboticsResult<Zones> {
     Ok(zones)
 }
 
-fn read_text(path: &Path) -> RoboticsResult<String> {
+pub(super) fn read_text(path: &Path) -> RoboticsResult<String> {
     fs::read_to_string(path).map_err(|e| unreadable(path, &e))
 }
 
@@ -196,16 +196,29 @@ fn beside(file: &Path, other: &str) -> PathBuf {
 /// The single values of a YAML file, with the names that lead to them. Knows
 /// as much of YAML as parameter files need: mappings, scalars and lists,
 /// whose items are joined with commas.
-struct Settings(Vec<(Vec<String>, String)>);
+pub(super) struct Settings(pub(super) Vec<(Vec<String>, String)>);
 
 impl Settings {
-    fn parse(text: &str) -> Self {
+    pub(super) fn parse(text: &str) -> Self {
         let mut found: Vec<(Vec<String>, String)> = Vec::new();
         let mut path: Vec<(usize, String)> = Vec::new();
+        // The value of the last name goes on in the next line.
+        let mut open = false;
         for line in text.lines() {
             let line = without_comment(line);
             let bare = line.trim();
             if bare.is_empty() || bare == "---" {
+                continue;
+            }
+            if open {
+                if let Some((_, value)) = found.last_mut() {
+                    value.push(' ');
+                    value.push_str(bare);
+                    open = goes_on(value);
+                    if !open {
+                        *value = plain(value).to_string();
+                    }
+                }
                 continue;
             }
             let indent = line.len() - line.trim_start().len();
@@ -225,7 +238,9 @@ impl Settings {
             path.retain(|(i, _)| *i < indent);
             path.push((indent, plain(name).to_string()));
             let names = path.iter().map(|(_, n)| n.clone()).collect();
-            found.push((names, plain(value).to_string()));
+            let value = value.trim();
+            open = goes_on(value);
+            found.push((names, if open { value } else { plain(value) }.to_string()));
         }
         Self(found)
     }
@@ -233,6 +248,15 @@ impl Settings {
     fn get(&self, path: &[&str]) -> Option<&str> {
         let found = self.0.iter().find(|(names, _)| names == path);
         found.map(|(_, value)| value.as_str())
+    }
+}
+
+/// Whether a list or text begins here that does not end.
+fn goes_on(value: &str) -> bool {
+    match value.chars().next() {
+        Some('[') => value.matches('[').count() > value.matches(']').count(),
+        Some(quote @ ('"' | '\'')) => value.matches(quote).count() == 1,
+        _ => false,
     }
 }
 
