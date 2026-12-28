@@ -43,6 +43,7 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)
+# 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録した走行 (navigator_node の NAVIGATOR_RECORD) をそのまま再現
 cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ)
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)

@@ -40,7 +40,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `InflationLayer` (`inflation_radius`, `cost_scaling_factor`, `inflate_unknown`) | `InflationLayer` | done, **exact Euclidean distances** |
 | `VoxelLayer` | — | todo |
 | Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
-| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too** |
+| Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too**. `NavigatorConfig::footprint` drives such a robot, see [below](#robots-that-are-not-round) |
 | Keepout / speed filters | `navigation::zones::Zones`, also from the filters' parameter files | done, see [Zones](#zones); no binary filter |
 | `nav2_smac_planner` 2D (`cost_penalty`, `allow_unknown`, `tolerance`) | `CostmapPlanner` | done |
 | Smac Hybrid-A* / State Lattice | `HybridAStarPlanner::from_costmap{,_with_vehicle}`; `state_lattice` | Hybrid-A* done (no cost penalty yet); lattice: integrate |
@@ -53,7 +53,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | Error codes, logs | `Navigator::explain`: what is wrong, where, and what helps | see [below](#when-a-drive-fails) |
 | `ros2 bag` | `navigation::record`: the same drive again, bit for bit, without ROS | records what the navigator gets, nothing else |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
-| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, circular robot; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
+| `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, round or with corners; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
 | `nav2_bt_navigator` (navigate to pose, through poses) | `rust_robotics::navigation::Navigator` | done for the default tree's behavior; the order is fixed in code except for the list of recovery actions, no XML trees. `control::behavior_tree` is generic and separate |
 | `nav2_waypoint_follower` | `Navigator::set_goals`; `ros2_nodes/waypoint_navigator_node` | visits goals in turn; no task to run at each, and it does not skip a goal it cannot reach |
@@ -525,7 +525,7 @@ them. It has no clock, threads or middleware.
   plan time includes the global costmap update (1.45 ms against 0.54 ms). The
   Nav2 columns time the planner and controller calls alone, so this favours
   Nav2. Tables above were made before the change.
-- **Limits:** a round robot with differential drive and one planar laser. The
+- **Limits:** a robot with differential drive and one planar laser. The
   map cannot be replaced while running. It has not driven a real robot.
 
 ## When a drive fails
@@ -740,6 +740,54 @@ keepout filter, `override_lethal_cost`, and the speed filter in the local costma
   be PGM or PNG images; 108 PNG maps of 18 kinds were read cell for cell as `map_server` does. Shades between free and closed count as costs nearby, but not in the graph for
   far routes on large maps. After a change, that graph is made anew, which takes seconds on a very large map.
   There is no counterpart to Nav2's binary filter.
+
+## Robots that are not round
+
+A robot that is longer than wide fits through a door in one heading and not in another.
+`NavigatorConfig::footprint` takes its corners, also as Nav2 writes them:
+
+```rust
+let footprint = Footprint::from_nav2("[[0.45, 0.25], [0.45, -0.25], [-0.45, -0.25], [-0.45, 0.25]]")?;
+let config = NavigatorConfig { footprint: Some(footprint), ..Default::default() };
+```
+
+That is all there is to set. The planner then knows the heading in every cell, and the robot
+turns where there is room, backs out of a dead end and into a bay. `explain` tells what a
+round robot would not run into, with changes that were tried:
+
+```text
+The robot cannot get round at (3.78, 1.98): the way is wide enough, but not for turning there, next to something that is not on the map.
+  - clear the way at (3.59, 2.33); there is one then
+  - use (3.88, 1.93), the nearest goal that can be reached
+```
+
+50 drives, ten of each kind, of robots 0.7 to 1.1 m long and 0.4 to 0.6 m wide, half of which
+turn about a point behind their middle (`parity_benchmark export target/parity --long
+--queries 50 --seed 5`, a seed not used before, then `nav2_stranded.py --long` and `--long
+--careful`). Every one can be solved with 3 cm to spare. Nav2 1.3.14 once has its shipped parameters
+with the `footprint`, and once what its documentation advises for such robots: the state lattice
+planner, MPPI that looks at the footprint, and more inflation. We also turned off the
+critic that prefers going forwards, after Nav2 had failed at bays with it:
+
+| Arrived, and median time | Nav2 | Nav2, set up with care | **ours** |
+|---|---|---|---|
+| Door narrower than the robot is long | 10 of 10, 19.8 s | 10 of 10, 22.0 s | 10 of 10, 19.4 s |
+| Alley with two right angles | 10 of 10, 35.1 s | 10 of 10, 41.1 s | 10 of 10, 32.4 s |
+| Starts nose first in a dead end | 10 of 10, 31.3 s | 9 of 10, 25.1 s | 10 of 10, 26.0 s |
+| Goal in a bay, nose or tail first | 6 of 10, 21.6 s | 10 of 10, 32.3 s | 10 of 10, 26.4 s |
+| Furniture, some of it not on the map | 10 of 10, 22.1 s | 10 of 10, 27.6 s | 10 of 10, 23.8 s |
+| Drives in which it ran into something | 3 | 0 | 0 |
+
+- **Set up with care, Nav2 does about as well.** What differs is that we need the corners and
+  nothing else. With the footprint alone Nav2 did not get into any of the four bays tail first.
+- **How Nav2 ran.** With the footprint alone two drives ran at a time, and those that failed were repeated
+  alone; one arrived then. Set up with care all ran alone. Its one failure was `Start occupied`.
+- **On 800 more drives**, ours only (seeds 2, 3, 6 and 7, 200 each), it arrived in 797. Seeds 2 to 4 were
+  used while this was made, 6 and 7 were not. One of the three that failed touched a wall and gave up, one gave
+  up in a dead end, and one was still going to and fro in an alley after 120 s; left alone it got there after 371 s.
+- **Limits.** Differential drive only. Room is known to about 2 cm, so where less than 3 cm are left
+  it may not find a way that exists. An update takes 1.6 ms in the median, about as for a round robot.
+  Nothing here moved, and it has not driven a real robot.
 
 ## In Gazebo, against all of Nav2
 

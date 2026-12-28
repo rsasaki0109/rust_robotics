@@ -498,6 +498,9 @@ impl Navigator {
             map.request_full_update();
         }
         self.zones = zones;
+        if let Some(shape) = &mut self.shape {
+            shape.forget_zones();
+        }
         // The path may lead through one.
         self.planner.reset();
         self.last_plan = None;

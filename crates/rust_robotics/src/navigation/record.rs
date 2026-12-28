@@ -36,6 +36,8 @@ use super::zones::{Mask, Rule, SpeedUnit};
 use super::*;
 
 const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x02";
+/// Of a robot that is not round, whose corners follow.
+const MAGIC_CORNERS: &[u8; 8] = b"RRNAV\x00\x00\x03";
 
 /// A [`Navigator`] that writes down what it gets. Read from it as from a
 /// `Navigator`.
@@ -53,11 +55,17 @@ pub struct Recorder<W: Write> {
 impl<W: Write> Recorder<W> {
     /// Fails as [`Navigator::new`] does, or if nothing can be written.
     pub fn new(
-        config: NavigatorConfig,
+        mut config: NavigatorConfig,
         map: &OccupancyMap<'_>,
         mut sink: W,
     ) -> RoboticsResult<Self> {
+        config.settle_footprint()?;
+        let corners = config.corners().to_vec();
         let mut head = MAGIC.to_vec();
+        if !corners.is_empty() {
+            head = MAGIC_CORNERS.to_vec();
+            corners.put(&mut head);
+        }
         config.put(&mut head);
         (map.width, map.height).put(&mut head);
         (map.resolution, map.origin).put(&mut head);
@@ -185,13 +193,19 @@ impl<R: Read> Replay<R> {
         source
             .read_exact(&mut magic)
             .map_err(RoboticsError::IoError)?;
-        if &magic != MAGIC {
+        if &magic != MAGIC && &magic != MAGIC_CORNERS {
             return Err(invalid("not a recording of a drive, or of another version"));
         }
         let head = |source: &mut R| -> io::Result<_> {
             // Also as it was read, for the checksum.
             let mut read = Vec::new();
-            let config = NavigatorConfig::get(&mut Tee(source, &mut read))?;
+            let mut footprint = None;
+            if &magic == MAGIC_CORNERS {
+                let corners = Code::get(&mut Tee(source, &mut read))?;
+                footprint = Some(Footprint::polygon(corners).map_err(|_| broken())?);
+            }
+            let mut config = NavigatorConfig::get(&mut Tee(source, &mut read))?;
+            config.footprint = footprint;
             let (width, height) = <(usize, usize)>::get(&mut Tee(source, &mut read))?;
             let place = <(f64, Point2D)>::get(&mut Tee(source, &mut read))?;
             let count = width.checked_mul(height).ok_or_else(broken)?;
@@ -343,17 +357,18 @@ macro_rules! numbers {
     )*};
 }
 
-/// Structs field by field. All have to be listed, or it does not compile.
+/// Structs field by field. All have to be listed, or it does not compile. One
+/// after a semicolon is written elsewhere.
 macro_rules! structs {
-    ($($t:ident { $($field:ident),* $(,)? })*) => {$(
+    ($($t:ident { $($field:ident),* $(,)? $(; $apart:ident)? })*) => {$(
         impl Code for $t {
             fn put(&self, to: &mut Vec<u8>) {
-                let Self { $($field),* } = self;
+                let Self { $($field,)* $($apart: _)? } = self;
                 $($field.put(to);)*
             }
 
             fn get(from: &mut impl Read) -> io::Result<Self> {
-                Ok(Self { $($field: Code::get(from)?),* })
+                Ok(Self { $($field: Code::get(from)?,)* $($apart: Default::default())? })
             }
         }
     )*};
@@ -429,7 +444,8 @@ structs! {
         robot_radius, goal_tolerance, goal_approach, yaw_tolerance, command_delay,
         learn_command_delay, align_to_map, scan_timeout, plan_period, local_size, map_window,
         map, obstacles, inflation, planner, route, controller, tracker, monitor,
-        failure_tolerance, progress_radius, progress_time, recovery, recovery_motion, turn_accel,
+        failure_tolerance, progress_radius, progress_time, recovery, recovery_motion, turn_accel;
+        footprint
     }
     StaticLayerConfig { lethal_cost_threshold, track_unknown_space, use_maximum }
     ObstacleLayerConfig {

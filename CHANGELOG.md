@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter files made for Nav2's keepout and speed filters (`Zones::from_nav2`). They count for
   routes, driving, recordings and `explain`, which tells which zone shuts the way.
   `navigator_node` reads them from `NAVIGATOR_ZONES`, and Drive Replay shows them.
+- `Navigator` drives robots that are not round (`NavigatorConfig::footprint`, also from Nav2's
+  `footprint` text with `Footprint::from_nav2`): it plans with their heading, turns where there is
+  room, backs out of dead ends and into bays. `explain` tells when a corner touches something, the heading
+  at the goal does not fit or there is no room to turn, with what helps. `navigator_node` takes
+  `NAVIGATOR_FOOTPRINT`, and Drive Replay shows the outline.
+- `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
+- `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
+  `set_backward`, `CostGrid::with_headings`.
 - `MapFile` reads the maps of ROS's `map_server`, PGM and PNG.
 - `DiffDriveMppi::set_speed_limit`.
 - `rr-arm --upright DEG` keeps the tool from tilting on the way, and `--from` also takes a
@@ -37,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
   variants `MorePostures`, `Constraint` and `Together`, `Change` the variant `Together`.
 - `rust_robotics::navigation::explain`: `Obstacle` has the new variant `Zone`, `Fix` the variant
-  `OpenZones`.
+  `OpenZones`. `Reason` has `CornerBlocked`, `HeadingBlocked` and `NoRoomToTurn`, `Fix` has `TurnGoal`.
+- `CollisionMonitor` and `EvasiveMonitor` are no longer `Copy`, and `NavigatorConfig` has the new field `footprint`.
 
 ### Fixed
 

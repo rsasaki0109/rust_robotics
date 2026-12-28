@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Runs navigator_node with zones made for Nav2, on a made-up robot in ROS 2.
+"""Runs navigator_node with zones and a footprint made for Nav2, on a made-up robot in ROS 2.
 
     source /opt/ros/jazzy/setup.bash
     cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
     python3 ros2_nodes/launch/navigator_zones_test.py
 
-Four drives at the same time, each in a ROS domain of its own:
+Five drives at the same time, each in a ROS domain of its own:
 
 - none: without zones the robot goes straight on, so that the others mean something
 - zones: it goes round a zone to keep out of (a PNG mask), whole, and keeps to the
   limit in a slow one (a PGM mask), braking before it
 - closed: a zone shuts the way; the robot stays out and says which zone it is
+- long: a robot 1 m long goes through a door 0.7 m wide, which is too narrow for it
+  across, and no corner touches a wall
 - broken: a mask is missing; the node ends instead of driving
 """
 
@@ -35,7 +37,9 @@ START, GOAL = (1.0, 2.0, 0.0), (7.0, 2.0)
 KEEP_OUT = (2.6, 1.6, 3.4, 3.95)
 SLOW, LIMIT = (4.6, 0.0, 6.0, 4.0), 0.2  # 40 % of 0.5 m/s
 CLOSED = (3.0, 0.0, 3.6, 4.0)
-CASES = ["none", "zones", "closed", "broken"]
+DOOR, WALL_X = (1.0, 1.7), (3.8, 4.0)
+FOOTPRINT = [[0.5, 0.2], [0.5, -0.2], [-0.5, -0.2], [-0.5, 0.2]]
+CASES = ["none", "zones", "closed", "long", "broken"]
 
 
 def inside(area):
@@ -93,6 +97,9 @@ def drive(case, node_path):
             os.remove(os.path.join(folder, "speed.pgm"))
         env = dict(os.environ)
         env.pop("NAVIGATOR_ZONES", None)
+        env.pop("NAVIGATOR_FOOTPRINT", None)
+        if case == "long":
+            env["NAVIGATOR_FOOTPRINT"] = str(FOOTPRINT)
         if text:
             env["NAVIGATOR_ZONES"] = os.path.join(folder, "params.yaml")
             with open(env["NAVIGATOR_ZONES"], "w") as f:
@@ -127,9 +134,11 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
            LaserScan, String):
     walls = np.zeros((HEIGHT, WIDTH), bool)
     walls[:2] = walls[-2:] = walls[:, :2] = walls[:, -2:] = True
+    if case == "long":
+        walls |= inside((WALL_X[0], 0.0, WALL_X[1], 4.0)) & ~inside((WALL_X[0], DOOR[0], WALL_X[1], DOOR[1]))
     pose, speed, wanted = list(START), [0.0, 0.0], [0.0, 0.0]
     heard = {"status": "", "why": ""}
-    track = []
+    track, turns = [], []
     node = rclpy.create_node("made_up_robot")
     maps = node.create_publisher(OccupancyGrid, "/map", latched)
     poses = node.create_publisher(PoseWithCovariance, "/amcl_pose", latched)
@@ -158,6 +167,7 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
         pose[1] += speed[0] * DT * math.sin(yaw)
         pose[2] += speed[1] * DT
         track.append((pose[0], pose[1], speed[0]))
+        turns.append(pose[2])
         now = node.get_clock().now().to_msg()
         # Odometry begins at zero, as on a robot.
         o = Odometry()
@@ -207,6 +217,21 @@ def follow(case, process, rclpy, PoseStamped, PoseWithCovariance, Twist, Occupan
     def gap(area):
         """How far the robot's body stayed away from an area, less than 0 inside."""
         return min(math.hypot(max(area[0] - x, 0, x - area[2]), max(area[1] - y, 0, y - area[3])) for x, y, _ in track) - RADIUS
+
+    if case == "long":
+        # The body as points 1 cm apart, against the walls.
+        bx, by = (a.ravel() for a in np.meshgrid(np.linspace(-0.5, 0.5, 101), np.linspace(-0.2, 0.2, 41)))
+        touched = 0
+        for (x, y, _), yaw in zip(track, turns):
+            i = ((x + bx * math.cos(yaw) - by * math.sin(yaw)) / RES).astype(int)
+            j = ((y + bx * math.sin(yaw) + by * math.cos(yaw)) / RES).astype(int)
+            touched += bool(walls[j, i].any())
+        off = math.hypot(pose[0] - GOAL[0], pose[1] - GOAL[1])
+        said = f"{heard['status']}, {off:.2f} m off, touched a wall in {touched} of {len(track)} steps; {heard['why']}"
+        assert heard["status"] == "Reached" and off < 0.3 and touched == 0, said
+        node.destroy_node()
+        rclpy.shutdown()
+        return said
 
     within = [v for x, y, v in track if SLOW[0] <= x < SLOW[2]]
     fastest, before = max(within, default=0.0), max((v for x, _, v in track if x < SLOW[0]), default=0.0)

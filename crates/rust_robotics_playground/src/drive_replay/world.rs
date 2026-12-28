@@ -6,8 +6,8 @@ use rust_robotics::navigation::explain::Fix;
 use rust_robotics::navigation::record::Recorder;
 use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::{
-    Goal, NavigationStatus, NavigationUpdate, Navigator, NavigatorConfig, OccupancyMap, RobotState,
-    Scan,
+    Footprint, Goal, NavigationStatus, NavigationUpdate, Navigator, NavigatorConfig, OccupancyMap,
+    RobotState, Scan,
 };
 use rust_robotics_control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D, RoboticsResult};
@@ -38,15 +38,17 @@ pub enum Sample {
     Zone,
     Laser,
     Clock,
+    Long,
 }
 
 impl Sample {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Door,
         Self::Cupboard,
         Self::Zone,
         Self::Laser,
         Self::Clock,
+        Self::Long,
     ];
 
     pub fn label(self) -> &'static str {
@@ -56,6 +58,7 @@ impl Sample {
             Self::Zone => "Zone to keep out of",
             Self::Laser => "Laser mounted backwards",
             Self::Clock => "Laser with another clock",
+            Self::Long => "Long robot, tight bend",
         }
     }
 
@@ -66,6 +69,7 @@ impl Sample {
             Self::Zone => "zone",
             Self::Laser => "laser",
             Self::Clock => "clock",
+            Self::Long => "long",
         }
     }
 
@@ -78,6 +82,7 @@ impl Sample {
             goal: Point2D::new(7.0, 3.2),
             boxes: vec![],
             zones: Zones::new(),
+            footprint: None,
             laser_yaw: 0.0,
             scan_shift: 0.0,
         };
@@ -94,6 +99,11 @@ impl Sample {
             }
             Self::Laser => case.laser_yaw = std::f64::consts::PI,
             Self::Clock => case.scan_shift = -4.2,
+            Self::Long => {
+                // Wide enough for it, but not to turn from one into the other.
+                case.boxes = vec![[3.95, 1.4, 4.25, 1.8], [4.85, 1.0, 5.15, 3.2]];
+                case.footprint = Footprint::rectangle(0.45, 0.45, 0.5).ok();
+            }
         }
         case
     }
@@ -105,6 +115,8 @@ pub struct Case {
     /// Not on the map.
     boxes: Vec<[f64; 4]>,
     zones: Zones,
+    /// Of a robot that is not round.
+    footprint: Option<Footprint>,
     /// The laser is mounted turned by this, and nobody knows \[rad\].
     laser_yaw: f64,
     /// Added to the time of the scans \[s\].
@@ -161,8 +173,12 @@ pub struct World {
 
 impl World {
     pub fn new(case: Case) -> RoboticsResult<Self> {
+        let config = NavigatorConfig {
+            footprint: case.footprint.clone(),
+            ..NavigatorConfig::default()
+        };
         Self::with(case, 180, |map| {
-            let navigator = Navigator::new(NavigatorConfig::default(), map)?;
+            let navigator = Navigator::new(config, map)?;
             Ok(Recorder::off(navigator))
         })
     }

@@ -6,7 +6,8 @@ use rust_robotics::navigation::explain::{Explanation, Fix, Reason};
 use rust_robotics::navigation::record::Replay;
 use rust_robotics::navigation::zones::Zones;
 use rust_robotics::navigation::{
-    Goal, NavigationStatus, NavigationUpdate, Navigator, OccupancyMap, RobotState,
+    Footprint, Goal, NavigationStatus, NavigationUpdate, Navigator, NavigatorConfig, OccupancyMap,
+    RobotState,
 };
 use rust_robotics_core::{Point2D, Pose2D, RoboticsResult};
 
@@ -66,6 +67,8 @@ pub struct Timeline {
     pub case: Option<Case>,
     pub map: Map,
     pub radius: f64,
+    /// Of a robot that is not round.
+    pub corners: Vec<Point2D>,
     pub frames: Vec<Frame>,
     /// The first of each is empty.
     pub paths: Vec<Vec<[f32; 2]>>,
@@ -93,8 +96,8 @@ impl Timeline {
     pub fn made(case: Case) -> RoboticsResult<Self> {
         let world = World::new(case.clone())?;
         let map = Map::of(&world.map());
-        let radius = world.navigator.config().robot_radius;
-        let mut timeline = Self::new(Source::Made(Box::new(world)), map, radius);
+        let shape = shape(world.navigator.config());
+        let mut timeline = Self::new(Source::Made(Box::new(world)), map, shape);
         timeline.case = Some(case);
         Ok(timeline)
     }
@@ -102,16 +105,17 @@ impl Timeline {
     pub fn open(bytes: Vec<u8>) -> RoboticsResult<Self> {
         let replay = Replay::new(Cursor::new(bytes))?;
         let map = Map::of(&replay.map());
-        let radius = replay.navigator().config().robot_radius;
-        Ok(Self::new(Source::File(Box::new(replay)), map, radius))
+        let shape = shape(replay.navigator().config());
+        Ok(Self::new(Source::File(Box::new(replay)), map, shape))
     }
 
-    fn new(source: Source, map: Map, radius: f64) -> Self {
+    fn new(source: Source, map: Map, (radius, corners): (f64, Vec<Point2D>)) -> Self {
         Self {
             source: Some(source),
             case: None,
             map,
             radius,
+            corners,
             frames: vec![],
             paths: vec![vec![]],
             scans: vec![vec![]],
@@ -299,6 +303,15 @@ pub fn kind(status: NavigationStatus) -> &'static str {
     }
 }
 
+/// Radius and corners of the robot.
+fn shape(config: &NavigatorConfig) -> (f64, Vec<Point2D>) {
+    let corners = match &config.footprint {
+        Some(Footprint::Polygon(corners)) => corners.clone(),
+        _ => vec![],
+    };
+    (config.robot_radius, corners)
+}
+
 /// Where it is wrong, and where something would help.
 pub fn places(answer: &Explanation) -> (Vec<Point2D>, Vec<Point2D>) {
     let (mut wrong, mut better) = (vec![], vec![]);
@@ -308,6 +321,9 @@ pub fn places(answer: &Explanation) -> (Vec<Point2D>, Vec<Point2D>) {
             | Reason::GoalBlocked { at, .. }
             | Reason::GoalEnclosed { at, .. }
             | Reason::TooNarrow { at, .. }
+            | Reason::CornerBlocked { at, .. }
+            | Reason::HeadingBlocked { at, .. }
+            | Reason::NoRoomToTurn { at, .. }
             | Reason::HeldBack { at, .. } => wrong.push(*at),
             _ => {}
         }

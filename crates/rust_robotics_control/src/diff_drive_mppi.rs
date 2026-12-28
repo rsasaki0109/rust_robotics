@@ -23,6 +23,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_robotics_core::{Point2D, Pose2D, RoboticsError, RoboticsResult};
 
+use crate::collision_monitor::distance_to_outline;
 use crate::evasive_monitor::drive;
 use crate::moving_obstacle_tracker::MovingObstacle;
 
@@ -40,6 +41,11 @@ pub struct CostGrid<'a> {
     height: usize,
     resolution: f64,
     origin: Point2D,
+    /// Headings with which the robot would touch something, and those with which
+    /// it comes close, one bit for each of 64.
+    headings: Option<(&'a [u64], &'a [u64])>,
+    /// Added to the number of a heading.
+    faces: u32,
 }
 
 impl<'a> CostGrid<'a> {
@@ -71,7 +77,59 @@ impl<'a> CostGrid<'a> {
             height,
             resolution,
             origin,
+            headings: None,
+            faces: 0,
         })
+    }
+
+    /// For a robot that is not round: for each cell the headings with which it
+    /// touches something there, and those with which it touches or comes close,
+    /// as one bit for each of 64 headings from the x axis on to the left. Fails
+    /// unless there are as many as cells.
+    pub fn with_headings(mut self, blocked: &'a [u64], close: &'a [u64]) -> RoboticsResult<Self> {
+        if blocked.len() != self.data.len() || close.len() != self.data.len() {
+            return Err(RoboticsError::InvalidParameter(
+                "headings must be given for every cell".into(),
+            ));
+        }
+        self.headings = Some((blocked, close));
+        Ok(self)
+    }
+
+    /// Add the cost of touching something and of coming close to it to rollouts
+    /// in these cells, with these headings.
+    fn add_heading_costs(
+        &self,
+        cells: &[i32],
+        (cos, sin): (&[f32], &[f32]),
+        (touching, near): (f32, f32),
+        costs: &mut [f32],
+    ) {
+        let Some((blocked, close)) = self.headings else {
+            return;
+        };
+        for (((cost, &cell), &cos), &sin) in costs.iter_mut().zip(cells).zip(cos).zip(sin) {
+            let Some(&bits) = close.get(cell as usize) else {
+                continue;
+            };
+            if bits == 0 || *cost == f32::INFINITY {
+                continue;
+            }
+            let k = (heading_bit(cos, sin) + self.faces) & 63;
+            if blocked[cell as usize] >> k & 1 == 1 {
+                *cost += touching;
+            } else if bits >> k & 1 == 1 {
+                *cost += near;
+            }
+        }
+    }
+
+    /// Whether a robot at these grid coordinates touches something.
+    fn touches(&self, gx: f32, gy: f32, cos: f32, sin: f32) -> bool {
+        let inside = gx >= 0.0 && gy >= 0.0 && gx < self.width as f32 && gy < self.height as f32;
+        let cell = gy as usize * self.width + gx as usize;
+        let bits = self.headings.filter(|_| inside).map(|(b, _)| b[cell]);
+        bits.is_some_and(|b| b >> ((heading_bit(cos, sin) + self.faces) & 63) & 1 == 1)
     }
 
     /// Cost values, row by row.
@@ -132,6 +190,30 @@ impl<'a> CostGrid<'a> {
             *cost += cell_cost[usize::from(value.unwrap_or(BLOCKED_COST))];
         }
     }
+}
+
+/// Which of 64 headings this is, to within a hundredth of a radian.
+#[inline]
+fn heading_bit(cos: f32, sin: f32) -> u32 {
+    let (a, b) = (cos.abs(), sin.abs());
+    let t = a.min(b) / a.max(b).max(1e-9);
+    let part = t * (std::f32::consts::FRAC_PI_4 + 0.273 * (1.0 - t));
+    let angle = if b > a {
+        std::f32::consts::FRAC_PI_2 - part
+    } else {
+        part
+    };
+    let angle = if cos < 0.0 {
+        std::f32::consts::PI - angle
+    } else {
+        angle
+    };
+    let angle = if sin < 0.0 {
+        std::f32::consts::TAU - angle
+    } else {
+        angle
+    };
+    (angle * (64.0 / std::f32::consts::TAU) + 0.5) as u32 & 63
 }
 
 /// Parameters of [`DiffDriveMppi`]. Limits, horizon and batch size
@@ -329,6 +411,8 @@ const PATH_SPACING: f64 = 0.05;
 /// Cost of an inscribed cell while the robot is getting out of one, relative
 /// to the most expensive free cell.
 const ESCAPE_FACTOR: f32 = 20.0;
+/// Likewise of a place where a robot that is not round comes close to something.
+const CLOSE_FACTOR: f32 = 1.0;
 /// Steps between path distance samples.
 const PATH_STRIDE: usize = 4;
 /// Time over which angular acceleration is measured \[s\]. Between single
@@ -360,6 +444,10 @@ pub struct DiffDriveMppi {
     spacing: f64,
     closest: usize,
     moving: Vec<MovingObstacle>,
+    /// Corners of a robot that is not round.
+    outline: Vec<Point2D>,
+    /// It follows the path backwards.
+    backward: bool,
     /// Yaw acceleration limit of this cycle.
     az_now: f64,
     /// Top speed of this cycle.
@@ -408,6 +496,8 @@ impl DiffDriveMppi {
             spacing: PATH_SPACING,
             closest: 0,
             moving: Vec::new(),
+            outline: Vec::new(),
+            backward: false,
             az_now: config.az_max,
             vx_now: config.vx_max,
             speed_limit: f64::INFINITY,
@@ -486,6 +576,24 @@ impl DiffDriveMppi {
         Ok(())
     }
 
+    /// Follow the path backwards from now on, or forwards again. What was planned
+    /// so far is forgotten if this is a change.
+    pub fn set_backward(&mut self, backward: bool) {
+        if std::mem::replace(&mut self.backward, backward) != backward {
+            let closest = self.closest;
+            self.reset();
+            self.closest = closest;
+        }
+    }
+
+    /// For a robot that is not round: its corners in order, in its own frame, to
+    /// keep them away from moving obstacles. What stands still comes with
+    /// [`CostGrid::with_headings`]. `robot_radius` should be that of the largest
+    /// circle inside. None for a round one.
+    pub fn set_outline(&mut self, corners: &[Point2D]) {
+        self.outline = corners.to_vec();
+    }
+
     /// Obstacles to avoid by prediction, at their positions now. They stay
     /// in force, and in place, until the next call.
     pub fn set_moving_obstacles(&mut self, obstacles: &[MovingObstacle]) {
@@ -544,6 +652,44 @@ impl DiffDriveMppi {
         angular: f64,
         grid: &CostGrid<'_>,
     ) -> RoboticsResult<DiffDriveMppiCommand> {
+        if !self.backward {
+            return self.compute(pose, linear, angular, grid);
+        }
+        if self.config.vx_min >= 0.0 {
+            return Err(RoboticsError::ControlError(
+                "the robot cannot drive backwards".into(),
+            ));
+        }
+        let grid = &CostGrid { faces: 32, ..*grid };
+        // The same as a robot that faces the other way and drives forwards.
+        let turn = |c: &mut DiffDriveMppiConfig| {
+            (c.vx_max, c.vx_min) = (-c.vx_min, -c.vx_max);
+        };
+        turn(&mut self.config);
+        self.pending.iter_mut().for_each(|c| c.0 = -c.0);
+        self.outline
+            .iter_mut()
+            .for_each(|p| (p.x, p.y) = (-p.x, -p.y));
+        let faced = Pose2D::new(pose.x, pose.y, pose.yaw + std::f64::consts::PI);
+        let command = self.compute(faced, -linear, angular, grid);
+        turn(&mut self.config);
+        self.pending.iter_mut().for_each(|c| c.0 = -c.0);
+        self.outline
+            .iter_mut()
+            .for_each(|p| (p.x, p.y) = (-p.x, -p.y));
+        command.map(|c| DiffDriveMppiCommand {
+            linear: -c.linear,
+            ..c
+        })
+    }
+
+    fn compute(
+        &mut self,
+        pose: Pose2D,
+        linear: f64,
+        angular: f64,
+        grid: &CostGrid<'_>,
+    ) -> RoboticsResult<DiffDriveMppiCommand> {
         if self.path.is_empty() {
             return Err(RoboticsError::ControlError("no path set".into()));
         }
@@ -571,7 +717,11 @@ impl DiffDriveMppi {
             ((pose.y - grid.origin.y) / grid.resolution) as f32,
         );
         let escaping = grid.cost(gx, gy) == BLOCKED_COST;
+        let (sin, cos) = pose.yaw.sin_cos();
+        let touching = grid.touches(gx, gy, cos as f32, sin as f32);
+        let escaping = (escaping, touching);
         self.rollout(pose, (linear as f32, angular as f32), grid, escaping, &near);
+        let escaping = escaping.0 || touching;
         self.score_controls(smoothness);
 
         let (best_rollout, best) = self
@@ -647,7 +797,7 @@ impl DiffDriveMppi {
         pose: Pose2D,
         (v0, w0): (f32, f32),
         grid: &CostGrid<'_>,
-        escaping: bool,
+        (escaping, touching): (bool, bool),
         moving: &[MovingObstacle],
     ) {
         let c = &self.config;
@@ -661,6 +811,11 @@ impl DiffDriveMppi {
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
         let cell_cost = self.cell_costs(escaping);
+        let gain = c.obstacle_weight as f32 / c.time_steps as f32;
+        let heading_cost = match touching {
+            true => (gain * ESCAPE_FACTOR, gain * CLOSE_FACTOR),
+            false => (f32::INFINITY, gain * CLOSE_FACTOR),
+        };
         let path = LocalPath::new(
             c,
             self.vx_now,
@@ -751,9 +906,15 @@ impl DiffDriveMppi {
             }
             // At 0.5 m/s and 0.05 s the steps are 2.5 cm apart, half a usual cell.
             grid.add_costs(x, y, &cell_cost, &mut self.cell, &mut self.cost);
+            grid.add_heading_costs(&self.cell, (&*cos, &*sin), heading_cost, &mut self.cost);
             let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
             for o in moving {
-                add_moving_cost(c, o, ahead, grid, (&*x, &*y), &mut self.cost);
+                if self.outline.is_empty() {
+                    add_moving_cost(c, o, ahead, grid, (&*x, &*y), &mut self.cost);
+                } else {
+                    let poses = (&*x, &*y, &*cos, &*sin);
+                    add_moving_cost_to(&self.outline, c, o, ahead, grid, poses, &mut self.cost);
+                }
             }
             if (t + 1) % PATH_STRIDE == 0 {
                 path.add_distances(x, y, &mut self.reach, &mut self.cost);
@@ -821,8 +982,9 @@ impl DiffDriveMppi {
         costs
     }
 
-    /// Where the present plan takes the robot, step by step, in grid cells.
-    fn planned(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> Vec<(f32, f32)> {
+    /// Where the present plan takes the robot, step by step, in grid cells, and
+    /// its heading.
+    fn planned(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> Vec<(f32, f32, f32)> {
         let c = &self.config;
         let dt = c.model_dt as f32;
         let (step_v, step_w) = (c.ax_max as f32 * dt, self.az_now as f32 * dt);
@@ -838,16 +1000,17 @@ impl DiffDriveMppi {
             x += v * dt / grid.resolution as f32 * cos;
             y += v * dt / grid.resolution as f32 * sin;
             yaw += w * dt;
-            (x, y)
+            (x, y, yaw)
         })
         .collect()
     }
 
     /// Whether the blended plan runs into an obstacle.
     fn plan_collides(&self, pose: Pose2D, v0: f32, w0: f32, grid: &CostGrid<'_>) -> bool {
-        self.planned(pose, v0, w0, grid).iter().any(|&(x, y)| {
+        self.planned(pose, v0, w0, grid).iter().any(|&(x, y, yaw)| {
             let cost = grid.cost(x, y);
             cost >= BLOCKED_COST && !(cost == UNKNOWN_COST && self.config.allow_unknown)
+                || grid.touches(x, y, yaw.cos(), yaw.sin())
         })
     }
 
@@ -866,8 +1029,8 @@ impl DiffDriveMppi {
         let c = &self.config;
         let planned = self.planned(pose, v0, w0, grid);
         let spare = moving.iter().flat_map(|o| {
-            let keep = o.radius + c.robot_radius + c.moving_margin;
-            planned.iter().enumerate().map(move |(t, &(x, y))| {
+            let keep = o.radius + self.reach() + c.moving_margin;
+            planned.iter().enumerate().map(move |(t, &(x, y, _))| {
                 let ahead = c.model_dt * (t + 1 + self.pending.len()) as f64;
                 let there = o.at(ahead);
                 let dx = f64::from(x) * grid.resolution + grid.origin.x - there.x;
@@ -879,13 +1042,19 @@ impl DiffDriveMppi {
         (1.0 - spare / c.moving_alert.max(1e-6)).clamp(0.0, 1.0)
     }
 
+    /// Farthest that the robot reaches from its centre.
+    fn reach(&self) -> f64 {
+        let corners = self.outline.iter().map(|p| p.x.hypot(p.y));
+        corners.fold(self.config.robot_radius, f64::max)
+    }
+
     /// Moving obstacles the robot could come near within the horizon.
     fn moving_in_reach(&self, pose: Pose2D) -> Vec<MovingObstacle> {
         let c = &self.config;
         let horizon = c.model_dt * c.time_steps as f64;
         let in_reach = |o: &&MovingObstacle| {
             let speed = o.velocity.0.hypot(o.velocity.1);
-            let keep = o.radius + c.robot_radius + c.moving_margin;
+            let keep = o.radius + self.reach() + c.moving_margin;
             let gap = (o.position.x - pose.x).hypot(o.position.y - pose.y);
             gap <= keep + (2.0 * c.vx_max + speed) * horizon
         };
@@ -936,6 +1105,38 @@ fn add_moving_cost(
     for ((cost, &x), &y) in costs.iter_mut().zip(x).zip(y) {
         let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
         let depth = ((keep - d) * to_margin).max(0.0);
+        *cost += gain * depth * depth;
+    }
+}
+
+/// The same for a robot with this outline, whose poses are positions, cosines
+/// and sines.
+fn add_moving_cost_to(
+    outline: &[Point2D],
+    c: &DiffDriveMppiConfig,
+    o: &MovingObstacle,
+    ahead: f64,
+    grid: &CostGrid<'_>,
+    (x, y, cos, sin): (&[f32], &[f32], &[f32], &[f32]),
+    costs: &mut [f32],
+) {
+    let gain = c.moving_weight as f32 / c.time_steps as f32;
+    let margin = c.moving_margin.max(1e-3);
+    let reach = outline.iter().map(|p| p.x.hypot(p.y)).fold(0.0, f64::max);
+    let there = o.at(ahead);
+    let ox = (there.x - grid.origin.x) / grid.resolution;
+    let oy = (there.y - grid.origin.y) / grid.resolution;
+    let poses = x.iter().zip(y).zip(cos.iter().zip(sin));
+    for (cost, ((&x, &y), (&cos, &sin))) in costs.iter_mut().zip(poses) {
+        let dx = (ox - f64::from(x)) * grid.resolution;
+        let dy = (oy - f64::from(y)) * grid.resolution;
+        if *cost == f32::INFINITY || dx.hypot(dy) > reach + o.radius + margin {
+            continue;
+        }
+        let (cos, sin) = (f64::from(cos), f64::from(sin));
+        let p = Point2D::new(cos * dx + sin * dy, cos * dy - sin * dx);
+        let gap = distance_to_outline(outline, p) - o.radius;
+        let depth = ((margin - gap) / margin).max(0.0) as f32;
         *cost += gain * depth * depth;
     }
 }
@@ -1438,5 +1639,84 @@ mod tests {
             );
         }
         assert!(pose.y > 0.5 && pose.x > 1.0, "{pose:?}");
+    }
+
+    #[test]
+    fn backs_along_a_path_like_it_drives_forwards() {
+        let data = grid_with_box(None);
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig {
+            batch_size: 500,
+            ..DiffDriveMppiConfig::default()
+        })
+        .unwrap();
+        let goal = Point2D::new(1.0, 3.6);
+        mppi.set_path(&[Point2D::new(4.0, 3.0), goal]).unwrap();
+        mppi.set_backward(true);
+        let (mut pose, mut v, mut w) = (Pose2D::new(4.0, 3.0, 0.0), 0.0, 0.0);
+        let mut steps = 0;
+        while (pose.x - goal.x).hypot(pose.y - goal.y) > 0.2 {
+            let command = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+            assert!((-0.36..0.05).contains(&command.linear), "{command:?}");
+            v += (command.linear - v).clamp(-0.125, 0.125);
+            w += (command.angular - w).clamp(-0.16, 0.16);
+            pose = unicycle_step(pose, v, w, 0.05);
+            assert!(pose.yaw.abs() < 0.6);
+            steps += 1;
+            assert!(steps < 300, "{pose:?}");
+        }
+        assert_eq!(mppi.config().vx_max, 0.5);
+        mppi.config.vx_min = 0.0;
+        assert!(mppi.compute_velocity_commands(pose, v, w, &grid).is_err());
+    }
+
+    #[test]
+    fn keeps_to_the_headings_that_are_free() {
+        let data = vec![0u8; N * N];
+        // Facing more than 45 degrees to the left is not possible anywhere.
+        let left = (8..=24).fold(0u64, |bits, k| bits | 1 << k);
+        let blocked = vec![left; N * N];
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        assert!(grid.with_headings(&blocked[1..], &blocked).is_err());
+        let grid = grid.with_headings(&blocked, &blocked).unwrap();
+        let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+        mppi.set_path(&[Point2D::new(3.0, 3.0), Point2D::new(3.0, 5.0)])
+            .unwrap();
+        let (mut pose, mut v, mut w) = (Pose2D::new(3.0, 3.0, 0.0), 0.0, 0.0);
+        for _ in 0..60 {
+            let command = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+            v += (command.linear - v).clamp(-0.125, 0.125);
+            w += (command.angular - w).clamp(-0.16, 0.16);
+            pose = unicycle_step(pose, v, w, 0.05);
+            assert!(!(0.79..2.35).contains(&pose.yaw), "{pose:?}");
+        }
+        for k in 0..64 {
+            let yaw = std::f32::consts::TAU / 64.0 * (k as f32 + 0.3);
+            assert_eq!(heading_bit(yaw.cos(), yaw.sin()), k);
+        }
+    }
+
+    #[test]
+    fn a_long_robot_keeps_its_nose_out_of_the_way() {
+        let outline = [(0.45, 0.25), (-0.45, 0.25), (-0.45, -0.25), (0.45, -0.25)];
+        let outline = outline.map(|(x, y)| Point2D::new(x, y));
+        let data = vec![0u8; N * N];
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        let c = DiffDriveMppiConfig::default();
+        let someone = MovingObstacle {
+            position: Point2D::new(3.8, 3.0),
+            velocity: (0.0, 0.0),
+            radius: 0.2,
+            turns: None,
+        };
+        let cost = |cos: f32, sin: f32| {
+            let mut cost = [0.0];
+            let at = ([60.0], [60.0], [cos], [sin]);
+            let poses = (&at.0[..], &at.1[..], &at.2[..], &at.3[..]);
+            add_moving_cost_to(&outline, &c, &someone, 0.0, &grid, poses, &mut cost);
+            cost[0]
+        };
+        assert!(cost(1.0, 0.0) > 0.0);
+        assert_eq!(cost(0.0, 1.0), 0.0);
     }
 }

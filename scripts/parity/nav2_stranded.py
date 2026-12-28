@@ -18,6 +18,14 @@ with `--inflate` an inflation layer follows the keepout filter, which gets
 `override_lethal_cost` too, for a robot to leave a zone, and the speed filter is in
 the local costmap, which is updated more often. Nav2 leaves all this to its user.
 The answers go to results_nav2_inflated.json then.
+
+With `--long` it takes those of `export --long`, robots that are not round, and Nav2
+gets their `footprint` instead of the radius. Also with `--careful` it gets the
+planner and the settings that its documentation advises for such robots: Smac's state
+lattice with turns on the spot and driving backwards, and inflation beyond the farthest
+corner. MPPI looks at the footprint, follows the path's headings and changes of
+direction, and does not prefer to go forwards. The answers go to
+results_nav2_careful.json then.
 """
 
 import argparse
@@ -90,7 +98,57 @@ def filter_params(folder, case, inflate):
     return path
 
 
-def run_case(root, index, inflate=False):
+def long_params(folder, case, careful):
+    """The parameters of nav2_bringup for a robot with corners."""
+    import yaml
+    from ament_index_python.packages import get_package_share_directory
+
+    with open(os.path.join(get_package_share_directory("nav2_bringup"), "params/nav2_params.yaml")) as f:
+        params = yaml.safe_load(f)
+    for costmap in ("local_costmap", "global_costmap"):
+        p = params[costmap][costmap]["ros__parameters"]
+        del p["robot_radius"]
+        p["footprint"] = str(case["footprint"])
+        if careful:
+            p["inflation_layer"]["inflation_radius"] = 1.0
+    controller = params["controller_server"]["ros__parameters"]
+    if case["goal_yaw"] is None:
+        # Nav2 always has a heading to arrive with.
+        controller["general_goal_checker"]["yaw_goal_tolerance"] = 6.3
+    if careful:
+        mppi = controller["FollowPath"]
+        mppi["CostCritic"]["consider_footprint"] = True
+        mppi["enforce_path_inversion"] = True
+        # Or it goes to and fro before a bay that it is to enter tail first.
+        mppi["PreferForwardCritic"]["enabled"] = False
+        mppi["PathAlignCritic"]["use_path_orientations"] = True
+        mppi["PathAngleCritic"]["mode"] = 2
+        share = get_package_share_directory("nav2_smac_planner")
+        params["planner_server"]["ros__parameters"]["GridBased"] = {
+            "plugin": "nav2_smac_planner::SmacPlannerLattice", "allow_unknown": True, "tolerance": 0.25,
+            "allow_reverse_expansion": True, "max_planning_time": 5.0,
+            "lattice_filepath": share + "/sample_primitives/5cm_resolution/0.5m_turning_radius/diff/output.json"}
+    path = os.path.join(folder, "nav2_params.yaml")
+    with open(path, "w") as f:
+        yaml.safe_dump(params, f)
+    return path
+
+
+def outline_distance(corners, points):
+    """From the outline to each point, less than zero inside."""
+    a = np.array(corners)
+    b = np.roll(a, -1, 0)
+    p = points[:, None]
+    along = np.clip(((p - a) * (b - a)).sum(2) / ((b - a) ** 2).sum(1), 0, 1)
+    away = np.hypot(*np.moveaxis(p - a - along[..., None] * (b - a), 2, 0)).min(1)
+    crosses = (a[:, 1] > p[..., 1]) != (b[:, 1] > p[..., 1])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = a[:, 0] + (p[..., 1] - a[:, 1]) / (b[:, 1] - a[:, 1]) * (b[:, 0] - a[:, 0])
+    inside = (crosses & (p[..., 0] < x)).sum(1) % 2 == 1
+    return np.where(inside, -away, away)
+
+
+def run_case(root, index, inflate=False, careful=False):
     import rclpy
     from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
     from nav2_msgs.action import NavigateToPose
@@ -151,6 +209,20 @@ def run_case(root, index, inflate=False):
     goal_time = [None]
     track = []
     step = [0]
+    bumps, held = [0], [False]
+    corners = case.get("footprint")
+    # Nine points of each cell at the edge of something.
+    inner = everything.copy()
+    inner[1:-1, 1:-1] &= everything[:-2, 1:-1] & everything[2:, 1:-1] & everything[1:-1, :-2] & everything[1:-1, 2:]
+    edge = np.argwhere(everything & ~inner)[:, ::-1] * spec["resolution"]
+    ninth = np.stack(np.meshgrid(range(3), range(3)), 2).reshape(-1, 2) * spec["resolution"] / 2
+    edge = (edge[:, None] + ninth).reshape(-1, 2)
+
+    def fits(x, y, yaw):
+        near = edge[np.hypot(*(edge - (x, y)).T) < 1.0]
+        c, s = math.cos(yaw), math.sin(yaw)
+        there = (near - (x, y)) @ np.array([[c, -s], [s, c]])
+        return not len(near) or outline_distance(corners, there).min() > -0.02
 
     def drive():
         for i, most in enumerate((SPEED_STEP, YAW_STEP)):
@@ -158,9 +230,16 @@ def run_case(root, index, inflate=False):
             speed[i] += min(max(told - speed[i], -most), most)
         yaw = pose[2] + 0.5 * speed[1] * DT
         x, y = pose[0] + speed[0] * DT * math.cos(yaw), pose[1] + speed[0] * DT * math.sin(yaw)
+        if corners:
+            free = fits(x, y, pose[2] + speed[1] * DT)
+            bumps[0] += not free and not held[0]
+            held[0] = not free
+            if not free:
+                x, y = pose[:2]
+                speed[:] = 0.0, 0.0
         # Walls hold it.
         gap = np.abs(solid - (x, y)) - spec["resolution"] / 2
-        if np.hypot(*np.maximum(gap, 0).T).min() >= spec["radius"] - 0.02:
+        if np.hypot(*np.maximum(gap, 0).T).min() >= spec["radius"] - 0.02 or corners:
             pose[0], pose[1] = x, y
         else:
             speed[0] = 0.0
@@ -175,7 +254,7 @@ def run_case(root, index, inflate=False):
         odom_pub.publish(o)
         step[0] += 1
         if goal_time[0] and step[0] % 4 == 0:
-            track.append([time.time() - goal_time[0], pose[0], pose[1], speed[0]])
+            track.append([time.time() - goal_time[0], pose[0], pose[1], speed[0], pose[2]])
         gone = time.time() - goal_time[0] if goal_time[0] else 0.0
         if step[0] % 4 == 0 and (case["scans_until"] is None or gone < case["scans_until"]):
             way = pose[2] + case["laser_yaw"] + angles
@@ -230,6 +309,8 @@ def run_case(root, index, inflate=False):
             if not spin_until(lambda: said().count("Managed nodes are active") >= 2, 30):
                 raise RuntimeError("the filter servers did not come up, see " + log_file)
             extra = ["params_file:=" + filter_params(folder, case, inflate)]
+        if corners:
+            extra = ["params_file:=" + long_params(folder, case, careful)]
         before_nav2 = said().count("Managed nodes are active")
         start([*ros2, "launch", "nav2_bringup", "navigation_launch.py", "use_sim_time:=False", *extra])
         up = lambda: said().count("Managed nodes are active") > before_nav2
@@ -241,7 +322,10 @@ def run_case(root, index, inflate=False):
         goal = PoseStamped()
         goal.header.frame_id = "map"
         goal.pose.position.x, goal.pose.position.y = case["goal"]
-        goal.pose.orientation.w = 1.0
+        # Without one it is to arrive as it began.
+        yaw = case.get("goal_yaw")
+        yaw = (case["start"][2] if corners else 0.0) if yaw is None else yaw
+        goal.pose.orientation.z, goal.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         begin = len(said())
         goal_time[0] = time.time()
         request = action.send_goal_async(NavigateToPose.Goal(pose=goal))
@@ -283,9 +367,11 @@ def run_case(root, index, inflate=False):
             seen.add(line)
             clean.append(line)
     answer = {"id": index, "solved": solved, "text": outcome + "\n" + "\n".join(clean), "time_ms": took * 1e3}
-    if "filter" in case:
+    if corners:
+        answer["bumps"] = bumps[0]
+    if "filter" in case or corners:
         answer["track"] = [[round(v, 3) for v in t] for t in track if t[0] <= took]
-    with open(os.path.join(root, f"nav2_{'inflated_' * inflate}{index}.json"), "w") as f:
+    with open(os.path.join(root, f"nav2_{'inflated_' * inflate}{'careful_' * careful}{index}.json"), "w") as f:
         json.dump(answer, f)
     print(f"#{index} {' + '.join(f['kind'] for f in case.get('both', [case]))}: {outcome}", flush=True)
 
@@ -298,16 +384,21 @@ def main():
     parser.add_argument("--double", action="store_true", help="the drives with two things wrong")
     parser.add_argument("--zones", action="store_true", help="the drives with zones")
     parser.add_argument("--inflate", action="store_true", help="and Nav2 set up with more care")
+    parser.add_argument("--long", action="store_true", help="the drives of robots that are not round")
+    parser.add_argument("--careful", action="store_true", help="and Nav2 set up for them")
+    parser.add_argument("--only", help="ids of the drives to do, with commas; keeps the other answers")
     args = parser.parse_args()
-    kind = "zones" if args.zones else "double_stranded" if args.double else "stranded"
+    kind = "long" if args.long else "zones" if args.zones else "double_stranded" if args.double else "stranded"
     root = os.path.join(os.path.abspath(args.dir), kind)
     if args.case is not None:
-        return run_case(root, args.case, args.inflate)
+        return run_case(root, args.case, args.inflate, args.careful)
     with open(os.path.join(root, "problems.json")) as f:
         left = [p["id"] for p in json.load(f)["problems"]]
-    name = "nav2_inflated" if args.inflate else "nav2"
+    name = "nav2_inflated" if args.inflate else "nav2_careful" if args.careful else "nav2"
     answers = {i: os.path.join(root, f"{name}_{i}.json") for i in left}
-    for path in answers.values():
+    if args.only:
+        left = [int(i) for i in args.only.split(",")]
+    for path in (answers[i] for i in left):
         if os.path.exists(path):
             os.remove(path)
     busy = {}
@@ -318,12 +409,13 @@ def main():
             if domain not in busy and left:
                 busy[domain] = subprocess.Popen(
                     [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))]
-                    + ["--double"] * args.double + ["--zones"] * args.zones + ["--inflate"] * args.inflate,
+                    + ["--double"] * args.double + ["--zones"] * args.zones + ["--inflate"] * args.inflate
+                    + ["--long"] * args.long + ["--careful"] * args.careful,
                     env={**os.environ, "ROS_DOMAIN_ID": str(domain)})
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]
     with open(os.path.join(root, f"results_{name}.json"), "w") as f:
-        title = "Nav2, set up with care" if args.inflate else "Nav2" if args.zones else "Nav2, result and log"
+        title = "Nav2, set up with care" if args.inflate or args.careful else "Nav2" if args.zones or args.long else "Nav2, result and log"
         json.dump({"planner": title, "results": results}, f, indent=1)
 
 

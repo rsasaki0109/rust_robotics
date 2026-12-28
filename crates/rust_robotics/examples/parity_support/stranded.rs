@@ -12,7 +12,7 @@ use rand::{Rng, SeedableRng};
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{normalize_angle, Point2D, Pose2D};
 use rust_robotics::navigation::{
-    explain::Fix, record::Recorder, zones::Zones, Goal, NavigationStatus, Navigator,
+    explain::Fix, record::Recorder, zones::Zones, Footprint, Goal, NavigationStatus, Navigator,
     NavigatorConfig, OccupancyMap, RobotState, Scan,
 };
 use serde_json::{json, Value};
@@ -47,11 +47,12 @@ pub type Block = [f64; 4];
 
 #[derive(Debug, Clone)]
 pub struct Case {
-    kind: &'static str,
+    pub kind: &'static str,
     pub known: Vec<Block>,
-    hidden: Vec<Block>,
+    pub hidden: Vec<Block>,
     pub start: Pose2D,
     pub goal: Point2D,
+    pub goal_yaw: Option<f64>,
     /// Added to the pose that is said to be the robot's.
     pose_error: [f64; 3],
     /// How far the laser is turned from how it is said to be \[rad\].
@@ -65,6 +66,8 @@ pub struct Case {
     words: Vec<Vec<&'static str>>,
     /// The radius that the navigator is told, and the robot has.
     pub radius: f64,
+    /// Corners if it is not round.
+    pub footprint: Option<Footprint>,
     pub zones: Zones,
 }
 
@@ -78,7 +81,7 @@ impl Case {
                "scans_until": self.scans_until.is_finite().then_some(self.scans_until)})
     }
 
-    fn cells(&self, hidden: bool) -> Vec<bool> {
+    pub fn cells(&self, hidden: bool) -> Vec<bool> {
         let hidden = if hidden { &self.hidden[..] } else { &[] };
         (0..WIDTH * HEIGHT)
             .map(|i| {
@@ -110,6 +113,26 @@ fn room(cells: &[bool], x: f64, y: f64) -> f64 {
         }
     }
     best
+}
+
+/// Whether there is so much room around a robot of this shape \[m\].
+pub fn fits(cells: &[bool], shape: &Footprint, p: Pose2D, spare: f64) -> bool {
+    let n = ((shape.circumscribed_radius() + spare.max(0.0)) / RES).ceil() as i64 + 1;
+    let (cx, cy) = ((p.x / RES) as i64, (p.y / RES) as i64);
+    let (sin, cos) = p.yaw.sin_cos();
+    (cy - n..=cy + n).all(|j| {
+        (cx - n..=cx + n).all(|i| {
+            let out = i < 0 || j < 0 || i >= WIDTH as i64 || j >= HEIGHT as i64;
+            // Nine points of the cell.
+            !(out || cells[j as usize * WIDTH + i as usize])
+                || (0..9).all(|k| {
+                    let (u, v) = (f64::from(k % 3) / 2.0, f64::from(k / 3) / 2.0);
+                    let (dx, dy) = ((i as f64 + u) * RES - p.x, (j as f64 + v) * RES - p.y);
+                    let at = Point2D::new(cos * dx + sin * dy, cos * dy - sin * dx);
+                    shape.distance(at) >= spare
+                })
+        })
+    })
 }
 
 /// Words for each reason: all of one list have to be in the text.
@@ -200,6 +223,7 @@ pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
             hidden: vec![],
             start,
             goal,
+            goal_yaw: None,
             pose_error: [0.0; 3],
             laser_yaw: 0.0,
             scan_shift: 0.0,
@@ -207,6 +231,7 @@ pub fn case_of(kinds: &[&'static str], rng: &mut StdRng) -> Case {
             base: (1.0, 1.0),
             words: vec![],
             radius: RADIUS,
+            footprint: None,
             zones: Zones::new(),
         };
         let cells = case.cells(true);
@@ -268,8 +293,10 @@ pub struct Run {
     pub status: NavigationStatus,
     pub navigator: Recorder<BufWriter<File>>,
     pub truth: Pose2D,
-    /// Time since the goal was given, place and speed, five times a second.
-    pub track: Vec<[f64; 4]>,
+    /// Time since the goal was given, place, speed and heading, five times a second.
+    pub track: Vec<[f64; 5]>,
+    /// How many times it ran into something.
+    pub bumps: usize,
 }
 
 fn shifted(p: Pose2D, by: [f64; 3]) -> Pose2D {
@@ -289,6 +316,7 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
     };
     let config = NavigatorConfig {
         robot_radius: case.radius,
+        footprint: case.footprint.clone(),
         ..Default::default()
     };
     let mut navigator = match file {
@@ -316,14 +344,15 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
     }
     navigator.set_goal(Goal {
         position: case.goal,
-        yaw: None,
+        yaw: case.goal_yaw,
     })?;
     let mut speed = (0.0, 0.0);
     let mut track = Vec::new();
+    let (mut bumps, mut held) = (0, false);
     for k in 0..(LONGEST / DT) as usize {
         let time = 100.0 + k as f64 * DT;
         if k % 4 == 0 {
-            track.push([time - 100.0, truth.x, truth.y, speed.0]);
+            track.push([time - 100.0, truth.x, truth.y, speed.0, truth.yaw]);
         }
         if k % 4 == 0 && time - 100.0 < case.scans_until {
             let step = std::f64::consts::TAU / BEAMS as f64;
@@ -367,12 +396,22 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         speed.1 += (wanted.1 - speed.1).clamp(-0.16, 0.16);
         let next = unicycle_step(truth, speed.0, speed.1, DT);
         // Walls hold it.
-        if room(&all, next.x, next.y) >= case.radius - 0.02 {
+        let free = match &case.footprint {
+            Some(shape) => fits(&all, shape, next, -0.02),
+            None => room(&all, next.x, next.y) >= case.radius - 0.02,
+        };
+        if free {
             truth = next;
         } else {
-            truth.yaw = next.yaw;
             speed.0 = 0.0;
+            if case.footprint.is_none() {
+                truth.yaw = next.yaw;
+            } else {
+                speed.1 = 0.0;
+            }
         }
+        bumps += usize::from(!free && !held);
+        held = !free;
     }
     let status = navigator.status();
     Ok(Run {
@@ -380,6 +419,7 @@ pub fn run(case: &Case, file: Option<&Path>) -> Result<Run> {
         navigator,
         truth,
         track,
+        bumps,
     })
 }
 
@@ -412,6 +452,7 @@ pub fn follow(case: &mut Case, truth: Pose2D, fix: &Fix) -> bool {
         }
         Fix::MoveRobot(p) => (case.start.x, case.start.y) = (p.x, p.y),
         Fix::MoveGoal(p) => case.goal = *p,
+        Fix::TurnGoal(yaw) => case.goal_yaw = Some(*yaw),
         Fix::Clear(places) => {
             let near = |b: &Block, p: &Point2D| {
                 p.x > b[0] - 0.2 && p.x < b[2] + 0.2 && p.y > b[1] - 0.2 && p.y < b[3] + 0.2
