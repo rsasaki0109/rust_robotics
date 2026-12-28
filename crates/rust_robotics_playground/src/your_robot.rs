@@ -2,6 +2,7 @@
 //! over, what looks wrong, and a drive with it.
 
 use egui::Color32;
+use rust_robotics::navigation::nav2::check::{Check, Corrected, Known, Outcome};
 use rust_robotics::navigation::nav2::Nav2Params;
 use rust_robotics_core::Point2D;
 
@@ -56,6 +57,13 @@ pub struct YourRobotDemo {
     /// The one that is shown.
     shown: usize,
     params: Option<Nav2Params>,
+    known: Known,
+    /// What Nav2 itself makes of the file.
+    check: Option<Check>,
+    /// The file with what is beyond doubt corrected, if there is any.
+    corrected: Option<Corrected>,
+    /// What was corrected and saved.
+    saved: Vec<String>,
     error: Option<String>,
     goal: Option<Point2D>,
     with_box: bool,
@@ -77,6 +85,10 @@ impl Default for YourRobotDemo {
             found: vec![],
             shown: 0,
             params: None,
+            known: Known::default(),
+            check: None,
+            corrected: None,
+            saved: vec![],
             error: None,
             goal: None,
             with_box: true,
@@ -168,7 +180,11 @@ impl YourRobotDemo {
         self.shown = shown;
         self.sample = None;
         self.goal = None;
+        self.saved.clear();
         let (name, text) = &self.found[shown];
+        self.check = Check::parse(text, &self.known).ok();
+        let corrected = Check::correct(text, &self.known).ok();
+        self.corrected = corrected.filter(|c| !c.changes.is_empty());
         match Nav2Params::parse(text) {
             Ok(params) => {
                 self.params = Some(params);
@@ -181,6 +197,23 @@ impl YourRobotDemo {
                 self.error = Some(format!("{name}: {e}"));
             }
         }
+    }
+
+    /// Saves the file with the corrections, and goes on with that.
+    fn correct(&mut self) {
+        let Some(corrected) = self.corrected.take() else {
+            return;
+        };
+        let name = &self.found[self.shown].0;
+        let file = match self.sample {
+            Some(_) => "nav2_params.yaml",
+            None => name.rsplit('/').next().unwrap_or(name),
+        };
+        let mut saved = vec![files::save(file, corrected.text.as_bytes())];
+        saved.extend(corrected.changes.iter().map(ToString::to_string));
+        self.found[self.shown] = (format!("{name} (corrected)"), corrected.text);
+        self.show(self.shown);
+        self.saved = saved;
     }
 
     fn start(&mut self) {
@@ -247,6 +280,7 @@ impl YourRobotDemo {
                 }
             }
         });
+        self.for_nav2(ui);
         if self.params.is_none() {
             return;
         }
@@ -270,6 +304,74 @@ impl YourRobotDemo {
             "nav2_how",
             "The Rust navigator of this project takes the place of Nav2's planner, controller, behaviors and collision monitor. It reads the parameters made for those: what describes the robot and how close it may come is taken over, and the tuning of Nav2's own algorithms is not. The robot here is simulated: it does exactly what it is told, and its rooms are larger if it needs a wider door. On a computer, rr-nav does the same with your own map, and navigator_node drives a real robot in ROS 2.",
         );
+    }
+
+    /// For those who stay with Nav2.
+    fn for_nav2(&mut self, ui: &mut egui::Ui) {
+        let Some(check) = &self.check else { return };
+        ui_kit::section(ui, "DOES NAV2 TAKE IT?");
+        let count = |o| check.findings.iter().filter(|f| f.outcome == o).count();
+        if count(Outcome::Fails) + count(Outcome::Ignored) == 0 {
+            let version = &check.version;
+            ui.colored_label(BETTER, format!("Yes, every setting: Nav2 {version}."));
+        }
+        let mut places = Vec::new();
+        for (outcome, title, color) in [
+            (Outcome::Fails, "Nav2 does not start", WRONG),
+            (Outcome::Ignored, "Ignored without a word", MIND),
+            (Outcome::Unused, "Less effect than it looks", MIND),
+        ] {
+            let all = count(outcome);
+            if all == 0 {
+                continue;
+            }
+            let title = egui::RichText::new(format!("{title}: {all}")).color(color);
+            let header = egui::CollapsingHeader::new(title)
+                .id_salt(("nav2_check", outcome))
+                .default_open(outcome != Outcome::Unused)
+                .show(ui, |ui| {
+                    for f in check.findings.iter().filter(|f| f.outcome == outcome) {
+                        ui.label(format!("Line {}: {}", f.line, f.setting));
+                        ui_kit::hint(ui, &f.what);
+                    }
+                });
+            places.push((
+                format!("{outcome:?}").to_lowercase(),
+                header.header_response,
+            ));
+        }
+        if !check.unchecked.is_empty() {
+            let hint = format!("Not checked: {}", check.unchecked.join(", "));
+            ui_kit::hint(ui, &hint);
+        }
+        let mut correct = false;
+        if let Some(corrected) = &self.corrected {
+            let title = match corrected.changes.len() {
+                1 => "Correct one and save the file".to_owned(),
+                n => format!("Correct {n} and save the file"),
+            };
+            let changes = corrected.changes.iter().map(ToString::to_string);
+            let changes: Vec<String> = changes.collect();
+            let button = ui.button(title).on_hover_text(changes.join("\n"));
+            correct = button.clicked();
+            places.push(("correct".to_owned(), button));
+            ui_kit::hint(
+                ui,
+                "Only what is beyond doubt. What was ignored so far takes effect then.",
+            );
+        }
+        for (k, said) in self.saved.iter().enumerate() {
+            match k {
+                0 => _ = ui.colored_label(BETTER, said),
+                _ => ui_kit::hint(ui, said),
+            }
+        }
+        for (name, response) in places {
+            self.place(name, &response);
+        }
+        if correct {
+            self.correct();
+        }
     }
 
     fn report(&mut self, ui: &mut egui::Ui) {
@@ -372,6 +474,9 @@ impl YourRobotDemo {
             .map(|(name, p)| format!("\"{name}\":[{},{}]", p.x, p.y))
             .collect();
         set("actions", format!("{{{}}}", places.join(",")));
+        let check = self.check.as_ref().map(ToString::to_string);
+        set("check", check.unwrap_or_default());
+        set("saved", self.saved.join("\n"));
         let Some(params) = &self.params else {
             set("taken", String::new());
             return set("cautions", String::new());
@@ -417,6 +522,36 @@ mod tests {
         let misspelt = Nav2Params::parse(Sample::Mistakes.text()).unwrap().cautions;
         let misspelt = misspelt.iter().filter(|c| c.why.contains("misspelt"));
         assert_eq!(misspelt.count(), 2);
+    }
+
+    #[test]
+    fn says_what_nav2_makes_of_it_and_corrects_it() {
+        let count = |demo: &YourRobotDemo| {
+            let findings = &demo.check.as_ref().unwrap().findings;
+            let of = |o| findings.iter().filter(|f| f.outcome == o).count();
+            (of(Outcome::Fails), of(Outcome::Ignored))
+        };
+        for sample in Sample::ALL {
+            let mut demo = YourRobotDemo::default();
+            demo.choose(sample);
+            let expected = if sample == Sample::Mistakes {
+                (1, 2)
+            } else {
+                (0, 0)
+            };
+            assert_eq!(count(&demo), expected, "{:?}", demo.check);
+            assert_eq!(demo.corrected.is_some(), sample == Sample::Mistakes);
+        }
+        let demo = opened(vec![file("nav2.yaml", Sample::Mistakes.text())]);
+        let fixed = demo.corrected.unwrap();
+        assert_eq!(fixed.changes.len(), 3);
+        let fixed = opened(vec![file("nav2.yaml", &fixed.text)]);
+        assert_eq!(count(&fixed), (0, 0));
+        assert_eq!(fixed.params.unwrap().config.controller.vx_max, 0.3);
+        // Also where the drive cannot begin.
+        let bad = "controller_server:\n  ros__parameters:\n    controller_frequency: often\n";
+        let bad = opened(vec![file("bad.yaml", bad)]);
+        assert!(bad.params.is_none() && count(&bad).0 > 0);
     }
 
     #[test]

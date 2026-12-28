@@ -1,6 +1,6 @@
 // A robot from its parameters for Nav2: examples, a file, a folder, a bad file.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -72,6 +72,7 @@ export async function checkYourRobot(page, shots, touch) {
   let d = await arrived(page, 'Small and round');
   assert.equal(d.nav2Cautions, '');
   assert(Number(d.nav2Taken) > 10);
+  assert.match(d.nav2Check, /Stop it: 0, ignored: 0/);
 
   // Another goal, in the same room.
   const [left, bottom, scale] = JSON.parse(d.replayMap);
@@ -88,7 +89,22 @@ export async function checkYourRobot(page, shots, touch) {
   assert.match(d.nav2Cautions, /vx_maxx: this looks like vx_max misspelt/);
   assert.match(d.nav2Cautions, /inflation_raduis: this looks like inflation_radius misspelt/);
   assert.equal(d.nav2Goal, '');
+  assert.match(d.nav2Check, /Stop it: 1, ignored: 2/);
+  assert.match(d.nav2Check, /line 12, controller_server FollowPath\.vx_maxx: .* it is vx_max/);
   await shot('mistakes');
+
+  // Nav2's file is saved without the mistakes, and drives.
+  const saving = page.waitForEvent('download');
+  await press(page, 'correct', touch);
+  const saved = await saving;
+  assert.equal(saved.suggestedFilename(), 'nav2_params.yaml');
+  const text = await readFile(await saved.path(), 'utf8');
+  assert.match(text, / vx_max: 0\.3 +# Nav2 drives/);
+  assert.match(text, / cost_scaling_factor: 3\.0 +# Nav2 does not start/);
+  d = await arrived(page, 'With mistakes (corrected)');
+  assert.match(d.nav2Check, /Stop it: 0, ignored: 0/);
+  assert.match(d.nav2Saved, /vx_maxx -> vx_max/);
+  await shot('corrected');
 
   const folder = await mkdtemp(join(tmpdir(), 'your-robot-'));
   try {
@@ -113,6 +129,7 @@ export async function checkYourRobot(page, shots, touch) {
     d = await state(page);
     assert.match(d.nav2Error, /broken\.yaml: .*FollowPath\.desired_linear_vel/);
     assert.equal(d.nav2Taken, '');
+    assert.match(d.nav2Check, /settings, compared with those of Nav2/);
 
     await dropped(page, robot);
     d = await arrived(page, 'robot/config/nav2_params.yaml');

@@ -402,7 +402,7 @@ impl PlaygroundApp {
                 "Drop the folder with the URDF or xacro file of your robot: see what is wrong with it, and let the arm plan."
             }
             PlaygroundTab::YourRobot => {
-                "Does your robot drive with Nav2? Drop its nav2_params.yaml: see what is taken over, what looks wrong in it, and watch it drive."
+                "Does your robot drive with Nav2? Drop its nav2_params.yaml: see what Nav2 itself would refuse or ignore, save it corrected, and watch it drive."
             }
         }
     }

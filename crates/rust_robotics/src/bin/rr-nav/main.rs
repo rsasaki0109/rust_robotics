@@ -35,6 +35,9 @@ Options:
                      that keep it from starting, those that it ignores without a
                      word, and those without effect; more files may follow
   --strict           the same, and end with 1 if there are ignored ones as well
+  --fix OUT.yaml     the same, and write the file there with what is beyond doubt
+                     corrected, such as misspelt names and 1 instead of 1.0;
+                     comments stay. Ends with 1 if something else stops Nav2
   --parameters FILE  compare with these, which scripts/parity/nav2_parameters.py
                      finds, and not with those of ROS 2 Jazzy
 
@@ -57,6 +60,7 @@ struct Options {
     save: Option<PathBuf>,
     check: bool,
     strict: bool,
+    fix: Option<PathBuf>,
     parameters: Option<PathBuf>,
     /// To check as well.
     more: Vec<PathBuf>,
@@ -87,6 +91,7 @@ fn options() -> Result<Option<Options>> {
             "--save" => options.save = Some(value()?.into()),
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
+            "--fix" => (options.check, options.fix) = (true, Some(value()?.into())),
             "--parameters" => options.parameters = Some(value()?.into()),
             _ if word.starts_with("--") => return Err(format!("there is no option {word}").into()),
             _ if options.file.as_os_str().is_empty() => options.file = word.into(),
@@ -110,6 +115,9 @@ fn options() -> Result<Option<Options>> {
         options.from.is_some(),
         options.to.is_some(),
     ];
+    if options.fix.is_some() && !options.more.is_empty() {
+        return Err("--fix is for one file".into());
+    }
     if options.check && drive.contains(&true) {
         return Err("--check does not drive".into());
     }
@@ -226,7 +234,8 @@ fn run() -> Result<bool> {
     if options.check {
         let mut files = vec![options.file.clone()];
         files.extend(options.more.iter().cloned());
-        return check::check(&files, options.parameters.as_deref(), options.strict);
+        let (known, fix) = (options.parameters.as_deref(), options.fix.as_deref());
+        return check::check(&files, known, options.strict, fix);
     }
     let params = Nav2Params::read(&options.file)?;
     println!("{params}");

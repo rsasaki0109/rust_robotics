@@ -18,6 +18,10 @@
 //! come with it, see [`Known`]. Plugins from elsewhere are named in
 //! [`unchecked`](Check::unchecked).
 
+mod fix;
+
+pub use fix::{Change, Corrected, Fix};
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
@@ -45,6 +49,8 @@ pub struct Finding {
     /// Node and parameter, such as `controller_server FollowPath.vx_max`.
     pub setting: String,
     pub what: String,
+    /// What to write instead, if there is no doubt; see [`Check::correct`].
+    pub fix: Option<Fix>,
 }
 
 /// What came of a check. Prints as a report.
@@ -361,8 +367,13 @@ fn called(kind: &str) -> &str {
 /// The value as it has to be written, if that is clear.
 fn rewritten(value: &str, wanted: &str) -> Option<String> {
     let inside = plain(value);
+    // 026 was more likely 0.26 than 26.
+    let sure = |v: &str| {
+        let digits = v.trim().trim_start_matches(['-', '+']);
+        !(digits.starts_with('0') && digits[1..].starts_with(|c: char| c.is_ascii_digit()))
+    };
     let pointed = |v: &str| {
-        let number: f64 = v.trim().parse().ok()?;
+        let number: f64 = v.trim().parse().ok().filter(|_| sure(v))?;
         let text = v.trim().to_string();
         let whole = !text.contains(['.', 'e', 'E', 'n']);
         number
@@ -377,7 +388,7 @@ fn rewritten(value: &str, wanted: &str) -> Option<String> {
                 .map(|a| format!("[{}]", a.join(", ")))
         }
         "int" => {
-            let number: f64 = inside.parse().ok()?;
+            let number: f64 = inside.parse().ok().filter(|_| sure(inside))?;
             (number.fract() == 0.0).then(|| format!("{number:.0}"))
         }
         "bool" => match &inside.to_lowercase()[..] {
@@ -483,7 +494,15 @@ impl Check {
             line,
             setting: setting.to_string(),
             what: what.into(),
+            fix: None,
         });
+    }
+
+    /// How to correct what was found last.
+    fn fix(&mut self, fix: Option<Fix>) {
+        if let Some(last) = self.findings.last_mut() {
+            last.fix = fix;
+        }
     }
 
     /// The settings, and what keeps ROS from reading the file at all.
@@ -553,14 +572,16 @@ impl Check {
             }
             let name = path[at + 1..].join(".");
             let setting = title(&node, &name);
+            let mut better = None;
             let bad = match Kind::of(value) {
                 Kind::Nothing => Some("it has no value".to_string()),
                 Kind::Mixed => {
-                    let better =
-                        rewritten(value, "doubles").filter(|_| !value.contains(['"', '\'']));
+                    better = rewritten(value, "doubles").filter(|_| !value.contains(['"', '\'']));
                     Some(format!(
                         "{value} has values of several kinds{}",
-                        better.map_or(String::new(), |b| format!("; write {b}"))
+                        better
+                            .as_ref()
+                            .map_or(String::new(), |b| format!("; write {b}"))
                     ))
                 }
                 _ if value.starts_with('*') => {
@@ -571,6 +592,10 @@ impl Check {
             let mut value = value.to_string();
             if let Some(bad) = bad {
                 self.found(Outcome::Fails, *number, &setting, format!("{bad}; {ALL}"));
+                self.fix(better.map(|to| Fix::Value {
+                    from: value.clone(),
+                    to,
+                }));
                 // So that nothing more is said about it.
                 value = "$()".into();
             }
@@ -707,8 +732,24 @@ impl Check {
                     continue;
                 }
             }
-            let what = self.unknown(section, name, &sections, known);
+            let (what, near) = self.unknown(section, name, &sections, known);
             self.found(Outcome::Ignored, e.line, &setting, what);
+            // Not if it is there already, or its value would be a wrong one then.
+            let near = near.filter(|near| {
+                let full = match e.name.strip_suffix(name) {
+                    Some(before) => format!("{before}{near}"),
+                    None => near.clone(),
+                };
+                let kind = section.owners.iter().find_map(|o| known.get(o, near));
+                let kind = kind.map_or("bool", |p| &p.kind);
+                !given(&full)
+                    && (fits(Kind::of(&e.value), kind) || rewritten(&e.value, kind).is_some())
+            });
+            let last = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
+            self.fix(near.map(|to| Fix::Name {
+                from: last(name),
+                to: last(&to),
+            }));
         }
         for (at, (line, count)) in unread {
             let (outcome, what) = unlisted(&at, count, &sections, &own, known);
@@ -870,6 +911,10 @@ impl Check {
                 let what =
                     format!("there is no plugin {kind}, it is {near}; the node does not start");
                 self.found(Outcome::Fails, line, setting, what);
+                self.fix(Some(Fix::Item {
+                    from: kind.into(),
+                    to: near.clone(),
+                }));
                 Some(near.clone())
             }
             None if ours => {
@@ -928,6 +973,11 @@ impl Check {
                 near.map_or(String::new(), |n| format!(", it is {n}"))
             );
             self.found(Outcome::Fails, e.line, &title(node, &name), what);
+            let to = near.map(|near| critic.replacen(bare, near, 1));
+            self.fix(to.map(|to| Fix::Item {
+                from: critic.clone(),
+                to,
+            }));
         }
     }
 
@@ -939,19 +989,20 @@ impl Check {
         };
         let kind = Kind::of(&e.value);
         if !fits(kind, &p.kind) {
+            let mut better = None;
             let what = if kind == Kind::EmptyList {
                 format!(
                     "an empty list has no kind, and it has to be {}",
                     called(&p.kind)
                 )
             } else {
-                let better = rewritten(&e.value, &p.kind);
+                better = rewritten(&e.value, &p.kind);
                 format!(
                     "{} is {}, and it has to be {}{}",
                     e.value,
                     called(kind.name()),
                     called(&p.kind),
-                    better.map_or(String::new(), |b| format!(": {b}"))
+                    better.as_ref().map_or(String::new(), |b| format!(": {b}"))
                 )
             };
             self.found(
@@ -960,6 +1011,10 @@ impl Check {
                 setting,
                 what + "; the node does not start",
             );
+            self.fix(better.map(|to| Fix::Value {
+                from: e.value.clone(),
+                to,
+            }));
             return;
         }
         if name == "plugin_lib_names" {
@@ -975,6 +1030,7 @@ impl Check {
                 };
                 let what = format!("Nav2 loads {first}{and} by itself, and does not start if they are listed; only those of others go here");
                 self.found(Outcome::Fails, e.line, setting, what);
+                self.fix(Some(Fix::Without(own.into_iter().cloned().collect())));
             }
         }
         let axes = [
@@ -1000,15 +1056,36 @@ impl Check {
                     choices.join(", ")
                 );
                 self.found(Outcome::Fails, e.line, setting, what);
+                let small = value.to_lowercase();
+                let mut near = choices.iter().filter(|c| {
+                    let c = c.to_lowercase();
+                    distance(&c, &small) <= 2.min(small.len() / 3)
+                        || (small.len() > 5 && c.contains(&small))
+                });
+                let near = near.next().filter(|_| near.next().is_none());
+                self.fix(near.map(|to| Fix::Item {
+                    from: value.into(),
+                    to: to.to_string(),
+                }));
             }
         }
     }
 
-    /// What to say about a name that there is not.
-    fn unknown(&self, section: &Section, name: &str, all: &[Section], known: &Known) -> String {
+    /// What to say about a name that there is not, and the one that was meant
+    /// if there is little doubt.
+    fn unknown(
+        &self,
+        section: &Section,
+        name: &str,
+        all: &[Section],
+        known: &Known,
+    ) -> (String, Option<String>) {
         let (before, last) = name.rsplit_once('.').map_or(("", name), |(b, l)| (b, l));
         if let Some((_, new)) = RENAMED.iter().find(|(old, _)| *old == name) {
-            return format!("Nav2 has no such setting any more, it is {new}");
+            return (
+                format!("Nav2 has no such setting any more, it is {new}"),
+                None,
+            );
         }
         // Nearly the same one, or one with a word more or less.
         let names = section.owners.iter().filter_map(|o| known.owners.get(o));
@@ -1043,8 +1120,10 @@ impl Check {
             move |n| n.0 == least
         });
         if (1..=3).contains(&near.len()) {
+            let sure = near.len() == 1 && near[0].0 < 3;
             let near: Vec<&str> = near.into_iter().map(|(_, n)| n).collect();
-            return format!("Nav2 has no such setting, it is {}", near.join(" or "));
+            let what = format!("Nav2 has no such setting, it is {}", near.join(" or "));
+            return (what, sure.then(|| near[0].to_string()));
         }
         // The right one in the wrong place.
         let knows = |o: &String| known.get(o, name).is_some();
@@ -1052,10 +1131,11 @@ impl Check {
             .iter()
             .find(|s| s.at != section.at && s.owners.iter().any(knows));
         if let Some(here) = here.filter(|_| name != "plugin") {
-            return match &here.at[..] {
+            let what = match &here.at[..] {
                 "" => "Nav2 has no such setting there; the node itself has, one level up".into(),
                 at => format!("Nav2 has no such setting there; {at} has"),
             };
+            return (what, None);
         }
         let mut elsewhere: Vec<&String> = known
             .owners
@@ -1065,13 +1145,14 @@ impl Check {
             .map(|(o, _)| o)
             .collect();
         elsewhere.sort();
-        match elsewhere[..] {
+        let what = match elsewhere[..] {
             [one] | [one, _] => {
                 let of = section.owners.first().map_or("", |o| &o[..]);
                 format!("this is a setting of {one}, which {of} does not have")
             }
             _ => format!("Nav2 {} has no such setting", self.version),
-        }
+        };
+        (what, None)
     }
 
     /// Settings that do not go together.

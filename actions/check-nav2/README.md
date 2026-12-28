@@ -57,6 +57,7 @@ computer, can do the same with Rust:
 ```bash
 cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
 rr-nav nav2_params.yaml --check     # ends with 1 if Nav2 would not start, with 2 if the file cannot be read
+rr-nav nav2_params.yaml --fix corrected.yaml   # writes it with what is beyond doubt corrected
 rr-nav nav2_params.yaml --strict    # and with 1 if something is ignored
 ```
 

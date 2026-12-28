@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nav2_params.yaml`: settings that keep it from starting, those that it ignores without a word, with the
   right name, and those without effect. [`actions/check-nav2`](actions/check-nav2/README.md) does so on
   GitHub and marks the lines. The names were asked of Nav2 1.3.14; `--parameters` takes those of another.
+  `rr-nav --fix OUT.yaml` and `Check::correct` write the file with what is beyond doubt corrected, comments kept.
+  Your Robot in the browser shows all this for a dropped file and saves the corrected one.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.
