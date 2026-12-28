@@ -119,6 +119,8 @@ def long_params(folder, case, careful):
         mppi = controller["FollowPath"]
         mppi["CostCritic"]["consider_footprint"] = True
         mppi["enforce_path_inversion"] = True
+        # Or it goes to and fro before a bay that it is to enter tail first.
+        mppi["PreferForwardCritic"]["enabled"] = False
         mppi["PathAlignCritic"]["use_path_orientations"] = True
         mppi["PathAngleCritic"]["mode"] = 2
         share = get_package_share_directory("nav2_smac_planner")
