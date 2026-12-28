@@ -26,6 +26,9 @@ lattice with turns on the spot and driving backwards, and inflation beyond the f
 corner. MPPI looks at the footprint, follows the path's headings and changes of
 direction, and does not prefer to go forwards. The answers go to
 results_nav2_careful.json then.
+
+`--long-people` instead takes those of `export --long-people`, such robots among people
+who do not give way. They move by the same rules as in parity_support/stranded.rs.
 """
 
 import argparse
@@ -134,6 +137,65 @@ def long_params(folder, case, careful):
     return path
 
 
+class Person:
+    """As `Person` in parity_support/stranded.rs."""
+
+    RADIUS, STARTLED = 0.2, 1.0
+
+    def __init__(self, spec, corners):
+        self.route, self.speed, self.along = spec["route"], spec["speed"], spec["along"]
+        self.corners = corners
+        n = len(self.route)
+        self.legs = [(self.route[k], self.route[(k + 1) % n], math.dist(self.route[k], self.route[(k + 1) % n]))
+                     for k in range(n)]
+        self.round = sum(l[2] for l in self.legs)
+        self.way_round, self.waits, self.touches = 1.0, 0.0, False
+
+    def at(self, along):
+        left = along % self.round
+        for a, b, long in self.legs:
+            if left <= long and long > 0:
+                s = left / long
+                return a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])
+            left -= long
+        return tuple(self.route[0])
+
+    def leg(self, along):
+        left, k = along % self.round, 0
+        for _, _, long in self.legs:
+            left -= long
+            if left <= 0:
+                break
+            k += 1
+        return k
+
+    def gap(self, along, x, y, yaw):
+        px, py = self.at(along)
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = px - x, py - y
+        there = np.array([[c * dx + s * dy, c * dy - s * dx]])
+        return float(outline_distance(self.corners, there)[0]) - self.RADIUS
+
+    def startle(self, time):
+        if self.touches:
+            return False
+        self.touches, self.waits, self.way_round = True, time + self.STARTLED, -self.way_round
+        return True
+
+    def walk(self, x, y, yaw, time):
+        if time < self.waits:
+            return False
+        onward = self.along + self.way_round * self.speed * DT
+        gap = self.gap(onward, x, y, yaw)
+        if gap < 0 and gap < self.gap(self.along, x, y, yaw):
+            return self.startle(time)
+        if self.leg(onward) != self.leg(self.along):
+            self.waits = time + self.STARTLED
+        self.along = onward
+        self.touches = self.touches and gap < 0.05
+        return False
+
+
 def outline_distance(corners, points):
     """From the outline to each point, less than zero inside."""
     a = np.array(corners)
@@ -211,6 +273,8 @@ def run_case(root, index, inflate=False, careful=False):
     step = [0]
     bumps, held = [0], [False]
     corners = case.get("footprint")
+    people = [Person(p, corners) for p in case.get("people", [])]
+    hits = []
     # Nine points of each cell at the edge of something.
     inner = everything.copy()
     inner[1:-1, 1:-1] &= everything[:-2, 1:-1] & everything[2:, 1:-1] & everything[1:-1, :-2] & everything[1:-1, 2:]
@@ -224,16 +288,29 @@ def run_case(root, index, inflate=False, careful=False):
         there = (near - (x, y)) @ np.array([[c, -s], [s, c]])
         return not len(near) or outline_distance(corners, there).min() > -0.02
 
+    def hit(n, moving, v):
+        hits.append({"time": time.time() - goal_time[0], "person": n, "moving": moving, "speed": v,
+                     "at": people[n].at(people[n].along), "robot": list(pose)})
+
     def drive():
         for i, most in enumerate((SPEED_STEP, YAW_STEP)):
             told = wanted[i] * case["base"][i]
             speed[i] += min(max(told - speed[i], -most), most)
         yaw = pose[2] + 0.5 * speed[1] * DT
         x, y = pose[0] + speed[0] * DT * math.cos(yaw), pose[1] + speed[0] * DT * math.sin(yaw)
+        # They set out with the goal.
+        now = time.time() - goal_time[0] if goal_time[0] else None
         if corners:
-            free = fits(x, y, pose[2] + speed[1] * DT)
+            next_yaw = pose[2] + speed[1] * DT
+            free = fits(x, y, next_yaw)
             bumps[0] += not free and not held[0]
             held[0] = not free
+            for n, p in enumerate(people if now is not None else []):
+                gap = p.gap(p.along, x, y, next_yaw)
+                if gap < 0 and gap < p.gap(p.along, *pose):
+                    free = False
+                    if p.startle(now):
+                        hit(n, True, list(speed))
             if not free:
                 x, y = pose[:2]
                 speed[:] = 0.0, 0.0
@@ -244,6 +321,9 @@ def run_case(root, index, inflate=False, careful=False):
         else:
             speed[0] = 0.0
         pose[2] += speed[1] * DT
+        for n, p in enumerate(people if now is not None else []):
+            if p.walk(*pose, now):
+                hit(n, abs(speed[0]) > 0.05 or abs(speed[1]) > 0.1, list(speed))
         t = frame("odom", "base_link", pose[0], pose[1], 0.0, pose[2])
         tf.sendTransform(t)
         o = Odometry()
@@ -262,8 +342,11 @@ def run_case(root, index, inflate=False, careful=False):
             py = pose[1] + np.outer(np.sin(way), reach)
             i = np.clip((px / spec["resolution"]).astype(int), 0, spec["width"] - 1)
             j = np.clip((py / spec["resolution"]).astype(int), 0, spec["height"] - 1)
-            hit = everything[j, i]
-            ranges = np.where(hit.any(1), reach[hit.argmax(1)], math.inf)
+            full = everything[j, i]
+            for p in people:
+                x, y = p.at(p.along)
+                full = full | (np.hypot(px - x, py - y) < p.RADIUS)
+            ranges = np.where(full.any(1), reach[full.argmax(1)], math.inf)
             m = LaserScan()
             stamp = Time.from_msg(t.header.stamp).nanoseconds + int(case["scan_shift"] * 1e9)
             m.header.stamp, m.header.frame_id = Time(nanoseconds=stamp).to_msg(), "base_scan"
@@ -369,6 +452,7 @@ def run_case(root, index, inflate=False, careful=False):
     answer = {"id": index, "solved": solved, "text": outcome + "\n" + "\n".join(clean), "time_ms": took * 1e3}
     if corners:
         answer["bumps"] = bumps[0]
+        answer["hits"] = [h for h in hits if h["time"] <= took]
     if "filter" in case or corners:
         answer["track"] = [[round(v, 3) for v in t] for t in track if t[0] <= took]
     with open(os.path.join(root, f"nav2_{'inflated_' * inflate}{'careful_' * careful}{index}.json"), "w") as f:
@@ -385,10 +469,11 @@ def main():
     parser.add_argument("--zones", action="store_true", help="the drives with zones")
     parser.add_argument("--inflate", action="store_true", help="and Nav2 set up with more care")
     parser.add_argument("--long", action="store_true", help="the drives of robots that are not round")
+    parser.add_argument("--long-people", action="store_true", help="such robots among people")
     parser.add_argument("--careful", action="store_true", help="and Nav2 set up for them")
     parser.add_argument("--only", help="ids of the drives to do, with commas; keeps the other answers")
     args = parser.parse_args()
-    kind = "long" if args.long else "zones" if args.zones else "double_stranded" if args.double else "stranded"
+    kind = "long_people" if args.long_people else "long" if args.long else "zones" if args.zones else "double_stranded" if args.double else "stranded"
     root = os.path.join(os.path.abspath(args.dir), kind)
     if args.case is not None:
         return run_case(root, args.case, args.inflate, args.careful)
@@ -410,12 +495,12 @@ def main():
                 busy[domain] = subprocess.Popen(
                     [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))]
                     + ["--double"] * args.double + ["--zones"] * args.zones + ["--inflate"] * args.inflate
-                    + ["--long"] * args.long + ["--careful"] * args.careful,
+                    + ["--long"] * args.long + ["--long-people"] * args.long_people + ["--careful"] * args.careful,
                     env={**os.environ, "ROS_DOMAIN_ID": str(domain)})
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]
     with open(os.path.join(root, f"results_{name}.json"), "w") as f:
-        title = "Nav2, set up with care" if args.inflate or args.careful else "Nav2" if args.zones or args.long else "Nav2, result and log"
+        title = "Nav2, set up with care" if args.inflate or args.careful else "Nav2" if args.zones or args.long or args.long_people else "Nav2, result and log"
         json.dump({"planner": title, "results": results}, f, indent=1)
 
 
