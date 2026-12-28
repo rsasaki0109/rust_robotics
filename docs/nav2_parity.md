@@ -556,6 +556,10 @@ Arrived at (4.92, -0.01) after 14.9 s and 4.9 m, 0 recoveries
 In a program it is `Nav2Params::read(file)?.config`, for `navigator_node` it is
 `NAVIGATOR_NAV2_PARAMS`.
 
+[In the browser](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2) the same happens
+to a file dropped on the page: what to mind, what was taken, and a drive through two rooms, which grow
+with the robot. Click on the map for another goal. The file stays on your computer.
+
 - **Taken:** footprint or radius with padding; limits of MPPI, DWB, Regulated Pure Pursuit,
   Graceful and what a Rotation Shim turns for, cut off by the velocity smoother; tolerances and the
   progress checker; inflation; ranges and topic of the scan; unknown space; speeds of the spin; the
@@ -572,7 +576,8 @@ In a program it is `Nav2Params::read(file)?.config`, for `navigator_node` it is
 Tried with all 35 parameter files in 9 packages of ROS 2 Jazzy that bring some (Clearpath, TurtleBot 3
 and 4, Neobotix, Raspberry Pi Mouse, RTAB-Map demos, Vector Pursuit; many of a package are alike). The
 first version failed on 12 of them, over ways to write a footprint. Now all are read, and a simulated robot
-with each arrived at each of four goals in the depot map of Nav2, without a recovery. That robot is
+with each arrived at each of four goals in the depot map of Nav2, without a recovery, and through the
+rooms of the browser page, where a box stands that is not on the map. That robot is
 round for the laser, does what it is told, and meets nobody.
 
 ## When a drive fails

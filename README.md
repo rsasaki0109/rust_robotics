@@ -53,7 +53,7 @@ to try in your browser.
 |---|---|
 | A URDF, xacro or `*_moveit_config` | [Drop its folder on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf), nothing to install; or `cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4` |
 | A robot that you want to keep on MoveIt | `cargo run --release -p rust_robotics --bin rr-arm -- YOUR_moveit_config --check` |
-| The `nav2_params.yaml` of a robot | `cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml`, with `--map map.yaml --from 0,0 --to 5,2` for a drive, no ROS needed |
+| The `nav2_params.yaml` of a robot | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2), nothing to install; or `cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml`, with `--map map.yaml --from 0,0 --to 5,2` for a drive, no ROS needed |
 | A robot with ROS 2, a map, a laser and AMCL | [`navigator_node`](docs/ros2_integration.md#navigator_node) in place of Nav2's servers, with `NAVIGATOR_NAV2_PARAMS=nav2_params.yaml`; `NAVIGATOR_RECORD=drive.rrnav` keeps the drive |
 | A recorded drive | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=replay), or look at the ones there first |
 | None of these yet | `cargo run --release -p rust_robotics --example headless_navigator_explain` |
