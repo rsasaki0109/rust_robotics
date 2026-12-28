@@ -120,6 +120,30 @@ export async function checkYourRobot(page, shots, touch) {
   assert.match(d.nav2Saved, /vx_maxx -> vx_max/);
   await shot('corrected');
 
+  // A behavior tree is checked, saved without the mistakes, and carried over.
+  await press(page, 'tree', touch);
+  await waitFor(page, 'nav2File', 'A behavior tree');
+  d = await state(page);
+  assert.equal(d.nav2Error, '');
+  assert.equal(d.nav2Taken, '');
+  assert.match(d.nav2Check, /line 8, ComputePathToPose goal: .* it is \{goal\}/);
+  assert.match(d.nav2Check, /Stop it: 1, ignored: 2/);
+  await page.waitForTimeout(300);
+  await shot('tree');
+  await press(page, 'for-lyrical', touch);
+  await press(page, 'from-jazzy', touch);
+  await checked('RoundRobin wrap_around');
+  const savingTree = page.waitForEvent('download');
+  await press(page, 'correct', touch);
+  const tree = await savingTree;
+  assert.equal(tree.suggestedFilename(), 'navigate.xml');
+  const xml = await readFile(await tree.path(), 'utf8');
+  assert.match(xml, /<RoundRobin name="RecoveryActions" wrap_around="true">/);
+  assert.match(xml, /goal="\{goal\}"/);
+  await checked('Stop it: 0, ignored: 0');
+  await press(page, 'for-jazzy', touch);
+  await checked('those of Nav2 1\\.3');
+
   const folder = await mkdtemp(join(tmpdir(), 'your-robot-'));
   try {
     const long = PARAMS;

@@ -155,8 +155,15 @@ check_nav2() {
       ignored "$(dirname "$file")" && continue
       grep -Eq "^[[:space:]]*/?($servers):" "$file" && grep -q "ros__parameters" "$file" && files+=("${file#"$workspace"/}")
     done < <(find "$workspace" -name .git -prune -o \( -name '*.yaml' -o -name '*.yml' \) -type f -print0 | LC_ALL=C sort -z)
+    # Behavior trees that drive somewhere. There is no table of nodes for other versions.
+    local nodes='ComputePath(ToPose|ThroughPoses)|FollowPath|SmoothPath|NavigateT(oPose|hroughPoses)'
+    nodes+='|Compute(AndTrack)?Route|ClearEntireCostmap|DriveOnHeading|BackUp'
+    while [[ -z "${CHECK_PARAMETERS:-}" ]] && IFS= read -r -d '' file; do
+      ignored "$(dirname "$file")" && continue
+      grep -q "<BehaviorTree" "$file" && grep -Eq "(<| ID=\")($nodes)[[:space:]\"/>]" "$file" && files+=("${file#"$workspace"/}")
+    done < <(find "$workspace" -name .git -prune -o -name '*.xml' -type f -print0 | LC_ALL=C sort -z)
     if [[ ${#files[@]} -eq 0 ]]; then
-      echo "::error title=rr-nav::There are no parameters of Nav2 in the workspace. Was it checked out?"
+      echo "::error title=rr-nav::There are no parameters and no behavior trees of Nav2 in the workspace. Was it checked out?"
       exit 2
     fi
   fi

@@ -395,7 +395,9 @@ def main():
     rows = {k: v for k, v in rows.items() if k[0] != SECOND and not ("RotationShim" in k[0] and k[1] not in second)}
     # What the BT navigator loads by itself.
     for file in os.listdir(SHARE + "/../lib"):
-        if file.startswith("libnav2_") and any(w in file for w in ("_bt_node", "_condition")):
+        own = file.startswith("libnav2_") and "_condition" in file or "_bt_node" in file
+        # Those for docking are left to the file.
+        if own and file.endswith(".so") and "dock_action" not in file:
             rows["bt_library", file[3:-3]] = ["", "", "", ""]
     if any("MotionModel" in p for p in PLUGINS):
         rows["nav2_rotation_shim_controller::RotationShimController", "primary_controller.plugin"] = ["string", "", "", ""]

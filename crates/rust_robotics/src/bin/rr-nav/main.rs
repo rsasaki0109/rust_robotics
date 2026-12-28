@@ -26,6 +26,8 @@ FILE is the nav2_params.yaml that Nav2 is started with. That needs no ROS. It sa
 what is taken from it, what to mind, such as names that are misspelt, and what is
 not used.
 
+FILE can also be a behavior tree of Nav2 (.xml), for --check and the options after it.
+
 Options:
   --map MAP.yaml     a map as map_server reads it, PGM or PNG
   --from X,Y[,YAW]   with it: drive a made-up robot from here [m, rad]
@@ -33,7 +35,9 @@ Options:
   --save FILE        record the drive, to look at in the playground (Drive Replay)
   --check            only say what is wrong with the file for Nav2 itself: settings
                      that keep it from starting, those that it ignores without a
-                     word, and those without effect; more files may follow
+                     word, and those without effect; in a tree, nodes and ports that
+                     it does not have, values that it refuses and variables that
+                     nothing writes; more files may follow
   --strict           the same, and end with 1 if there are ignored ones as well
   --fix OUT.yaml     the same, and write the file there with what is beyond doubt
                      corrected, such as misspelt names and 1 instead of 1.0;
@@ -42,7 +46,8 @@ Options:
                      or lyrical
   --upgrade-from VERSION
                      with --nav2: only what is different there than with this one,
-                     and defaults that have changed. Look before you change over
+                     and defaults that have changed. Look before you change over.
+                     With --fix a tree also gets what it needs to do as before
   --parameters FILE  compare with these, which scripts/parity/nav2_parameters.py
                      finds, and not with those of ROS 2 Jazzy
 
@@ -108,6 +113,8 @@ fn options() -> Result<Option<Options>> {
     if options.file.as_os_str().is_empty() {
         return Ok(None);
     }
+    // A tree has nothing to drive with.
+    options.check |= options.file.extension().is_some_and(|e| e == "xml");
     if !options.check {
         if let Some(more) = options.more.first() {
             let more = more.display();

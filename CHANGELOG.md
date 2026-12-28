@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - All this for Nav2 of ROS 2 Humble, Jazzy, Kilted and Lyrical (`--nav2`, `Known::of`), and what is different before
   one changes over: `rr-nav --upgrade-from jazzy --nav2 lyrical`, `Check::upgrade`, also in the browser and
   as inputs of the action.
+- The same for behavior trees of Nav2: `rr-nav tree.xml` and `Check` find nodes, ports, values and variables that Nav2
+  of a version refuses or ignores, correct what is beyond doubt, and with `--upgrade-from` (`Check::correct_from`) write
+  down what a tree needs to do as before. Your Robot takes a dropped tree, and the action finds those in a repository.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.

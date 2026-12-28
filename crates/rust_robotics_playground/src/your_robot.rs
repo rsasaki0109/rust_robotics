@@ -1,5 +1,5 @@
 //! A robot from the `nav2_params.yaml` that it drives with: what is taken
-//! over, what looks wrong, and a drive with it.
+//! over, what looks wrong, and a drive with it. Its behavior trees are only checked.
 
 use egui::Color32;
 use rust_robotics::navigation::nav2::check::{Check, Corrected, Known, Moved, Outcome};
@@ -20,16 +20,18 @@ enum Sample {
     Round,
     Long,
     Mistakes,
+    Tree,
 }
 
 impl Sample {
-    const ALL: [Self; 3] = [Self::Round, Self::Long, Self::Mistakes];
+    const ALL: [Self; 4] = [Self::Round, Self::Long, Self::Mistakes, Self::Tree];
 
     fn label(self) -> &'static str {
         match self {
             Self::Round => "Small and round",
             Self::Long => "Long, forwards only",
             Self::Mistakes => "With mistakes",
+            Self::Tree => "A behavior tree",
         }
     }
 
@@ -38,6 +40,7 @@ impl Sample {
             Self::Round => "round",
             Self::Long => "long",
             Self::Mistakes => "mistakes",
+            Self::Tree => "tree",
         }
     }
 
@@ -46,6 +49,7 @@ impl Sample {
             Self::Round => include_str!("your_robot/round.yaml"),
             Self::Long => include_str!("your_robot/long.yaml"),
             Self::Mistakes => include_str!("your_robot/mistakes.yaml"),
+            Self::Tree => include_str!("your_robot/tree.xml"),
         }
     }
 }
@@ -116,9 +120,16 @@ fn capital(word: &str) -> String {
     first.to_uppercase() + rest
 }
 
-/// Whether this is a parameter file with something of Nav2 in it.
+/// Whether this is a parameter file with something of Nav2 in it, or a behavior tree.
 pub fn is_nav2(file: &[u8]) -> bool {
     let text = String::from_utf8_lossy(&file[..file.len().min(LARGEST)]);
+    if text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('<')
+    {
+        return text.contains("<BehaviorTree") || text.contains("BTCPP_format");
+    }
     let nodes = ["controller_server:", "local_costmap:", "global_costmap:"];
     text.contains("ros__parameters:") && nodes.iter().any(|n| text.contains(n))
 }
@@ -145,10 +156,10 @@ impl YourRobotDemo {
 
     /// Files that were dropped or chosen; they are read in the next frame.
     pub fn open(&mut self, folder: Folder) {
-        let yaml = |name: &str| ["yaml", "yml"].contains(&&files::ending(name)[..]);
+        let yaml = |name: &str| ["yaml", "yml", "xml"].contains(&&files::ending(name)[..]);
         let folder: Folder = folder.into_iter().filter(|(n, _)| yaml(n)).collect();
         match folder.is_empty() {
-            true => self.error = Some("There is no .yaml file in it.".to_owned()),
+            true => self.error = Some("There is no .yaml or .xml file in it.".to_owned()),
             false => self.waiting = Some(folder),
         }
     }
@@ -180,7 +191,7 @@ impl YourRobotDemo {
         found.sort();
         if found.is_empty() {
             let none =
-                "None of these files has parameters of Nav2's controller_server or costmaps.";
+                "None of these files has parameters of Nav2's controller_server or costmaps, or a behavior tree.";
             self.error = Some(error.unwrap_or(none.to_owned()));
             return;
         }
@@ -193,6 +204,12 @@ impl YourRobotDemo {
         self.sample = None;
         self.goal = None;
         self.look();
+        if self.is_tree() {
+            // There is nothing in it to drive with.
+            self.params = None;
+            self.error = None;
+            return;
+        }
         let (name, text) = &self.found[shown];
         match Nav2Params::parse(text) {
             Ok(params) => {
@@ -208,6 +225,10 @@ impl YourRobotDemo {
         }
     }
 
+    fn is_tree(&self) -> bool {
+        self.check.as_ref().is_some_and(Check::is_tree)
+    }
+
     /// What the chosen version of Nav2 makes of the file.
     fn look(&mut self) {
         self.saved.clear();
@@ -220,7 +241,7 @@ impl YourRobotDemo {
                 u.check
             }),
         };
-        let corrected = Check::correct(text, &self.known).ok();
+        let corrected = Check::correct_from(text, self.before.as_ref(), &self.known).ok();
         self.corrected = corrected.filter(|c| !c.changes.is_empty());
     }
 
@@ -272,6 +293,7 @@ impl YourRobotDemo {
         };
         let name = &self.found[self.shown].0;
         let file = match self.sample {
+            Some(Sample::Tree) => "navigate.xml",
             Some(_) => "nav2_params.yaml",
             None => name.rsplit('/').next().unwrap_or(name),
         };
@@ -303,7 +325,7 @@ impl YourRobotDemo {
         ui_kit::section(ui, "YOUR SETTINGS");
         #[cfg(target_arch = "wasm32")]
         {
-            let open = ui.button("Open nav2_params.yaml");
+            let open = ui.button("Open nav2_params.yaml or a tree");
             self.place("open", &open);
             if open.clicked() {
                 files::choose(ctx, false);
@@ -347,6 +369,13 @@ impl YourRobotDemo {
             }
         });
         self.for_nav2(ui);
+        if self.is_tree() {
+            ui_kit::how_it_works(
+                ui,
+                "nav2_tree_how",
+                "Which nodes and ports there are was asked of each version of Nav2, and what the check says was compared with what its bt_navigator does with the same trees. Nodes of your own are named and left alone. A tree is only checked here: the drives on this page are planned without one.",
+            );
+        }
         if self.params.is_none() {
             return;
         }
@@ -383,17 +412,24 @@ impl YourRobotDemo {
         let count = |o| check.findings.iter().filter(|f| f.outcome == o).count();
         if count(Outcome::Fails) + count(Outcome::Ignored) == 0 {
             let version = &check.version;
+            let tree = check.is_tree();
             let yes = match &self.before {
+                Some(_) if tree => format!("As before, the whole tree: Nav2 {version}."),
+                None if tree => format!("Yes, the whole tree: Nav2 {version}."),
                 Some(_) => format!("As before, every setting: Nav2 {version}."),
                 None => format!("Yes, every setting: Nav2 {version}."),
             };
             ui.colored_label(BETTER, yes);
         }
         let mut places = Vec::new();
+        let (fails, unused) = match check.is_tree() {
+            true => ("Nav2 does not take it", "Worth a look"),
+            false => ("Nav2 does not start", "Less effect than it looks"),
+        };
         for (outcome, title, color) in [
-            (Outcome::Fails, "Nav2 does not start", WRONG),
+            (Outcome::Fails, fails, WRONG),
             (Outcome::Ignored, "Ignored without a word", MIND),
-            (Outcome::Unused, "Less effect than it looks", MIND),
+            (Outcome::Unused, unused, MIND),
         ] {
             let all = count(outcome);
             if all == 0 {
@@ -522,7 +558,9 @@ impl YourRobotDemo {
         if self.changed {
             self.start();
         }
-        if self.params.is_some() {
+        if self.is_tree() {
+            self.lines(ui);
+        } else if self.params.is_some() {
             self.drive.scene(ctx, ui);
             if self.drive.clicked().is_some() {
                 ctx.request_repaint();
@@ -530,11 +568,52 @@ impl YourRobotDemo {
         } else {
             ui_kit::hint(
                 ui,
-                "Open a nav2_params.yaml, or choose one of the examples.",
+                "Open a nav2_params.yaml or a behavior tree, or choose one of the examples.",
             );
         }
         self.publish();
         self.places.clear();
+    }
+
+    /// The file, with what is wrong under the lines.
+    fn lines(&self, ui: &mut egui::Ui) {
+        let Some(check) = &self.check else { return };
+        let (name, text) = &self.found[self.shown];
+        ui.label(egui::RichText::new(name).strong());
+        let lines: Vec<&str> = text.lines().collect();
+        egui::ScrollArea::both()
+            .id_salt("nav2_lines")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (n, line) in lines.iter().enumerate() {
+                    let here = || check.findings.iter().filter(|f| f.line == n + 1);
+                    let color = |o| if o == Outcome::Fails { WRONG } else { MIND };
+                    // The font of this page is not one with letters of the same width.
+                    let deep = line.len() - line.trim_start().len();
+                    ui.horizontal(|ui| {
+                        let number = egui::vec2(24.0, ui.text_style_height(&egui::TextStyle::Body));
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.allocate_ui_with_layout(number, right, |ui| {
+                            ui.weak((n + 1).to_string());
+                        });
+                        ui.add_space(7.0 * deep as f32);
+                        let line = line.trim_start();
+                        match here().map(|f| f.outcome).min() {
+                            Some(worst) => ui.colored_label(color(worst), line),
+                            None => ui.label(line),
+                        };
+                    });
+                    for f in here() {
+                        let what = format!("^ {}: {}", f.setting, f.what);
+                        ui.horizontal(|ui| {
+                            ui.add_space(38.0 + 7.0 * deep as f32);
+                            ui.colored_label(color(f.outcome), what);
+                        });
+                    }
+                }
+            });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -598,7 +677,7 @@ mod tests {
 
     #[test]
     fn samples_arrive_in_their_rooms() {
-        for sample in Sample::ALL {
+        for sample in [Sample::Round, Sample::Long, Sample::Mistakes] {
             let mut demo = YourRobotDemo::default();
             demo.choose(sample);
             demo.start();
@@ -622,13 +701,13 @@ mod tests {
         for sample in Sample::ALL {
             let mut demo = YourRobotDemo::default();
             demo.choose(sample);
-            let expected = if sample == Sample::Mistakes {
-                (1, 2)
-            } else {
-                (0, 0)
+            let expected = match sample {
+                Sample::Mistakes => (1, 2),
+                Sample::Tree => (1, 2),
+                _ => (0, 0),
             };
             assert_eq!(count(&demo), expected, "{:?}", demo.check);
-            assert_eq!(demo.corrected.is_some(), sample == Sample::Mistakes);
+            assert_eq!(demo.corrected.is_some(), expected.0 > 0);
         }
         let demo = opened(vec![file("nav2.yaml", Sample::Mistakes.text())]);
         let fixed = demo.corrected.unwrap();
@@ -650,6 +729,32 @@ mod tests {
         let bad = "controller_server:\n  ros__parameters:\n    controller_frequency: often\n";
         let bad = opened(vec![file("bad.yaml", bad)]);
         assert!(bad.params.is_none() && count(&bad).0 > 0);
+    }
+
+    #[test]
+    fn behavior_trees_are_checked_and_not_driven() {
+        assert!(is_nav2(Sample::Tree.text().as_bytes()));
+        assert!(!is_nav2(b"<robot name=\"a\"/>"));
+        let mut demo = opened(vec![
+            file("bot/package.xml", "<package/>"),
+            file("bot/trees/go.xml", Sample::Tree.text()),
+        ]);
+        assert!(demo.is_tree() && demo.params.is_none());
+        assert_eq!(demo.error, None);
+        let fixed = demo.corrected.clone().unwrap();
+        assert!(fixed.text.contains("goal=\"{goal}\""));
+        assert!(fixed.text.contains("wait_duration=\"2.5\""));
+        // Before changing over: what does something else then, and its correction.
+        demo.known = Known::of("lyrical").unwrap();
+        demo.before = Some(Known::default());
+        demo.look();
+        let found = &demo.check.as_ref().unwrap().findings;
+        assert_eq!(found.len(), 1, "{found:?}");
+        let fixed = demo.corrected.clone().unwrap();
+        assert!(fixed.text.contains("wrap_around=\"true\""));
+        // On to a file that drives.
+        demo.choose(Sample::Round);
+        assert!(!demo.is_tree() && demo.params.is_some());
     }
 
     #[test]

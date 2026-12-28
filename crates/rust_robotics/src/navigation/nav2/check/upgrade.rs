@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{title, without, Check, Finding, Known, Outcome, Section};
+use super::{title, trees, without, Check, Finding, Known, Outcome, Section};
 use crate::core::RoboticsResult;
 
 /// What is different with another version of Nav2. Prints as a report.
@@ -53,6 +53,9 @@ const MEANINGS: [(&str, &str, &str, &str); 3] = [
 impl Check {
     /// What is different if this file is used with `to` instead of `from`.
     pub fn upgrade(yaml: &str, from: &Known, to: &Known) -> RoboticsResult<Upgrade> {
+        if trees::is_tree(yaml) {
+            return trees::upgrade(yaml, from, to);
+        }
         let before = Self::parse(yaml, from)?;
         let mut check = Self::parse(yaml, to)?;
         let mut reader = check.clone();

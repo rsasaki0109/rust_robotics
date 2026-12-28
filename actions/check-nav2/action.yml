@@ -1,7 +1,7 @@
-name: Check Nav2 parameters
+name: Check Nav2 parameters and behavior trees
 description: >-
-  Finds settings in nav2_params.yaml that Nav2 ignores without a word, and those that
-  keep it from starting. Needs no ROS.
+  Finds settings in nav2_params.yaml that Nav2 ignores without a word, those that
+  keep it from starting, and mistakes in behavior trees. Needs no ROS.
 branding:
   icon: check-circle
   color: blue
@@ -9,7 +9,7 @@ branding:
 inputs:
   files:
     description: >-
-      Parameter files, one a line. All in the workspace with parameters for a server of
+      Parameter files and behavior trees, one a line. All in the workspace that are for
       Nav2 by default.
     default: ""
   nav2:

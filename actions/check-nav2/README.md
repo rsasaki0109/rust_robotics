@@ -1,8 +1,9 @@
-# Check Nav2 parameters on GitHub
+# Check Nav2 parameters and behavior trees on GitHub
 
 Nav2 takes no notice of a setting whose name it does not know: a letter wrong, a name of an older version,
 one level too far left, and the robot drives with the default. A value of the wrong kind, `1` for `1.0`,
-keeps a server from starting, and the message names neither the file nor the line. This action looks
+keeps a server from starting, and the message names neither the file nor the line. In a behavior tree one
+letter lets the drive fail, or lets the robot do something else in silence. This action looks
 at that whenever something changes, and marks the line. It needs no ROS.
 
 ```yaml
@@ -23,7 +24,8 @@ jobs:
           nav2: jazzy   # or humble, kilted, lyrical
 ```
 
-It finds all YAML files in the repository with parameters for a server of Nav2. To stay with one
+It finds all YAML files in the repository with parameters for a server of Nav2, and all XML files with a
+tree that plans, drives or recovers with nodes of Nav2. To stay with one
 version, write the hash of a commit instead of `main`.
 
 ```text
@@ -41,7 +43,11 @@ Nav2 takes no notice of these, and does not say so:
 | Warning | names that Nav2 does not know, or not in that place; settings that are there twice; nodes with another name than Nav2's |
 | Notice | what another setting makes useless: plugins and critics that are not in a list, limits that the velocity smoother cuts off, obstacles that are marked further away than they are cleared |
 
-Plugins that do not come with Nav2 are left alone, and so is what is only filled in at launch, such as `$(var speed)`.
+In [behavior trees](../../docs/nav2_parity.md#behavior-trees) errors are what Nav2 does not take or what ends a drive: nodes and
+ports that are not there, values it refuses. Warnings are what it does not mention: variables that nothing writes,
+numbers read only in part, another tree used instead of yours.
+
+Plugins and nodes that do not come with Nav2 are left alone, and so is what is only filled in at launch, such as `$(var speed)`.
 
 ## Before you change over to a newer ROS 2
 
@@ -65,9 +71,9 @@ rr-nav nav2_params.yaml --upgrade-from jazzy --nav2 lyrical --fix lyrical.yaml
 |---|---|
 | `nav2` | the ROS 2 that Nav2 is for: `humble`, `jazzy` (if it is not given), `kilted` or `lyrical` |
 | `upgrade-from` | report only what is different with `nav2` than with this one |
-| `files` | parameter files, one a line; all in the repository by default |
+| `files` | parameter files and trees, one a line; all in the repository by default |
 | `strict` | `true` lets warnings fail as well |
-| `parameters` | a table for a version that is none of these, made where that is installed with [`nav2_parameters.py`](../../scripts/parity/nav2_parameters.py) |
+| `parameters` | for parameter files only: a table for a version that is none of these, made where that is installed with [`nav2_parameters.py`](../../scripts/parity/nav2_parameters.py) |
 
 ## Elsewhere
 

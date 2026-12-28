@@ -1,0 +1,321 @@
+# Nodes of Nav2 1.1.20 of ROS 2 humble, by scripts/parity/nav2_trees.py: node, port, kind or direction, library or type, default or what it needs
+AlwaysFailure		Action		
+AlwaysSuccess		Action		
+AssistedTeleop		Action	nav2_assisted_teleop_action_bt_node	key:node
+AssistedTeleop	is_recovery	in	bool	false
+AssistedTeleop	server_name	in	string	
+AssistedTeleop	server_timeout	in	milliseconds	
+AssistedTeleop	time_allowance	in	double	10.0
+BackUp		Action	nav2_back_up_action_bt_node	key:node
+BackUp	backup_dist	in	double	0.15
+BackUp	backup_speed	in	double	0.025
+BackUp	server_name	in	string	
+BackUp	server_timeout	in	milliseconds	
+BackUp	time_allowance	in	double	10.0
+BlackboardCheckBool		Decorator		
+BlackboardCheckBool	return_on_mismatch	in	NodeStatus	
+BlackboardCheckBool	value_A	in		
+BlackboardCheckBool	value_B	in		
+BlackboardCheckDouble		Decorator		
+BlackboardCheckDouble	return_on_mismatch	in	NodeStatus	
+BlackboardCheckDouble	value_A	in		
+BlackboardCheckDouble	value_B	in		
+BlackboardCheckInt		Decorator		
+BlackboardCheckInt	return_on_mismatch	in	NodeStatus	
+BlackboardCheckInt	value_A	in		
+BlackboardCheckInt	value_B	in		
+BlackboardCheckString		Decorator		
+BlackboardCheckString	return_on_mismatch	in	NodeStatus	
+BlackboardCheckString	value_A	in		
+BlackboardCheckString	value_B	in		
+CancelAssistedTeleop		Action	nav2_assisted_teleop_cancel_bt_node	key:node
+CancelAssistedTeleop	server_name	in	string	
+CancelAssistedTeleop	server_timeout	in	milliseconds	
+CancelBackUp		Action	nav2_back_up_cancel_bt_node	key:node
+CancelBackUp	server_name	in	string	
+CancelBackUp	server_timeout	in	milliseconds	
+CancelControl		Action	nav2_controller_cancel_bt_node	key:node
+CancelControl	server_name	in	string	
+CancelControl	server_timeout	in	milliseconds	
+CancelDriveOnHeading		Action	nav2_drive_on_heading_cancel_bt_node	key:node
+CancelDriveOnHeading	server_name	in	string	
+CancelDriveOnHeading	server_timeout	in	milliseconds	
+CancelSpin		Action	nav2_spin_cancel_bt_node	key:node
+CancelSpin	server_name	in	string	
+CancelSpin	server_timeout	in	milliseconds	
+CancelWait		Action	nav2_wait_cancel_bt_node	key:node
+CancelWait	server_name	in	string	
+CancelWait	server_timeout	in	milliseconds	
+ClearCostmapAroundRobot		Action	nav2_clear_costmap_service_bt_node	load:service_name,key:node
+ClearCostmapAroundRobot	reset_distance	in	double	1.0
+ClearCostmapAroundRobot	server_timeout	in	milliseconds	
+ClearCostmapAroundRobot	service_name	in	string	
+ClearCostmapExceptRegion		Action	nav2_clear_costmap_service_bt_node	load:service_name,key:node
+ClearCostmapExceptRegion	reset_distance	in	double	1.0
+ClearCostmapExceptRegion	server_timeout	in	milliseconds	
+ClearCostmapExceptRegion	service_name	in	string	
+ClearEntireCostmap		Action	nav2_clear_costmap_service_bt_node	load:service_name,key:node
+ClearEntireCostmap	server_timeout	in	milliseconds	
+ClearEntireCostmap	service_name	in	string	
+ComputeAndTrackRoute		Action	nav2_compute_and_track_route_bt_node	key:node
+ComputeAndTrackRoute	current_edge_id	out	unsigned short	
+ComputeAndTrackRoute	execution_duration	out	builtin_interfaces/Duration	
+ComputeAndTrackRoute	goal	in	geometry_msgs/PoseStamped	
+ComputeAndTrackRoute	goal_id	in	unsigned int	
+ComputeAndTrackRoute	last_node_id	out	unsigned short	
+ComputeAndTrackRoute	next_node_id	out	unsigned short	
+ComputeAndTrackRoute	path	out	nav_msgs/Path	
+ComputeAndTrackRoute	rerouted	out	bool	
+ComputeAndTrackRoute	route	out	nav2_msgs/Route	
+ComputeAndTrackRoute	server_name	in	string	
+ComputeAndTrackRoute	server_timeout	in	milliseconds	
+ComputeAndTrackRoute	start	in	geometry_msgs/PoseStamped	
+ComputeAndTrackRoute	start_id	in	unsigned int	
+ComputeAndTrackRoute	use_poses	in	bool	false
+ComputeAndTrackRoute	use_start	in	bool	false
+ComputePathThroughPoses		Action	nav2_compute_path_through_poses_action_bt_node	key:node
+ComputePathThroughPoses	goals	in	geometry_msgs/PoseStamped[]	
+ComputePathThroughPoses	path	out	nav_msgs/Path	
+ComputePathThroughPoses	planner_id	in	string	
+ComputePathThroughPoses	server_name	in	string	
+ComputePathThroughPoses	server_timeout	in	milliseconds	
+ComputePathThroughPoses	start	in	geometry_msgs/PoseStamped	
+ComputePathToPose		Action	nav2_compute_path_to_pose_action_bt_node	key:node
+ComputePathToPose	goal	in	geometry_msgs/PoseStamped	
+ComputePathToPose	path	out	nav_msgs/Path	
+ComputePathToPose	planner_id	in	string	
+ComputePathToPose	server_name	in	string	
+ComputePathToPose	server_timeout	in	milliseconds	
+ComputePathToPose	start	in	geometry_msgs/PoseStamped	
+ComputeRoute		Action	nav2_compute_route_bt_node	key:node
+ComputeRoute	goal	in	geometry_msgs/PoseStamped	
+ComputeRoute	goal_id	in	unsigned int	
+ComputeRoute	path	out	nav_msgs/Path	
+ComputeRoute	planning_time	out	builtin_interfaces/Duration	
+ComputeRoute	route	out	nav2_msgs/Route	
+ComputeRoute	server_name	in	string	
+ComputeRoute	server_timeout	in	milliseconds	
+ComputeRoute	start	in	geometry_msgs/PoseStamped	
+ComputeRoute	start_id	in	unsigned int	
+ComputeRoute	use_poses	in	bool	false
+ComputeRoute	use_start	in	bool	false
+ControllerSelector		Action	nav2_controller_selector_bt_node	key:node
+ControllerSelector	default_controller	in	string	
+ControllerSelector	selected_controller	out	string	
+ControllerSelector	topic_name	in	string	controller_selector
+Delay		Decorator		run:delay_msec
+Delay	delay_msec	in	unsigned int	
+DistanceController		Decorator	nav2_distance_controller_bt_node	key:node
+DistanceController	distance	in	double	1.0
+DistanceController	global_frame	in	string	map
+DistanceController	robot_base_frame	in	string	base_link
+DistanceTraveled		Condition	nav2_distance_traveled_condition_bt_node	key:node
+DistanceTraveled	distance	in	double	1.0
+DistanceTraveled	global_frame	in	string	map
+DistanceTraveled	robot_base_frame	in	string	base_link
+DockRobot		Action	opennav_dock_action_bt_node	extra
+DockRobot	dock_id	in	string	
+DockRobot	dock_pose	in	geometry_msgs/PoseStamped	
+DockRobot	dock_type	in	string	
+DockRobot	error_code	out	unsigned short	
+DockRobot	max_staging_time	in	float	1000.0
+DockRobot	navigate_to_staging_pose	in	bool	true
+DockRobot	num_retries	out	unsigned short	
+DockRobot	server_name	in	string	
+DockRobot	server_timeout	in	milliseconds	
+DockRobot	success	out	bool	
+DockRobot	use_dock_id	in	bool	true
+DriveOnHeading		Action	nav2_drive_on_heading_bt_node	key:node
+DriveOnHeading	dist_to_travel	in	double	0.15
+DriveOnHeading	server_name	in	string	
+DriveOnHeading	server_timeout	in	milliseconds	
+DriveOnHeading	speed	in	double	0.025
+DriveOnHeading	time_allowance	in	double	10.0
+Fallback		Control		
+FollowPath		Action	nav2_follow_path_action_bt_node	key:node
+FollowPath	controller_id	in	string	
+FollowPath	goal_checker_id	in	string	
+FollowPath	path	in	nav_msgs/Path	
+FollowPath	server_name	in	string	
+FollowPath	server_timeout	in	milliseconds	
+ForceFailure		Decorator		
+ForceSuccess		Decorator		
+GetPoseFromPath		Action	nav2_get_pose_from_path_action_bt_node	extra
+GetPoseFromPath	index	in	int	0
+GetPoseFromPath	path	in	nav_msgs/Path	
+GetPoseFromPath	pose	out	geometry_msgs/PoseStamped	
+GlobalUpdatedGoal		Condition	nav2_globally_updated_goal_condition_bt_node	key:node
+GoalCheckerSelector		Action	nav2_goal_checker_selector_bt_node	key:node
+GoalCheckerSelector	default_goal_checker	in	string	
+GoalCheckerSelector	selected_goal_checker	out	string	
+GoalCheckerSelector	topic_name	in	string	goal_checker_selector
+GoalReached		Condition	nav2_goal_reached_condition_bt_node	key:tf_buffer
+GoalReached	global_frame	in	string	map
+GoalReached	goal	in	geometry_msgs/PoseStamped	
+GoalReached	robot_base_frame	in	string	base_link
+GoalUpdated		Condition	nav2_goal_updated_condition_bt_node	
+GoalUpdatedController		Decorator	nav2_goal_updated_controller_bt_node	
+GoalUpdater		Decorator	nav2_goal_updater_node_bt_node	key:node
+GoalUpdater	input_goal	in	geometry_msgs/PoseStamped	
+GoalUpdater	output_goal	out	geometry_msgs/PoseStamped	
+IfThenElse		Control		
+InitialPoseReceived		Condition	nav2_initial_pose_received_condition_bt_node	key:initial_pose_received
+Inverter		Decorator		
+IsBatteryCharging		Condition	nav2_is_battery_charging_condition_bt_node	key:node
+IsBatteryCharging	battery_topic	in	string	/battery_status
+IsBatteryLow		Condition	nav2_is_battery_low_condition_bt_node	key:node
+IsBatteryLow	battery_topic	in	string	/battery_status
+IsBatteryLow	is_voltage	in	bool	false
+IsBatteryLow	min_battery	in	double	
+IsPathValid		Condition	nav2_is_path_valid_condition_bt_node	key:node
+IsPathValid	path	in	nav_msgs/Path	
+IsPathValid	server_timeout	in	milliseconds	
+IsStuck		Condition	nav2_is_stuck_condition_bt_node	key:node
+KeepRunningUntilFailure		Decorator		
+ManualSelector		Control		
+ManualSelector	repeat_last_selection	in	bool	false
+NavigateThroughPoses		Action	nav2_navigate_through_poses_action_bt_node	key:node
+NavigateThroughPoses	behavior_tree	in	string	
+NavigateThroughPoses	goals	in	geometry_msgs/PoseStamped[]	
+NavigateThroughPoses	server_name	in	string	
+NavigateThroughPoses	server_timeout	in	milliseconds	
+NavigateToPose		Action	nav2_navigate_to_pose_action_bt_node	key:node
+NavigateToPose	behavior_tree	in	string	
+NavigateToPose	goal	in	geometry_msgs/PoseStamped	
+NavigateToPose	server_name	in	string	
+NavigateToPose	server_timeout	in	milliseconds	
+Parallel		Control		run:success_threshold
+Parallel	failure_threshold	in	int	1
+Parallel	success_threshold	in	int	
+PathExpiringTimer		Condition	nav2_path_expiring_timer_condition	key:node
+PathExpiringTimer	path	in	nav_msgs/Path	
+PathExpiringTimer	seconds	in	double	1.0
+PathLongerOnApproach		Decorator	nav2_path_longer_on_approach_bt_node	key:node
+PathLongerOnApproach	length_factor	in	double	2.0
+PathLongerOnApproach	path	in	nav_msgs/Path	
+PathLongerOnApproach	prox_len	in	double	3.0
+PipelineSequence		Control	nav2_pipeline_sequence_bt_node	
+PlannerSelector		Action	nav2_planner_selector_bt_node	key:node
+PlannerSelector	default_planner	in	string	
+PlannerSelector	selected_planner	out	string	
+PlannerSelector	topic_name	in	string	planner_selector
+ProgressCheckerSelector		Action	nav2_progress_checker_selector_bt_node	extra
+ProgressCheckerSelector	default_progress_checker	in	string	
+ProgressCheckerSelector	selected_progress_checker	out	string	
+ProgressCheckerSelector	topic_name	in	string	progress_checker_selector
+RateController		Decorator	nav2_rate_controller_bt_node	
+RateController	hz	in	double	10.0
+ReactiveFallback		Control		
+ReactiveSequence		Control		
+RecoveryNode		Control	nav2_recovery_node_bt_node	
+RecoveryNode	number_of_retries	in	int	1
+ReinitializeGlobalLocalization		Action	nav2_reinitialize_global_localization_service_bt_node	load:service_name,key:node
+ReinitializeGlobalLocalization	server_timeout	in	milliseconds	
+ReinitializeGlobalLocalization	service_name	in	string	
+RemovePassedGoals		Action	nav2_remove_passed_goals_action_bt_node	key:tf_buffer
+RemovePassedGoals	global_frame	in	string	map
+RemovePassedGoals	input_goals	in	geometry_msgs/PoseStamped[]	
+RemovePassedGoals	output_goals	out	geometry_msgs/PoseStamped[]	
+RemovePassedGoals	radius	in	double	0.5
+RemovePassedGoals	robot_base_frame	in	string	base_link
+Repeat		Decorator		run:num_cycles
+Repeat	num_cycles	in	int	
+RetryUntilSuccessful		Decorator		run:num_attempts
+RetryUntilSuccessful	num_attempts	in	int	
+RoundRobin		Control	nav2_round_robin_node_bt_node	
+Sequence		Control		
+SequenceStar		Control		
+SetBlackboard		Action		run:output_key,run:value
+SetBlackboard	output_key	both		
+SetBlackboard	value	in		
+SingleTrigger		Decorator	nav2_single_trigger_bt_node	
+SmoothPath		Action	nav2_smooth_path_action_bt_node	key:node
+SmoothPath	check_for_collisions	in	bool	false
+SmoothPath	max_smoothing_duration	in	double	3.0
+SmoothPath	server_name	in	string	
+SmoothPath	server_timeout	in	milliseconds	
+SmoothPath	smoothed_path	out	nav_msgs/Path	
+SmoothPath	smoother_id	in	string	
+SmoothPath	smoothing_duration	out	double	
+SmoothPath	unsmoothed_path	in	nav_msgs/Path	
+SmoothPath	was_completed	out	bool	
+SmootherSelector		Action	nav2_smoother_selector_bt_node	extra
+SmootherSelector	default_smoother	in	string	
+SmootherSelector	selected_smoother	out	string	
+SmootherSelector	topic_name	in	string	smoother_selector
+SpeedController		Decorator	nav2_speed_controller_bt_node	key:node
+SpeedController	max_rate	in	double	1.0
+SpeedController	max_speed	in	double	0.5
+SpeedController	min_rate	in	double	0.1
+SpeedController	min_speed	in	double	0.0
+Spin		Action	nav2_spin_action_bt_node	key:node
+Spin	is_recovery	in	bool	true
+Spin	server_name	in	string	
+Spin	server_timeout	in	milliseconds	
+Spin	spin_dist	in	double	1.57
+Spin	time_allowance	in	double	10.0
+SubTree		SubTree		
+SubTreePlus		SubTree		
+Switch2		Control		
+Switch2	case_1	in	string	
+Switch2	case_2	in	string	
+Switch2	variable	in	string	
+Switch3		Control		
+Switch3	case_1	in	string	
+Switch3	case_2	in	string	
+Switch3	case_3	in	string	
+Switch3	variable	in	string	
+Switch4		Control		
+Switch4	case_1	in	string	
+Switch4	case_2	in	string	
+Switch4	case_3	in	string	
+Switch4	case_4	in	string	
+Switch4	variable	in	string	
+Switch5		Control		
+Switch5	case_1	in	string	
+Switch5	case_2	in	string	
+Switch5	case_3	in	string	
+Switch5	case_4	in	string	
+Switch5	case_5	in	string	
+Switch5	variable	in	string	
+Switch6		Control		
+Switch6	case_1	in	string	
+Switch6	case_2	in	string	
+Switch6	case_3	in	string	
+Switch6	case_4	in	string	
+Switch6	case_5	in	string	
+Switch6	case_6	in	string	
+Switch6	variable	in	string	
+TimeExpired		Condition	nav2_time_expired_condition_bt_node	key:node
+TimeExpired	seconds	in	double	1.0
+Timeout		Decorator		run:msec
+Timeout	msec	in	unsigned int	
+TransformAvailable		Condition	nav2_transform_available_condition_bt_node	load:child,load:parent,key:node
+TransformAvailable	child	in	string	
+TransformAvailable	parent	in	string	
+TruncatePath		Action	nav2_truncate_path_action_bt_node	
+TruncatePath	distance	in	double	1.0
+TruncatePath	input_path	in	nav_msgs/Path	
+TruncatePath	output_path	out	nav_msgs/Path	
+TruncatePathLocal		Action	nav2_truncate_path_local_action_bt_node	key:tf_buffer
+TruncatePathLocal	angular_distance_weight	in	double	0.0
+TruncatePathLocal	distance_backward	in	double	4.0
+TruncatePathLocal	distance_forward	in	double	8.0
+TruncatePathLocal	input_path	in	nav_msgs/Path	
+TruncatePathLocal	max_robot_pose_search_dist	in	double	inf
+TruncatePathLocal	output_path	out	nav_msgs/Path	
+TruncatePathLocal	pose	in	geometry_msgs/PoseStamped	
+TruncatePathLocal	robot_frame	in	string	base_link
+TruncatePathLocal	transform_tolerance	in	double	0.2
+UndockRobot		Action	opennav_undock_action_bt_node	extra
+UndockRobot	dock_type	in	string	
+UndockRobot	error_code	out	unsigned short	
+UndockRobot	max_undocking_time	in	float	30.0
+UndockRobot	server_name	in	string	
+UndockRobot	server_timeout	in	milliseconds	
+UndockRobot	success	out	bool	
+Wait		Action	nav2_wait_action_bt_node	key:node
+Wait	server_name	in	string	
+Wait	server_timeout	in	milliseconds	
+Wait	wait_duration	in	int	1
+WhileDoElse		Control		

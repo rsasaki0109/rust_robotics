@@ -17,9 +17,14 @@
 //! Which names there are was asked of Nav2 itself, with all of the plugins that
 //! come with it, see [`Known`]. Plugins from elsewhere are named in
 //! [`unchecked`](Check::unchecked).
+//!
+//! The behavior trees of Nav2 (`.xml`) are looked at in the same way: nodes and ports
+//! that this version does not have, values that it refuses, and variables that nothing
+//! writes.
 
 mod fix;
 mod known;
+mod trees;
 mod upgrade;
 
 pub use fix::{Change, Corrected, Fix};
@@ -71,6 +76,8 @@ pub struct Check {
     pub version: String,
     /// What there is, and what that is: node, place in it, and owner in the table.
     owned: Vec<(String, String, String)>,
+    /// Of a behavior tree, and not of parameters.
+    tree: bool,
 }
 
 impl Known {
@@ -426,8 +433,8 @@ impl Section {
 }
 
 impl Check {
-    /// Look at a parameter file. An error if it cannot be read, or has no
-    /// parameters in it.
+    /// Look at a parameter file, or at a behavior tree. An error if it cannot be read,
+    /// or is neither.
     pub fn read(yaml: impl AsRef<Path>) -> RoboticsResult<Self> {
         let yaml = yaml.as_ref();
         Self::parse(&read_text(yaml)?, &Known::default()).map_err(|e| match e {
@@ -438,12 +445,16 @@ impl Check {
 
     /// The same from the text of such a file, for some version of Nav2.
     pub fn parse(yaml: &str, known: &Known) -> RoboticsResult<Self> {
+        if trees::is_tree(yaml) {
+            return trees::parse(yaml, known);
+        }
         let mut check = Self {
             findings: Vec::new(),
             settings: 0,
             unchecked: Vec::new(),
             version: known.version.clone(),
             owned: Vec::new(),
+            tree: false,
         };
         let entries = check.entries(yaml);
         if entries.is_empty() && check.findings.is_empty() {
@@ -463,6 +474,11 @@ impl Check {
         check.findings.sort_by_key(|f| f.line);
         check.unchecked.dedup();
         Ok(check)
+    }
+
+    /// Whether it was a behavior tree, and not a parameter file.
+    pub fn is_tree(&self) -> bool {
+        self.tree
     }
 
     /// How many there are of a kind.
@@ -1578,6 +1594,8 @@ fn unlisted(
 
 impl fmt::Display for Check {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tree = "Nav2 does not take the tree, or a drive ends there:";
+        let other = "Worth a look:";
         for (outcome, about) in [
             (Outcome::Fails, "Nav2 does not start with these:"),
             (
@@ -1592,6 +1610,11 @@ impl fmt::Display for Check {
             if self.count(outcome) == 0 {
                 continue;
             }
+            let about = match outcome {
+                Outcome::Fails if self.tree => tree,
+                Outcome::Unused if self.tree => other,
+                _ => about,
+            };
             writeln!(f, "{about}")?;
             for x in self.findings.iter().filter(|x| x.outcome == outcome) {
                 writeln!(f, "  line {}, {}: {}", x.line, x.setting, x.what)?;
@@ -1606,11 +1629,21 @@ impl fmt::Display for Check {
         }
         write!(
             f,
-            "{} settings, compared with those of Nav2 {}. Stop it: {}, ignored: {}, less effect than it looks: {}",
+            "{} {}, compared with those of Nav2 {}. Stop it: {}, ignored: {}, {}: {}",
             self.settings,
+            if self.tree {
+                "nodes and ports"
+            } else {
+                "settings"
+            },
             self.version,
             self.count(Outcome::Fails),
             self.count(Outcome::Ignored),
+            if self.tree {
+                "worth a look"
+            } else {
+                "less effect than it looks"
+            },
             self.count(Outcome::Unused)
         )
     }
