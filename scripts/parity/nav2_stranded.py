@@ -22,9 +22,10 @@ The answers go to results_nav2_inflated.json then.
 With `--long` it takes those of `export --long`, robots that are not round, and Nav2
 gets their `footprint` instead of the radius. Also with `--careful` it gets the
 planner and the settings that its documentation advises for such robots: Smac's state
-lattice with turns on the spot and driving backwards, MPPI that looks at the
-footprint and follows the path's headings and changes of direction, and inflation
-beyond the farthest corner. The answers go to results_nav2_careful.json then.
+lattice with turns on the spot and driving backwards, and inflation beyond the farthest
+corner. MPPI looks at the footprint, follows the path's headings and changes of
+direction, and does not prefer to go forwards. The answers go to
+results_nav2_careful.json then.
 """
 
 import argparse
