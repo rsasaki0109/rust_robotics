@@ -16,8 +16,13 @@ const RES: f64 = 0.05;
 const WIDTH: usize = 160; // 8 m
 const HEIGHT: usize = 80; // 4 m
 const RANGE: f64 = 6.0;
-/// Longest drive \[s\].
+/// Longest drive \[s\], in rooms of the usual size at the usual speed.
 const LONGEST: f64 = 60.0;
+const USUAL_SPEED: f64 = 0.5;
+/// Width of the door \[m\].
+const DOOR: f64 = 0.9;
+/// What a robot needs on both sides of it together \[m\].
+const BESIDE: f64 = 0.35;
 
 /// Two rooms with one door, a shelf and a cupboard: `[x0, y0, x1, y1]`.
 const WALLS: [[f64; 4]; 8] = [
@@ -78,14 +83,7 @@ impl Sample {
     }
 
     pub fn case(self) -> Case {
-        let mut case = Case {
-            goal: Point2D::new(7.0, 3.2),
-            boxes: vec![],
-            zones: Zones::new(),
-            footprint: None,
-            laser_yaw: 0.0,
-            scan_shift: 0.0,
-        };
+        let mut case = Case::usual();
         match self {
             Self::Door => case.boxes = vec![[3.9, 1.6, 4.3, 2.3]],
             Self::Cupboard => case.goal = Point2D::new(5.9, 2.1),
@@ -102,7 +100,7 @@ impl Sample {
             Self::Long => {
                 // Wide enough for it, but not to turn from one into the other.
                 case.boxes = vec![[3.95, 1.4, 4.25, 1.8], [4.85, 1.0, 5.15, 3.2]];
-                case.footprint = Footprint::rectangle(0.45, 0.45, 0.5).ok();
+                case.config.footprint = Footprint::rectangle(0.45, 0.45, 0.5).ok();
             }
         }
         case
@@ -115,8 +113,9 @@ pub struct Case {
     /// Not on the map.
     boxes: Vec<[f64; 4]>,
     zones: Zones,
-    /// Of a robot that is not round.
-    footprint: Option<Footprint>,
+    config: NavigatorConfig,
+    /// How much larger the rooms are than those above.
+    scale: f64,
     /// The laser is mounted turned by this, and nobody knows \[rad\].
     laser_yaw: f64,
     /// Added to the time of the scans \[s\].
@@ -124,6 +123,49 @@ pub struct Case {
 }
 
 impl Case {
+    fn usual() -> Self {
+        Self {
+            goal: Point2D::new(7.0, 3.2),
+            boxes: vec![],
+            zones: Zones::new(),
+            config: NavigatorConfig::default(),
+            scale: 1.0,
+            laser_yaw: 0.0,
+            scan_shift: 0.0,
+        }
+    }
+
+    /// A robot with these settings, in rooms with a door that it fits through.
+    pub fn of(config: NavigatorConfig, goal: Option<Point2D>, with_box: bool) -> Self {
+        let half = match &config.footprint {
+            Some(outline) => outline.inscribed_radius(),
+            None => config.robot_radius,
+        };
+        let sizes = (2..).map(|n| 0.5 * f64::from(n));
+        // A robot without a sensible size is refused later on.
+        let needed = (2.0 * half + BESIDE).clamp(0.0, 100.0);
+        let mut fitting = sizes.filter(|s| s * DOOR >= needed);
+        let scale = fitting.next().unwrap_or(1.0);
+        let usual = Self::usual();
+        let boxes: &[[f64; 4]] = if with_box {
+            &[[2.4, 1.2, 2.8, 1.7]]
+        } else {
+            &[]
+        };
+        Self {
+            goal: goal.unwrap_or(Point2D::new(usual.goal.x * scale, usual.goal.y * scale)),
+            boxes: boxes.iter().map(|b| b.map(|v| v * scale)).collect(),
+            config,
+            scale,
+            ..usual
+        }
+    }
+
+    /// Longest drive \[s\].
+    fn longest(&self) -> f64 {
+        LONGEST * self.scale * (USUAL_SPEED / self.config.controller.vx_max).max(1.0)
+    }
+
     /// Whether this can be done here.
     pub fn can_try(&self, fix: &Fix) -> bool {
         self.with(fix).is_some()
@@ -155,9 +197,9 @@ impl Case {
     }
 }
 
-fn hit(boxes: &[[f64; 4]], x: f64, y: f64) -> bool {
-    let inside = |r: &[f64; 4]| x >= r[0] && y >= r[1] && x < r[2] && y < r[3];
-    WALLS.iter().chain(boxes).any(inside)
+fn hit(boxes: &[[f64; 4]], scale: f64, x: f64, y: f64) -> bool {
+    let inside = |r: &[f64; 4], x, y| x >= r[0] && y >= r[1] && x < r[2] && y < r[3];
+    WALLS.iter().any(|r| inside(r, x / scale, y / scale)) || boxes.iter().any(|r| inside(r, x, y))
 }
 
 pub struct World {
@@ -173,10 +215,7 @@ pub struct World {
 
 impl World {
     pub fn new(case: Case) -> RoboticsResult<Self> {
-        let config = NavigatorConfig {
-            footprint: case.footprint.clone(),
-            ..NavigatorConfig::default()
-        };
+        let config = case.config.clone();
         Self::with(case, 180, |map| {
             let navigator = Navigator::new(config, map)?;
             Ok(Recorder::off(navigator))
@@ -191,10 +230,10 @@ impl World {
         let cells: Vec<i8> = (0..WIDTH * HEIGHT)
             .map(|i| {
                 let (x, y) = ((i % WIDTH) as f64 + 0.5, (i / WIDTH) as f64 + 0.5);
-                100 * i8::from(hit(&[], x * RES, y * RES))
+                100 * i8::from(hit(&[], 1.0, x * RES, y * RES))
             })
             .collect();
-        let mut navigator = navigator(&map(&cells))?;
+        let mut navigator = navigator(&map(&cells, case.scale))?;
         if !case.zones.is_empty() {
             navigator.set_zones(case.zones.clone())?;
         }
@@ -203,11 +242,11 @@ impl World {
             yaw: None,
         })?;
         Ok(Self {
+            pose: Pose2D::new(case.scale, case.scale, 0.3),
             case,
             navigator,
             cells,
             beams,
-            pose: Pose2D::new(1.0, 1.0, 0.3),
             speed: (0.0, 0.0),
             step: 0,
             over: false,
@@ -215,32 +254,34 @@ impl World {
     }
 
     pub fn map(&self) -> OccupancyMap<'_> {
-        map(&self.cells)
+        map(&self.cells, self.case.scale)
     }
 
     /// The next update, `None` once the drive is over.
     pub fn step(&mut self) -> Option<(RobotState, NavigationUpdate)> {
         let dt = self.navigator.period();
         let time = self.step as f64 * dt;
-        if self.over || time > LONGEST {
+        if self.over || time > self.case.longest() {
             return None;
         }
         let pose = self.pose;
         if self.step % 4 == 0 {
             let turn = std::f64::consts::TAU / f64::from(self.beams);
+            let scale = self.case.scale;
+            let (range, near) = (RANGE * scale, 0.02 * scale);
             let ranges: Vec<f64> = (0..self.beams)
                 .map(|i| {
                     let yaw = pose.yaw + self.case.laser_yaw + f64::from(i) * turn;
                     let (sin, cos) = yaw.sin_cos();
-                    let mut along = (1..(RANGE / 0.02) as usize).map(|n| 0.02 * n as f64);
+                    let mut along = (1..(RANGE / 0.02) as usize).map(|n| near * n as f64);
                     let boxes = &self.case.boxes;
                     along
-                        .find(|r| hit(boxes, pose.x + r * cos, pose.y + r * sin))
+                        .find(|r| hit(boxes, scale, pose.x + r * cos, pose.y + r * sin))
                         .unwrap_or(f64::INFINITY)
                 })
                 .collect();
             let time = time + self.case.scan_shift;
-            let limits = (0.05, RANGE);
+            let limits = (0.05, range);
             let scan = Scan::from_ranges(pose, time, 0.0, turn, &ranges, limits);
             self.navigator.observe_scan(&scan);
         }
@@ -262,11 +303,11 @@ impl World {
     }
 }
 
-fn map(cells: &[i8]) -> OccupancyMap<'_> {
+fn map(cells: &[i8], scale: f64) -> OccupancyMap<'_> {
     OccupancyMap {
         width: WIDTH,
         height: HEIGHT,
-        resolution: RES,
+        resolution: RES * scale,
         origin: Point2D::new(0.0, 0.0),
         cells,
     }

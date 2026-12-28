@@ -1,0 +1,123 @@
+// A robot from its parameters for Nav2: examples, a file, a folder, a bad file.
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const PARAMS = `controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    FollowPath:
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 0.6
+      allow_reversing: false
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      footprint: "[[0.50, 0.25], [0.50, -0.25], [-0.50, -0.25], [-0.50, 0.25]]"
+`;
+
+const state = (page) => page.locator('canvas').evaluate((c) => Object.fromEntries(
+  Object.entries(c.dataset).filter(([key]) => /^(nav2|replay)/.test(key))));
+
+const waitFor = (page, key, value) => page.waitForFunction(
+  ([key, value]) => document.querySelector('canvas')?.dataset[key] === value, [key, value], { timeout: 60000 });
+
+// The drive with this file was worked out to its end.
+async function arrived(page, file) {
+  await waitFor(page, 'nav2File', file);
+  await waitFor(page, 'replayComplete', '1');
+  const d = await state(page);
+  assert.equal(d.nav2Error, '');
+  assert.equal(d.replayEnd, 'reached');
+  return d;
+}
+
+// On phones the controls are below the scene.
+async function press(page, name, touch) {
+  const { width, height } = page.viewportSize();
+  const place = async () => JSON.parse((await state(page)).nav2Actions)[name];
+  for (let i = 0; i < 40; i++) {
+    const p = await place();
+    if (p && p[1] > 60 && p[1] < height - 20) {
+      // Not while the page still glides.
+      await page.waitForTimeout(150);
+      if ((await place())?.[1] !== p[1]) continue;
+      if (touch) await page.touchscreen.tap(...p); else await page.mouse.click(...p);
+      return;
+    }
+    // Not over the scene, where scrolling zooms.
+    await page.mouse.move(touch ? width / 2 : 150, height - 30);
+    await page.mouse.wheel(0, p && p[1] <= 60 ? -150 : 150);
+    await page.waitForTimeout(300);
+  }
+  throw Error(`robot control unreachable: ${name}`);
+}
+
+async function dropped(page, path) {
+  // As from the desktop: the only way to a folder.
+  const cdp = await page.context().newCDPSession(page);
+  const { width, height } = page.viewportSize();
+  const data = { items: [], files: [path], dragOperationsMask: 1 };
+  for (const type of ['dragEnter', 'dragOver', 'drop']) {
+    await cdp.send('Input.dispatchDragEvent', { type, x: width * 0.6, y: height * 0.5, data });
+  }
+  await cdp.detach();
+}
+
+export async function checkYourRobot(page, shots, touch) {
+  const shot = async (name) => {
+    if (shots) await page.screenshot({ path: join(shots, `your-robot${touch ? '-phone' : ''}-${name}.png`) });
+  };
+  let d = await arrived(page, 'Small and round');
+  assert.equal(d.nav2Cautions, '');
+  assert(Number(d.nav2Taken) > 10);
+
+  // Another goal, in the same room.
+  const [left, bottom, scale] = JSON.parse(d.replayMap);
+  const at = [left + 3.0 * scale, bottom - 3.0 * scale];
+  if (touch) await page.touchscreen.tap(...at); else await page.mouse.click(...at);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.nav2Goal !== '');
+  d = await arrived(page, 'Small and round');
+  const goal = JSON.parse(d.nav2Goal);
+  assert(Math.hypot(goal[0] - 3, goal[1] - 3) < 0.1, d.nav2Goal);
+  await shot('round');
+
+  await press(page, 'mistakes', touch);
+  d = await arrived(page, 'With mistakes');
+  assert.match(d.nav2Cautions, /vx_maxx: this looks like vx_max misspelt/);
+  assert.match(d.nav2Cautions, /inflation_raduis: this looks like inflation_radius misspelt/);
+  assert.equal(d.nav2Goal, '');
+  await shot('mistakes');
+
+  const folder = await mkdtemp(join(tmpdir(), 'your-robot-'));
+  try {
+    const long = PARAMS;
+    const robot = join(folder, 'robot');
+    await mkdir(join(robot, 'config'), { recursive: true });
+    await writeFile(join(robot, 'config', 'nav2_params.yaml'), long);
+    await writeFile(join(robot, 'config', 'slam.yaml'), 'slam:\n  ros__parameters:\n    a: 1\n');
+    await writeFile(join(folder, 'broken.yaml'), long.replace('desired_linear_vel: 0.6', 'desired_linear_vel: $(var speed)'));
+
+    const choosing = page.waitForEvent('filechooser');
+    await press(page, 'open', touch);
+    await (await choosing).setFiles([join(robot, 'config', 'nav2_params.yaml')]);
+    d = await arrived(page, 'nav2_params.yaml');
+    assert.match(d.nav2Cautions, /only goes forwards/);
+    await page.waitForTimeout(300);
+    await shot('long');
+    if (touch) return;
+
+    await dropped(page, join(folder, 'broken.yaml'));
+    await waitFor(page, 'nav2File', 'broken.yaml');
+    d = await state(page);
+    assert.match(d.nav2Error, /broken\.yaml: .*FollowPath\.desired_linear_vel/);
+    assert.equal(d.nav2Taken, '');
+
+    await dropped(page, robot);
+    d = await arrived(page, 'robot/config/nav2_params.yaml');
+    assert.match(d.nav2Cautions, /only goes forwards/);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+}

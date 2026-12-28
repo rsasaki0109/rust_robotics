@@ -432,7 +432,7 @@ impl Nav2Params {
             self.mind(
                 &format!("{node} {name}"),
                 format!(
-                    "it is {} m here: the robot tries to come within {}, but may stop there if it cannot",
+                    "it is {} m here: the robot tries to come within {} m, but may stop there if it cannot",
                     show(CLOSEST),
                     show(self.config.goal_approach)
                 ),

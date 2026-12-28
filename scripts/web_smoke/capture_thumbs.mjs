@@ -54,6 +54,7 @@ const shots = [
   { name: 'arena', query: 'tab=arena', wait: 9000 },
   { name: 'mppi', query: 'tab=mppi', wait: 1200 },
   { name: 'drive-replay', query: 'tab=replay&replay_sample=door&replay_at=60', wait: 9000, size: [1280, 720], scale: 2 },
+  { name: 'your-robot', query: 'tab=nav2&nav2_sample=long', wait: 2700, size: [1280, 720], scale: 2 },
   { name: 'pushing', query: 'tab=pushing', wait: 600 },
   { name: 'admm', query: 'tab=admm', wait: 2600 },
   { name: 'plan-replay', query: 'tab=plan&plan_sample=table', wait: 4000, size: [1280, 720], scale: 2 },

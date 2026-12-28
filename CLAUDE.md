@@ -46,7 +46,7 @@ cargo run --release -p rust_robotics --example headless_navigator_explain --feat
 # 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map MAP.yaml --from 0,0 --to 5,2   # Nav2 の設定ファイルを引き継いで走る (`navigation::nav2::Nav2Params`、navigator_node では NAVIGATOR_NAV2_PARAMS)。引き継いだもの・挙動が変わるもの・使わないもの・つづり間違いを報告
 cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録した走行 (navigator_node の NAVIGATOR_RECORD) をそのまま再現
-cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ)
+cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ、nav2_params.yaml は Your Robot タブ)
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
 cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (xacro も ROS・Python なしでそのまま読める: `robot.urdf.xacro 名前:=値`、`--urdf OUT` で変換だけ。MoveIt の `*_moveit_config` フォルダも渡せて、グループ・姿勢・上限を引き継ぎ、SRDF の見落としを指摘。`--fix-srdf FOLDER` で、当たるのに Never とされた行を外した SRDF を書き出し、MoveIt でそのまま使える。`--from 場所 --upright 5` で工具を傾けずに運ぶ計画。`--check` は問題の指摘だけで終了コード 0/1/2 (GitHub Action `actions/check-moveit` が使う)。`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
@@ -98,7 +98,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
 - `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF) で実際に動かす (全ブランチ)
-- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ 14 ケース, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
+- 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
 - Clippy/doc/fmtは `-D warnings` でエラー扱い
 
 ## 注意事項

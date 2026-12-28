@@ -1,0 +1,33 @@
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    goal_checker_plugins: ["goal_checker"]
+    goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.03  # closer than it can stop for sure
+      yaw_goal_tolerance: 0.25
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      vx_maxx: 0.3             # Nav2 drives with 0.5 and says nothing
+      vx_min: -0.35
+      wz_max: 1.9
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      width: 3
+      height: 3
+      robot_radius: 0.22
+      plugins: ["obstacle_layer", "inflation_layer"]
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: scan depth
+        scan:
+          topic: /scan
+          data_type: "LaserScan"
+        depth:
+          topic: /camera/points
+          data_type: "PointCloud2"
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        inflation_raduis: 0.9  # not used either

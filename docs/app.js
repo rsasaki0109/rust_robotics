@@ -704,6 +704,13 @@ const playTiles = [
     link: "playground/?tab=arena&preset=hairpin&arena_frame=100&arena_playing=0&arena_focus=stanley"
   },
   {
+    id: "nav2", topic: "control",
+    title: "Your robot",
+    text: "Does your robot drive with Nav2? Drop its nav2_params.yaml. See what is taken over and which names look misspelt, and watch it drive. Nothing to install, and nothing is sent.",
+    image: "assets/playground/your-robot.png",
+    link: "playground/?tab=nav2&nav2_sample=long"
+  },
+  {
     id: "replay", topic: "control",
     title: "Drive replay",
     text: "Why did the robot not arrive? Go back and forth in a drive that failed, read the reason, and try what is suggested. Or open your own recording.",

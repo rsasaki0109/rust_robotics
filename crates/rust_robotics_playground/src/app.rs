@@ -15,6 +15,7 @@ use crate::pushing::PushingDemo;
 use crate::sampling::SamplingDemo;
 use crate::slam::SlamDemo;
 use crate::your_arm::YourArmDemo;
+use crate::your_robot::YourRobotDemo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaygroundTab {
@@ -32,6 +33,7 @@ enum PlaygroundTab {
     DriveReplay,
     PlanReplay,
     YourArm,
+    YourRobot,
 }
 
 pub struct PlaygroundApp {
@@ -50,6 +52,7 @@ pub struct PlaygroundApp {
     drive_replay_demo: DriveReplayDemo,
     plan_replay_demo: PlanReplayDemo,
     your_arm_demo: YourArmDemo,
+    your_robot_demo: YourRobotDemo,
     share_status: Option<&'static str>,
     onboarding_step: Option<u8>,
     recent_experiments: Vec<Experiment>,
@@ -95,6 +98,8 @@ impl PlaygroundApp {
         plan_replay_demo.apply_share_query(&query);
         let mut your_arm_demo = YourArmDemo::default();
         your_arm_demo.apply_share_query(&query);
+        let mut your_robot_demo = YourRobotDemo::default();
+        your_robot_demo.apply_share_query(&query);
         #[cfg(target_arch = "wasm32")]
         crate::files::listen(&cc.egui_ctx);
         crate::engagement::track("playground_loaded");
@@ -118,6 +123,7 @@ impl PlaygroundApp {
             drive_replay_demo,
             plan_replay_demo,
             your_arm_demo,
+            your_robot_demo,
             share_status: None,
             onboarding_step: (!crate::engagement::onboarding_complete() && query.is_empty())
                 .then_some(0),
@@ -143,8 +149,12 @@ impl PlaygroundApp {
     fn open(&mut self, file: crate::files::Opened) {
         let file = match file {
             Ok((name, bytes)) if crate::files::of_robot(&name) => {
-                let handle = crate::files::Handle::Bytes(bytes.into());
-                return self.open_robot(vec![(name, handle)]);
+                let drives = crate::your_robot::is_nav2(&bytes);
+                let folder = vec![(name, crate::files::Handle::Bytes(bytes.into()))];
+                return match drives {
+                    true => self.open_drives(folder),
+                    false => self.open_robot(folder),
+                };
             }
             other => other,
         };
@@ -164,8 +174,29 @@ impl PlaygroundApp {
 
     /// Shows an arm from the files of its description.
     fn open_robot(&mut self, folder: crate::files::Folder) {
+        // Settings of a base, unless there is an arm to go with them.
+        let has = |ends: &[&str]| {
+            let mut names = folder.iter().map(|(name, _)| crate::files::ending(name));
+            names.any(|end| ends.contains(&&end[..]))
+        };
+        let settings = has(&["yaml", "yml"]);
+        let described = has(&["urdf", "xacro", "srdf", "zip"]);
+        let base = match self.tab {
+            PlaygroundTab::YourRobot => settings || !described,
+            PlaygroundTab::YourArm => false,
+            _ => settings && !described,
+        };
+        if base {
+            return self.open_drives(folder);
+        }
         self.your_arm_demo.open(folder);
         self.select_tab(PlaygroundTab::YourArm);
+    }
+
+    /// Shows a robot from its parameters for Nav2.
+    fn open_drives(&mut self, folder: crate::files::Folder) {
+        self.your_robot_demo.open(folder);
+        self.select_tab(PlaygroundTab::YourRobot);
     }
 
     /// Files dropped anywhere on the page, or chosen.
@@ -199,6 +230,7 @@ impl PlaygroundApp {
             PlaygroundTab::DriveReplay => "Drive Replay",
             PlaygroundTab::PlanReplay => "Plan Replay",
             PlaygroundTab::YourArm => "Your Arm",
+            PlaygroundTab::YourRobot => "Your Robot",
         }
     }
 
@@ -218,6 +250,7 @@ impl PlaygroundApp {
             PlaygroundTab::DriveReplay => self.drive_replay_demo.share_query(),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.share_query(),
             PlaygroundTab::YourArm => self.your_arm_demo.share_query(),
+            PlaygroundTab::YourRobot => self.your_robot_demo.share_query(),
         }
     }
 
@@ -245,6 +278,7 @@ impl PlaygroundApp {
         self.drive_replay_demo.apply_share_query(query);
         self.plan_replay_demo.apply_share_query(query);
         self.your_arm_demo.apply_share_query(query);
+        self.your_robot_demo.apply_share_query(query);
         self.share_status = None;
     }
 
@@ -367,6 +401,9 @@ impl PlaygroundApp {
             PlaygroundTab::YourArm => {
                 "Drop the folder with the URDF or xacro file of your robot: see what is wrong with it, and let the arm plan."
             }
+            PlaygroundTab::YourRobot => {
+                "Does your robot drive with Nav2? Drop its nav2_params.yaml: see what is taken over, what looks wrong in it, and watch it drive."
+            }
         }
     }
 }
@@ -388,12 +425,13 @@ impl PlaygroundTab {
             "replay" => Some(Self::DriveReplay),
             "plan" => Some(Self::PlanReplay),
             "urdf" => Some(Self::YourArm),
+            "nav2" => Some(Self::YourRobot),
             _ => None,
         }
     }
 }
 
-const TABS: [PlaygroundTab; 14] = [
+const TABS: [PlaygroundTab; 15] = [
     PlaygroundTab::GridPlanners,
     PlaygroundTab::Sampling,
     PlaygroundTab::Parking,
@@ -408,13 +446,14 @@ const TABS: [PlaygroundTab; 14] = [
     PlaygroundTab::DriveReplay,
     PlaygroundTab::PlanReplay,
     PlaygroundTab::YourArm,
+    PlaygroundTab::YourRobot,
 ];
 
 /// Below this width \[points\] the controls move below the scene (phones).
 const NARROW_WIDTH: f32 = 700.0;
 /// Below this width \[points\] the tab row no longer fits the header and
 /// becomes a drop-down.
-const TAB_ROW_WIDTH: f32 = 1740.0;
+const TAB_ROW_WIDTH: f32 = 1840.0;
 
 impl PlaygroundApp {
     fn controls_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -433,6 +472,7 @@ impl PlaygroundApp {
             PlaygroundTab::DriveReplay => self.drive_replay_demo.controls(ctx, ui),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.controls(ctx, ui),
             PlaygroundTab::YourArm => self.your_arm_demo.controls(ctx, ui),
+            PlaygroundTab::YourRobot => self.your_robot_demo.controls(ctx, ui),
         }
     }
 
@@ -452,6 +492,7 @@ impl PlaygroundApp {
             PlaygroundTab::DriveReplay => self.drive_replay_demo.scene(ctx, ui),
             PlaygroundTab::PlanReplay => self.plan_replay_demo.scene(ctx, ui),
             PlaygroundTab::YourArm => self.your_arm_demo.scene_ui(ctx, ui),
+            PlaygroundTab::YourRobot => self.your_robot_demo.scene(ctx, ui),
         }
     }
 

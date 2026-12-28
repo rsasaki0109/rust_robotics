@@ -1,0 +1,40 @@
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    goal_checker_plugins: ["goal_checker"]
+    goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.2
+      yaw_goal_tolerance: 0.2
+    FollowPath:
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 0.6
+      lookahead_dist: 0.6
+      max_angular_accel: 2.0
+      allow_reversing: false
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      width: 5
+      height: 5
+      footprint: "[[0.50, 0.25], [0.50, -0.25], [-0.50, -0.25], [-0.50, 0.25]]"
+      footprint_padding: 0.02
+      plugins: ["obstacle_layer", "inflation_layer"]
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: scan
+        scan:
+          topic: /scan
+          data_type: "LaserScan"
+          obstacle_max_range: 4.0
+          raytrace_max_range: 5.0
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 4.0
+        inflation_radius: 0.8
+velocity_smoother:
+  ros__parameters:
+    max_velocity: [0.6, 0.0, 1.2]
+    min_velocity: [-0.3, 0.0, -1.2]
+    max_accel: [1.0, 0.0, 2.0]
+    max_decel: [-1.0, 0.0, -2.0]

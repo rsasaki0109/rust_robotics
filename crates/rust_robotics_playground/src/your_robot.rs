@@ -1,0 +1,486 @@
+//! A robot from the `nav2_params.yaml` that it drives with: what is taken
+//! over, what looks wrong, and a drive with it.
+
+use egui::Color32;
+use rust_robotics::navigation::nav2::Nav2Params;
+use rust_robotics_core::Point2D;
+
+use crate::drive_replay::view::{BETTER, WRONG};
+use crate::drive_replay::{Case, DriveReplayDemo};
+use crate::files::{self, Folder, Reader};
+use crate::ui_kit;
+
+const MIND: Color32 = Color32::from_rgb(255, 190, 90);
+/// Larger files are no parameters \[bytes\].
+const LARGEST: usize = 4 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sample {
+    Round,
+    Long,
+    Mistakes,
+}
+
+impl Sample {
+    const ALL: [Self; 3] = [Self::Round, Self::Long, Self::Mistakes];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Round => "Small and round",
+            Self::Long => "Long, forwards only",
+            Self::Mistakes => "With mistakes",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Long => "long",
+            Self::Mistakes => "mistakes",
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Round => include_str!("your_robot/round.yaml"),
+            Self::Long => include_str!("your_robot/long.yaml"),
+            Self::Mistakes => include_str!("your_robot/mistakes.yaml"),
+        }
+    }
+}
+
+pub struct YourRobotDemo {
+    sample: Option<Sample>,
+    /// Parameter files among those that came, with their texts.
+    found: Vec<(String, String)>,
+    /// The one that is shown.
+    shown: usize,
+    params: Option<Nav2Params>,
+    error: Option<String>,
+    goal: Option<Point2D>,
+    with_box: bool,
+    /// The drive has to be made anew.
+    changed: bool,
+    drive: DriveReplayDemo,
+    reader: Reader,
+    /// Read so far, until all are.
+    came: Vec<(String, Result<Vec<u8>, String>)>,
+    waiting: Option<Folder>,
+    /// Centres of widgets, for tests in the browser.
+    places: Vec<(String, egui::Pos2)>,
+}
+
+impl Default for YourRobotDemo {
+    fn default() -> Self {
+        let mut demo = Self {
+            sample: None,
+            found: vec![],
+            shown: 0,
+            params: None,
+            error: None,
+            goal: None,
+            with_box: true,
+            changed: false,
+            drive: DriveReplayDemo::default(),
+            reader: Reader::default(),
+            came: vec![],
+            waiting: None,
+            places: vec![],
+        };
+        demo.choose(Sample::Round);
+        demo
+    }
+}
+
+/// Whether this is a parameter file with something of Nav2 in it.
+pub fn is_nav2(file: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&file[..file.len().min(LARGEST)]);
+    let nodes = ["controller_server:", "local_costmap:", "global_costmap:"];
+    text.contains("ros__parameters:") && nodes.iter().any(|n| text.contains(n))
+}
+
+impl YourRobotDemo {
+    pub fn share_query(&self) -> String {
+        // A file is not shared: only its owner has it.
+        let sample = self.sample.unwrap_or(Sample::Round).slug();
+        format!("tab=nav2&nav2_sample={sample}")
+    }
+
+    pub fn apply_share_query(&mut self, query: &str) {
+        let slug = crate::share::value(query, "nav2_sample");
+        if let Some(sample) = Sample::ALL.into_iter().find(|s| Some(s.slug()) == slug) {
+            self.choose(sample);
+        }
+    }
+
+    fn choose(&mut self, sample: Sample) {
+        self.found = vec![(sample.label().to_owned(), sample.text().to_owned())];
+        self.show(0);
+        self.sample = Some(sample);
+    }
+
+    /// Files that were dropped or chosen; they are read in the next frame.
+    pub fn open(&mut self, folder: Folder) {
+        let yaml = |name: &str| ["yaml", "yml"].contains(&&files::ending(name)[..]);
+        let folder: Folder = folder.into_iter().filter(|(n, _)| yaml(n)).collect();
+        match folder.is_empty() {
+            true => self.error = Some("There is no .yaml file in it.".to_owned()),
+            false => self.waiting = Some(folder),
+        }
+    }
+
+    fn read(&mut self, ctx: &egui::Context) {
+        if let Some(folder) = self.waiting.take() {
+            self.reader.read(ctx, folder);
+        }
+        self.came.append(&mut self.reader.take());
+        if self.reader.left() == 0 && !self.came.is_empty() {
+            let came = std::mem::take(&mut self.came);
+            self.take(came);
+        }
+    }
+
+    fn take(&mut self, came: Vec<(String, Result<Vec<u8>, String>)>) {
+        let one = came.len() == 1;
+        let mut found = Vec::new();
+        let mut error = None;
+        for (name, read) in came {
+            match read {
+                Ok(bytes) if one || is_nav2(&bytes) => {
+                    found.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+                }
+                Ok(_) => {}
+                Err(e) => error = Some(format!("{name}: {e}")),
+            }
+        }
+        found.sort();
+        if found.is_empty() {
+            let none =
+                "None of these files has parameters of Nav2's controller_server or costmaps.";
+            self.error = Some(error.unwrap_or(none.to_owned()));
+            return;
+        }
+        self.found = found;
+        self.show(0);
+    }
+
+    fn show(&mut self, shown: usize) {
+        self.shown = shown;
+        self.sample = None;
+        self.goal = None;
+        let (name, text) = &self.found[shown];
+        match Nav2Params::parse(text) {
+            Ok(params) => {
+                self.params = Some(params);
+                self.error = None;
+                self.changed = true;
+            }
+            Err(e) => {
+                // What was there before would look as if it were this file's.
+                self.params = None;
+                self.error = Some(format!("{name}: {e}"));
+            }
+        }
+    }
+
+    fn start(&mut self) {
+        self.changed = false;
+        let Some(params) = &self.params else { return };
+        let case = Case::of(params.config.clone(), self.goal, self.with_box);
+        let name = &self.found[self.shown].0;
+        let title = name.rsplit('/').next().unwrap_or(name).to_owned();
+        self.error = self.drive.drive(title, case).err();
+        if self.error.is_some() && self.goal.take().is_none() {
+            // Not only the goal is wrong.
+            self.params = None;
+        }
+    }
+
+    fn place(&mut self, name: impl Into<String>, response: &egui::Response) {
+        self.places.push((name.into(), response.rect.center()));
+    }
+
+    pub fn controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui_kit::section(ui, "YOUR SETTINGS");
+        #[cfg(target_arch = "wasm32")]
+        {
+            let open = ui.button("Open nav2_params.yaml");
+            self.place("open", &open);
+            if open.clicked() {
+                files::choose(ctx, false);
+            }
+            ui_kit::hint(
+                ui,
+                "Or drop the file, or a folder with it, anywhere here. It stays on your computer.",
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            ui_kit::hint(
+                ui,
+                "Drop a nav2_params.yaml here, or name it when starting.",
+            );
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(WRONG, error);
+        }
+        if self.found.len() > 1 {
+            let mut chosen = None;
+            for (k, (name, _)) in self.found.iter().enumerate() {
+                if ui.selectable_label(k == self.shown, name).clicked() {
+                    chosen = Some(k);
+                }
+            }
+            if let Some(k) = chosen {
+                self.show(k);
+            }
+        }
+
+        ui_kit::section(ui, "OR ONE OF THESE");
+        ui.horizontal_wrapped(|ui| {
+            for sample in Sample::ALL {
+                let chip = ui.selectable_label(self.sample == Some(sample), sample.label());
+                self.place(sample.slug(), &chip);
+                if chip.clicked() {
+                    self.choose(sample);
+                }
+            }
+        });
+        if self.params.is_none() {
+            return;
+        }
+        self.report(ui);
+        self.drive.why(ui);
+
+        ui_kit::section(ui, "DRIVE");
+        let with_box = ui.checkbox(&mut self.with_box, "A box that is not on the map");
+        self.place("box", &with_box);
+        self.changed |= with_box.changed();
+        let again = ui.button("▶ Drive again");
+        self.place("again", &again);
+        self.changed |= again.clicked();
+        self.drive.show(ui);
+        ui_kit::hint(
+            ui,
+            "Click on the map to choose another goal. Scroll to zoom, drag to move the map.",
+        );
+        ui_kit::how_it_works(
+            ui,
+            "nav2_how",
+            "The Rust navigator of this project takes the place of Nav2's planner, controller, behaviors and collision monitor. It reads the parameters made for those: what describes the robot and how close it may come is taken over, and the tuning of Nav2's own algorithms is not. The robot here is simulated: it does exactly what it is told, and its rooms are larger if it needs a wider door. On a computer, rr-nav does the same with your own map, and navigator_node drives a real robot in ROS 2.",
+        );
+    }
+
+    fn report(&mut self, ui: &mut egui::Ui) {
+        let Some(params) = &self.params else { return };
+        let c = &params.config;
+        let size = match &c.footprint {
+            Some(_) => "with an outline".to_owned(),
+            None => format!("round, {:.2} m across", 2.0 * c.robot_radius),
+        };
+        ui_kit::section(ui, "THE ROBOT");
+        ui.label(format!(
+            "{size} · up to {:.2} m/s, {:.0} deg/s · stops within {:.2} m",
+            c.controller.vx_max,
+            c.controller.wz_max.to_degrees(),
+            c.goal_tolerance
+        ));
+
+        ui_kit::section(ui, "WHAT TO MIND");
+        if params.cautions.is_empty() {
+            ui.colored_label(BETTER, "Nothing: no setting works differently here.");
+        }
+        for caution in &params.cautions {
+            ui.colored_label(MIND, &caution.setting);
+            ui.label(&caution.why);
+        }
+
+        ui.add_space(4.0);
+        let mut places = Vec::new();
+        let title = format!("Taken over: {} settings", params.taken.len());
+        let header = egui::CollapsingHeader::new(title)
+            .id_salt("nav2_taken")
+            .show(ui, |ui| {
+                for t in &params.taken {
+                    ui.label(format!("{}: {}", t.setting, t.value));
+                    ui_kit::hint(ui, &format!("sets {}", t.becomes));
+                }
+            });
+        places.push(("taken", header.header_response));
+        let count: usize = params.left.iter().map(|l| l.settings.len()).sum();
+        let header = egui::CollapsingHeader::new(format!("Not used: {count} settings"))
+            .id_salt("nav2_left")
+            .show(ui, |ui| {
+                for l in &params.left {
+                    ui.label(format!("{}: {}", l.node, l.settings.len()))
+                        .on_hover_text(l.settings.join("\n"));
+                    ui_kit::hint(ui, &l.why);
+                }
+            });
+        places.push(("left", header.header_response));
+        for (name, response) in places {
+            self.place(name, &response);
+        }
+    }
+
+    pub fn scene(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.read(ctx);
+        // In the frame before; unless something else was chosen since.
+        if let Some(goal) = self.drive.clicked().filter(|_| !self.changed) {
+            self.goal = Some(goal);
+            self.changed = true;
+        }
+        if self.changed {
+            self.start();
+        }
+        if self.params.is_some() {
+            self.drive.scene(ctx, ui);
+            if self.drive.clicked().is_some() {
+                ctx.request_repaint();
+            }
+        } else {
+            ui_kit::hint(
+                ui,
+                "Open a nav2_params.yaml, or choose one of the examples.",
+            );
+        }
+        self.publish();
+        self.places.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish(&self) {
+        let _ = &self.places;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn publish(&self) {
+        let Some(canvas) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("rust_robotics_playground"))
+        else {
+            return;
+        };
+        let set = |name: &str, value: String| {
+            let _ = canvas.set_attribute(&format!("data-nav2-{name}"), &value);
+        };
+        set("file", self.found[self.shown].0.clone());
+        set("error", self.error.clone().unwrap_or_default());
+        let places = self.places.iter();
+        let places: Vec<String> = places
+            .map(|(name, p)| format!("\"{name}\":[{},{}]", p.x, p.y))
+            .collect();
+        set("actions", format!("{{{}}}", places.join(",")));
+        let Some(params) = &self.params else {
+            set("taken", String::new());
+            return set("cautions", String::new());
+        };
+        set("taken", params.taken.len().to_string());
+        let cautions = params.cautions.iter();
+        let cautions: Vec<String> = cautions
+            .map(|c| format!("{}: {}", c.setting, c.why))
+            .collect();
+        set("cautions", cautions.join("\n"));
+        let goal = self.goal.map(|g| format!("[{:.2},{:.2}]", g.x, g.y));
+        set("goal", goal.unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use files::Handle;
+
+    fn file(name: &str, text: &str) -> (String, Handle) {
+        (name.to_owned(), Handle::Bytes(text.as_bytes().into()))
+    }
+
+    fn opened(folder: Folder) -> YourRobotDemo {
+        let mut demo = YourRobotDemo::default();
+        demo.open(folder);
+        demo.read(&egui::Context::default());
+        demo
+    }
+
+    #[test]
+    fn samples_arrive_in_their_rooms() {
+        for sample in Sample::ALL {
+            let mut demo = YourRobotDemo::default();
+            demo.choose(sample);
+            demo.start();
+            assert_eq!(demo.error, None, "{sample:?}");
+            assert_eq!(demo.drive.run(), "reached", "{sample:?}");
+            let cautions = &demo.params.as_ref().unwrap().cautions;
+            assert_eq!(cautions.is_empty(), sample == Sample::Round, "{cautions:?}");
+        }
+        let misspelt = Nav2Params::parse(Sample::Mistakes.text()).unwrap().cautions;
+        let misspelt = misspelt.iter().filter(|c| c.why.contains("misspelt"));
+        assert_eq!(misspelt.count(), 2);
+    }
+
+    #[test]
+    fn finds_the_parameters_in_a_folder() {
+        let text = Sample::Long.text();
+        let demo = opened(vec![
+            file(
+                "bot/config/slam.yaml",
+                "slam:\n  ros__parameters:\n    a: 1\n",
+            ),
+            file("bot/config/nav2_b.yaml", Sample::Round.text()),
+            file("bot/config/nav2_a.yaml", text),
+            file("bot/meshes/base.stl", "solid"),
+        ]);
+        let names: Vec<&str> = demo.found.iter().map(|f| &f.0[..]).collect();
+        assert_eq!(names, ["bot/config/nav2_a.yaml", "bot/config/nav2_b.yaml"]);
+        assert!(demo.params.unwrap().config.footprint.is_some());
+    }
+
+    #[test]
+    fn says_what_is_wrong_with_a_file() {
+        let before = YourRobotDemo::default();
+        assert!(before.params.is_some());
+        let other = opened(vec![file("arm.yaml", "joints: 6\n")]);
+        assert!(other.error.unwrap().starts_with("arm.yaml: "));
+        assert!(other.params.is_none());
+        let none = opened(vec![file("a.yaml", "x: 1"), file("b.yaml", "x: 1")]);
+        assert!(none.error.unwrap().contains("None of these files"));
+        let mut huge = opened(vec![file(
+            "huge.yaml",
+            "local_costmap:\n  ros__parameters:\n    robot_radius: -3\n",
+        )]);
+        huge.start();
+        assert!(huge.error.is_some() && huge.params.is_none());
+    }
+
+    #[test]
+    fn a_goal_in_a_wall_is_no_end() {
+        let mut demo = YourRobotDemo {
+            goal: Some(Point2D::new(-5.0, 1.0)),
+            ..YourRobotDemo::default()
+        };
+        demo.start();
+        assert!(demo.error.is_some() && demo.params.is_some());
+        assert_eq!(demo.goal, None);
+    }
+
+    /// `NAV2_FILES="a.yaml b.yaml" cargo test -p rust_robotics_playground --release -- --ignored nav2_files --nocapture`
+    #[test]
+    #[ignore = "needs files"]
+    fn nav2_files() {
+        let mut arrived = 0;
+        let files = std::env::var("NAV2_FILES").unwrap();
+        let files: Vec<&str> = files.split_whitespace().collect();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(is_nav2(text.as_bytes()), "{path}");
+            let mut demo = opened(vec![file(path, &text)]);
+            demo.start();
+            assert_eq!(demo.error, None);
+            let end = demo.drive.run();
+            println!("{end} {path}");
+            arrived += usize::from(end == "reached");
+        }
+        println!("{arrived} of {} arrived", files.len());
+    }
+}

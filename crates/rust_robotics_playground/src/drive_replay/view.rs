@@ -10,7 +10,7 @@ use super::timeline::{kind, places, Map, Timeline};
 use super::DriveReplayDemo;
 
 pub const WRONG: Color32 = Color32::from_rgb(255, 120, 110);
-const BETTER: Color32 = Color32::from_rgb(90, 215, 130);
+pub const BETTER: Color32 = Color32::from_rgb(90, 215, 130);
 const SCAN: Color32 = Color32::from_rgb(255, 200, 70);
 const PATH: Color32 = Color32::from_rgb(90, 170, 255);
 const TRAIL: Color32 = Color32::from_rgb(170, 180, 200);
@@ -31,6 +31,8 @@ pub struct View {
     zoom: f32,
     /// Shift of the map \[points\].
     pan: Vec2,
+    /// Where on the map it was just clicked.
+    pub clicked: Option<Point2D>,
 }
 
 fn color(status: NavigationStatus) -> Color32 {
@@ -125,6 +127,13 @@ impl DriveReplayDemo {
                 )
         };
         let at = |p: &Point2D| to([p.x as f32, p.y as f32]);
+        let click = response.interact_pointer_pos();
+        self.view.clicked = click.filter(|_| response.clicked()).map(|p| {
+            let off = (p - middle) / scale;
+            let x = origin[0] + size.x / 2.0 + off.x;
+            let y = origin[1] + size.y / 2.0 - off.y;
+            Point2D::new(f64::from(x), f64::from(y))
+        });
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, Color32::from_rgb(12, 15, 20));
@@ -224,6 +233,8 @@ impl DriveReplayDemo {
         if let Some(note) = note {
             crate::ui_kit::hint(ui, &note);
         }
+        self.corner = to(origin);
+        self.scale = scale;
         let mut legend = vec![
             (SCAN, "scan"),
             (PATH, "planned path"),

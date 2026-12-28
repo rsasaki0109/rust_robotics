@@ -29,6 +29,7 @@ import { checkMappingLab } from './mapping_lab.mjs';
 import { checkDriveReplay } from './drive_replay.mjs';
 import { checkPlanReplay } from './plan_replay.mjs';
 import { checkYourArm } from './your_arm.mjs';
+import { checkYourRobot } from './your_robot.mjs';
 import { checkTimeLab } from './time_lab.mjs';
 import { checkManualDesktop, checkManualPhone } from './drone_manual.mjs';
 import { checkEditorDesktop, checkEditorPhone } from './drone_editor.mjs';
@@ -107,6 +108,8 @@ const cases = [
   { name: 'plan-replay-phone', query: 'tab=plan&plan_sample=far', planReplay: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'your-arm', query: 'tab=urdf&urdf_sample=arm', yourArm: true },
   { name: 'your-arm-phone', query: 'tab=urdf&urdf_sample=arm', yourArm: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
+  { name: 'your-robot', query: 'tab=nav2&nav2_sample=round', yourRobot: true },
+  { name: 'your-robot-phone', query: 'tab=nav2&nav2_sample=round', yourRobot: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true },
   { name: 'dwa-lab-phone', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab-compact', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 900, height: 700 } },
@@ -279,6 +282,14 @@ for (const test of cases.filter(({ name }) => only.test(name))) {
       const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
       problems.push(`${test.name}: ${error.stack ?? error.message}`);
       problems.push(`Arm: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>/^(plan|urdf)/.test(key))))}`);
+    }
+  }
+  if (test.yourRobot) {
+    try { await checkYourRobot(page, shots, Boolean(test.touch)); }
+    catch (error) {
+      const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
+      problems.push(`${test.name}: ${error.stack ?? error.message}`);
+      problems.push(`Robot: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>/^(nav2|replay)/.test(key))))}`);
     }
   }
   if (test.explorationLab) {

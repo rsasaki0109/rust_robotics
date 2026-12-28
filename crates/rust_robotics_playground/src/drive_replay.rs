@@ -3,7 +3,7 @@
 //! from `rust_robotics::navigation::record`; some failures are made here.
 
 mod timeline;
-mod view;
+pub mod view;
 mod world;
 
 use rust_robotics::navigation::explain::Fix;
@@ -12,13 +12,17 @@ use rust_robotics::navigation::explain::Fix;
 use crate::files;
 use crate::files::Opened;
 use timeline::{kind, Timeline};
-use world::{Case, Sample};
+pub use world::Case;
+use world::Sample;
 
 /// Time for going through a recording in each frame of the screen \[s\].
 const WORK: f64 = 0.03;
 const SPEEDS: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
 
 pub struct DriveReplayDemo {
+    /// Where the first cell of the map is on the screen, and points per metre.
+    corner: egui::Pos2,
+    scale: f32,
     sample: Option<Sample>,
     /// What this drive is.
     title: String,
@@ -44,6 +48,8 @@ pub struct DriveReplayDemo {
 impl Default for DriveReplayDemo {
     fn default() -> Self {
         Self {
+            corner: egui::Pos2::ZERO,
+            scale: 1.0,
             sample: Some(Sample::Door),
             title: Sample::Door.label().to_owned(),
             timeline: None,
@@ -129,6 +135,26 @@ impl DriveReplayDemo {
         self.picker.take()
     }
 
+    /// Drive here, for others that show drives.
+    pub fn drive(&mut self, title: String, case: Case) -> Result<(), String> {
+        let timeline = Timeline::made(case).map_err(|e| e.to_string())?;
+        self.begin(None, title, Some(timeline));
+        Ok(())
+    }
+
+    /// How the drive ends.
+    #[cfg(test)]
+    pub fn run(&mut self) -> &'static str {
+        let timeline = self.timeline.as_mut().unwrap();
+        while timeline.advance() {}
+        kind(timeline.frames.last().unwrap().status)
+    }
+
+    /// Where on the map it was clicked in this frame.
+    pub fn clicked(&self) -> Option<rust_robotics_core::Point2D> {
+        self.view.clicked
+    }
+
     fn attempt(&mut self, case: &Case, fix: &Fix) {
         let Some(changed) = case.with(fix) else {
             return;
@@ -186,11 +212,7 @@ impl DriveReplayDemo {
         self.why(ui);
 
         crate::ui_kit::section(ui, "SHOW");
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.show_scan, "Scan");
-            ui.checkbox(&mut self.show_path, "Path");
-            ui.checkbox(&mut self.show_trail, "Trail");
-        });
+        self.show(ui);
         crate::ui_kit::hint(
             ui,
             "Scroll to zoom, drag to move the map, double-click to see all.",
@@ -202,7 +224,16 @@ impl DriveReplayDemo {
         );
     }
 
-    fn why(&mut self, ui: &mut egui::Ui) {
+    /// What to draw.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.show_scan, "Scan");
+            ui.checkbox(&mut self.show_path, "Path");
+            ui.checkbox(&mut self.show_trail, "Trail");
+        });
+    }
+
+    pub fn why(&mut self, ui: &mut egui::Ui) {
         crate::ui_kit::section(ui, "WHY IT DOES NOT ARRIVE");
         let Some(timeline) = &self.timeline else {
             return;
@@ -350,6 +381,9 @@ impl DriveReplayDemo {
         set("complete", u8::from(t.complete()).to_string());
         set("frames", t.frames.len().to_string());
         set("differ", t.differ.to_string());
+        // To find places of the map on the screen.
+        let (at, scale) = (self.corner, self.scale);
+        set("map", format!("[{},{},{scale}]", at.x, at.y));
         set("off", format!("[{},{}]", t.off.0, t.off.1));
         let status = t.frames.get(self.cursor).map_or("", |f| kind(f.status));
         set("status", status.into());
