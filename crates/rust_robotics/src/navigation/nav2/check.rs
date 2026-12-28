@@ -19,10 +19,14 @@
 //! [`unchecked`](Check::unchecked).
 
 mod fix;
+mod known;
+mod upgrade;
 
 pub use fix::{Change, Corrected, Fix};
+pub use known::Known;
+pub use upgrade::{Moved, Upgrade};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
@@ -65,88 +69,17 @@ pub struct Check {
     pub unchecked: Vec<String>,
     /// The version that the names are from.
     pub version: String,
-}
-
-/// The parameters that a version of Nav2 has.
-///
-/// The default is the one that `scripts/parity/nav2_parameters.py` of this
-/// repository found for ROS 2 Jazzy; it does the same for another where that is
-/// installed.
-#[derive(Debug, Clone)]
-pub struct Known {
-    version: String,
-    /// By node, kind of plugin, or kind of section.
-    owners: HashMap<String, BTreeMap<String, Parameter>>,
-}
-
-#[derive(Debug, Clone)]
-struct Parameter {
-    /// As in the table: `double`, `strings` and so on.
-    kind: String,
-    default: String,
-}
-
-impl Default for Known {
-    fn default() -> Self {
-        Self::parse(include_str!("parameters.tsv")).expect("the table comes with the crate")
-    }
+    /// What there is, and what that is: node, place in it, and owner in the table.
+    owned: Vec<(String, String, String)>,
 }
 
 impl Known {
-    /// From what `nav2_parameters.py` prints.
-    pub fn parse(table: &str) -> RoboticsResult<Self> {
-        let mut known = Self {
-            version: String::new(),
-            owners: HashMap::new(),
-        };
-        for line in table.lines() {
-            if let Some(about) = line.strip_prefix('#') {
-                let version = about
-                    .split("Nav2 ")
-                    .nth(1)
-                    .and_then(|v| v.split(',').next());
-                known.version = version.unwrap_or("").to_string();
-                continue;
-            }
-            let mut columns = line.split('\t');
-            let (Some(owner), Some(name)) = (columns.next(), columns.next()) else {
-                continue;
-            };
-            let mut next = || columns.next().unwrap_or("").to_string();
-            let parameter = Parameter {
-                kind: next(),
-                default: next(),
-            };
-            let of = known.owners.entry(owner.to_string()).or_default();
-            of.insert(name.to_string(), parameter);
+    fn has_list(&self, list: &Listed) -> bool {
+        match list.list {
+            "motion_model" => self.owners.contains_key("mppi::DiffDriveMotionModel"),
+            // As in the BT navigator of Humble.
+            name => self.get(list.of, name).is_some(),
         }
-        if !known.owners.contains_key("controller_server") {
-            return Err(invalid("this is no table of the parameters of Nav2"));
-        }
-        Ok(known)
-    }
-
-    fn get(&self, owner: &str, name: &str) -> Option<&Parameter> {
-        self.owners.get(owner)?.get(name)
-    }
-
-    /// A node, and not a section or a list of names.
-    fn is_node(&self, owner: &str) -> bool {
-        let other = ["bt_library", "plugin", "costmap", "polygon", "dock"];
-        let other = other.contains(&owner) || owner.ends_with("_polygon");
-        let other = other || owner.ends_with("_source") || owner.contains([':', '/']);
-        !other && self.owners.contains_key(owner)
-    }
-
-    /// Names that begin like this, without the part after the next dot.
-    fn groups(&self, owner: &str, end: &str) -> Vec<&str> {
-        let names = self.owners.get(owner).into_iter().flatten();
-        let mut found: Vec<&str> = names
-            .filter_map(|(n, _)| n.split_once('.').map(|(group, _)| group))
-            .filter(|group| group.ends_with(end))
-            .collect();
-        found.dedup();
-        found
     }
 }
 
@@ -164,10 +97,20 @@ const fn listed(of: &'static str, list: &'static str, kind: &'static str) -> Lis
     Listed { of, list, kind }
 }
 
-const LISTS: [Listed; 23] = [
+const LISTS: [Listed; 27] = [
     listed("controller_server", "controller_plugins", ""),
     listed("controller_server", "goal_checker_plugins", ""),
     listed("controller_server", "progress_checker_plugins", ""),
+    // Only one in Humble.
+    listed("controller_server", "progress_checker_plugin", ""),
+    listed("controller_server", "path_handler_plugins", ""),
+    listed(
+        "nav2_controller::CompositeProgressChecker",
+        "progress_checker_plugins",
+        "",
+    ),
+    // Since Lyrical a plugin as well.
+    listed(MPPI, "motion_model", ""),
     listed("planner_server", "planner_plugins", ""),
     listed("smoother_server", "smoother_plugins", ""),
     listed("behavior_server", "behavior_plugins", ""),
@@ -235,7 +178,7 @@ const CHOICES: [(&str, &str, &[&str]); 7] = [
     (
         "collision_source",
         "type",
-        &["scan", "pointcloud", "range", "polygon"],
+        &["scan", "pointcloud", "range", "polygon", "costmap"],
     ),
     (
         "observation_source",
@@ -266,12 +209,53 @@ const DWB: &str = "dwb_core::DWBLocalPlanner";
 
 const CRITIC: &str = "it is not in the list of critics";
 
-/// Nodes and settings with other names than now.
-const RENAMED: [(&str, &str); 3] = [
-    ("default_bt_xml_filename", "default_nav_to_pose_bt_xml"),
+/// Settings with other names than now, and whether they still mean the same. Only
+/// used where the new one is known. From the migration guides of Nav2, and those of the
+/// behavior server from the defaults of both versions.
+const RENAMED: [(&str, &str, bool); 9] = [
+    (
+        "default_bt_xml_filename",
+        "default_nav_to_pose_bt_xml",
+        false,
+    ),
+    ("progress_checker_plugin", "progress_checker_plugins", true),
+    ("costmap_topic", "local_costmap_topic", true),
+    ("footprint_topic", "local_footprint_topic", true),
+    ("viz_expansions", "debug_visualizations", true),
+    ("final_rotation", "prefer_final_rotation", false),
+    ("motion_target_dist", "max_lookahead", false),
+    ("dock_backwards", "dock_direction", false),
+    ("max_points", "min_points", false),
+];
+
+/// Nodes with other names than now.
+const OLD_NODES: [(&str, &str); 2] = [
     ("recoveries_server", "behavior_server"),
     ("map_saver_server", "map_saver"),
 ];
+
+/// Whether a version takes one of the words of [`CHOICES`].
+fn allowed(owner: &str, word: &str, known: &Known) -> bool {
+    match (owner, word) {
+        ("polygon", "velocity_polygon" | "limit" | "none") => known.since("jazzy"),
+        ("collision_source", "polygon") => known.since("jazzy"),
+        ("collision_source", "costmap") => known.since("lyrical"),
+        _ => true,
+    }
+}
+
+/// The corners that the numbers of a polygon make, as the versions since Jazzy
+/// want them: `"[[0.3, 0.2], …]"`.
+fn corners(list: &str) -> Option<String> {
+    let all = items(plain(list));
+    let numbers = all.iter().all(|v| plain(v).parse::<f64>().is_ok());
+    if !numbers || all.len() % 2 != 0 {
+        return None;
+    }
+    let pairs = all.chunks(2).map(|p| format!("[{}, {}]", p[0], p[1]));
+    let pairs: Vec<String> = pairs.collect();
+    Some(format!("\"[{}]\"", pairs.join(", ")))
+}
 
 /// The kind of a value as ROS takes it, which depends on how it is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +443,7 @@ impl Check {
             settings: 0,
             unchecked: Vec::new(),
             version: known.version.clone(),
+            owned: Vec::new(),
         };
         let entries = check.entries(yaml);
         if entries.is_empty() && check.findings.is_empty() {
@@ -668,6 +653,14 @@ impl Check {
             _ if owner.starts_with("collision_") => &["polygons", "observation_sources"],
             _ => &[],
         };
+        if owner == "docking_server"
+            && !known.since("jazzy")
+            && !given("docks")
+            && !given("dock_database")
+        {
+            let what = "it or dock_database has to be there; the node does not start";
+            self.found(Outcome::Fails, line, &title(node, "docks"), what);
+        }
         for name in needed.iter().filter(|n| !given(n)) {
             let what = "it has to be there; the node does not start";
             self.found(Outcome::Fails, line, &title(node, name), what);
@@ -682,6 +675,12 @@ impl Check {
             let more = self.listed_by(&sections[next], node, &own, entries, known);
             sections.extend(more);
             next += 1;
+        }
+        for section in &sections {
+            for owner in &section.owners {
+                let owned = (node.to_string(), section.at.clone(), owner.clone());
+                self.owned.push(owned);
+            }
         }
         // Several names below one that nobody reads are one mistake.
         let mut unread: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -732,6 +731,19 @@ impl Check {
                     continue;
                 }
             }
+            let codes = name == "error_code_names" && owner == "bt_navigator";
+            if codes && known.get(owner, "error_code_name_prefixes").is_some() {
+                let what = "it is error_code_name_prefixes now, without _error_code at the end of each; the node does not start with the old one";
+                self.found(Outcome::Fails, e.line, &setting, what);
+                let all = names(&e.value);
+                let all = all.iter().all(|n| n.ends_with("_error_code"));
+                self.fix(all.then(|| Fix::Renamed {
+                    from: name.into(),
+                    to: "error_code_name_prefixes".into(),
+                    without: "_error_code".into(),
+                }));
+                continue;
+            }
             let (what, near) = self.unknown(section, name, &sections, known);
             self.found(Outcome::Ignored, e.line, &setting, what);
             // Not if it is there already, or its value would be a wrong one then.
@@ -759,7 +771,7 @@ impl Check {
 
     /// A node that Nav2 does not have.
     fn stranger(&mut self, node: &str, short: &str, count: usize, line: usize, known: &Known) {
-        let renamed = RENAMED.iter().find(|(old, _)| *old == short);
+        let renamed = OLD_NODES.iter().find(|(old, _)| *old == short);
         let nodes = known.owners.keys().map(String::as_str);
         let nodes = nodes.filter(|n| known.is_node(n));
         let near = || {
@@ -817,6 +829,7 @@ impl Check {
         for list in LISTS
             .iter()
             .filter(|l| section.owners.iter().any(|o| o == l.of))
+            .filter(|l| known.has_list(l))
         {
             let entry = get(list.list);
             let default = known.get(list.of, list.list).map_or("", |p| &p.default);
@@ -854,7 +867,9 @@ impl Check {
                         let elsewhere = entries
                             .iter()
                             .any(|e| e.node == "**" && e.name == format!("{at}.plugin"));
-                        if !elsewhere {
+                        if !elsewhere && list.list == "motion_model" {
+                            self.motion_model(section, node, entry, own, line);
+                        } else if !elsewhere {
                             let what = format!("{at} is listed in it, but {at}.plugin does not say what that is; the node does not start");
                             self.found(Outcome::Fails, line, &title(node, &full(list.list)), what);
                         }
@@ -864,13 +879,20 @@ impl Check {
                 let setting = title(node, &format!("{at}.plugin"));
                 let owners = self.plugin(&kind, line, &setting, known);
                 let mut owners: Vec<String> = owners.into_iter().collect();
-                if owners.iter().any(|o| o.contains("RotationShim")) {
+                let shim = owners.iter().any(|o| o.contains("RotationShim"));
+                if shim && known.get(&owners[0], "primary_controller.plugin").is_some() {
+                    self.primary_controller(&at, own, node, line, known, &mut found);
+                } else if shim {
                     let e = own
                         .iter()
                         .find(|e| e.name == format!("{at}.primary_controller"));
                     let kind = e.map_or("", |e| plain(&e.value));
                     let line = e.map_or(line, |e| e.line);
                     let setting = title(node, &format!("{at}.primary_controller"));
+                    if e.is_none() {
+                        let what = "it has to be there; the node does not start";
+                        self.found(Outcome::Fails, line, &setting, what);
+                    }
                     match self.plugin(kind, line, &setting, known) {
                         Some(other) => owners.push(other),
                         // It has names that are not known here.
@@ -927,6 +949,71 @@ impl Check {
                 None
             }
         }
+    }
+
+    /// The motion model of MPPI, which is a plugin since Lyrical.
+    fn motion_model(
+        &mut self,
+        section: &Section,
+        node: &str,
+        entry: Option<&Entry>,
+        own: &[&Entry],
+        line: usize,
+    ) {
+        let at = &section.at;
+        let get = |name: &str| own.iter().find(|e| e.name == format!("{at}.{name}"));
+        let model = entry.map_or("diff_drive", |e| plain(&e.value));
+        let small = model.to_lowercase().replace('_', "");
+        let kind = ["DiffDrive", "Omni", "Ackermann"];
+        let kind = kind.into_iter().find(|k| k.to_lowercase() == small);
+        let radius = get("AckermannConstraints.min_turning_r");
+        let radius = radius.filter(|_| kind == Some("Ackermann"));
+        let radius = radius.map_or(String::new(), |r| format!(", min_turning_r: {}", r.value));
+        let plugin = kind.unwrap_or("DiffDrive");
+        let add = format!("{model}: {{plugin: \"mppi::{plugin}MotionModel\"{radius}}}");
+        // Beside its name, or else beside the plugin that it is for.
+        let plugin = get("plugin");
+        let beside = entry.map(|e| (e.line, "motion_model"));
+        let beside = beside.or(plugin.map(|e| (e.line, "plugin")));
+        let (line, name) = beside.unwrap_or((line, "motion_model"));
+        let what = format!("motion models are plugins in this version, and {at}.{model}.plugin does not say which; the node does not start without {add}");
+        self.found(
+            Outcome::Fails,
+            line,
+            &title(node, &format!("{at}.{name}")),
+            what,
+        );
+        self.fix(kind.map(|_| Fix::Add(add)));
+    }
+
+    /// The controller within the rotation shim, which has a section of its own since
+    /// Lyrical.
+    fn primary_controller(
+        &mut self,
+        at: &str,
+        own: &[&Entry],
+        node: &str,
+        line: usize,
+        known: &Known,
+        found: &mut Vec<Section>,
+    ) {
+        let inner = format!("{at}.primary_controller");
+        let get = |name: &str| own.iter().find(|e| e.name == name);
+        if let Some(e) = get(&inner) {
+            let what = format!("it is a section now, with plugin: {} and the settings of that below it; the node does not start", e.value);
+            self.found(Outcome::Fails, e.line, &title(node, &inner), what);
+        }
+        let setting = format!("{inner}.plugin");
+        let mut owners = Vec::new();
+        if let Some(e) = get(&setting) {
+            let kind = plain(&e.value).to_string();
+            owners.extend(self.plugin(&kind, e.line, &title(node, &setting), known));
+            self.critics(&inner, &owners, own, node, known);
+        } else if get(&inner).is_none() {
+            let what = "it has to be there; the node does not start";
+            self.found(Outcome::Fails, line, &title(node, &setting), what);
+        }
+        found.push(Section { at: inner, owners });
     }
 
     /// The critics that a controller lists.
@@ -996,7 +1083,10 @@ impl Check {
                     called(&p.kind)
                 )
             } else {
-                better = rewritten(&e.value, &p.kind);
+                better = match name {
+                    "points" => corners(&e.value).filter(|_| p.kind == "string"),
+                    _ => rewritten(&e.value, &p.kind),
+                };
                 format!(
                     "{} is {}, and it has to be {}{}",
                     e.value,
@@ -1017,7 +1107,16 @@ impl Check {
             }));
             return;
         }
-        if name == "plugin_lib_names" {
+        if name == "points" && section.owners.iter().any(|o| o.ends_with("polygon")) {
+            let numbers = plain(&e.value).split(['[', ']', ',', ' ']);
+            let numbers = numbers.filter(|n| !n.is_empty()).count();
+            if numbers < 8 && !e.value.contains("$(") {
+                let what = "a polygon needs four corners or more; the node does not start";
+                self.found(Outcome::Fails, e.line, setting, what);
+            }
+        }
+        // Before Jazzy all of them had to be there.
+        if name == "plugin_lib_names" && p.default.trim_matches(['[', ']']).is_empty() {
             let all = names(&e.value);
             let own: Vec<_> = all
                 .iter()
@@ -1033,6 +1132,27 @@ impl Check {
                 self.fix(Some(Fix::Without(own.into_iter().cloned().collect())));
             }
         }
+        if name == "plugin_lib_names" {
+            for lib in names(&e.value) {
+                let has = |k: &Known| k.get("bt_library", &lib).is_some();
+                if has(known) {
+                    continue;
+                }
+                let what = match known.others(has) {
+                    (Some(old), _) => format!("{} was the last with {lib}", old.distro),
+                    (_, Some(new)) => format!("{lib} is new in {}", new.distro),
+                    _ => continue,
+                };
+                self.found(
+                    Outcome::Fails,
+                    e.line,
+                    setting,
+                    what + "; the node does not start",
+                );
+                let own_only = p.default.trim_matches(['[', ']']).is_empty();
+                self.fix(own_only.then(|| Fix::Without(vec![lib.clone()])));
+            }
+        }
         let axes = [
             "max_velocity",
             "min_velocity",
@@ -1046,10 +1166,16 @@ impl Check {
             self.found(Outcome::Fails, e.line, setting, what);
         }
         let of = |(owner, of, _): &&(&str, &str, &[&str])| {
-            *of == name && section.owners.iter().any(|o| o == owner)
+            let same = |o: &String| o.replace('/', "::") == *owner;
+            *of == name && section.owners.iter().any(same)
         };
-        if let (Some((.., choices)), Kind::Text) = (CHOICES.iter().find(of), kind) {
+        if let (Some((owner, _, choices)), Kind::Text) = (CHOICES.iter().find(of), kind) {
             let value = plain(&e.value);
+            let choices: Vec<&str> = choices
+                .iter()
+                .copied()
+                .filter(|c| allowed(owner, c, known))
+                .collect();
             if !choices.contains(&value) {
                 let what = format!(
                     "'{value}' is none of {}; the node does not start",
@@ -1081,12 +1207,21 @@ impl Check {
         known: &Known,
     ) -> (String, Option<String>) {
         let (before, last) = name.rsplit_once('.').map_or(("", name), |(b, l)| (b, l));
-        if let Some((_, new)) = RENAMED.iter().find(|(old, _)| *old == name) {
-            return (
-                format!("Nav2 has no such setting any more, it is {new}"),
-                None,
-            );
+        let has = |n: &str| section.owners.iter().any(|o| known.get(o, n).is_some());
+        let mut renamed = RENAMED.iter().filter(|r| r.0 == name && has(r.1));
+        if let Some((_, new, same)) = renamed.next_back() {
+            let what = format!("Nav2 has no such setting any more, it is {new}");
+            return match same {
+                true => (what, Some(new.to_string())),
+                false => (
+                    what + ", but look at what it wants, since more than the name has changed",
+                    None,
+                ),
+            };
         }
+        // Not misspelt, if another version has it.
+        let of = |k: &Known| section.owners.iter().any(|o| k.get_like(o, name).is_some());
+        let (older, newer) = known.others(of);
         // Nearly the same one, or one with a word more or less.
         let names = section.owners.iter().filter_map(|o| known.owners.get(o));
         let names = names.flatten().map(|(n, _)| &n[..]);
@@ -1120,12 +1255,12 @@ impl Check {
             move |n| n.0 == least
         });
         if (1..=3).contains(&near.len()) {
-            let sure = near.len() == 1 && near[0].0 < 3;
+            let sure = near.len() == 1 && near[0].0 < 3 && older.or(newer).is_none();
             let near: Vec<&str> = near.into_iter().map(|(_, n)| n).collect();
             let what = format!("Nav2 has no such setting, it is {}", near.join(" or "));
             return (what, sure.then(|| near[0].to_string()));
         }
-        // The right one in the wrong place.
+        // The right one in the wrong place, or of another version.
         let knows = |o: &String| known.get(o, name).is_some();
         let here = all
             .iter()
@@ -1135,6 +1270,15 @@ impl Check {
                 "" => "Nav2 has no such setting there; the node itself has, one level up".into(),
                 at => format!("Nav2 has no such setting there; {at} has"),
             };
+            return (what, None);
+        }
+        let version = match (older, newer) {
+            (Some(old), _) => Some(format!("{} was the last with it", old.distro)),
+            (_, Some(new)) => Some(format!("it is new in {}", new.distro)),
+            _ => None,
+        };
+        if let Some(version) = version {
+            let what = format!("Nav2 {} has no such setting, {version}", self.version);
             return (what, None);
         }
         let mut elsewhere: Vec<&String> = known
@@ -1390,6 +1534,8 @@ fn unlisted(
     let parent = home(sections, at);
     let lists: Vec<&str> = LISTS
         .iter()
+        .filter(|l| known.has_list(l))
+        .filter(|l| known.has_list(l))
         .filter(|l| parent.is_some_and(|p| p.owners.iter().any(|o| o == l.of)))
         .filter(|l| l.kind.is_empty() == get("plugin").is_some())
         .map(|l| l.list)
@@ -1402,7 +1548,24 @@ fn unlisted(
             let elsewhere = known.is_node(at) || COSTMAPS.contains(&at);
             match elsewhere {
                 true => "it is a node, and has to begin at the left".to_string(),
-                false => format!("Nav2 {} has nothing of this name there", known.version),
+                false => {
+                    let short = at.rsplit('.').next().unwrap_or(at);
+                    let below = format!("{short}.");
+                    let has = |k: &Known| {
+                        let owners = parent.into_iter().flat_map(|p| &p.owners);
+                        let mut names = owners.filter_map(|o| k.owners.get(o)).flatten();
+                        names.any(|(n, _)| n.starts_with(&below))
+                    };
+                    let version = match known.others(has) {
+                        (Some(old), _) => format!(", {} was the last with it", old.distro),
+                        (_, Some(new)) => format!(", it is new in {}", new.distro),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "Nav2 {} has nothing of this name there{version}",
+                        known.version
+                    )
+                }
             }
         }
     };
@@ -1774,5 +1937,93 @@ velocity_smoother:
             .to_string()
             .contains("line 4, controller_server controller_frequency"));
         assert!(Known::parse("nothing").is_err());
+    }
+
+    fn found_in(distro: &str, yaml: &str) -> Vec<(Outcome, String)> {
+        let check = Check::parse(yaml, &Known::of(distro).unwrap()).unwrap();
+        let of = check.findings.into_iter();
+        of.map(|f| (f.outcome, f.setting + ": " + &f.what))
+            .collect()
+    }
+
+    #[test]
+    fn every_version_has_its_table() {
+        let all: Vec<&str> = Known::distros().collect();
+        assert_eq!(all, ["humble", "jazzy", "kilted", "lyrical"]);
+        for distro in all {
+            let known = Known::of(distro).unwrap();
+            assert_eq!(known.distro(), distro);
+            assert!(known.version().starts_with("1."));
+            assert!(known
+                .get(
+                    "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
+                    "lookahead_dist"
+                )
+                .is_some());
+        }
+        assert_eq!(Known::default().distro(), "jazzy");
+        assert!(Known::of("noetic").is_none());
+    }
+
+    #[test]
+    fn each_version_takes_something_else() {
+        let polygon = |points: &str| {
+            format!("collision_monitor:\n  ros__parameters:\n    observation_sources: [s]\n    s: {{type: scan, topic: /scan}}\n    polygons: [A]\n    A:\n      type: polygon\n      action_type: stop\n      points: {points}\n")
+        };
+        let list = polygon("[0.3, 0.3, 0.3, -0.3, -0.3, -0.3, -0.3, 0.3]");
+        assert_eq!(found_in("humble", &list), []);
+        let text = polygon("\"[[0.3, 0.3], [0.3, -0.3], [-0.3, -0.3], [-0.3, 0.3]]\"");
+        assert_eq!(found_in("jazzy", &text), []);
+        assert_eq!(found_in("jazzy", &list).len(), 1);
+        let fixed = Check::correct(&list, &Known::default()).unwrap();
+        assert_eq!(fixed.text, text);
+        // A triangle is no polygon for Nav2.
+        let few = polygon("\"[[0.3, 0.3], [0.3, -0.3], [-0.3, -0.3]]\"");
+        assert!(found_in("lyrical", &few)[0].1.contains("four corners"));
+
+        let source = |kind: &str| text.replace("type: scan", &format!("type: {kind}"));
+        assert_eq!(
+            found_in(
+                "humble",
+                &source("polygon").replace(
+                    &text[text.find("\"[").unwrap()..],
+                    "[0.3, 0.3, 0.3, -0.3, -0.3, -0.3, -0.3, 0.3]\n"
+                )
+            )
+            .len(),
+            1
+        );
+        assert_eq!(found_in("kilted", &source("costmap")).len(), 1);
+        assert_eq!(found_in("lyrical", &source("costmap")), []);
+
+        let shim = |primary: &str| {
+            format!("controller_server:\n  ros__parameters:\n    controller_plugins: [F]\n    F:\n      plugin: \"nav2_rotation_shim_controller::RotationShimController\"\n      primary_controller{primary}\n")
+        };
+        let rpp = "\"nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController\"";
+        let (old, new) = (
+            shim(&format!(": {rpp}")),
+            shim(&format!(": {{plugin: {rpp}, lookahead_dist: 0.5}}")),
+        );
+        for distro in ["humble", "jazzy", "kilted"] {
+            assert_eq!(found_in(distro, &old), []);
+            assert!(found_in(distro, &new).iter().any(|f| f.0 == Outcome::Fails));
+        }
+        assert!(found_in("lyrical", &old)
+            .iter()
+            .any(|f| f.0 == Outcome::Fails));
+        assert_eq!(found_in("lyrical", &new), []);
+    }
+
+    #[test]
+    fn says_which_version_has_a_setting() {
+        let yaml = "velocity_smoother:\n  ros__parameters:\n    stamp_smoothed_velocity_with_smoothing_time: true\n";
+        assert_eq!(found_in("jazzy", yaml), []);
+        let gone = found_in("kilted", yaml);
+        assert!(gone[0].1.contains("jazzy was the last with it"), "{gone:?}");
+        let gone = found_in("humble", yaml);
+        assert!(gone[0].1.contains("it is new in"), "{gone:?}");
+        // Read from the filters of a costmap, though only once they run.
+        let filter = "local_costmap:\n  local_costmap:\n    ros__parameters:\n      robot_radius: 0.2\n      filters: [f]\n      f: {plugin: \"nav2_costmap_2d::SpeedFilter\", filter_info_topic: a, speed_limit_topic: b}\n";
+        assert_eq!(found_in("jazzy", filter), []);
     }
 }

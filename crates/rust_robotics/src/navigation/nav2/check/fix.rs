@@ -16,6 +16,14 @@ pub enum Fix {
     Value { from: String, to: String },
     /// Something else is meant by the value, or by one in the list.
     Item { from: String, to: String },
+    /// This has to stand beside it.
+    Add(String),
+    /// It is called something else, and its items end without this.
+    Renamed {
+        from: String,
+        to: String,
+        without: String,
+    },
     /// The list has these, which do not go there.
     Without(Vec<String>),
 }
@@ -25,6 +33,10 @@ impl fmt::Display for Fix {
         match self {
             Self::Name { from, to } | Self::Value { from, to } | Self::Item { from, to } => {
                 write!(f, "{from} -> {to}")
+            }
+            Self::Add(what) => write!(f, "with {what}"),
+            Self::Renamed { from, to, without } => {
+                write!(f, "{from} -> {to}, without {without}")
             }
             Self::Without(items) => match &items[..] {
                 [one] => write!(f, "without {one}"),
@@ -78,7 +90,7 @@ impl Check {
             let open = |f: &&Finding| f.fix.is_some() && !passed.contains(f);
             let mut all: Vec<&Finding> = now.check.findings.iter().filter(open).collect();
             all.sort_by_key(|f| match f.fix {
-                Some(Fix::Without(_)) => (1, usize::MAX - f.line),
+                Some(Fix::Without(_) | Fix::Add(_)) => (1, usize::MAX - f.line),
                 _ => (0, f.line),
             });
             let Some(finding) = all.first().map(|&f| f.clone()) else {
@@ -167,6 +179,30 @@ fn apply(text: &str, line: usize, setting: &str, fix: &Fix) -> Option<String> {
         Fix::Item { from, to } => {
             let at = value + word(&uncommented(part)[value..], from)?;
             format!("{}{to}{}", &part[..at], &part[at + from.len()..])
+        }
+        Fix::Add(what) => {
+            let before = &code[..at];
+            let own = before.trim().is_empty();
+            match own {
+                true => {
+                    // On a line of its own, after all of the value.
+                    let end = if first.ends_with("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
+                    let part = match part.ends_with('\n') {
+                        true => part.to_string(),
+                        false => format!("{part}{end}"),
+                    };
+                    format!("{part}{before}{what}{end}")
+                }
+                false => format!("{before}{what}, {}", &part[at..]),
+            }
+        }
+        Fix::Renamed { from, to, without } => {
+            let rest = &part[at + from.len()..];
+            format!("{}{to}{}", &part[..at], rest.replace(&without[..], ""))
         }
         Fix::Without(items) => without(part, value, items)?,
     };
@@ -362,7 +398,7 @@ bt_navigator:
             // Was it 0.26?
             "velocity_smoother:\n  ros__parameters:\n    max_velocity: [026, 0.0, 1.0]\n",
             // It could be two.
-            "behavior_server:\n  ros__parameters:\n    footprint_topic: /mine\n",
+            "behavior_server:\n  ros__parameters:\n    glocal_footprint_topic: /mine\n",
             "amcl:\n  ros__parameters:\n    robot_model_type: \n",
         ] {
             let after = correct(yaml);
@@ -371,5 +407,45 @@ bt_navigator:
             assert_eq!(after.check.findings.len(), 1, "{yaml}");
         }
         assert!(Check::correct("# nothing", &Known::default()).is_err());
+    }
+
+    #[test]
+    fn corrections_for_a_version() {
+        let fixed = |distro: &str, yaml: &str| {
+            let after = Check::correct(yaml, &Known::of(distro).unwrap()).unwrap();
+            assert_eq!(after.check.findings, [], "{distro}: {}", after.text);
+            after.text
+        };
+        let bt = |names: &str| format!("bt_navigator:\n  ros__parameters:\n    {names}\n");
+        let old = bt(
+            "error_code_names:\n      - follow_path_error_code # mine\n      - \"dock_error_code\"",
+        );
+        let new = bt("error_code_name_prefixes:\n      - follow_path # mine\n      - \"dock\"");
+        assert_eq!(fixed("jazzy", &old), old);
+        assert_eq!(fixed("kilted", &old), new);
+
+        // A plugin for the motion model, beside its name.
+        let start = "controller_server:\n  ros__parameters:\n    controller_plugins: [F]\n    F:\n      plugin: \"nav2_mppi_controller::MPPIController\"\n      critics: [GoalCritic]\n";
+        let old = format!("{start}      motion_model: \"DiffDrive\" # two wheels\n");
+        assert_eq!(fixed("kilted", &old), old);
+        let add = "      DiffDrive: {plugin: \"mppi::DiffDriveMotionModel\"}\n";
+        assert_eq!(fixed("lyrical", &old), format!("{old}{add}"));
+        // The last line may have no end.
+        assert_eq!(fixed("lyrical", old.trim_end()), format!("{old}{add}"));
+        let add = "      diff_drive: {plugin: \"mppi::DiffDriveMotionModel\"}\n";
+        let beside = start.replace("      critics", &format!("{add}      critics"));
+        assert_eq!(fixed("lyrical", start), beside);
+        let short = "controller_server: {ros__parameters: {controller_plugins: [F], F: {plugin: \"nav2_mppi_controller::MPPIController\", critics: [GoalCritic], motion_model: Omni}}}\n";
+        assert_eq!(
+            fixed("lyrical", short),
+            short.replace(
+                "motion_model: Omni",
+                "Omni: {plugin: \"mppi::OmniMotionModel\"}, motion_model: Omni"
+            )
+        );
+        // It says something else where it is new, so it stays.
+        let old = "behavior_server:\n  ros__parameters:\n    costmap_topic: a\n";
+        assert_eq!(fixed("humble", old), old);
+        assert_eq!(fixed("jazzy", old), old.replace("costmap", "local_costmap"));
     }
 }

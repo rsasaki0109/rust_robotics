@@ -2,9 +2,12 @@
 """Asks Nav2 itself which parameters it has, for `rr-nav --check`.
 
     source /opt/ros/jazzy/setup.bash
-    python3 scripts/parity/nav2_parameters.py > crates/rust_robotics/src/navigation/nav2/parameters.tsv
+    python3 scripts/parity/nav2_parameters.py > crates/rust_robotics/src/navigation/nav2/parameters/jazzy.tsv
 
-Starts and configures every server of Nav2 with all of the plugins that come with it, and lists the
+The same for humble, kilted and lyrical, each where it is installed. Nothing else with ROS may run beside it
+in the same ROS_DOMAIN_ID.
+
+Starts, configures and activates every server of Nav2 with all of the plugins that come with it, and lists the
 parameters that these declared: owner (a node or a plugin), name, type, default, and the range or
 the choices if Nav2 states them. What a server only declares in some cases has to be made to happen in SERVERS.
 """
@@ -19,11 +22,15 @@ import xml.etree.ElementTree as ET
 
 import yaml
 import rclpy
+from geometry_msgs.msg import TransformStamped
 from lifecycle_msgs.srv import ChangeState, GetState
 from rcl_interfaces.msg import ParameterValue
 from rcl_interfaces.srv import DescribeParameters, GetParameters, ListParameters
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from tf2_msgs.msg import TFMessage
 
 SHARE = f"/opt/ros/{os.environ['ROS_DISTRO']}/share"
+HUMBLE = os.environ["ROS_DISTRO"] == "humble"
 SECOND = "the shim again"
 SQUARE = "[[0.3, 0.3], [0.3, -0.3], [-0.3, -0.3], [-0.3, 0.3]]"
 TYPES = {1: "bool", 2: "int", 3: "double", 4: "string", 5: "bytes", 6: "bools", 7: "ints", 8: "doubles", 9: "strings"}
@@ -57,6 +64,15 @@ SOURCES = {"observation_sources": "scan points", "scan": {"topic": "/scan", "dat
            "points": {"topic": "/points", "data_type": "PointCloud2"}}
 
 
+def small_map():
+    folder = tempfile.mkdtemp()
+    with open(folder + "/map.pgm", "w") as f:
+        f.write("P2\n2 2\n255\n255 255 255 255\n")
+    with open(folder + "/map.yaml", "w") as f:
+        f.write("image: map.pgm\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n")
+    return folder + "/map.yaml"
+
+
 def costmap():
     layers = plugins("nav2_costmap_2d", "costmap_plugins.xml")
     filters = {k: v for k, v in layers.items() if v.endswith("Filter")}
@@ -80,6 +96,7 @@ def servers():
     checkers = plugins("nav2_controller", "plugins.xml")
     goal = {k: v for k, v in checkers.items() if v.endswith("GoalChecker")}
     progress = {k: v for k, v in checkers.items() if v.endswith("ProgressChecker")}
+    paths = {k: v for k, v in checkers.items() if v.endswith("PathHandler")}
     critics = [v.split("::")[-1] for v in plugins("nav2_mppi_controller", "critics.xml").values()]
     dwb = [v.split("::")[-1].removesuffix("Critic") for v in plugins("dwb_critics", "default_critics.xml").values()]
     controllers = {
@@ -92,13 +109,45 @@ def servers():
     PLUGINS.update(controllers.values())
     c = with_plugins({**controllers, **checkers}, controller_plugins=list(controllers),
                      goal_checker_plugins=list(goal), progress_checker_plugins=list(progress))
+    if paths:
+        c["path_handler_plugins"] = list(paths)
+    if "PCompositeProgressChecker" in progress:
+        c["PCompositeProgressChecker"].update(progress_checker_plugins=["inner"],
+                                              inner={"plugin": "nav2_controller::SimpleProgressChecker"})
+    # Since Lyrical these are plugins.
+    file = next((f for f in os.listdir(SHARE + "/nav2_mppi_controller") if "motion_model" in f), None)
+    models = {f"PMppi{k}": v for k, v in plugins("nav2_mppi_controller", file).items()} if file else {}
+    if HUMBLE:
+        c["progress_checker_plugin"] = c.pop("progress_checker_plugins")[0]
     c["PMppi"].update(critics=critics, motion_model="Ackermann", visualize=True)
     c["PDwb"].update(critics=dwb, trajectory_generator_name="dwb_plugins::LimitedAccelGenerator")
     # The shim lists those of the other as well, so take what it has with either.
-    c["PShim"]["primary_controller"] = controllers["PRpp"]
-    c["PShim2"] = {"plugin": controllers["PShim"], "primary_controller": controllers["PGraceful"]}
+    nested = bool(models)
+
+    def primary(kind):
+        return {"plugin": kind} if nested else kind
+
+    c["PShim"]["primary_controller"] = primary(controllers["PRpp"])
+    c["PShim2"] = {"plugin": controllers["PShim"], "primary_controller": primary(controllers["PGraceful"])}
     c["controller_plugins"].append("PShim2")
     controllers["PShim2"] = SECOND
+    if nested:
+        checkers["PCompositeProgressChecker.inner"] = SECOND
+        controllers.update({"PShim.primary_controller": SECOND, "PShim2.primary_controller": SECOND})
+    # One controller for each of the models.
+    for k, v in models.items():
+        c[k] = {**c["PMppi"], "motion_model": "Model", "Model": {"plugin": v}}
+        name = "Model"
+        if "DiffDrive" in v:
+            # The one that is taken if none is named.
+            name = "diff_drive"
+            c[k].pop("motion_model")
+            c[k][name] = c[k].pop("Model")
+        c["controller_plugins"].append(k)
+        controllers.update({k: controllers["PMppi"], f"{k}.{name}": v})
+    if models:
+        c["controller_plugins"].remove("PMppi")
+        c.pop("PMppi")
     yield ("nav2_controller", "controller_server", "controller_server",
            {"controller_server": c, "local_costmap": layers}, {**controllers, **checkers}, layer_owners)
 
@@ -120,15 +169,17 @@ def servers():
     behaviors = plugins("nav2_behaviors", "behavior_plugin.xml")
     yield ("nav2_behaviors", "behavior_server", "behavior_server",
            {"behavior_server": with_plugins(behaviors, behavior_plugins=list(behaviors))}, behaviors, {})
-    navigators = plugins("nav2_bt_navigator", "navigator_plugins.xml")
+    # Those of Humble are no plugins.
+    has = os.path.exists(SHARE + "/nav2_bt_navigator/navigator_plugins.xml")
+    navigators = plugins("nav2_bt_navigator", "navigator_plugins.xml") if has else {}
     yield ("nav2_bt_navigator", "bt_navigator", "bt_navigator",
-           {"bt_navigator": with_plugins(navigators, navigators=list(navigators))}, navigators, {})
+           {"bt_navigator": with_plugins(navigators, navigators=list(navigators)) if has else {}}, navigators, {})
     for task, kind in plugins("nav2_waypoint_follower", "plugins.xml").items():
         yield ("nav2_waypoint_follower", "waypoint_follower", "waypoint_follower",
                {"waypoint_follower": {"waypoint_task_executor_plugin": task, task: {"plugin": kind}}}, {task: kind}, {})
     yield ("nav2_velocity_smoother", "velocity_smoother", "velocity_smoother", {"velocity_smoother": {}}, {}, {})
     yield ("nav2_amcl", "amcl", "amcl", {"amcl": {}}, {}, {})
-    yield ("nav2_map_server", "map_server", "map_server", {"map_server": {"yaml_filename": SHARE + "/nav2_bringup/maps/tb3_sandbox.yaml"}}, {}, {})
+    yield ("nav2_map_server", "map_server", "map_server", {"map_server": {"yaml_filename": small_map()}}, {}, {})
     yield ("nav2_map_server", "map_saver_server", "map_saver", {"map_saver": {}}, {}, {})
     yield ("nav2_map_server", "costmap_filter_info_server", "costmap_filter_info_server",
            {"costmap_filter_info_server": {}}, {}, {})
@@ -149,18 +200,30 @@ def servers():
                        "ahead": {"points": SQUARE, "linear_min": 0.0, "linear_max": 1.0, "theta_min": -1.0, "theta_max": 1.0,
                                  "direction_start_angle": -1.0, "direction_end_angle": 1.0}}
         owners.update({k: "polygon" for k in ("Circle", "Topic", "CircleTopic", "Moving")}, **{"Moving.ahead": "velocity_polygon"})
+        sources = {"scan": "scan", "cloud": "pointcloud", "range": "range", "outline": "polygon"}
+        if HUMBLE:
+            sources.pop("outline")
+            for k in ("Topic", "CircleTopic", "Moving", "Moving.ahead"):
+                p.pop(k, None)
+                owners.pop(k)
         for area in p.values():
             area["visualize"] = True
-        sources = {"scan": "scan", "cloud": "pointcloud", "range": "range", "outline": "polygon"}
+            if HUMBLE and "points" in area:
+                area["points"] = [0.3, 0.3, 0.3, -0.3, -0.3, -0.3, -0.3, 0.3]
         p.update(polygons=[k for k in p], observation_sources=list(sources))
         p.update({k: {"type": v, "topic": "/" + k} for k, v in sources.items()})
         owners.update({k: "collision_source" for k in sources})
         return p, owners
 
-    p, owners = areas(["stop", "slowdown", "limit", "approach"])
+    p, owners = areas(["stop", "slowdown", "approach"] if HUMBLE else ["stop", "slowdown", "limit", "approach"])
     yield "nav2_collision_monitor", "collision_monitor", "collision_monitor", {"collision_monitor": p}, owners, {}
-    p, owners = areas(["none"])
-    yield "nav2_collision_monitor", "collision_detector", "collision_detector", {"collision_detector": p}, owners, {}
+    if not HUMBLE:
+        p, owners = areas(["none"])
+        if os.path.exists(SHARE + "/nav2_mppi_controller/motion_models.xml"):
+            # Since Lyrical the detector does not take this kind.
+            p["polygons"].remove("Moving")
+            p.pop("Moving")
+        yield "nav2_collision_monitor", "collision_detector", "collision_detector", {"collision_detector": p}, owners, {}
 
     docks = {k: v for k, v in plugins("opennav_docking", "plugins.xml").items() if "Test" not in v}
     p = with_plugins(docks, dock_plugins=list(docks), docks=["home"],
@@ -186,6 +249,26 @@ def call(node, kind, name, request, wait=20.0):
     if future.result() is None:
         raise RuntimeError(f"no answer from {name}")
     return future.result()
+
+
+def publish_frames(node):
+    """What a robot's transforms would be, without which no costmap is activated."""
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    publisher = node.create_publisher(TFMessage, "/tf_static", latched)
+    message = TFMessage()
+    for parent, child in [("map", "odom"), ("odom", "base_link"), ("base_link", "base_footprint")]:
+        t = TransformStamped()
+        t.header.frame_id, t.child_frame_id = parent, child
+        t.transform.rotation.w = 1.0
+        message.transforms.append(t)
+    publisher.publish(message)
+    return publisher
+
+
+def change(node, name, transition, wait):
+    request = ChangeState.Request()
+    request.transition.id = transition
+    return call(node, ChangeState, f"/{name}/change_state", request, wait).success
 
 
 def short_float(v):
@@ -231,6 +314,7 @@ def main():
     # The lifecycle manager waits until there is a node to manage.
     node.create_service(GetState, "/nobody/get_state", lambda _, answer: answer)
     node.create_service(ChangeState, "/nobody/change_state", lambda _, answer: answer)
+    frames = publish_frames(node)
     rows, failed = {}, []
     every = [(True, s) for s in servers()]
     # Again with nothing given, for the names of the plugins that are taken then.
@@ -263,10 +347,16 @@ def main():
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 if name != "lifecycle_manager":
-                    request = ChangeState.Request()
-                    request.transition.id = 1
-                    if not call(node, ChangeState, f"/{name}/change_state", request, 40.0).success and full:
+                    configured = change(node, name, 1, 40.0)
+                    if not configured and full:
                         failed.append(executable + " " + ",".join(owners))
+                    if configured and name not in ("map_server", "costmap_filter_info_server"):
+                        # Some plugins only say what they have now. Not all of it has to work.
+                        try:
+                            if not change(node, name, 3, 8.0):
+                                sys.stderr.write(f"{name} was not activated\n")
+                        except RuntimeError:
+                            sys.stderr.write(f"{name} did not become active in time\n")
                 for of in parameters:
                     given.clear()
                     flat("", parameters[of])
@@ -307,11 +397,14 @@ def main():
     for file in os.listdir(SHARE + "/../lib"):
         if file.startswith("libnav2_") and any(w in file for w in ("_bt_node", "_condition")):
             rows["bt_library", file[3:-3]] = ["", "", "", ""]
+    if any("MotionModel" in p for p in PLUGINS):
+        rows["nav2_rotation_shim_controller::RotationShimController", "primary_controller.plugin"] = ["string", "", "", ""]
     rows.update({("plugin", name): ["", "", "", ""] for name in PLUGINS})
     version = ET.parse(SHARE + "/nav2_controller/package.xml").getroot().findtext("version")
-    print(f"# Parameters of Nav2 {version}, by scripts/parity/nav2_parameters.py: owner, name, type, default, range")
+    print(f"# Parameters of Nav2 {version} of ROS 2 {os.environ['ROS_DISTRO']}, by scripts/parity/nav2_parameters.py: owner, name, type, default, range")
     for (owner, name), row in sorted(rows.items()):
         print("\t".join([owner, name, row[0], *(x.replace("\n", " ").replace("\t", " ") for x in row[1:3])]).rstrip("\t"))
+    node.destroy_publisher(frames)
     sys.stderr.write(f"{len(rows)} parameters; failed: {failed}\n")
     return bool(failed)
 

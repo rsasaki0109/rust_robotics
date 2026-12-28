@@ -19,6 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: rsasaki0109/rust_robotics/actions/check-nav2@main
+        with:
+          nav2: jazzy   # or humble, kilted, lyrical
 ```
 
 It finds all YAML files in the repository with parameters for a server of Nav2. To stay with one
@@ -41,13 +43,31 @@ Nav2 takes no notice of these, and does not say so:
 
 Plugins that do not come with Nav2 are left alone, and so is what is only filled in at launch, such as `$(var speed)`.
 
+## Before you change over to a newer ROS 2
+
+```yaml
+        with:
+          upgrade-from: jazzy
+          nav2: lyrical
+```
+
+This leaves out what is wrong already, and shows only what the new Nav2 no longer starts with or no longer
+looks at, settings that mean something else there, and defaults that have changed for what the file does
+not say. On your computer, `--fix` corrects what only has another name now:
+
+```bash
+rr-nav nav2_params.yaml --upgrade-from jazzy --nav2 lyrical --fix lyrical.yaml
+```
+
 ## Settings
 
 | Input | |
 |---|---|
+| `nav2` | the ROS 2 that Nav2 is for: `humble`, `jazzy` (if it is not given), `kilted` or `lyrical` |
+| `upgrade-from` | report only what is different with `nav2` than with this one |
 | `files` | parameter files, one a line; all in the repository by default |
 | `strict` | `true` lets warnings fail as well |
-| `parameters` | a table for another version than Nav2 1.3.14 of ROS 2 Jazzy, made where that is installed with [`nav2_parameters.py`](../../scripts/parity/nav2_parameters.py) |
+| `parameters` | a table for a version that is none of these, made where that is installed with [`nav2_parameters.py`](../../scripts/parity/nav2_parameters.py) |
 
 ## Elsewhere
 
@@ -61,5 +81,5 @@ rr-nav nav2_params.yaml --fix corrected.yaml   # writes it with what is beyond d
 rr-nav nav2_params.yaml --strict    # and with 1 if something is ignored
 ```
 
-How it compares with what Nav2 does with 885 cases, and what came of it for 35 published files:
+How it compares with what Nav2 itself does in each version, and what came of it for 35 published files:
 [Staying with Nav2](../../docs/nav2_parity.md#staying-with-nav2-is-the-file-right).

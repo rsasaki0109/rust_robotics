@@ -65,6 +65,29 @@ jobs:
           sed -i -e 's/progress_checker_plugin: .*/progress_checker_plugins: ["progress_checker"]/' \
             -e 's/lookahed_dist/lookahead_dist/' actions/check-nav2/example/nav2_params.yaml
 
+      - name: An older Nav2 has other names
+        id: older
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+          nav2: humble
+          strict: "true"
+
+      - name: That was found
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.older.outcome }}
+        run: test "$OUTCOME" = failure
+
+      - name: Before changing over to a newer one
+        uses: ./actions/check-nav2
+        with:
+          files: actions/check-nav2/example/nav2_params.yaml
+          upgrade-from: jazzy
+          nav2: lyrical
+          strict: "true"
+
       - name: Nothing left to correct
         uses: ./actions/check-nav2
         with:

@@ -38,6 +38,11 @@ Options:
   --fix OUT.yaml     the same, and write the file there with what is beyond doubt
                      corrected, such as misspelt names and 1 instead of 1.0;
                      comments stay. Ends with 1 if something else stops Nav2
+  --nav2 VERSION     the same for Nav2 of another ROS 2 than jazzy: humble, kilted
+                     or lyrical
+  --upgrade-from VERSION
+                     with --nav2: only what is different there than with this one,
+                     and defaults that have changed. Look before you change over
   --parameters FILE  compare with these, which scripts/parity/nav2_parameters.py
                      finds, and not with those of ROS 2 Jazzy
 
@@ -61,7 +66,7 @@ struct Options {
     check: bool,
     strict: bool,
     fix: Option<PathBuf>,
-    parameters: Option<PathBuf>,
+    known: check::Versions,
     /// To check as well.
     more: Vec<PathBuf>,
 }
@@ -92,7 +97,9 @@ fn options() -> Result<Option<Options>> {
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
             "--fix" => (options.check, options.fix) = (true, Some(value()?.into())),
-            "--parameters" => options.parameters = Some(value()?.into()),
+            "--nav2" => (options.check, options.known.nav2) = (true, Some(value()?)),
+            "--upgrade-from" => (options.check, options.known.from) = (true, Some(value()?)),
+            "--parameters" => options.known.parameters = Some(value()?.into()),
             _ if word.starts_with("--") => return Err(format!("there is no option {word}").into()),
             _ if options.file.as_os_str().is_empty() => options.file = word.into(),
             _ => options.more.push(word.into()),
@@ -106,7 +113,7 @@ fn options() -> Result<Option<Options>> {
             let more = more.display();
             return Err(format!("one file is enough, what is {more}?").into());
         }
-        if options.parameters.is_some() {
+        if options.known.parameters.is_some() {
             return Err("--parameters is for --check".into());
         }
     }
@@ -234,8 +241,12 @@ fn run() -> Result<bool> {
     if options.check {
         let mut files = vec![options.file.clone()];
         files.extend(options.more.iter().cloned());
-        let (known, fix) = (options.parameters.as_deref(), options.fix.as_deref());
-        return check::check(&files, known, options.strict, fix);
+        return check::check(
+            &files,
+            &options.known,
+            options.strict,
+            options.fix.as_deref(),
+        );
     }
     let params = Nav2Params::read(&options.file)?;
     println!("{params}");
