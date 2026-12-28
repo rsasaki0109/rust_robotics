@@ -1,4 +1,4 @@
-# Parameters of Nav2 1.3.14, by scripts/parity/nav2_parameters.py: owner, name, type, default, range
+# Parameters of Nav2 1.1.20 of ROS 2 humble, by scripts/parity/nav2_parameters.py: owner, name, type, default, range
 amcl	/bond_disable_heartbeat_timeout	bool	true
 amcl	alpha1	double	0.2
 amcl	alpha2	double	0.2
@@ -6,15 +6,12 @@ amcl	alpha3	double	0.2
 amcl	alpha4	double	0.2
 amcl	alpha5	double	0.2
 amcl	always_reset_initial_pose	bool	false
-amcl	autostart_node	bool	false
 amcl	base_frame_id	string	base_footprint
 amcl	beam_skip_distance	double	0.5
 amcl	beam_skip_error_threshold	double	0.9
 amcl	beam_skip_threshold	double	0.3
-amcl	bond_heartbeat_period	double	0.1
 amcl	do_beamskip	bool	false
 amcl	first_map_only	bool	false
-amcl	freespace_downsampling	bool	false
 amcl	global_frame_id	string	map
 amcl	initial_pose.x	double	0.0
 amcl	initial_pose.y	double	0.0
@@ -40,7 +37,6 @@ amcl	save_pose_rate	double	0.5
 amcl	scan_topic	string	scan
 amcl	set_initial_pose	bool	false
 amcl	sigma_hit	double	0.2
-amcl	start_type_description_service	bool	true
 amcl	tf_broadcast	bool	true
 amcl	transform_tolerance	double	1.0
 amcl	update_min_a	double	0.2
@@ -50,21 +46,14 @@ amcl	z_max	double	0.05
 amcl	z_rand	double	0.5
 amcl	z_short	double	0.05
 behavior_server	/bond_disable_heartbeat_timeout	bool	true
-behavior_server	action_server_result_timeout	double	10.0
-behavior_server	autostart_node	bool	false
-behavior_server	backup.plugin	string	nav2_behaviors::BackUp
+behavior_server	backup.plugin	string	nav2_behaviors/BackUp
 behavior_server	behavior_plugins	strings	[spin, backup, drive_on_heading, wait]
-behavior_server	bond_heartbeat_period	double	0.1
 behavior_server	cmd_vel_teleop	string	cmd_vel_teleop
+behavior_server	costmap_topic	string	local_costmap/costmap_raw
 behavior_server	cycle_frequency	double	10.0
-behavior_server	drive_on_heading.plugin	string	nav2_behaviors::DriveOnHeading
-behavior_server	enable_stamped_cmd_vel	bool	false
-behavior_server	global_costmap_topic	string	global_costmap/costmap_raw
-behavior_server	global_footprint_topic	string	global_costmap/published_footprint
-behavior_server	global_frame	string	map
-behavior_server	local_costmap_topic	string	local_costmap/costmap_raw
-behavior_server	local_footprint_topic	string	local_costmap/published_footprint
-behavior_server	local_frame	string	odom
+behavior_server	drive_on_heading.plugin	string	nav2_behaviors/DriveOnHeading
+behavior_server	footprint_topic	string	local_costmap/published_footprint
+behavior_server	global_frame	string	odom
 behavior_server	max_rotational_vel	double	1.0
 behavior_server	min_rotational_vel	double	0.4
 behavior_server	projection_time	double	1.0
@@ -72,23 +61,18 @@ behavior_server	robot_base_frame	string	base_link
 behavior_server	rotational_acc_lim	double	3.2
 behavior_server	simulate_ahead_time	double	2.0
 behavior_server	simulation_time_step	double	0.1
-behavior_server	spin.plugin	string	nav2_behaviors::Spin
-behavior_server	start_type_description_service	bool	true
+behavior_server	spin.plugin	string	nav2_behaviors/Spin
 behavior_server	transform_tolerance	double	0.1
-behavior_server	wait.plugin	string	nav2_behaviors::Wait
-bt_library	nav2_are_error_codes_active_condition_bt_node
-bt_library	nav2_are_poses_near_condition_bt_node
+behavior_server	wait.plugin	string	nav2_behaviors/Wait
 bt_library	nav2_assisted_teleop_action_bt_node
 bt_library	nav2_assisted_teleop_cancel_bt_node
 bt_library	nav2_back_up_action_bt_node
 bt_library	nav2_back_up_cancel_bt_node
 bt_library	nav2_clear_costmap_service_bt_node
 bt_library	nav2_compute_and_track_route_bt_node
-bt_library	nav2_compute_and_track_route_cancel_bt_node
 bt_library	nav2_compute_path_through_poses_action_bt_node
 bt_library	nav2_compute_path_to_pose_action_bt_node
 bt_library	nav2_compute_route_bt_node
-bt_library	nav2_concatenate_paths_action_bt_node
 bt_library	nav2_controller_cancel_bt_node
 bt_library	nav2_controller_selector_bt_node
 bt_library	nav2_distance_controller_bt_node
@@ -96,7 +80,6 @@ bt_library	nav2_distance_traveled_condition_bt_node
 bt_library	nav2_drive_on_heading_bt_node
 bt_library	nav2_drive_on_heading_cancel_bt_node
 bt_library	nav2_follow_path_action_bt_node
-bt_library	nav2_get_current_pose_action_bt_node
 bt_library	nav2_get_pose_from_path_action_bt_node
 bt_library	nav2_globally_updated_goal_condition_bt_node
 bt_library	nav2_goal_checker_selector_bt_node
@@ -133,87 +116,45 @@ bt_library	nav2_truncate_path_action_bt_node
 bt_library	nav2_truncate_path_local_action_bt_node
 bt_library	nav2_wait_action_bt_node
 bt_library	nav2_wait_cancel_bt_node
-bt_library	nav2_would_a_controller_recovery_help_condition_bt_node
-bt_library	nav2_would_a_planner_recovery_help_condition_bt_node
-bt_library	nav2_would_a_smoother_recovery_help_condition_bt_node
 bt_navigator	/bond_disable_heartbeat_timeout	bool	true
-bt_navigator	action_server_result_timeout	double	900.0
 bt_navigator	always_reload_bt_xml	bool	false
-bt_navigator	autostart_node	bool	false
-bt_navigator	bond_heartbeat_period	double	0.1
 bt_navigator	bt_loop_duration	int	10
-bt_navigator	default_cancel_timeout	int	20
 bt_navigator	default_nav_through_poses_bt_xml	string	/nav2_bt_navigator/behavior_trees/navigate_through_poses_w_replanning_and_recovery.xml
 bt_navigator	default_nav_to_pose_bt_xml	string	/nav2_bt_navigator/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml
 bt_navigator	default_server_timeout	int	20
-bt_navigator	error_code_names	strings	[follow_path_error_code, compute_path_error_code]
 bt_navigator	global_frame	string	map
 bt_navigator	goal_blackboard_id	string	goal
 bt_navigator	goals_blackboard_id	string	goals
-bt_navigator	navigate_through_poses.enable_groot_monitoring	bool	false
-bt_navigator	navigate_through_poses.groot_server_port	int	1669
-bt_navigator	navigate_through_poses.plugin	string	nav2_bt_navigator::NavigateThroughPosesNavigator
-bt_navigator	navigate_to_pose.enable_groot_monitoring	bool	false
-bt_navigator	navigate_to_pose.groot_server_port	int	1667
-bt_navigator	navigate_to_pose.plugin	string	nav2_bt_navigator::NavigateToPoseNavigator
-bt_navigator	navigators	strings	[navigate_to_pose, navigate_through_poses]
 bt_navigator	odom_topic	string	odom
 bt_navigator	path_blackboard_id	string	path
-bt_navigator	plugin_lib_names	strings	[]
+bt_navigator	plugin_lib_names	strings	[nav2_compute_path_to_pose_action_bt_node, nav2_compute_path_through_poses_action_bt_node, nav2_compute_and_track_route_bt_node, nav2_compute_route_bt_node, nav2_smooth_path_action_bt_node, nav2_follow_path_action_bt_node, nav2_spin_action_bt_node, nav2_wait_action_bt_node, nav2_assisted_teleop_action_bt_node, nav2_back_up_action_bt_node, nav2_drive_on_heading_bt_node, nav2_clear_costmap_service_bt_node, nav2_is_stuck_condition_bt_node, nav2_goal_reached_condition_bt_node, nav2_initial_pose_received_condition_bt_node, nav2_goal_updated_condition_bt_node, nav2_globally_updated_goal_condition_bt_node, nav2_is_path_valid_condition_bt_node, nav2_reinitialize_global_localization_service_bt_node, nav2_rate_controller_bt_node, nav2_distance_controller_bt_node, nav2_speed_controller_bt_node, nav2_truncate_path_action_bt_node, nav2_truncate_path_local_action_bt_node, nav2_goal_updater_node_bt_node, nav2_recovery_node_bt_node, nav2_pipeline_sequence_bt_node, nav2_round_robin_node_bt_node, nav2_transform_available_condition_bt_node, nav2_time_expired_condition_bt_node, nav2_path_expiring_timer_condition, nav2_distance_traveled_condition_bt_node, nav2_single_trigger_bt_node, nav2_goal_updated_controller_bt_node, nav2_is_battery_low_condition_bt_node, nav2_navigate_through_poses_action_bt_node, nav2_navigate_to_pose_action_bt_node, nav2_remove_passed_goals_action_bt_node, nav2_planner_selector_bt_node, nav2_controller_selector_bt_node, nav2_goal_checker_selector_bt_node, nav2_controller_cancel_bt_node, nav2_path_longer_on_approach_bt_node, nav2_wait_cancel_bt_node, nav2_spin_cancel_bt_node, nav2_assisted_teleop_cancel_bt_node, nav2_back_up_cancel_bt_node, nav2_drive_on_heading_cancel_bt_node, nav2_is_battery_charging_condition_bt_node]
 bt_navigator	robot_base_frame	string	base_link
-bt_navigator	start_type_description_service	bool	true
 bt_navigator	transform_tolerance	double	0.1
 bt_navigator	wait_for_service_timeout	int	1000
-collision_detector	/bond_disable_heartbeat_timeout	bool	true
-collision_detector	autostart_node	bool	false
-collision_detector	base_frame_id	string	base_footprint
-collision_detector	base_shift_correction	bool	true
-collision_detector	bond_heartbeat_period	double	0.1
-collision_detector	frequency	double	10.0
-collision_detector	observation_sources	strings
-collision_detector	odom_frame_id	string	odom
-collision_detector	polygons	strings
-collision_detector	source_timeout	double	2.0
-collision_detector	start_type_description_service	bool	true
-collision_detector	transform_tolerance	double	0.1
 collision_monitor	/bond_disable_heartbeat_timeout	bool	true
-collision_monitor	autostart_node	bool	false
 collision_monitor	base_frame_id	string	base_footprint
 collision_monitor	base_shift_correction	bool	true
-collision_monitor	bond_heartbeat_period	double	0.1
-collision_monitor	cmd_vel_in_topic	string	cmd_vel_smoothed
+collision_monitor	cmd_vel_in_topic	string	cmd_vel_raw
 collision_monitor	cmd_vel_out_topic	string	cmd_vel
-collision_monitor	enable_stamped_cmd_vel	bool	false
 collision_monitor	observation_sources	strings
 collision_monitor	odom_frame_id	string	odom
 collision_monitor	polygons	strings
 collision_monitor	source_timeout	double	2.0
-collision_monitor	start_type_description_service	bool	true
-collision_monitor	state_topic	string
 collision_monitor	stop_pub_timeout	double	1.0
 collision_monitor	transform_tolerance	double	0.1
-collision_monitor	use_realtime_priority	bool	false
 collision_source	enabled	bool	true
 collision_source	max_height	double	0.5
 collision_source	min_height	double	0.05
-collision_source	min_range	double	0.0
 collision_source	obstacles_angle	double	0.017453292519943295
-collision_source	sampling_distance	double	0.1
-collision_source	source_timeout	double	2.0
 collision_source	topic	string
 collision_source	type	string
-collision_source	use_global_height	bool	false
 controller_server	.position_checker.stateful	bool	true
 controller_server	.position_checker.xy_goal_tolerance	double	0.25
 controller_server	/bond_disable_heartbeat_timeout	bool	true
 controller_server	FollowPath.plugin	string	dwb_core::DWBLocalPlanner
-controller_server	action_server_result_timeout	double	10.0
-controller_server	autostart_node	bool	false
-controller_server	bond_heartbeat_period	double	0.1
 controller_server	controller_frequency	double	20.0
 controller_server	controller_plugins	strings	[FollowPath]
-controller_server	costmap_update_timeout	double	0.3
-controller_server	enable_stamped_cmd_vel	bool	false
+controller_server	controller_server.verbose	bool	false
 controller_server	failure_tolerance	double	0.0
 controller_server	goal_checker.plugin	string	nav2_controller::SimpleGoalChecker
 controller_server	goal_checker_plugins	strings	[goal_checker]
@@ -222,25 +163,19 @@ controller_server	min_x_velocity_threshold	double	0.0001
 controller_server	min_y_velocity_threshold	double	0.0001
 controller_server	odom_topic	string	odom
 controller_server	progress_checker.plugin	string	nav2_controller::SimpleProgressChecker
-controller_server	progress_checker_plugins	strings	[progress_checker]
+controller_server	progress_checker_plugin	string	progress_checker
 controller_server	publish_zero_velocity	bool	true
 controller_server	speed_limit_topic	string	speed_limit
-controller_server	start_type_description_service	bool	true
-controller_server	use_realtime_priority	bool	false
 costmap	/bond_disable_heartbeat_timeout	bool	true
 costmap	always_send_full_costmap	bool	false
-costmap	autostart_node	bool	false
-costmap	bond_heartbeat_period	double	0.1
 costmap	filters	strings	[]
 costmap	footprint	string	[]
 costmap	footprint_padding	double	0.01
 costmap	global_frame	string	map
 costmap	height	int	5
 costmap	inflation_layer.plugin	string	nav2_costmap_2d::InflationLayer
-costmap	initial_transform_timeout	double	60.0
 costmap	lethal_cost_threshold	int	100
 costmap	map_topic	string	/map
-costmap	map_vis_z	double	0.0
 costmap	observation_sources	string
 costmap	obstacle_layer.plugin	string	nav2_costmap_2d::ObstacleLayer
 costmap	origin_x	double	0.0
@@ -251,7 +186,6 @@ costmap	resolution	double	0.1
 costmap	robot_base_frame	string	base_link
 costmap	robot_radius	double	0.1
 costmap	rolling_window	bool	false
-costmap	start_type_description_service	bool	true
 costmap	static_layer.plugin	string	nav2_costmap_2d::StaticLayer
 costmap	track_unknown_space	bool	false
 costmap	transform_tolerance	double	0.3
@@ -261,37 +195,22 @@ costmap	update_frequency	double	5.0
 costmap	use_maximum	bool	false
 costmap	width	int	5
 costmap_filter_info_server	/bond_disable_heartbeat_timeout	bool	true
-costmap_filter_info_server	autostart_node	bool	false
 costmap_filter_info_server	base	double	0.0
-costmap_filter_info_server	bond_heartbeat_period	double	0.1
 costmap_filter_info_server	filter_info_topic	string	costmap_filter_info
 costmap_filter_info_server	mask_topic	string	filter_mask
 costmap_filter_info_server	multiplier	double	1.0
-costmap_filter_info_server	start_type_description_service	bool	true
 costmap_filter_info_server	type	int	0
 dock	frame	string
-dock	id	string
 dock	pose	doubles
 dock	type	string
 docking_server	/bond_disable_heartbeat_timeout	bool	true
 docking_server	action_server_result_timeout	double	10.0
-docking_server	autostart_node	bool	false
 docking_server	base_frame	string	base_link
-docking_server	bond_heartbeat_period	double	0.1
 docking_server	controller.beta	double	0.4
-docking_server	controller.costmap_topic	string	local_costmap/costmap_raw
-docking_server	controller.dock_collision_threshold	double	0.3
-docking_server	controller.footprint_topic	string	local_costmap/published_footprint
-docking_server	controller.k_delta	double	2.0
-docking_server	controller.k_phi	double	3.0
+docking_server	controller.k_delta	double	1.0
+docking_server	controller.k_phi	double	2.0
 docking_server	controller.lambda	double	2.0
-docking_server	controller.projection_time	double	5.0
-docking_server	controller.rotate_to_heading_angular_vel	double	1.0
-docking_server	controller.rotate_to_heading_max_angular_accel	double	3.2
-docking_server	controller.simulation_time_step	double	0.1
 docking_server	controller.slowdown_radius	double	0.25
-docking_server	controller.transform_tolerance	double	0.1
-docking_server	controller.use_collision_detection	bool	true
 docking_server	controller.v_angular_max	double	0.75
 docking_server	controller.v_linear_max	double	0.25
 docking_server	controller.v_linear_min	double	0.1
@@ -302,12 +221,10 @@ docking_server	dock_database	string
 docking_server	dock_plugins	strings
 docking_server	dock_prestaging_tolerance	double	0.5
 docking_server	docks	strings
-docking_server	enable_stamped_cmd_vel	bool	false
 docking_server	fixed_frame	string	odom
 docking_server	initial_perception_timeout	double	5.0
 docking_server	max_retries	int	3
 docking_server	navigator_bt_xml	string
-docking_server	start_type_description_service	bool	true
 docking_server	undock_angular_tolerance	double	0.05
 docking_server	undock_linear_tolerance	double	0.05
 docking_server	wait_charge_timeout	double	5.0
@@ -401,29 +318,26 @@ lifecycle_manager	bond_timeout	double	4.0
 lifecycle_manager	diagnostic_updater.period	double	1.0
 lifecycle_manager	diagnostic_updater.use_fqn	bool	false
 lifecycle_manager	node_names	strings
-lifecycle_manager	start_type_description_service	bool	true
 map_saver	/bond_disable_heartbeat_timeout	bool	true
-map_saver	autostart_node	bool	false
-map_saver	bond_heartbeat_period	double	0.1
 map_saver	free_thresh_default	double	0.25
 map_saver	map_subscribe_transient_local	bool	true
 map_saver	occupied_thresh_default	double	0.65
 map_saver	save_map_timeout	double	2.0
-map_saver	start_type_description_service	bool	true
 map_server	/bond_disable_heartbeat_timeout	bool	true
-map_server	autostart_node	bool	false
-map_server	bond_heartbeat_period	double	0.1
 map_server	frame_id	string	map
-map_server	start_type_description_service	bool	true
 map_server	topic_name	string	map
 map_server	yaml_filename	string
-nav2_behaviors::AssistedTeleop	plugin	string
-nav2_behaviors::BackUp	plugin	string
-nav2_behaviors::DriveOnHeading	plugin	string
-nav2_behaviors::Spin	plugin	string
-nav2_behaviors::Wait	plugin	string
-nav2_bt_navigator::NavigateThroughPosesNavigator	plugin	string
-nav2_bt_navigator::NavigateToPoseNavigator	plugin	string
+nav2_behaviors/AssistedTeleop	plugin	string
+nav2_behaviors/BackUp	acceleration_limit	double	0.0
+nav2_behaviors/BackUp	deceleration_limit	double	0.0
+nav2_behaviors/BackUp	minimum_speed	double	0.0
+nav2_behaviors/BackUp	plugin	string
+nav2_behaviors/DriveOnHeading	acceleration_limit	double	0.0
+nav2_behaviors/DriveOnHeading	deceleration_limit	double	0.0
+nav2_behaviors/DriveOnHeading	minimum_speed	double	0.0
+nav2_behaviors/DriveOnHeading	plugin	string
+nav2_behaviors/Spin	plugin	string
+nav2_behaviors/Wait	plugin	string
 nav2_constrained_smoother/ConstrainedSmoother	cost_check_points	doubles	[]
 nav2_constrained_smoother/ConstrainedSmoother	cusp_zone_length	double	2.5
 nav2_constrained_smoother/ConstrainedSmoother	keep_goal_orientation	bool	true
@@ -444,16 +358,11 @@ nav2_constrained_smoother/ConstrainedSmoother	w_cost_cusp_multiplier	double	3.0
 nav2_constrained_smoother/ConstrainedSmoother	w_curve	double	30.0
 nav2_constrained_smoother/ConstrainedSmoother	w_dist	double	0.0
 nav2_constrained_smoother/ConstrainedSmoother	w_smooth	double	2000000.0
-nav2_controller::PoseProgressChecker	movement_time_allowance	double	10.0
-nav2_controller::PoseProgressChecker	plugin	string
-nav2_controller::PoseProgressChecker	required_movement_angle	double	0.5
-nav2_controller::PoseProgressChecker	required_movement_radius	double	0.5
 nav2_controller::PositionGoalChecker	plugin	string
 nav2_controller::PositionGoalChecker	stateful	bool	true
 nav2_controller::PositionGoalChecker	xy_goal_tolerance	double	0.25
 nav2_controller::SimpleGoalChecker	plugin	string
 nav2_controller::SimpleGoalChecker	stateful	bool	true
-nav2_controller::SimpleGoalChecker	symmetric_yaw_tolerance	bool	false
 nav2_controller::SimpleGoalChecker	xy_goal_tolerance	double	0.25
 nav2_controller::SimpleGoalChecker	yaw_goal_tolerance	double	0.25
 nav2_controller::SimpleProgressChecker	movement_time_allowance	double	10.0
@@ -462,12 +371,14 @@ nav2_controller::SimpleProgressChecker	required_movement_radius	double	0.5
 nav2_controller::StoppedGoalChecker	plugin	string
 nav2_controller::StoppedGoalChecker	rot_stopped_velocity	double	0.25
 nav2_controller::StoppedGoalChecker	stateful	bool	true
-nav2_controller::StoppedGoalChecker	symmetric_yaw_tolerance	bool	false
 nav2_controller::StoppedGoalChecker	trans_stopped_velocity	double	0.25
 nav2_controller::StoppedGoalChecker	xy_goal_tolerance	double	0.25
 nav2_controller::StoppedGoalChecker	yaw_goal_tolerance	double	0.25
+nav2_costmap_2d::BinaryFilter	binary_state_topic	string	binary_state
+nav2_costmap_2d::BinaryFilter	default_state	bool	false
 nav2_costmap_2d::BinaryFilter	enabled	bool	true
 nav2_costmap_2d::BinaryFilter	filter_info_topic	string
+nav2_costmap_2d::BinaryFilter	flip_threshold	double	50.0
 nav2_costmap_2d::BinaryFilter	plugin	string
 nav2_costmap_2d::BinaryFilter	transform_tolerance	double	0.1
 nav2_costmap_2d::DenoiseLayer	enabled	bool	true
@@ -491,10 +402,6 @@ nav2_costmap_2d::ObstacleLayer	max_obstacle_height	double	2.0
 nav2_costmap_2d::ObstacleLayer	min_obstacle_height	double	0.0
 nav2_costmap_2d::ObstacleLayer	observation_sources	string
 nav2_costmap_2d::ObstacleLayer	plugin	string
-nav2_costmap_2d::PluginContainerLayer	combination_method	int	1
-nav2_costmap_2d::PluginContainerLayer	enabled	bool	true
-nav2_costmap_2d::PluginContainerLayer	plugin	string
-nav2_costmap_2d::PluginContainerLayer	plugins	strings	[]
 nav2_costmap_2d::RangeSensorLayer	clear_on_max_reading	bool	false
 nav2_costmap_2d::RangeSensorLayer	clear_threshold	double	0.2
 nav2_costmap_2d::RangeSensorLayer	enabled	bool	true
@@ -508,6 +415,7 @@ nav2_costmap_2d::RangeSensorLayer	topics	strings
 nav2_costmap_2d::SpeedFilter	enabled	bool	true
 nav2_costmap_2d::SpeedFilter	filter_info_topic	string
 nav2_costmap_2d::SpeedFilter	plugin	string
+nav2_costmap_2d::SpeedFilter	speed_limit_topic	string	speed_limit
 nav2_costmap_2d::SpeedFilter	transform_tolerance	double	0.1
 nav2_costmap_2d::StaticLayer	enabled	bool	true
 nav2_costmap_2d::StaticLayer	footprint_clearing_enabled	bool	false
@@ -530,23 +438,20 @@ nav2_costmap_2d::VoxelLayer	unknown_threshold	int	15
 nav2_costmap_2d::VoxelLayer	z_resolution	double	0.2
 nav2_costmap_2d::VoxelLayer	z_voxels	int	10
 nav2_graceful_controller::GracefulController	allow_backward	bool	false
-nav2_graceful_controller::GracefulController	beta	double	0.4
-nav2_graceful_controller::GracefulController	in_place_collision_resolution	double	0.1
+nav2_graceful_controller::GracefulController	beta	double	0.2
+nav2_graceful_controller::GracefulController	final_rotation	bool	true
 nav2_graceful_controller::GracefulController	initial_rotation	bool	true
-nav2_graceful_controller::GracefulController	initial_rotation_tolerance	double	0.75
-nav2_graceful_controller::GracefulController	k_delta	double	1.0
-nav2_graceful_controller::GracefulController	k_phi	double	2.0
+nav2_graceful_controller::GracefulController	initial_rotation_min_angle	double	0.75
+nav2_graceful_controller::GracefulController	k_delta	double	2.0
+nav2_graceful_controller::GracefulController	k_phi	double	3.0
 nav2_graceful_controller::GracefulController	lambda	double	2.0
-nav2_graceful_controller::GracefulController	max_lookahead	double	1.0
 nav2_graceful_controller::GracefulController	max_robot_pose_search_dist	double	2.475
-nav2_graceful_controller::GracefulController	min_lookahead	double	0.25
+nav2_graceful_controller::GracefulController	motion_target_dist	double	0.6
 nav2_graceful_controller::GracefulController	plugin	string
-nav2_graceful_controller::GracefulController	prefer_final_rotation	bool	true
 nav2_graceful_controller::GracefulController	rotation_scaling_factor	double	0.5
 nav2_graceful_controller::GracefulController	slowdown_radius	double	1.5
 nav2_graceful_controller::GracefulController	transform_tolerance	double	0.1
 nav2_graceful_controller::GracefulController	v_angular_max	double	1.0
-nav2_graceful_controller::GracefulController	v_angular_min_in_place	double	0.25
 nav2_graceful_controller::GracefulController	v_linear_max	double	0.5
 nav2_graceful_controller::GracefulController	v_linear_min	double	0.1
 nav2_mppi_controller::MPPIController	AckermannConstraints.min_turning_r	double	0.2
@@ -560,25 +465,23 @@ nav2_mppi_controller::MPPIController	CostCritic.cost_weight	double	3.81
 nav2_mppi_controller::MPPIController	CostCritic.critical_cost	double	300.0
 nav2_mppi_controller::MPPIController	CostCritic.enabled	bool	true
 nav2_mppi_controller::MPPIController	CostCritic.inflation_layer_name	string
-nav2_mppi_controller::MPPIController	CostCritic.near_collision_cost	int	253
 nav2_mppi_controller::MPPIController	CostCritic.near_goal_distance	double	0.5
-nav2_mppi_controller::MPPIController	CostCritic.trajectory_point_step	int	2
 nav2_mppi_controller::MPPIController	GoalAngleCritic.cost_power	int	1
 nav2_mppi_controller::MPPIController	GoalAngleCritic.cost_weight	double	3.0
 nav2_mppi_controller::MPPIController	GoalAngleCritic.enabled	bool	true
-nav2_mppi_controller::MPPIController	GoalAngleCritic.symmetric_yaw_tolerance	bool	false
 nav2_mppi_controller::MPPIController	GoalAngleCritic.threshold_to_consider	double	0.5
 nav2_mppi_controller::MPPIController	GoalCritic.cost_power	int	1
 nav2_mppi_controller::MPPIController	GoalCritic.cost_weight	double	5.0
 nav2_mppi_controller::MPPIController	GoalCritic.enabled	bool	true
 nav2_mppi_controller::MPPIController	GoalCritic.threshold_to_consider	double	1.4
-nav2_mppi_controller::MPPIController	ObstaclesCritic.collision_cost	double	100000.0
+nav2_mppi_controller::MPPIController	ObstaclesCritic.collision_cost	double	10000.0
 nav2_mppi_controller::MPPIController	ObstaclesCritic.collision_margin_distance	double	0.1
 nav2_mppi_controller::MPPIController	ObstaclesCritic.consider_footprint	bool	false
 nav2_mppi_controller::MPPIController	ObstaclesCritic.cost_power	int	1
+nav2_mppi_controller::MPPIController	ObstaclesCritic.cost_scaling_factor	double	10.0
 nav2_mppi_controller::MPPIController	ObstaclesCritic.critical_weight	double	20.0
 nav2_mppi_controller::MPPIController	ObstaclesCritic.enabled	bool	true
-nav2_mppi_controller::MPPIController	ObstaclesCritic.inflation_layer_name	string
+nav2_mppi_controller::MPPIController	ObstaclesCritic.inflation_radius	double	0.55
 nav2_mppi_controller::MPPIController	ObstaclesCritic.near_goal_distance	double	0.5
 nav2_mppi_controller::MPPIController	ObstaclesCritic.repulsion_weight	double	1.5
 nav2_mppi_controller::MPPIController	PathAlignCritic.cost_power	int	1
@@ -589,11 +492,19 @@ nav2_mppi_controller::MPPIController	PathAlignCritic.offset_from_furthest	int	20
 nav2_mppi_controller::MPPIController	PathAlignCritic.threshold_to_consider	double	0.5
 nav2_mppi_controller::MPPIController	PathAlignCritic.trajectory_point_step	int	4
 nav2_mppi_controller::MPPIController	PathAlignCritic.use_path_orientations	bool	false
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.cost_power	int	1
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.cost_weight	double	10.0
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.enabled	bool	true
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.max_path_occupancy_ratio	double	0.07
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.offset_from_furthest	int	20
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.threshold_to_consider	double	0.5
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.trajectory_point_step	int	4
+nav2_mppi_controller::MPPIController	PathAlignLegacyCritic.use_path_orientations	bool	false
 nav2_mppi_controller::MPPIController	PathAngleCritic.cost_power	int	1
-nav2_mppi_controller::MPPIController	PathAngleCritic.cost_weight	double	2.2
+nav2_mppi_controller::MPPIController	PathAngleCritic.cost_weight	double	2.0
 nav2_mppi_controller::MPPIController	PathAngleCritic.enabled	bool	true
-nav2_mppi_controller::MPPIController	PathAngleCritic.max_angle_to_furthest	double	0.785398
-nav2_mppi_controller::MPPIController	PathAngleCritic.mode	int	0
+nav2_mppi_controller::MPPIController	PathAngleCritic.forward_preference	bool	true
+nav2_mppi_controller::MPPIController	PathAngleCritic.max_angle_to_furthest	double	1.2
 nav2_mppi_controller::MPPIController	PathAngleCritic.offset_from_furthest	int	4
 nav2_mppi_controller::MPPIController	PathAngleCritic.threshold_to_consider	double	0.5
 nav2_mppi_controller::MPPIController	PathFollowCritic.cost_power	int	1
@@ -614,11 +525,6 @@ nav2_mppi_controller::MPPIController	VelocityDeadbandCritic.cost_power	int	1
 nav2_mppi_controller::MPPIController	VelocityDeadbandCritic.cost_weight	double	35.0
 nav2_mppi_controller::MPPIController	VelocityDeadbandCritic.deadband_velocities	doubles	[0.0, 0.0, 0.0]
 nav2_mppi_controller::MPPIController	VelocityDeadbandCritic.enabled	bool	true
-nav2_mppi_controller::MPPIController	ax_max	double	3.0
-nav2_mppi_controller::MPPIController	ax_min	double	-3.0
-nav2_mppi_controller::MPPIController	ay_max	double	3.0
-nav2_mppi_controller::MPPIController	ay_min	double	-3.0
-nav2_mppi_controller::MPPIController	az_max	double	3.5
 nav2_mppi_controller::MPPIController	batch_size	int	1000
 nav2_mppi_controller::MPPIController	critics	strings
 nav2_mppi_controller::MPPIController	enforce_path_inversion	bool	false
@@ -627,10 +533,10 @@ nav2_mppi_controller::MPPIController	iteration_count	int	1
 nav2_mppi_controller::MPPIController	max_robot_pose_search_dist	double	2.5
 nav2_mppi_controller::MPPIController	model_dt	double	0.05
 nav2_mppi_controller::MPPIController	motion_model	string
-nav2_mppi_controller::MPPIController	open_loop	bool	false
 nav2_mppi_controller::MPPIController	plugin	string
 nav2_mppi_controller::MPPIController	prune_distance	double	1.5
 nav2_mppi_controller::MPPIController	regenerate_noises	bool	false
+nav2_mppi_controller::MPPIController	reset_period	double	1.0
 nav2_mppi_controller::MPPIController	retry_attempt_limit	int	1
 nav2_mppi_controller::MPPIController	temperature	double	0.3
 nav2_mppi_controller::MPPIController	time_steps	int	56
@@ -643,20 +549,17 @@ nav2_mppi_controller::MPPIController	vy_max	double	0.5
 nav2_mppi_controller::MPPIController	vy_std	double	0.2
 nav2_mppi_controller::MPPIController	wz_max	double	1.9
 nav2_mppi_controller::MPPIController	wz_std	double	0.4
-nav2_navfn_planner::NavfnPlanner	allow_unknown	bool	true
-nav2_navfn_planner::NavfnPlanner	plugin	string
-nav2_navfn_planner::NavfnPlanner	tolerance	double	0.5
-nav2_navfn_planner::NavfnPlanner	use_astar	bool	false
-nav2_navfn_planner::NavfnPlanner	use_final_approach_orientation	bool	false
+nav2_navfn_planner/NavfnPlanner	allow_unknown	bool	true
+nav2_navfn_planner/NavfnPlanner	plugin	string
+nav2_navfn_planner/NavfnPlanner	tolerance	double	0.5
+nav2_navfn_planner/NavfnPlanner	use_astar	bool	false
+nav2_navfn_planner/NavfnPlanner	use_final_approach_orientation	bool	false
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	allow_reversing	bool	false
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	approach_velocity_scaling_dist	double	0.6
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	cancel_deceleration	double	3.2
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	cost_scaling_dist	double	0.6
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	cost_scaling_gain	double	1.0
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	curvature_lookahead_dist	double	0.6
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	desired_linear_vel	double	0.5
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	inflation_cost_scaling_factor	double	3.0
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	interpolate_curvature_after_goal	bool	false
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	lookahead_dist	double	0.6
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	lookahead_time	double	1.5
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	max_allowed_time_to_collision_up_to_carrot	double	1.0
@@ -670,30 +573,25 @@ nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	regulated
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	regulated_linear_scaling_min_speed	double	0.25
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	rotate_to_heading_angular_vel	double	1.8
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	rotate_to_heading_min_angle	double	0.785
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	stateful	bool	true
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	transform_tolerance	double	0.1
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_cancel_deceleration	bool	false
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_collision_detection	bool	true
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_cost_regulated_linear_velocity_scaling	bool	true
-nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_fixed_curvature_lookahead	bool	false
+nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_interpolation	bool	true
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_regulated_linear_velocity_scaling	bool	true
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_rotate_to_heading	bool	true
 nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController	use_velocity_scaled_lookahead_dist	bool	false
-nav2_rotation_shim_controller::RotationShimController	angular_disengage_threshold	double	0.3925
+nav2_rotation_shim_controller::RotationShimController	angular_disengage_threshold	double	0.785
 nav2_rotation_shim_controller::RotationShimController	angular_dist_threshold	double	0.785
 nav2_rotation_shim_controller::RotationShimController	closed_loop	bool	true
 nav2_rotation_shim_controller::RotationShimController	forward_sampling_distance	double	0.5
 nav2_rotation_shim_controller::RotationShimController	max_angular_accel	double	3.2
-nav2_rotation_shim_controller::RotationShimController	max_cost_threshold	double	254.0
 nav2_rotation_shim_controller::RotationShimController	max_robot_pose_search_dist	double	2.475
 nav2_rotation_shim_controller::RotationShimController	plugin	string
 nav2_rotation_shim_controller::RotationShimController	primary_controller	string
 nav2_rotation_shim_controller::RotationShimController	rotate_to_goal_heading	bool	false
 nav2_rotation_shim_controller::RotationShimController	rotate_to_heading_angular_vel	double	1.8
-nav2_rotation_shim_controller::RotationShimController	rotate_to_heading_once	bool	false
 nav2_rotation_shim_controller::RotationShimController	simulate_ahead_time	double	1.0
 nav2_rotation_shim_controller::RotationShimController	transform_tolerance	double	0.1
-nav2_rotation_shim_controller::RotationShimController	use_path_orientations	bool	false
 nav2_route::AdjustSpeedLimit	plugin	string
 nav2_route::AdjustSpeedLimit	speed_limit_topic	string	speed_limit
 nav2_route::AdjustSpeedLimit	speed_tag	string	speed_limit
@@ -741,103 +639,86 @@ nav2_route::TimeScorer	time_tag	string	abs_time_taken
 nav2_route::TimeScorer	weight	double	1.0
 nav2_route::TriggerEvent	plugin	string
 nav2_route::TriggerEvent	service_name	string
-nav2_smac_planner::SmacPlanner2D	allow_unknown	bool	true
-nav2_smac_planner::SmacPlanner2D	cost_travel_multiplier	double	1.0
-nav2_smac_planner::SmacPlanner2D	downsample_costmap	bool
-nav2_smac_planner::SmacPlanner2D	downsampling_factor	int	1
-nav2_smac_planner::SmacPlanner2D	max_iterations	int	1000000
-nav2_smac_planner::SmacPlanner2D	max_on_approach_iterations	int	1000
-nav2_smac_planner::SmacPlanner2D	max_planning_time	double	2.0
-nav2_smac_planner::SmacPlanner2D	plugin	string
-nav2_smac_planner::SmacPlanner2D	smoother.do_refinement	bool	true
-nav2_smac_planner::SmacPlanner2D	smoother.max_iterations	int	1000
-nav2_smac_planner::SmacPlanner2D	smoother.refinement_num	int	2
-nav2_smac_planner::SmacPlanner2D	smoother.tolerance	double	1e-10
-nav2_smac_planner::SmacPlanner2D	smoother.w_data	double	0.2
-nav2_smac_planner::SmacPlanner2D	smoother.w_smooth	double	0.3
-nav2_smac_planner::SmacPlanner2D	terminal_checking_interval	int	5000
-nav2_smac_planner::SmacPlanner2D	tolerance	double	0.125
-nav2_smac_planner::SmacPlanner2D	use_final_approach_orientation	bool	false
-nav2_smac_planner::SmacPlannerHybrid	allow_primitive_interpolation	bool	false
-nav2_smac_planner::SmacPlannerHybrid	allow_unknown	bool	true
-nav2_smac_planner::SmacPlannerHybrid	analytic_expansion_max_cost	double	200.0
-nav2_smac_planner::SmacPlannerHybrid	analytic_expansion_max_cost_override	bool	false
-nav2_smac_planner::SmacPlannerHybrid	analytic_expansion_max_length	double	3.0
-nav2_smac_planner::SmacPlannerHybrid	analytic_expansion_ratio	double	3.5
-nav2_smac_planner::SmacPlannerHybrid	angle_quantization_bins	int	72
-nav2_smac_planner::SmacPlannerHybrid	cache_obstacle_heuristic	bool	false
-nav2_smac_planner::SmacPlannerHybrid	change_penalty	double	0.0
-nav2_smac_planner::SmacPlannerHybrid	cost_penalty	double	2.0
-nav2_smac_planner::SmacPlannerHybrid	debug_visualizations	bool	false
-nav2_smac_planner::SmacPlannerHybrid	downsample_costmap	bool
-nav2_smac_planner::SmacPlannerHybrid	downsample_obstacle_heuristic	bool	true
-nav2_smac_planner::SmacPlannerHybrid	downsampling_factor	int	1
-nav2_smac_planner::SmacPlannerHybrid	lookup_table_size	double	20.0
-nav2_smac_planner::SmacPlannerHybrid	max_iterations	int	1000000
-nav2_smac_planner::SmacPlannerHybrid	max_on_approach_iterations	int	1000
-nav2_smac_planner::SmacPlannerHybrid	max_planning_time	double	5.0
-nav2_smac_planner::SmacPlannerHybrid	minimum_turning_radius	double	0.4
-nav2_smac_planner::SmacPlannerHybrid	motion_model_for_search	string	DUBIN
-nav2_smac_planner::SmacPlannerHybrid	non_straight_penalty	double	1.2
-nav2_smac_planner::SmacPlannerHybrid	plugin	string
-nav2_smac_planner::SmacPlannerHybrid	retrospective_penalty	double	0.015
-nav2_smac_planner::SmacPlannerHybrid	reverse_penalty	double	2.0
-nav2_smac_planner::SmacPlannerHybrid	smooth_path	bool
-nav2_smac_planner::SmacPlannerHybrid	smoother.do_refinement	bool	true
-nav2_smac_planner::SmacPlannerHybrid	smoother.max_iterations	int	1000
-nav2_smac_planner::SmacPlannerHybrid	smoother.refinement_num	int	2
-nav2_smac_planner::SmacPlannerHybrid	smoother.tolerance	double	1e-10
-nav2_smac_planner::SmacPlannerHybrid	smoother.w_data	double	0.2
-nav2_smac_planner::SmacPlannerHybrid	smoother.w_smooth	double	0.3
-nav2_smac_planner::SmacPlannerHybrid	terminal_checking_interval	int	5000
-nav2_smac_planner::SmacPlannerHybrid	tolerance	double	0.25
-nav2_smac_planner::SmacPlannerHybrid	use_quadratic_cost_penalty	bool	false
-nav2_smac_planner::SmacPlannerLattice	allow_reverse_expansion	bool	false
-nav2_smac_planner::SmacPlannerLattice	allow_unknown	bool	true
-nav2_smac_planner::SmacPlannerLattice	analytic_expansion_max_cost	double	200.0
-nav2_smac_planner::SmacPlannerLattice	analytic_expansion_max_cost_override	bool	false
-nav2_smac_planner::SmacPlannerLattice	analytic_expansion_max_length	double	3.0
-nav2_smac_planner::SmacPlannerLattice	analytic_expansion_ratio	double	3.5
-nav2_smac_planner::SmacPlannerLattice	cache_obstacle_heuristic	bool	false
-nav2_smac_planner::SmacPlannerLattice	change_penalty	double	0.05
-nav2_smac_planner::SmacPlannerLattice	cost_penalty	double	2.0
-nav2_smac_planner::SmacPlannerLattice	debug_visualizations	bool	false
-nav2_smac_planner::SmacPlannerLattice	lattice_filepath	string	/nav2_smac_planner/sample_primitives/5cm_resolution/0.5m_turning_radius/ackermann/output.json
-nav2_smac_planner::SmacPlannerLattice	lookup_table_size	double	20.0
-nav2_smac_planner::SmacPlannerLattice	max_iterations	int	1000000
-nav2_smac_planner::SmacPlannerLattice	max_on_approach_iterations	int	1000
-nav2_smac_planner::SmacPlannerLattice	max_planning_time	double	5.0
-nav2_smac_planner::SmacPlannerLattice	non_straight_penalty	double	1.05
-nav2_smac_planner::SmacPlannerLattice	plugin	string
-nav2_smac_planner::SmacPlannerLattice	retrospective_penalty	double	0.015
-nav2_smac_planner::SmacPlannerLattice	reverse_penalty	double	2.0
-nav2_smac_planner::SmacPlannerLattice	rotation_penalty	double	5.0
-nav2_smac_planner::SmacPlannerLattice	smooth_path	bool	true
-nav2_smac_planner::SmacPlannerLattice	smoother.do_refinement	bool	true
-nav2_smac_planner::SmacPlannerLattice	smoother.max_iterations	int	1000
-nav2_smac_planner::SmacPlannerLattice	smoother.refinement_num	int	2
-nav2_smac_planner::SmacPlannerLattice	smoother.tolerance	double	1e-10
-nav2_smac_planner::SmacPlannerLattice	smoother.w_data	double	0.2
-nav2_smac_planner::SmacPlannerLattice	smoother.w_smooth	double	0.3
-nav2_smac_planner::SmacPlannerLattice	terminal_checking_interval	int	5000
-nav2_smac_planner::SmacPlannerLattice	tolerance	double	0.25
+nav2_smac_planner/SmacPlanner2D	allow_unknown	bool	true
+nav2_smac_planner/SmacPlanner2D	cost_travel_multiplier	double	1.0
+nav2_smac_planner/SmacPlanner2D	downsample_costmap	bool
+nav2_smac_planner/SmacPlanner2D	downsampling_factor	int	1
+nav2_smac_planner/SmacPlanner2D	max_iterations	int	1000000
+nav2_smac_planner/SmacPlanner2D	max_on_approach_iterations	int	1000
+nav2_smac_planner/SmacPlanner2D	max_planning_time	double	2.0
+nav2_smac_planner/SmacPlanner2D	plugin	string
+nav2_smac_planner/SmacPlanner2D	smoother.do_refinement	bool	true
+nav2_smac_planner/SmacPlanner2D	smoother.max_iterations	int	1000
+nav2_smac_planner/SmacPlanner2D	smoother.tolerance	double	1e-10
+nav2_smac_planner/SmacPlanner2D	smoother.w_data	double	0.2
+nav2_smac_planner/SmacPlanner2D	smoother.w_smooth	double	0.3
+nav2_smac_planner/SmacPlanner2D	tolerance	double	0.125
+nav2_smac_planner/SmacPlanner2D	use_final_approach_orientation	bool	false
+nav2_smac_planner/SmacPlannerHybrid	allow_unknown	bool	true
+nav2_smac_planner/SmacPlannerHybrid	analytic_expansion_max_length	double	3.0
+nav2_smac_planner/SmacPlannerHybrid	analytic_expansion_ratio	double	3.5
+nav2_smac_planner/SmacPlannerHybrid	angle_quantization_bins	int	72
+nav2_smac_planner/SmacPlannerHybrid	cache_obstacle_heuristic	bool	false
+nav2_smac_planner/SmacPlannerHybrid	change_penalty	double	0.0
+nav2_smac_planner/SmacPlannerHybrid	cost_penalty	double	2.0
+nav2_smac_planner/SmacPlannerHybrid	downsample_costmap	bool
+nav2_smac_planner/SmacPlannerHybrid	downsampling_factor	int	1
+nav2_smac_planner/SmacPlannerHybrid	lookup_table_size	double	20.0
+nav2_smac_planner/SmacPlannerHybrid	max_iterations	int	1000000
+nav2_smac_planner/SmacPlannerHybrid	max_on_approach_iterations	int	1000
+nav2_smac_planner/SmacPlannerHybrid	max_planning_time	double	5.0
+nav2_smac_planner/SmacPlannerHybrid	minimum_turning_radius	double	0.4
+nav2_smac_planner/SmacPlannerHybrid	motion_model_for_search	string	DUBIN
+nav2_smac_planner/SmacPlannerHybrid	non_straight_penalty	double	1.2
+nav2_smac_planner/SmacPlannerHybrid	plugin	string
+nav2_smac_planner/SmacPlannerHybrid	retrospective_penalty	double	0.015
+nav2_smac_planner/SmacPlannerHybrid	reverse_penalty	double	2.0
+nav2_smac_planner/SmacPlannerHybrid	smooth_path	bool
+nav2_smac_planner/SmacPlannerHybrid	smoother.do_refinement	bool	true
+nav2_smac_planner/SmacPlannerHybrid	smoother.max_iterations	int	1000
+nav2_smac_planner/SmacPlannerHybrid	smoother.tolerance	double	1e-10
+nav2_smac_planner/SmacPlannerHybrid	smoother.w_data	double	0.2
+nav2_smac_planner/SmacPlannerHybrid	smoother.w_smooth	double	0.3
+nav2_smac_planner/SmacPlannerHybrid	tolerance	double	0.25
+nav2_smac_planner/SmacPlannerLattice	allow_reverse_expansion	bool	false
+nav2_smac_planner/SmacPlannerLattice	allow_unknown	bool	true
+nav2_smac_planner/SmacPlannerLattice	analytic_expansion_max_length	double	3.0
+nav2_smac_planner/SmacPlannerLattice	analytic_expansion_ratio	double	3.5
+nav2_smac_planner/SmacPlannerLattice	cache_obstacle_heuristic	bool	false
+nav2_smac_planner/SmacPlannerLattice	change_penalty	double	0.05
+nav2_smac_planner/SmacPlannerLattice	cost_penalty	double	2.0
+nav2_smac_planner/SmacPlannerLattice	lattice_filepath	string	/nav2_smac_planner/sample_primitives/5cm_resolution/0.5m_turning_radius/ackermann/output.json
+nav2_smac_planner/SmacPlannerLattice	lookup_table_size	double	20.0
+nav2_smac_planner/SmacPlannerLattice	max_iterations	int	1000000
+nav2_smac_planner/SmacPlannerLattice	max_on_approach_iterations	int	1000
+nav2_smac_planner/SmacPlannerLattice	max_planning_time	double	5.0
+nav2_smac_planner/SmacPlannerLattice	non_straight_penalty	double	1.05
+nav2_smac_planner/SmacPlannerLattice	plugin	string
+nav2_smac_planner/SmacPlannerLattice	retrospective_penalty	double	0.015
+nav2_smac_planner/SmacPlannerLattice	reverse_penalty	double	2.0
+nav2_smac_planner/SmacPlannerLattice	rotation_penalty	double	5.0
+nav2_smac_planner/SmacPlannerLattice	smooth_path	bool	true
+nav2_smac_planner/SmacPlannerLattice	smoother.do_refinement	bool	true
+nav2_smac_planner/SmacPlannerLattice	smoother.max_iterations	int	1000
+nav2_smac_planner/SmacPlannerLattice	smoother.tolerance	double	1e-10
+nav2_smac_planner/SmacPlannerLattice	smoother.w_data	double	0.2
+nav2_smac_planner/SmacPlannerLattice	smoother.w_smooth	double	0.3
+nav2_smac_planner/SmacPlannerLattice	tolerance	double	0.25
 nav2_smoother::SavitzkyGolaySmoother	do_refinement	bool	true
 nav2_smoother::SavitzkyGolaySmoother	plugin	string
 nav2_smoother::SavitzkyGolaySmoother	refinement_num	int	2
 nav2_smoother::SimpleSmoother	do_refinement	bool	true
 nav2_smoother::SimpleSmoother	max_its	int	1000
 nav2_smoother::SimpleSmoother	plugin	string
-nav2_smoother::SimpleSmoother	refinement_num	int	2
 nav2_smoother::SimpleSmoother	tolerance	double	1e-10
 nav2_smoother::SimpleSmoother	w_data	double	0.2
 nav2_smoother::SimpleSmoother	w_smooth	double	0.3
-nav2_theta_star_planner::ThetaStarPlanner	allow_unknown	bool	true
-nav2_theta_star_planner::ThetaStarPlanner	how_many_corners	int	8
-nav2_theta_star_planner::ThetaStarPlanner	plugin	string
-nav2_theta_star_planner::ThetaStarPlanner	terminal_checking_interval	int	5000
-nav2_theta_star_planner::ThetaStarPlanner	use_final_approach_orientation	bool	false
-nav2_theta_star_planner::ThetaStarPlanner	w_euc_cost	double	1.0
-nav2_theta_star_planner::ThetaStarPlanner	w_traversal_cost	double	2.0
+nav2_theta_star_planner/ThetaStarPlanner	allow_unknown	bool	true
+nav2_theta_star_planner/ThetaStarPlanner	how_many_corners	int	8
+nav2_theta_star_planner/ThetaStarPlanner	plugin	string
+nav2_theta_star_planner/ThetaStarPlanner	use_final_approach_orientation	bool	false
+nav2_theta_star_planner/ThetaStarPlanner	w_euc_cost	double	1.0
+nav2_theta_star_planner/ThetaStarPlanner	w_traversal_cost	double	2.0
 nav2_waypoint_follower::InputAtWaypoint	enabled	bool	true
 nav2_waypoint_follower::InputAtWaypoint	input_topic	string	input_at_waypoint/input
 nav2_waypoint_follower::InputAtWaypoint	plugin	string
@@ -882,31 +763,10 @@ opennav_docking::SimpleChargingDock	stall_velocity_threshold	double	1.0
 opennav_docking::SimpleChargingDock	use_battery_status	bool	true
 opennav_docking::SimpleChargingDock	use_external_detection_pose	bool	false
 opennav_docking::SimpleChargingDock	use_stall_detection	bool	false
-opennav_docking::SimpleNonChargingDock	docking_threshold	double	0.05
-opennav_docking::SimpleNonChargingDock	external_detection_rotation_pitch	double	1.57
-opennav_docking::SimpleNonChargingDock	external_detection_rotation_roll	double	-1.57
-opennav_docking::SimpleNonChargingDock	external_detection_rotation_yaw	double	0.0
-opennav_docking::SimpleNonChargingDock	external_detection_timeout	double	1.0
-opennav_docking::SimpleNonChargingDock	external_detection_translation_x	double	-0.2
-opennav_docking::SimpleNonChargingDock	external_detection_translation_y	double	0.0
-opennav_docking::SimpleNonChargingDock	filter_coef	double	0.1
-opennav_docking::SimpleNonChargingDock	plugin	string
-opennav_docking::SimpleNonChargingDock	staging_x_offset	double	-0.7
-opennav_docking::SimpleNonChargingDock	staging_yaw_offset	double	0.0
-opennav_docking::SimpleNonChargingDock	stall_effort_threshold	double	1.0
-opennav_docking::SimpleNonChargingDock	stall_joint_names	strings
-opennav_docking::SimpleNonChargingDock	stall_velocity_threshold	double	1.0
-opennav_docking::SimpleNonChargingDock	use_external_detection_pose	bool	false
-opennav_docking::SimpleNonChargingDock	use_stall_detection	bool	false
 planner_server	/bond_disable_heartbeat_timeout	bool	true
-planner_server	GridBased.plugin	string	nav2_navfn_planner::NavfnPlanner
-planner_server	action_server_result_timeout	double	10.0
-planner_server	autostart_node	bool	false
-planner_server	bond_heartbeat_period	double	0.1
-planner_server	costmap_update_timeout	double	1.0
+planner_server	GridBased.plugin	string	nav2_navfn_planner/NavfnPlanner
 planner_server	expected_planner_frequency	double	1.0
 planner_server	planner_plugins	strings	[GridBased]
-planner_server	start_type_description_service	bool	true
 plugin	dwb_core::DWBLocalPlanner
 plugin	dwb_critics::BaseObstacleCritic
 plugin	dwb_critics::GoalAlignCritic
@@ -924,18 +784,17 @@ plugin	mppi::critics::GoalAngleCritic
 plugin	mppi::critics::GoalCritic
 plugin	mppi::critics::ObstaclesCritic
 plugin	mppi::critics::PathAlignCritic
+plugin	mppi::critics::PathAlignLegacyCritic
 plugin	mppi::critics::PathAngleCritic
 plugin	mppi::critics::PathFollowCritic
 plugin	mppi::critics::PreferForwardCritic
 plugin	mppi::critics::TwirlingCritic
 plugin	mppi::critics::VelocityDeadbandCritic
-plugin	nav2_behaviors::AssistedTeleop
-plugin	nav2_behaviors::BackUp
-plugin	nav2_behaviors::DriveOnHeading
-plugin	nav2_behaviors::Spin
-plugin	nav2_behaviors::Wait
-plugin	nav2_bt_navigator::NavigateThroughPosesNavigator
-plugin	nav2_bt_navigator::NavigateToPoseNavigator
+plugin	nav2_behaviors/AssistedTeleop
+plugin	nav2_behaviors/BackUp
+plugin	nav2_behaviors/DriveOnHeading
+plugin	nav2_behaviors/Spin
+plugin	nav2_behaviors/Wait
 plugin	nav2_constrained_smoother/ConstrainedSmoother
 plugin	nav2_controller::PoseProgressChecker
 plugin	nav2_controller::PositionGoalChecker
@@ -947,14 +806,13 @@ plugin	nav2_costmap_2d::DenoiseLayer
 plugin	nav2_costmap_2d::InflationLayer
 plugin	nav2_costmap_2d::KeepoutFilter
 plugin	nav2_costmap_2d::ObstacleLayer
-plugin	nav2_costmap_2d::PluginContainerLayer
 plugin	nav2_costmap_2d::RangeSensorLayer
 plugin	nav2_costmap_2d::SpeedFilter
 plugin	nav2_costmap_2d::StaticLayer
 plugin	nav2_costmap_2d::VoxelLayer
 plugin	nav2_graceful_controller::GracefulController
 plugin	nav2_mppi_controller::MPPIController
-plugin	nav2_navfn_planner::NavfnPlanner
+plugin	nav2_navfn_planner/NavfnPlanner
 plugin	nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
 plugin	nav2_rotation_shim_controller::RotationShimController
 plugin	nav2_route::AdjustSpeedLimit
@@ -972,37 +830,28 @@ plugin	nav2_route::StartPoseOrientationScorer
 plugin	nav2_route::TimeMarker
 plugin	nav2_route::TimeScorer
 plugin	nav2_route::TriggerEvent
-plugin	nav2_smac_planner::SmacPlanner2D
-plugin	nav2_smac_planner::SmacPlannerHybrid
-plugin	nav2_smac_planner::SmacPlannerLattice
+plugin	nav2_smac_planner/SmacPlanner2D
+plugin	nav2_smac_planner/SmacPlannerHybrid
+plugin	nav2_smac_planner/SmacPlannerLattice
 plugin	nav2_smoother::SavitzkyGolaySmoother
 plugin	nav2_smoother::SimpleSmoother
-plugin	nav2_theta_star_planner::ThetaStarPlanner
+plugin	nav2_theta_star_planner/ThetaStarPlanner
 plugin	nav2_waypoint_follower::InputAtWaypoint
 plugin	nav2_waypoint_follower::PhotoAtWaypoint
 plugin	nav2_waypoint_follower::WaitAtWaypoint
 plugin	opennav_docking::SimpleChargingDock
-plugin	opennav_docking::SimpleNonChargingDock
 plugin	opennav_docking::TestFailureDock
 polygon	action_type	string
-polygon	angular_limit	double	0.5
 polygon	enabled	bool	true
 polygon	footprint_topic	string
-polygon	holonomic	bool
-polygon	linear_limit	double	0.5
-polygon	max_points	int
-polygon	min_points	int	4
-polygon	points	string
+polygon	max_points	int	3
+polygon	points	doubles
 polygon	polygon_pub_topic	string	Aapproach
-polygon	polygon_sub_topic	string
-polygon	polygon_subscribe_transient_local	bool	false
 polygon	radius	double
 polygon	simulation_time_step	double	0.1
 polygon	slowdown_ratio	double	0.5
-polygon	sources_names	strings	[scan, cloud, range, outline]
 polygon	time_before_collision	double	2.0
 polygon	type	string
-polygon	velocity_polygons	strings
 polygon	visualize	bool
 route_server	/bond_disable_heartbeat_timeout	bool	true
 route_server	AdjustSpeedLimit.plugin	string	nav2_route::AdjustSpeedLimit
@@ -1010,11 +859,8 @@ route_server	DistanceScorer.plugin	string	nav2_route::DistanceScorer
 route_server	DynamicEdgesScorer.plugin	string	nav2_route::DynamicEdgesScorer
 route_server	GeoJsonGraphFileLoader.plugin	string	nav2_route::GeoJsonGraphFileLoader
 route_server	ReroutingService.plugin	string	nav2_route::ReroutingService
-route_server	action_server_result_timeout	double	10.0
 route_server	aggregate_blocked_ids	bool	false
-route_server	autostart_node	bool	false
 route_server	base_frame	string	base_link
-route_server	bond_heartbeat_period	double	0.1
 route_server	boundary_radius_to_achieve_node	double	1.0
 route_server	costmap_topic	string	global_costmap/costmap_raw
 route_server	edge_cost_functions	strings	[DistanceScorer, DynamicEdgesScorer]
@@ -1036,31 +882,16 @@ route_server	radius_to_achieve_node	double	2.0
 route_server	route_frame	string	map
 route_server	smooth_corners	bool	false
 route_server	smoothing_radius	double	1.0
-route_server	start_type_description_service	bool	true
 route_server	tracker_update_rate	double	50.0
 smoother_server	/bond_disable_heartbeat_timeout	bool	true
-smoother_server	action_server_result_timeout	double	10.0
-smoother_server	autostart_node	bool	false
-smoother_server	bond_heartbeat_period	double	0.1
 smoother_server	costmap_topic	string	global_costmap/costmap_raw
 smoother_server	footprint_topic	string	global_costmap/published_footprint
 smoother_server	robot_base_frame	string	base_link
 smoother_server	simple_smoother.plugin	string	nav2_smoother::SimpleSmoother
 smoother_server	smoother_plugins	strings	[simple_smoother]
-smoother_server	start_type_description_service	bool	true
 smoother_server	transform_tolerance	double	0.1
-velocity_polygon	direction_end_angle	double
-velocity_polygon	direction_start_angle	double
-velocity_polygon	linear_max	double
-velocity_polygon	linear_min	double
-velocity_polygon	points	string
-velocity_polygon	theta_max	double
-velocity_polygon	theta_min	double
 velocity_smoother	/bond_disable_heartbeat_timeout	bool	true
-velocity_smoother	autostart_node	bool	false
-velocity_smoother	bond_heartbeat_period	double	0.1
 velocity_smoother	deadband_velocity	doubles	[0.0, 0.0, 0.0]
-velocity_smoother	enable_stamped_cmd_vel	bool	false
 velocity_smoother	feedback	string	OPEN_LOOP
 velocity_smoother	max_accel	doubles	[2.5, 0.0, 3.2]
 velocity_smoother	max_decel	doubles	[-2.5, 0.0, -3.2]
@@ -1070,17 +901,9 @@ velocity_smoother	odom_duration	double	0.1
 velocity_smoother	odom_topic	string	odom
 velocity_smoother	scale_velocities	bool	false
 velocity_smoother	smoothing_frequency	double	20.0
-velocity_smoother	stamp_smoothed_velocity_with_smoothing_time	bool	false
-velocity_smoother	start_type_description_service	bool	true
-velocity_smoother	use_realtime_priority	bool	false
 velocity_smoother	velocity_timeout	double	1.0
 waypoint_follower	/bond_disable_heartbeat_timeout	bool	true
-waypoint_follower	action_server_result_timeout	double	900.0
-waypoint_follower	autostart_node	bool	false
-waypoint_follower	bond_heartbeat_period	double	0.1
-waypoint_follower	global_frame_id	string	map
 waypoint_follower	loop_rate	int	20
-waypoint_follower	start_type_description_service	bool	true
 waypoint_follower	stop_on_failure	bool	true
 waypoint_follower	wait_at_waypoint.plugin	string	nav2_waypoint_follower::WaitAtWaypoint
 waypoint_follower	waypoint_task_executor_plugin	string	wait_at_waypoint

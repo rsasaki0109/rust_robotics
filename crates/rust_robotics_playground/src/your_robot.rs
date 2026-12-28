@@ -2,7 +2,7 @@
 //! over, what looks wrong, and a drive with it.
 
 use egui::Color32;
-use rust_robotics::navigation::nav2::check::{Check, Corrected, Known, Outcome};
+use rust_robotics::navigation::nav2::check::{Check, Corrected, Known, Moved, Outcome};
 use rust_robotics::navigation::nav2::Nav2Params;
 use rust_robotics_core::Point2D;
 
@@ -58,6 +58,10 @@ pub struct YourRobotDemo {
     shown: usize,
     params: Option<Nav2Params>,
     known: Known,
+    /// The version before, to see only what is different.
+    before: Option<Known>,
+    /// Defaults that are different then.
+    moved: Vec<Moved>,
     /// What Nav2 itself makes of the file.
     check: Option<Check>,
     /// The file with what is beyond doubt corrected, if there is any.
@@ -86,6 +90,8 @@ impl Default for YourRobotDemo {
             shown: 0,
             params: None,
             known: Known::default(),
+            before: None,
+            moved: vec![],
             check: None,
             corrected: None,
             saved: vec![],
@@ -102,6 +108,12 @@ impl Default for YourRobotDemo {
         demo.choose(Sample::Round);
         demo
     }
+}
+
+/// `Jazzy` for `jazzy`.
+fn capital(word: &str) -> String {
+    let (first, rest) = word.split_at(word.len().min(1));
+    first.to_uppercase() + rest
 }
 
 /// Whether this is a parameter file with something of Nav2 in it.
@@ -180,11 +192,8 @@ impl YourRobotDemo {
         self.shown = shown;
         self.sample = None;
         self.goal = None;
-        self.saved.clear();
+        self.look();
         let (name, text) = &self.found[shown];
-        self.check = Check::parse(text, &self.known).ok();
-        let corrected = Check::correct(text, &self.known).ok();
-        self.corrected = corrected.filter(|c| !c.changes.is_empty());
         match Nav2Params::parse(text) {
             Ok(params) => {
                 self.params = Some(params);
@@ -196,6 +205,63 @@ impl YourRobotDemo {
                 self.params = None;
                 self.error = Some(format!("{name}: {e}"));
             }
+        }
+    }
+
+    /// What the chosen version of Nav2 makes of the file.
+    fn look(&mut self) {
+        self.saved.clear();
+        self.moved.clear();
+        let text = &self.found[self.shown].1;
+        self.check = match &self.before {
+            None => Check::parse(text, &self.known).ok(),
+            Some(before) => Check::upgrade(text, before, &self.known).ok().map(|u| {
+                self.moved = u.moved;
+                u.check
+            }),
+        };
+        let corrected = Check::correct(text, &self.known).ok();
+        self.corrected = corrected.filter(|c| !c.changes.is_empty());
+    }
+
+    /// Which Nav2 it is for, and which it was before.
+    fn versions(&mut self, ui: &mut egui::Ui) {
+        let mut places = Vec::new();
+        let mut looks = false;
+        ui.horizontal_wrapped(|ui| {
+            for distro in Known::distros() {
+                let on = self.known.distro() == distro;
+                let chip = ui.selectable_label(on, capital(distro));
+                if chip.clicked() && !on {
+                    self.known = Known::of(distro).unwrap_or_default();
+                    self.before = None;
+                    looks = true;
+                }
+                places.push((format!("for-{distro}"), chip));
+            }
+        });
+        let older: Vec<_> = Known::distros()
+            .take_while(|d| *d != self.known.distro())
+            .collect();
+        if !older.is_empty() {
+            ui_kit::hint(ui, "Only what is different from:");
+            ui.horizontal_wrapped(|ui| {
+                for distro in older {
+                    let on = self.before.as_ref().is_some_and(|b| b.distro() == distro);
+                    let chip = ui.selectable_label(on, capital(distro));
+                    if chip.clicked() {
+                        self.before = Known::of(distro).filter(|_| !on);
+                        looks = true;
+                    }
+                    places.push((format!("from-{distro}"), chip));
+                }
+            });
+        }
+        for (name, response) in places {
+            self.place(name, &response);
+        }
+        if looks {
+            self.look();
         }
     }
 
@@ -308,12 +374,20 @@ impl YourRobotDemo {
 
     /// For those who stay with Nav2.
     fn for_nav2(&mut self, ui: &mut egui::Ui) {
-        let Some(check) = &self.check else { return };
+        if self.check.is_none() {
+            return;
+        }
         ui_kit::section(ui, "DOES NAV2 TAKE IT?");
+        self.versions(ui);
+        let Some(check) = &self.check else { return };
         let count = |o| check.findings.iter().filter(|f| f.outcome == o).count();
         if count(Outcome::Fails) + count(Outcome::Ignored) == 0 {
             let version = &check.version;
-            ui.colored_label(BETTER, format!("Yes, every setting: Nav2 {version}."));
+            let yes = match &self.before {
+                Some(_) => format!("As before, every setting: Nav2 {version}."),
+                None => format!("Yes, every setting: Nav2 {version}."),
+            };
+            ui.colored_label(BETTER, yes);
         }
         let mut places = Vec::new();
         for (outcome, title, color) in [
@@ -339,6 +413,18 @@ impl YourRobotDemo {
                 format!("{outcome:?}").to_lowercase(),
                 header.header_response,
             ));
+        }
+        if !self.moved.is_empty() {
+            let title = format!("Not in the file, other default: {}", self.moved.len());
+            let header = egui::CollapsingHeader::new(egui::RichText::new(title).color(MIND))
+                .id_salt("nav2_moved")
+                .show(ui, |ui| {
+                    for m in &self.moved {
+                        ui.label(&m.setting);
+                        ui_kit::hint(ui, &format!("{} instead of {}", m.now, m.before));
+                    }
+                });
+            places.push(("moved".to_owned(), header.header_response));
         }
         if !check.unchecked.is_empty() {
             let hint = format!("Not checked: {}", check.unchecked.join(", "));
@@ -476,6 +562,8 @@ impl YourRobotDemo {
         set("actions", format!("{{{}}}", places.join(",")));
         let check = self.check.as_ref().map(ToString::to_string);
         set("check", check.unwrap_or_default());
+        let moved: Vec<String> = self.moved.iter().map(ToString::to_string).collect();
+        set("moved", moved.join("\n"));
         set("saved", self.saved.join("\n"));
         let Some(params) = &self.params else {
             set("taken", String::new());
@@ -548,6 +636,16 @@ mod tests {
         let fixed = opened(vec![file("nav2.yaml", &fixed.text)]);
         assert_eq!(count(&fixed), (0, 0));
         assert_eq!(fixed.params.unwrap().config.controller.vx_max, 0.3);
+        // For another version, and only what is different there.
+        let mut demo = YourRobotDemo::default();
+        demo.choose(Sample::Mistakes);
+        demo.known = Known::of("lyrical").unwrap();
+        demo.look();
+        assert_eq!(demo.check.as_ref().unwrap().version, demo.known.version());
+        let all = count(&demo);
+        demo.before = Some(Known::default());
+        demo.look();
+        assert!(count(&demo).0 < all.0 && !demo.moved.is_empty());
         // Also where the drive cannot begin.
         let bad = "controller_server:\n  ros__parameters:\n    controller_frequency: often\n";
         let bad = opened(vec![file("bad.yaml", bad)]);

@@ -15,7 +15,7 @@ every result with the same code.
 | 2g. Plans that fail | same as 2b | `python3 scripts/parity/moveit_failures.py target/parity` |
 | 2h. Drives that fail | 2a, plus `ros-jazzy-nav2-bringup` | `python3 scripts/parity/nav2_stranded.py target/parity` |
 | 2i. Tasks that fail | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --failed` |
-| 2j. Parameter files | ROS 2 with all of Nav2 | `nav2_parameters.py` writes the table that `rr-nav --check` compares with; `nav2_check.py OUT.json FILE...` notes what Nav2 makes of files, and `nav2_mistakes.py FOLDER COUNT SEED FILE...` makes some with a mistake each |
+| 2j. Parameter files | ROS 2 Humble, Jazzy, Kilted or Lyrical with all of Nav2, one at a time or each in a container without network, since they would talk to each other | `nav2_parameters.py` writes the table that `rr-nav --check` compares with; `nav2_check.py OUT.json FILE...` notes what Nav2 makes of files, and `nav2_mistakes.py FOLDER COUNT SEED FILE...` makes some with a mistake each |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if

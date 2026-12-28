@@ -93,6 +93,20 @@ export async function checkYourRobot(page, shots, touch) {
   assert.match(d.nav2Check, /line 12, controller_server FollowPath\.vx_maxx: .* it is vx_max/);
   await shot('mistakes');
 
+  // Another Nav2, and what is different from the one before.
+  const checked = (pattern) => page.waitForFunction(
+    (p) => new RegExp(p).test(document.querySelector('canvas').dataset.nav2Check), pattern);
+  await press(page, 'for-lyrical', touch);
+  await checked('those of Nav2 1\\.5');
+  await press(page, 'from-jazzy', touch);
+  await page.waitForFunction(() => document.querySelector('canvas').dataset.nav2Moved !== '');
+  d = await state(page);
+  assert.doesNotMatch(d.nav2Check, /vx_maxx/);
+  assert.match(d.nav2Moved, /enable_stamped_cmd_vel: true instead of false/);
+  await shot('upgrade');
+  await press(page, 'for-jazzy', touch);
+  await checked('Stop it: 1, ignored: 2');
+
   // Nav2's file is saved without the mistakes, and drives.
   const saving = page.waitForEvent('download');
   await press(page, 'correct', touch);

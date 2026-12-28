@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """What Nav2 itself makes of parameter files, to compare with `rr-nav --check`.
 
-    source /opt/ros/jazzy/setup.bash
+    source /opt/ros/jazzy/setup.bash      # or of another version
     python3 scripts/parity/nav2_check.py OUT.json FILE...
 
-Starts and configures every server that a file has parameters for. Writes, for each file and node,
+Starts and configures every server that a file has parameters for, and activates the controller server. Writes, for each file and node,
 whether that worked, for its costmap as well, which a server does not tell of, the last errors if not, and the parameters that the node was given but never
 declared, which are those that it ignores without a word.
 """
@@ -38,9 +38,10 @@ import rclpy
 sys.path.insert(0, sys.argv[1])
 from lifecycle_msgs.srv import ChangeState, GetState
 from rcl_interfaces.srv import ListParameters
-from nav2_parameters import call
+from nav2_parameters import call, change, publish_frames
 rclpy.init()
 node = rclpy.create_node("asks_for_parameters")
+frames = publish_frames(node)
 request = ChangeState.Request()
 request.transition.id = 1
 found = {"configured": False, "declared": {}}
@@ -50,6 +51,11 @@ try:
         name = f"{of}/{of}" if of.endswith("costmap") else of
         state = call(node, GetState, f"/{name}/get_state", GetState.Request(), 5.0).current_state.label
         found["configured"] &= state == "inactive"
+    if sys.argv[2] == "controller_server" and found["configured"]:
+        # Some plugins only look at their settings now.
+        found["configured"] = change(node, sys.argv[2], 3, 15.0)
+    for of in sys.argv[3:]:
+        name = f"{of}/{of}" if of.endswith("costmap") else of
         found["declared"][of] = list(call(node, ListParameters, f"/{name}/list_parameters", ListParameters.Request(), 5.0).result.names)
 except RuntimeError as e:
     found["error"] = str(e)
@@ -70,7 +76,7 @@ def look(path, server, domain):
     environment = {**os.environ, "ROS_DOMAIN_ID": str(domain), "ROS_LOCALHOST_ONLY": "1"}
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(
-            [f"/opt/ros/jazzy/lib/{package}/{executable}", "--ros-args", "--params-file", path],
+            [f"/opt/ros/{os.environ['ROS_DISTRO']}/lib/{package}/{executable}", "--ros-args", "--params-file", path],
             stdout=log, stderr=subprocess.STDOUT, env=environment)
         ask = subprocess.Popen([sys.executable, "-c", ONE, os.path.dirname(os.path.abspath(__file__)), server, *nodes],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment, text=True)

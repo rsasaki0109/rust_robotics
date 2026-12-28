@@ -609,24 +609,71 @@ their point, quotes around them, the old way to write plugins, libraries that Na
 stays as it is, comments too. Look at what it lists: a setting that was ignored so far takes effect then.
 Whether a number is a sensible one it cannot know, and `026` it leaves to you.
 
-**Where the names are from:** Nav2 itself. `scripts/parity/nav2_parameters.py` starts every server with
-every plugin that comes with it, and asks for its parameters: about 950 names with their kinds and
-defaults, for Nav2 1.3.14 of ROS 2 Jazzy. For another version run it there and give its output to
-`--parameters`.
+### Another version, and before you change over
+
+`--nav2 VERSION` checks for the Nav2 of ROS 2 Humble (1.1.20), Jazzy (1.3.14, if nothing is said), Kilted
+(1.4.2) or Lyrical (1.5.4). With `--upgrade-from` it leaves out what is wrong already and shows only what is
+different; the page above has buttons for both. This is the file that TurtleBot 4 brings for Jazzy:
+
+```text
+$ rr-nav nav2.yaml --upgrade-from jazzy --nav2 lyrical
+Not in the file, and another default than before:
+  bt_navigator default_cancel_timeout: 50 instead of 20
+Nav2 does not start with these:
+  line 16, bt_navigator error_code_names: it is error_code_name_prefixes now, without _error_code at the end of each; the node does not start with the old one
+  line 62, controller_server FollowPath.motion_model: motion models are plugins in this version, and FollowPath.DiffDrive.plugin does not say which; the node does not start without DiffDrive: {plugin: "mppi::DiffDriveMotionModel"}
+Nav2 takes no notice of these, and does not say so:
+  line 10, bt_navigator action_server_result_timeout: Nav2 1.5.4 has no such setting, jazzy was the last with it
+  line 58, controller_server FollowPath.prune_distance: Nav2 has no such setting there; PathHandler has
+  ...
+```
+
+- A name that another version has is said to be of that one, not misspelt.
+- `--fix` also does what only has another name or form now: `error_code_names`, which keeps the BT navigator of Kilted from
+  starting, `local_costmap_topic`, plugins with `/` or `::`, the plugin that MPPI's motion model is in Lyrical, the
+  corners of a polygon.
+- Defaults that have changed are listed for what the file does not say, such as velocity commands
+  with a time stamp (`enable_stamped_cmd_vel`), which a base has to be ready for.
+- The same name can mean something else: `global_frame` of the behavior server. That is said, not changed.
+
+The 35 published files below, changed over without another look:
+
+| From, to | Servers that started before and do not any more | After `--fix` |
+|---|---|---|
+| Humble, Jazzy | 34, in 13 files | 0 |
+| Jazzy, Kilted | 16, in 16 files | 0 |
+| Kilted, Lyrical | 14, in 14 files | 0 |
+| Jazzy, Lyrical | 30, in 16 files | 0 |
+| Humble, Lyrical | 64, in 29 files | 0 |
+
+This is about starting, not about driving: whether the robot drives as well as before is to be tried.
+Behavior trees and code of your own are not looked at.
+
+### How it knows
+
+**Where the names are from:** Nav2 itself. `scripts/parity/nav2_parameters.py` starts every server of a version with
+every plugin that comes with it, and asks for its parameters: 900 to 1300 lines with names, kinds and
+defaults for each of the four. For another version run it there and give its output to
+`--parameters`. What a renamed setting is called now is from the migration guides of Nav2.
 
 **Against Nav2:** `scripts/parity/nav2_check.py` gives a file to Nav2's servers and notes which of
-them fail to configure and which of the given names they never declared.
+them do not start and which of the given names they never declared. All of it was done with all four versions:
 
 | Files | Starts or not: same answer | Names that Nav2 ignores: found |
 |---|---|---|
-| Those of the 9 packages above and of Nav2 itself, 285 servers | 283; the other two use plugins that were not installed | 284 of 284 |
-| 300 with one mistake made at random, never seen before | 299 | 452 of 452 |
-| 300 others, after correcting that | 297 | 329 of 373; the 44 are all of one file, whose list of critics was gone |
+| Those of the 9 packages above and of Nav2 itself, 275 servers | 273 each in Humble, Jazzy, Kilted and Lyrical; the other two use plugins that were not installed | 354 of 354, 267 of 267, 294 of 294, 278 of 278 |
+| 80 with one mistake made at random, never seen before | 80 each | 41 of 41, 29 of 29, 34 of 34, 37 of 37 |
 
-What was wrong in those four is corrected. Nothing was called ignored that Nav2 did read, where it can be told:
-the BT navigator lists whatever it is given, so for its names there is only the table.
+600 more files with a mistake had shown 4 wrong answers for Jazzy before, which are corrected, and 44 ignored names not
+found, all in one file whose list of critics is gone.
 
-**What came of it:** each of the 35 published files has at least one setting that Nav2 1.3.14 ignores, the
+**A mistake of ours:** the first version of this check called 7 settings ignored that Nav2 does read, among them
+`speed_limit_topic` of the speed filter and `flip_threshold` of the binary filter. Costmap filters only ask for
+these once they are active, and we had looked before that. None of the 35 files has one of them, so that the
+comparison did not show it. Now the servers are activated too. The BT navigator lists
+whatever it is given, so for its names there is only the table.
+
+**What came of it for Jazzy:** each of the 35 published files has at least one setting that Nav2 1.3.14 ignores, the
 one that comes with Nav2 too (`docking_server controller.simulation_step`, which is
 `simulation_time_step`). With 15 of them at least one server does not start; 7 of those are in folders
 for ROS 2 Humble, whose names for plugins Jazzy no longer takes, and 8 are not.

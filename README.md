@@ -31,6 +31,7 @@ to try in your browser.
 | It happened once on the robot and never again | [One file replays the drive](docs/nav2_parity.md#the-same-drive-again), without robot, simulator or ROS | Two recorded drives gave the same commands bit for bit |
 | Moving off Nav2 means setting up the robot again | [`rr-nav nav2_params.yaml`](docs/nav2_parity.md#with-the-parameters-of-nav2) takes its shape, limits and tolerances over, and lists what it does not | All 35 parameter files of 9 published packages read, 140 of 140 simulated drives with them arrived |
 | Nav2 ignores a misspelt setting and says nothing | [`rr-nav nav2_params.yaml --check`](docs/nav2_parity.md#staying-with-nav2-is-the-file-right) names the line and the right spelling, `--fix` corrects the file, and [so does this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2) | Each of 35 published files had such a setting, and 15 kept a server of Nav2 1.3.14 from starting; corrected, they start, but for 2 plugins that we did not have |
+| A newer ROS 2, and Nav2 does not start with the old file | `rr-nav nav2_params.yaml --upgrade-from jazzy --nav2 lyrical` [shows what is different](docs/nav2_parity.md#another-version-and-before-you-change-over), `--fix` corrects it; Humble to Lyrical | From Jazzy to Lyrical, 30 servers with 16 of those files no longer started; corrected, all 30 did |
 | A setup assistant before the first motion | [`rr-arm robot.urdf`](#your-arm-from-nothing-but-its-urdf), and it plans | Right arm chosen on 42 of 44 robots it had never seen, 0.3 s each |
 | The SRDF lets the robot hit itself | [It finds the pairs of links and corrects the file](docs/moveit_parity.md#an-srdf-that-misses-collisions), for MoveIt too | 13 of 59 published combinations had this |
 | Navigation takes a whole computer | One process | 30 MB on a map of 100 m x 100 m, Nav2 347 to 701 MB; 8 % of a core on one of 200 m, Nav2 122 % or more ([more](docs/nav2_parity.md#memory)) |
@@ -136,7 +137,8 @@ your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/READ
 ```
 
 **Staying with Nav2?** The same for its parameters, whose misspelt names it ignores without a word:
-[drop the file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2) and save it corrected, or add the
+[drop the file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2) and save it corrected, for
+Humble, Jazzy, Kilted or Lyrical, also before you change over from one to the other; or add the
 [GitHub Action](actions/check-nav2/README.md) `rsasaki0109/rust_robotics/actions/check-nav2@main`.
 
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),

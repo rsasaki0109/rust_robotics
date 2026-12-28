@@ -12,10 +12,19 @@ inputs:
       Parameter files, one a line. All in the workspace with parameters for a server of
       Nav2 by default.
     default: ""
+  nav2:
+    description: >-
+      The version of ROS 2 that Nav2 is for: humble, jazzy, kilted or lyrical.
+    default: ""
+  upgrade-from:
+    description: >-
+      Report only what is different with the version in nav2 than with this one, before
+      you change over.
+    default: ""
   parameters:
     description: >-
-      A file that scripts/parity/nav2_parameters.py wrote, for another version of Nav2
-      than that of ROS 2 Jazzy.
+      A file that scripts/parity/nav2_parameters.py wrote, for a version of Nav2 that is
+      not one of those.
     default: ""
   strict:
     description: Whether settings that Nav2 ignores let the check fail as well.
@@ -55,5 +64,7 @@ runs:
       env:
         CHECK_PROGRAM: rr-nav
         CHECK_FILES: ${{ inputs.files }}
+        CHECK_NAV2: ${{ inputs.nav2 }}
+        CHECK_UPGRADE_FROM: ${{ inputs.upgrade-from }}
         CHECK_PARAMETERS: ${{ inputs.parameters }}
         CHECK_STRICT: ${{ inputs.strict }}

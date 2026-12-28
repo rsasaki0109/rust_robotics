@@ -25,17 +25,48 @@ fn on_github(file: &Path) -> Option<String> {
     Some(name.replace(',', "%2C"))
 }
 
+/// Which Nav2 the files are for.
+#[derive(Debug, Default)]
+pub struct Versions {
+    pub nav2: Option<String>,
+    /// The one before, to look only at what is different.
+    pub from: Option<String>,
+    /// A table of another one.
+    pub parameters: Option<PathBuf>,
+}
+
+fn version(name: &str) -> Result<Known> {
+    let known = Known::of(name);
+    known.ok_or_else(|| {
+        let all: Vec<&str> = Known::distros().collect();
+        format!(
+            "there is no Nav2 for '{name}' here, only {}",
+            all.join(", ")
+        )
+        .into()
+    })
+}
+
 /// Whether all is well; an error if a file could not be looked at.
 pub fn check(
     files: &[PathBuf],
-    parameters: Option<&Path>,
+    versions: &Versions,
     strict: bool,
     fix: Option<&Path>,
 ) -> Result<bool> {
-    let known = match parameters {
-        Some(file) => Known::parse(&std::fs::read_to_string(file)?)?,
-        None => Known::default(),
+    let known = match (&versions.parameters, &versions.nav2) {
+        (Some(_), Some(_)) => return Err("--parameters and --nav2 are two versions".into()),
+        (Some(file), None) => Known::parse(&std::fs::read_to_string(file)?)?,
+        (None, Some(name)) => version(name)?,
+        (None, None) => Known::default(),
     };
+    let from = versions.from.as_deref().map(version).transpose()?;
+    if from.is_some() && versions.nav2.is_none() && versions.parameters.is_none() {
+        return Err("--upgrade-from needs --nav2 with the new version".into());
+    }
+    if from.as_ref().is_some_and(|f| f.distro() == known.distro()) {
+        return Err("--nav2 and --upgrade-from are the same version".into());
+    }
     let github = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
     let mut summary = String::new();
     let (mut well, mut failed) = (true, 0);
@@ -43,7 +74,15 @@ pub fn check(
         let name = plain(&file.display().to_string());
         let looked = std::fs::read_to_string(file).map_err(|e| e.to_string());
         let text = looked.as_ref().cloned().unwrap_or_default();
-        let looked = looked.and_then(|t| Check::parse(&t, &known).map_err(|e| e.to_string()));
+        let mut moved = String::new();
+        let looked = looked.and_then(|t| {
+            let Some(from) = &from else {
+                return Check::parse(&t, &known).map_err(|e| e.to_string());
+            };
+            let upgrade = Check::upgrade(&t, from, &known).map_err(|e| e.to_string())?;
+            moved = upgrade.defaults();
+            Ok(upgrade.check)
+        });
         println!("{name}:");
         let _ = writeln!(summary, "\n### {}\n", name.replace('<', "&lt;"));
         let mut check = match looked {
@@ -55,7 +94,7 @@ pub fn check(
                 continue;
             }
         };
-        println!("{check}\n");
+        println!("{moved}{check}\n");
         if let Some(out) = fix {
             let corrected = Check::correct(&text, &known)?;
             std::fs::write(out, &corrected.text).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -70,6 +109,9 @@ pub fn check(
         well &= check.count(Outcome::Fails) == 0 && !(strict && check.count(Outcome::Ignored) > 0);
         if !github {
             continue;
+        }
+        for line in moved.lines() {
+            let _ = writeln!(summary, "- {}", plain(line.trim()).replace('<', "&lt;"));
         }
         let place = on_github(file);
         if !check.findings.is_empty() {

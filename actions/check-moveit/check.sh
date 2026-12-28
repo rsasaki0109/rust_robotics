@@ -139,6 +139,8 @@ check_nav2() {
   cd "$workspace"
   local options=(--check)
   [[ "${CHECK_STRICT:-false}" == "true" ]] && options=(--strict)
+  [[ -n "${CHECK_NAV2:-}" ]] && options+=(--nav2 "$CHECK_NAV2")
+  [[ -n "${CHECK_UPGRADE_FROM:-}" ]] && options+=(--upgrade-from "$CHECK_UPGRADE_FROM")
   [[ -n "${CHECK_PARAMETERS:-}" ]] && options+=(--parameters "$CHECK_PARAMETERS")
   local files=() file given="${CHECK_FILES:-}"
   if [[ -n "${given//[[:space:]]/}" ]]; then
