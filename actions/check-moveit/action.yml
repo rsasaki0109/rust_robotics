@@ -19,6 +19,16 @@ inputs:
       More folders with packages that robots are described in, one a line. Those in
       the workspace and in /opt/ros are found without.
     default: ""
+  ros:
+    description: >-
+      The version of ROS 2 that the YAML files are for: humble, jazzy, kilted or lyrical.
+      Jazzy by default.
+    default: ""
+  upgrade-from:
+    description: >-
+      Report only what is wrong in the YAML files with the version in ros and was not with
+      this one, before you change over.
+    default: ""
   strict:
     description: Whether warnings let the check fail as well.
     default: "false"
@@ -61,4 +71,6 @@ runs:
       env:
         CHECK_CONFIG: ${{ inputs.config }}
         CHECK_PACKAGES: ${{ inputs.packages }}
+        CHECK_ROS: ${{ inputs.ros }}
+        CHECK_UPGRADE_FROM: ${{ inputs.upgrade-from }}
         CHECK_STRICT: ${{ inputs.strict }}

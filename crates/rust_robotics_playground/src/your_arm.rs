@@ -14,7 +14,7 @@ use rust_robotics::manipulation::constrained::{
 use rust_robotics::manipulation::explain::{ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
 use rust_robotics::manipulation::moveit::{self, MoveItError, MoveItFiles};
-use rust_robotics::manipulation::moveit_check::{Check, Config};
+use rust_robotics::manipulation::moveit_check::{Check, Config, Distro};
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::sample_robots::{arm6_with_fingers, ARM6_URDF};
 use rust_robotics::manipulation::setup::{
@@ -227,6 +227,8 @@ pub struct YourArmDemo {
     moveit: Option<MoveItFiles>,
     /// Its YAML files and what is wrong with them.
     config: Option<(Config, Check)>,
+    /// The version of ROS 2 that they are for, and the one that they were for.
+    distros: (Distro, Option<Distro>),
     /// The group in them that was chosen.
     group: Option<String>,
     /// First and last link that were chosen.
@@ -276,6 +278,7 @@ impl Default for YourArmDemo {
             lacking: Vec::new(),
             moveit: None,
             config: None,
+            distros: Default::default(),
             group: None,
             links: None,
             setup: None,
@@ -685,10 +688,10 @@ impl YourArmDemo {
         };
         let checked = self.moveit.as_ref().and_then(|moveit| {
             let config = Config::read_in_files(moveit, &self.files).ok()?;
-            let check = config.check();
-            Some((config, check)).filter(|(config, _)| !config.files.files.is_empty())
+            Some((config, Check::default())).filter(|(config, _)| !config.files.files.is_empty())
         });
         self.config = checked;
+        self.check_files();
         let begin = web_time::Instant::now();
         let setup = ArmSetup::from_files(&self.files, &self.urdf, &config);
         self.took = begin.elapsed();
@@ -994,7 +997,7 @@ impl YourArmDemo {
         crate::ui_kit::how_it_works(
             ui,
             "urdf_how",
-            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer. The YAML files of a *_moveit_config are compared with the robot, with each other and with the names that MoveIt and ros2_control of ROS 2 Jazzy read. A xacro file is made into a URDF here as well, without ROS or Python.",
+            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer. The YAML files of a *_moveit_config are compared with the robot, with each other and with the names that MoveIt and ros2_control read, of the version of ROS 2 that you choose. A xacro file is made into a URDF here as well, without ROS or Python.",
         );
     }
 
@@ -1401,12 +1404,60 @@ impl YourArmDemo {
         }
     }
 
+    /// What the chosen version of MoveIt makes of the YAML files.
+    fn check_files(&mut self) {
+        let (now, before) = self.distros;
+        if let Some((config, check)) = &mut self.config {
+            config.distro = now;
+            *check = match before {
+                Some(before) => config.upgrade(before),
+                None => config.check(),
+            };
+        }
+    }
+
+    /// Which version of ROS 2 the files are for, and which it was before.
+    fn versions(&mut self, ui: &mut egui::Ui) {
+        let was = self.distros;
+        let (now, before) = was;
+        ui.horizontal_wrapped(|ui| {
+            for distro in Distro::ALL {
+                let chip = ui.selectable_label(now == distro, distro.to_string());
+                if chip.clicked() && now != distro {
+                    self.distros = (distro, None);
+                }
+                self.replay.place(format!("for-{}", distro.name()), &chip);
+            }
+        });
+        if now > Distro::ALL[0] {
+            hint(ui, "Only what is different from:");
+            ui.horizontal_wrapped(|ui| {
+                for distro in Distro::ALL.into_iter().filter(|d| *d < now) {
+                    let on = before == Some(distro);
+                    let chip = ui.selectable_label(on, distro.to_string());
+                    if chip.clicked() {
+                        self.distros.1 = (!on).then_some(distro);
+                    }
+                    self.replay.place(format!("from-{}", distro.name()), &chip);
+                }
+            });
+        }
+        if self.distros != was {
+            self.saved = None;
+            self.check_files();
+        }
+    }
+
     /// What is wrong with the YAML files for MoveIt.
     fn config_ui(&mut self, ui: &mut egui::Ui) {
+        if self.config.is_none() {
+            return;
+        }
+        section(ui, "YOUR MOVEIT FILES");
+        self.versions(ui);
         let Some((config, check)) = &self.config else {
             return;
         };
-        section(ui, "YOUR MOVEIT FILES");
         let name = |part| {
             let file = config.files.get(part);
             let name = file.and_then(|file| file.path.file_name());
@@ -1427,14 +1478,23 @@ impl YourArmDemo {
             self.replay.place(format!("config-{k}"), &line);
         }
         if check.findings.is_empty() {
-            hint(ui, "MoveIt can do with them as they are.");
+            hint(
+                ui,
+                match self.distros.1 {
+                    Some(_) => "Nothing in them has to change.",
+                    None => "MoveIt can do with them as they are.",
+                },
+            );
         } else if check.findings.iter().any(|f| f.fix.is_some()) {
             let fix = ui.button("Save the files put right").on_hover_text(
                 "Only what leaves no doubt is changed. All else stays as it is, comments too",
             );
             self.replay.place("fix_config", &fix);
             if fix.clicked() {
-                let now = config.correct();
+                let now = match self.distros.1 {
+                    Some(before) => config.correct_from(before),
+                    None => config.correct(),
+                };
                 let mut said = Vec::new();
                 for file in config.changed(&now) {
                     let name = file.path.file_name().unwrap_or_default().to_string_lossy();

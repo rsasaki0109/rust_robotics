@@ -375,7 +375,7 @@ ros2_controllers.yaml:16: warning: arm_controller.constraints.goal_tme: this con
 | `moveit_controllers.yaml` | joints that no controller moves, types and names of actions, controllers without a section |
 | `ros2_controllers.yaml` | types, interfaces, settings of each controller, joints that differ from those of `moveit_controllers.yaml` |
 
-What MoveIt 2.12 makes of such mistakes, tried out one by one:
+What MoveIt 2.12 of ROS 2 Jazzy makes of such mistakes, tried out one by one:
 
 - **`max_velocity: 1` instead of `1.0`** ends `move_group` right after its start; so do `"1.0"`, and `max_solver_iterations: 100.0`
   the other way round.
@@ -383,7 +383,7 @@ What MoveIt 2.12 makes of such mistakes, tried out one by one:
 - **`longest_valid_segment_fraction: 1`** is left out, and with a point, `1.0`, MoveIt plans through collisions and then refuses its own path.
 - **A misspelt name of a setting** is ignored without a word. So is `has_position_limits: false`: positions count all the same.
 - **One joint more or fewer in one of the two controller files:** the controller refuses each motion.
-- **`planning_plugin` and adapters in one text, as in Humble and Iron:** `move_group` ends. `--fix` writes the lists for Jazzy.
+- **`planning_plugin` and adapters in one text, as in Humble and Iron:** `move_group` ends. `--fix` writes the lists for Jazzy and later.
 
 `--fix FOLDER` writes the files with what is beyond doubt corrected; comments and all else stay, and your files are left alone. Limits that are missing are left to you, as only you know the arm.
 The [GitHub Action](../actions/check-moveit/README.md) looks at the same files and marks the lines, and the
@@ -412,8 +412,53 @@ simulated hardware, asks for inverse kinematics, plans and moves, and notes whic
 - **Corrected files:** of all these `--fix` changed 241, and 234 had nothing left to do by hand. 208 of them then said the same as the good files; the other 26 went
   back to MoveIt, and all started and moved. Two corrections did harm or were the wrong way round when we tried that first, and are not made any more.
 
-**What it cannot know:** only ROS 2 Jazzy (MoveIt 2.12.4) was tried; in Humble and Iron the plugins of `ompl_planning.yaml` are written in another way. Solvers, planners and controllers of your own are named
-and left alone. What launch files change is not seen, but for `planning_plugin` and `planning_plugins`. Whether limits are right for the arm, it cannot say. Sensors, Pilz, STOMP and CHOMP files are not looked at.
+**What it cannot know:** Iron, Rolling and older versions were not tried. Solvers, planners and controllers of your own are named
+and left alone. What launch files change is not seen, but for `planning_plugin`, `planning_plugins` and the spawner. Whether limits are right for the arm, it cannot say. Sensors, Pilz, STOMP and CHOMP files are not looked at.
+
+### Another version of MoveIt, and before you change over
+
+`--ros humble|jazzy|kilted|lyrical` checks the YAML files for that version (MoveIt 2.5.10, 2.12.4, 2.14.3 and 2.15.2; Jazzy without it).
+With `--upgrade-from` it leaves out what is wrong already and shows only what the new version changes:
+
+```text
+$ rr-arm my_moveit_config --ros lyrical --upgrade-from humble --fix fixed
+ompl_planning.yaml:1: error: planning_plugin: is planning_plugins since ROS 2 Jazzy, and a list: move_group ends right after its start
+ompl_planning.yaml:2: error: request_adapters: since ROS 2 Jazzy these are lists with other names, and what works on the result is in response_adapters ...
+ros2_controllers.yaml:10: error: hand_controller.type: there is no position_controllers/GripperActionController in ROS 2 Lyrical, only in Humble and Jazzy ...
+```
+
+What is different, each tried out with the real programs:
+
+| From | To | |
+|---|---|---|
+| Humble | Jazzy or later | `planning_plugin` and adapters are lists with other names; the old ones end `move_group` |
+| Humble | Jazzy or later | without acceleration limits nothing can be planned, where Humble took 1 rad/s² |
+| Humble | Jazzy or later | `path_tolerance`, `resample_dt` and `min_angle_change` are read from `totg.`; the LMA solver is gone |
+| Jazzy | Kilted or later | `position_controllers/GripperActionController` is gone. The parallel one takes its place, if MoveIt says `ParallelGripperCommand` in the other file as well |
+| Kilted | Lyrical | controllers do not get the file that `ros2_control_node` was given: the spawner needs `--param-file`. This is told, not corrected, as it is in your launch files |
+
+`--fix` changes both files for the gripper at once. The way back to an older version works too. The action has the inputs `ros` and `upgrade-from`, the
+[Your Arm page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) a choice of versions, programs `Config::distro` and `Config::upgrade`.
+
+**Against MoveIt,** with the Panda, as above but in every version:
+
+| Files | Same answer |
+|---|---|
+| Made on purpose, for Humble, Kilted and Lyrical (97, 105 and 105) | 86, 99 and 99 |
+| 40 for each of the four versions with one or two random mistakes, never seen before | 35 Humble, 36 Jazzy, 37 Kilted, 38 Lyrical |
+| Good files changed over with `--fix`: Humble to each of the other three, Jazzy to Kilted and Lyrical, and Jazzy back to Humble | all 6 start, plan and move |
+
+- **Where they differ, the check says more,** but for four: three are the wrapped `kinematics.yaml` of above, once in each version, and one is a `max_jerk` that is switched off. The others are mistakes that MoveIt
+  does not mention, such as in a planner that was not used. Among the random ones, everything that broke was called an error, and nothing that worked.
+- **120 random files before those** showed what the check did not know yet, in all versions: adapters without `AddTimeOptimalParameterization`, a value
+  that is missing in `ros2_controllers.yaml`, and interfaces that do not go together, such as velocity without position. They are rules now, so that these files count for nothing here.
+- **Corrected files:** `--fix` changed 412 of all these, those 120 among them. 10 had something left to do by hand, 335 said the same as the good files, and the other 67 went back to MoveIt, where all started and moved.
+
+**Published packages:** of the 16 for Jazzy from above, 4 cannot use their gripper in Kilted as they are, the Panda and three of Kinova. In Lyrical it is these and 3 more, whose launch files start controllers without `--param-file`.
+We started the controllers of the Kinova Gen3 lite with simulated hardware: in Kilted and Lyrical its gripper was not loaded, and after `--fix` it was.
+
+**What it cannot know:** `effort_controllers/GripperActionController` is not replaced, as the new controller gives a position to the hardware. Launch files, the URDF
+and your own C++ or Python code can need changes that are not looked at.
 
 ### An SRDF that misses collisions
 

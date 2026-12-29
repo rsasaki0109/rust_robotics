@@ -51,9 +51,19 @@ Links that cannot touch on the real arm, whatever their shapes say, are left alo
 |---|---|
 | `config` | folders or SRDF files, one a line, with the arguments of their xacro files; everything in the repository by default |
 | `packages` | more folders with packages that robots are described in, one a line |
+| `ros` | the version of ROS 2 that the YAML files are for: `humble`, `jazzy` (without this), `kilted` or `lyrical` |
+| `upgrade-from` | report only what is wrong in the YAML files with `ros` and was not with this version, before you change over |
 | `strict` | `true` lets warnings fail as well |
 
-The files are read as MoveIt 2.12 of ROS 2 Jazzy does; for older versions, `ompl_planning.yaml` is written in another way.
+To see what the next version of ROS 2 will not take, without stopping anybody yet:
+
+```yaml
+      - uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+        continue-on-error: true
+        with:
+          ros: lyrical
+          upgrade-from: jazzy
+```
 
 The output `fixed` is a folder with the SRDF and YAML files as they should be, as far as there is no doubt. This is a robot whose xacro
 file wants to know which one it is and whose description is in another repository, and keeps those files:
@@ -86,6 +96,7 @@ CI, or your own computer, can do the same with Rust:
 cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
 rr-arm my_moveit_config --check                      # ends with 1 if something is wrong, with 2 if it cannot be read
 rr-arm my_moveit_config --check --fix-srdf fixed --fix fixed    # and writes the files as they should be
+rr-arm my_moveit_config --ros lyrical --upgrade-from jazzy      # what will be wrong with a newer ROS 2
 ```
 
 How it looks, what came of it for 59 published configurations and what it cannot know:

@@ -2,7 +2,7 @@
 """Makes the list of names that `rr-arm --check` knows of, from an installed MoveIt and ros2_control.
 
     source /opt/ros/jazzy/setup.bash
-    python3 scripts/parity/moveit_parameters.py > crates/rust_robotics_manipulation/src/moveit_check/names.tsv
+    python3 scripts/parity/moveit_parameters.py > crates/rust_robotics_manipulation/src/moveit_check/names/jazzy.tsv
 
 Each line has an owner, a name and a kind, with tabs between: the settings of the solver, of the controllers and of the
 controller manager as they are in their own headers (`*` stands for the name of a joint), those of each planner as
@@ -14,12 +14,24 @@ import glob
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 import yaml
 
-ROOT = "/opt/ros/jazzy"
+DISTRO = os.environ["ROS_DISTRO"]
+ROOT = f"/opt/ros/{DISTRO}"
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Seen with moveit_config_check.py, which notes what is asked for.
+HUMBLE = {
+    "kdl_kinematics_plugin/KDLKinematicsPlugin": [
+        ("epsilon", "double"),
+        ("max_solver_iterations", "integer"),
+        ("orientation_vs_position", "double"),
+        ("position_only_ik", "bool"),
+    ],
+    "controller_manager": [("update_rate", "integer")],
+}
 KINDS = {"double": "double", "bool": "bool", "int64_t": "integer", "std::string": "string"}
 
 
@@ -64,7 +76,9 @@ def names(header):
 
 def plugins(base):
     """All that are installed for a base class."""
-    for file in sorted(glob.glob(f"{ROOT}/share/*/*.xml")):
+    for file in sorted(glob.glob(f"{ROOT}/share/*/*.xml") + glob.glob(f"{ROOT}/share/pilz*/plugins/*.xml")):
+        if "diff_drive" in file:  # Not for arms.
+            continue
         for one in re.finditer(r"<class\b([^>]*)>", open(file, errors="replace").read()):
             of = dict(re.findall(r'(\w+)="([^"]*)"', one[1]))
             if of.get("base_class_type") == base:
@@ -81,12 +95,13 @@ def planners():
 
 
 def main():
-    print("# Made by scripts/parity/moveit_parameters.py from ROS 2 Jazzy. Do not change by hand.")
+    print(f"# Made by scripts/parity/moveit_parameters.py from ROS 2 {DISTRO.capitalize()}. Do not change by hand.")
     for owner, header in [
         ("kdl_kinematics_plugin/KDLKinematicsPlugin", "moveit_kinematics/kdl_kinematics_parameters"),
         ("controller_manager", "controller_manager/controller_manager_parameters"),
         ("joint_trajectory_controller/JointTrajectoryController", "joint_trajectory_controller/joint_trajectory_controller_parameters"),
         ("position_controllers/GripperActionController", "gripper_controllers/gripper_action_controller_parameters"),
+        ("parallel_gripper_action_controller/GripperActionController", "parallel_gripper_controller/parallel_gripper_action_controller_parameters"),
         ("joint_state_broadcaster/JointStateBroadcaster", "joint_state_broadcaster/joint_state_broadcaster_parameters"),
         ("forward_command_controller/ForwardCommandController", "forward_command_controller/forward_command_controller_parameters"),
     ]:
@@ -96,11 +111,17 @@ def main():
                     print(owner, name, kind, sep="\t")
                 break
         else:
-            raise SystemExit(f"no {header}")
+            # These do not say themselves what they read in Humble; others are not there at all.
+            if DISTRO == "humble" and owner in HUMBLE:
+                for name, kind in HUMBLE[owner]:
+                    print(owner, name, kind, sep="\t")
+            else:
+                print(f"no {header}", file=sys.stderr)
     for owner, base in [
         ("solver", "kinematics::KinematicsBase"),
         ("planner", "planning_interface::PlannerManager"),
         ("request_adapter", "planning_interface::PlanningRequestAdapter"),
+        ("request_adapter", "planning_request_adapter::PlanningRequestAdapter"),
         ("response_adapter", "planning_interface::PlanningResponseAdapter"),
         ("manager", "moveit_controller_manager::MoveItControllerManager"),
         ("controller", "controller_interface::ControllerInterface"),

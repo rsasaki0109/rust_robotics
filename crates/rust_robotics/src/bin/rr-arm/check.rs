@@ -63,12 +63,17 @@ fn in_config(options: &Options) -> Result<(Vec<Problem>, Vec<&'static str>)> {
     let Some(found) = &options.found else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let config = Config::read(found, &options.setup.package_dirs)?;
+    let mut config = Config::read(found, &options.setup.package_dirs)?;
+    config.distro = options.ros;
     if let Some(folder) = &options.fix_all {
-        super::fix_config(folder, &config)?;
+        super::fix_config(folder, &config, options.upgrade_from)?;
     }
     let path = |part| config.files.get(part).map(|file| file.path.clone());
-    let problems = config.check().findings.into_iter().map(|finding| Problem {
+    let check = match options.upgrade_from {
+        Some(from) => config.upgrade(from),
+        None => config.check(),
+    };
+    let problems = check.findings.into_iter().map(|finding| Problem {
         severity: finding.severity,
         file: path(finding.part).unwrap_or_default(),
         line: Some(finding.line),
@@ -82,6 +87,10 @@ fn in_config(options: &Options) -> Result<(Vec<Problem>, Vec<&'static str>)> {
 fn problems(options: &Options) -> Result<(Vec<Problem>, usize, Vec<&'static str>)> {
     let (urdf, _) = read(options)?;
     let (mut problems, parts) = in_config(options)?;
+    if options.upgrade_from.is_some() {
+        // The robot is the same with every version.
+        return Ok((problems, 0, parts));
+    }
     let mut setup = ArmSetup::from_urdf_str(&urdf, &options.file, &options.setup);
     let broken = |p: &Problem| p.severity == Severity::Error;
     if setup.is_err() && options.setup.joint_limits.is_some() && problems.iter().any(broken) {
@@ -269,6 +278,14 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
         }
     }
     let mut report = Report::new();
+    if let Some(from) = options.upgrade_from {
+        let what = format!(
+            "What changes in the YAML files for MoveIt from ROS 2 {from} to {}:",
+            options.ros
+        );
+        println!("{what}");
+        let _ = writeln!(report.summary, "{what}");
+    }
     let mut looked_at = Vec::new();
     let (mut errors, mut warnings, mut failed) = (0, 0, 0);
     for mut one in all {

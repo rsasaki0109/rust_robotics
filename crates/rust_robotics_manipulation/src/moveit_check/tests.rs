@@ -105,11 +105,11 @@ fn config(part: Part, from: &str, to: &str) -> Config {
             text,
         }
     });
-    Config {
-        files: ConfigFiles::new(files.to_vec()),
-        model: RobotModel::from_urdf_str(&arm6_with_fingers()).unwrap(),
-        srdf: Srdf::parse(SRDF).unwrap(),
-    }
+    Config::new(
+        ConfigFiles::new(files.to_vec()),
+        RobotModel::from_urdf_str(&arm6_with_fingers()).unwrap(),
+        Srdf::parse(SRDF).unwrap(),
+    )
 }
 
 /// That it is found, and that the file is as it was with its fix.
@@ -489,4 +489,300 @@ fn broken_files_do_no_harm() {
             assert!(after.check.count(Error) <= before.count(Error));
         }
     }
+}
+
+const OLD_OMPL: &str = "\
+planning_plugin: ompl_interface/OMPLPlanner
+request_adapters: >-
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/FixWorkspaceBounds
+";
+const GRIPPER: &str = "position_controllers/GripperActionController";
+const PARALLEL: &str = "parallel_gripper_action_controller/GripperActionController";
+
+/// The good files, with a gripper of its time.
+fn files_for(distro: Distro) -> Config {
+    let (ompl, _) = OMPL.split_once("planner_configs:").unwrap();
+    let mut all = match distro {
+        Distro::Humble => config(Ompl, ompl, OLD_OMPL),
+        _ => config(Ompl, "planner_configs:", "planner_configs:"),
+    };
+    all.distro = distro;
+    let (kind, name) = match distro {
+        Distro::Humble | Distro::Jazzy => (GRIPPER, "GripperCommand"),
+        _ => (PARALLEL, "ParallelGripperCommand"),
+    };
+    for file in &mut all.files.files {
+        if file.part == Ros2Controllers {
+            let text = file.text.replacen(
+                "    arm_controller:\n",
+                &format!("    hand_controller:\n      type: {kind}\n    arm_controller:\n"),
+                1,
+            );
+            file.text = text + "hand_controller:\n  ros__parameters:\n    joint: finger\n";
+        }
+        if file.part == MoveItControllers {
+            let text = file
+                .text
+                .replace("[arm_controller]", "[arm_controller, hand_controller]");
+            file.text = text
+                + &format!("  hand_controller:\n    action_ns: gripper_cmd\n    type: {name}\n    joints: [finger]\n");
+        }
+    }
+    all
+}
+
+#[test]
+fn every_version_has_good_files() {
+    for distro in Distro::ALL {
+        assert_eq!(files_for(distro).check().findings, [], "{distro}");
+        assert_eq!(distro.name().parse(), Ok(distro));
+    }
+    assert!("foxy".parse::<Distro>().unwrap_err().contains("humble"));
+}
+
+#[test]
+fn files_are_renewed_for_every_version() {
+    for from in Distro::ALL {
+        for to in Distro::ALL {
+            let mut config = files_for(from);
+            config.distro = to;
+            let found = config.upgrade(from);
+            // Only Jazzy has both grippers.
+            let adapters = (from == Distro::Humble) != (to == Distro::Humble);
+            let gripper = match from {
+                Distro::Humble | Distro::Jazzy => to > Distro::Jazzy,
+                _ => to == Distro::Humble,
+            };
+            let wanted = adapters || gripper;
+            assert_eq!(found.count(Error) > 0, wanted, "{from} {to}");
+            let corrected = config.correct_from(from);
+            assert_eq!(corrected.check.findings, [], "{from} {to}");
+            let mut now = config.clone();
+            now.files = corrected.files;
+            assert_eq!(now.check().findings, [], "{from} {to}");
+        }
+    }
+}
+
+#[test]
+fn an_upgrade_leaves_older_mistakes_alone() {
+    let mut config = files_for(Distro::Jazzy);
+    let file = &mut config.files.files[0];
+    file.text = file.text.replace("timeout", "timout");
+    let old = file.text.clone();
+    config.distro = Distro::Kilted;
+    assert_eq!(config.check().count(Warning), 1);
+    assert_eq!(config.upgrade(Distro::Jazzy).count(Warning), 0);
+    let corrected = config.correct_from(Distro::Jazzy);
+    assert_eq!(corrected.files.files[0].text, old);
+    assert_eq!(corrected.changes.len(), 2);
+}
+
+/// What `text` at the end of a file is told with a version.
+fn told(distro: Distro, part: Part, text: &str) -> Vec<Finding> {
+    let mut config = files_for(distro);
+    let mut files = config.files.files.iter_mut();
+    files.find(|f| f.part == part).unwrap().text += text;
+    config.check().findings
+}
+
+#[test]
+fn settings_of_other_versions_are_known() {
+    use Distro::*;
+    let one = |distro, part, text: &str, severity, what: &str| {
+        let found = told(distro, part, text);
+        assert!(
+            found.len() == 1 && found[0].severity == severity && found[0].what.contains(what),
+            "{distro} {text}: {found:?}"
+        );
+        found[0].fix.clone().map(|fix| fix.to)
+    };
+    let fix = one(
+        Lyrical,
+        Ompl,
+        "path_tolerance: 0.2\n",
+        Warning,
+        "totg.path_tolerance",
+    );
+    assert_eq!(fix.as_deref(), Some("totg.path_tolerance"));
+    assert_eq!(told(Humble, Ompl, "path_tolerance: 0.2\n"), []);
+    assert_eq!(told(Jazzy, Ompl, "totg:\n  path_tolerance: 0.2\n"), []);
+    one(
+        Humble,
+        Ompl,
+        "totg:\n  path_tolerance: 0.2\n",
+        Warning,
+        "since ROS 2 Jazzy",
+    );
+    let what = "a number with a point";
+    let fix = one(
+        Humble,
+        Ompl,
+        "start_state_max_bounds_error: 1\n",
+        Error,
+        what,
+    );
+    assert_eq!(fix.as_deref(), Some("1.0"));
+    // Of the gripper, which is the last one in its files.
+    let text = "    state_publish_rate: 5.0\n";
+    let arm = |distro| {
+        let mut config = files_for(distro);
+        let file = config.files.files.last_mut().unwrap();
+        file.text = file.text.replacen(
+            "arm_controller:\n  ros__parameters:\n",
+            &format!("arm_controller:\n  ros__parameters:\n{text}"),
+            1,
+        );
+        config.check().findings
+    };
+    assert_eq!(arm(Humble), []);
+    for distro in [Jazzy, Kilted, Lyrical] {
+        let found = arm(distro);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].what.contains("only in Humble"), "{found:?}");
+    }
+    one(
+        Humble,
+        MoveItControllers,
+        "    parallel: true\n",
+        Warning,
+        "beside controller_names",
+    );
+    assert_eq!(told(Jazzy, MoveItControllers, "    parallel: true\n"), []);
+    one(
+        Kilted,
+        MoveItControllers,
+        "    parallel: true\n",
+        Warning,
+        "for a GripperCommand",
+    );
+    assert_eq!(
+        told(Kilted, MoveItControllers, "    max_velocity: 0.1\n"),
+        []
+    );
+}
+
+#[test]
+fn a_solver_of_another_version_is_not_there() {
+    let mut config = files_for(Distro::Humble);
+    let file = &mut config.files.files[0];
+    let lma = "lma_kinematics_plugin/LMAKinematicsPlugin";
+    file.text = file
+        .text
+        .replace("kdl_kinematics_plugin/KDLKinematicsPlugin", lma);
+    assert_eq!(config.check().findings, []);
+    config.distro = Distro::Jazzy;
+    let found = config.upgrade(Distro::Humble).findings;
+    assert_eq!(found[0].severity, Error);
+    assert!(found[0].what.contains("only in Humble") && found[0].fix.is_none());
+}
+
+#[test]
+fn humble_plans_without_limits_on_the_acceleration() {
+    let mut config = files_for(Distro::Humble);
+    for file in &mut config.files.files {
+        file.text = file.text.replace(
+            "has_acceleration_limits: true",
+            "has_acceleration_limits: false",
+        );
+    }
+    assert_eq!(
+        (config.check().count(Error), config.check().count(Warning)),
+        (0, 1)
+    );
+    config.distro = Distro::Jazzy;
+    let found = config.upgrade(Distro::Humble).findings;
+    assert!(found
+        .iter()
+        .any(|f| f.severity == Error && f.what.contains("acceleration")));
+}
+
+#[test]
+fn a_spawner_without_the_file_starts_nothing_since_lyrical() {
+    let mut config = files_for(Distro::Kilted);
+    config.files.launch = "\
+Node(package='controller_manager', executable='ros2_control_node', parameters=[file])
+Node(package='controller_manager', executable='spawner', arguments=['arm_controller'])
+"
+    .into();
+    assert_eq!(config.check().findings, []);
+    config.distro = Distro::Lyrical;
+    let found = config.upgrade(Distro::Kilted).findings;
+    assert!(found[0].severity == Error && found[0].what.contains("--param-file"));
+    config.files.launch = config.files.launch.replace(
+        "['arm_controller'",
+        "['arm_controller', '--param-file', file",
+    );
+    assert_eq!(config.check().findings, []);
+}
+
+#[test]
+fn interfaces_have_to_go_together() {
+    let with = |distro, name: &str, all: &str| {
+        let mut config = files_for(distro);
+        let file = config.files.files.last_mut().unwrap();
+        let (head, rest) = file.text.split_once(&format!("    {name}:")).unwrap();
+        let rest = rest.trim_start_matches(|c| c != '\n');
+        let mut rest = rest.trim_start_matches('\n');
+        while let Some(more) = rest.strip_prefix("      - ") {
+            rest = more.split_once('\n').map_or("", |(_, more)| more);
+        }
+        file.text = format!("{head}    {name}: {all}\n{rest}");
+        config.check().findings
+    };
+    const COMMANDS: &str = "command_interfaces";
+    const STATES: &str = "state_interfaces";
+    for distro in Distro::ALL {
+        for (name, good, wrong) in [
+            (COMMANDS, "[velocity]", "[velocity, effort]"),
+            (COMMANDS, "[position, acceleration]", "[acceleration]"),
+            (STATES, "[position]", "[velocity]"),
+            (STATES, "[position, velocity]", "[position, acceleration]"),
+        ] {
+            assert_eq!(with(distro, name, good), [], "{distro} {name}");
+            let found = with(distro, name, wrong);
+            assert!(!found.is_empty(), "{distro} {name} {wrong}");
+            assert!(found
+                .iter()
+                .all(|f| f.severity == Error && f.what.contains("goes")));
+        }
+        let both = with(distro, COMMANDS, "[position, effort]");
+        assert_eq!(both.is_empty(), distro != Distro::Humble, "{both:?}");
+    }
+}
+
+#[test]
+fn motions_need_times() {
+    let times = "  - default_planning_response_adapters/AddTimeOptimalParameterization";
+    let other = "  - default_planning_response_adapters/ValidateSolution";
+    is_left(Ompl, times, other, Error, "motions have no times");
+    // It may give them.
+    let config = config(Ompl, times, "  - my_adapters/WithTimes");
+    assert_eq!(config.check().findings, []);
+    let mut config = files_for(Distro::Humble);
+    let ompl = config.files.files.iter_mut().find(|f| f.part == Ompl);
+    let ompl = ompl.unwrap();
+    ompl.text = ompl.text.replace("AddTimeOptimal", "AddTimOptimal");
+    let good = files_for(Distro::Humble).files;
+    assert_eq!(config.check().count(Error), 1);
+    assert_eq!(config.correct().files, good);
+}
+
+#[test]
+fn a_value_that_is_not_there_stops_ros2_control() {
+    let found = told(Distro::Jazzy, Ros2Controllers, "    max_effort:\n");
+    assert_eq!((found.len(), found[0].severity), (1, Error));
+    assert!(found[0].what.contains("ros2_control_node cannot read"));
+}
+
+#[test]
+fn without_plugins_nothing_starts() {
+    is_put_right(
+        Ompl,
+        "planning_plugins",
+        "planing_plugins",
+        Error,
+        "is missing",
+    );
 }

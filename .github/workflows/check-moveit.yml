@@ -58,3 +58,28 @@ jobs:
         env:
           FIXED: ${{ steps.right.outputs.fixed }}
         run: test -z "$FIXED"
+
+      - name: Settings that were good before
+        shell: bash
+        run: |
+          printf '%s\n' 'planning_plugin: ompl_interface/OMPLPlanner' \
+            'request_adapters: default_planner_request_adapters/AddTimeOptimalParameterization default_planner_request_adapters/FixWorkspaceBounds' \
+            > actions/check-moveit/example/arm_moveit_config/config/ompl_planning.yaml
+
+      - name: Finds what has to change with another version
+        id: upgrade
+        continue-on-error: true
+        uses: ./actions/check-moveit
+        with:
+          config: actions/check-moveit/example/arm_moveit_config
+          ros: lyrical
+          upgrade-from: humble
+
+      - name: Which is put right as well
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.upgrade.outcome }}
+          FIXED: ${{ steps.upgrade.outputs.fixed }}
+        run: |
+          test "$OUTCOME" = failure
+          grep "planning_plugins: " "$FIXED"/arm_moveit_config/config/ompl_planning.yaml

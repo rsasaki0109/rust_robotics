@@ -11,7 +11,7 @@ use rust_robotics::manipulation::constrained::{ConstrainedRrtConnect, ToolConstr
 use rust_robotics::manipulation::explain::{explain, ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::moveit;
-use rust_robotics::manipulation::moveit_check::Config;
+use rust_robotics::manipulation::moveit_check::{Config, Distro};
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, SetupConfig, Severity};
 use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
@@ -59,6 +59,11 @@ Options:
   --fix FOLDER         write the YAML files for MoveIt there again (kinematics,
                        joint limits, OMPL and controllers), with everything put
                        right that leaves no doubt. Comments stay
+  --ros VERSION        the version of ROS 2 that --check and --fix are for: humble,
+                       jazzy (without this), kilted or lyrical
+  --upgrade-from VERSION
+                       only say what is wrong with --ros and was not with this
+                       version, and let --fix only change that
   --save FOLDER        write a program to start from (main.rs), an SRDF and the
                        plan (plan.rrarm, to look at in the playground)
   --tries N            random goals to try for at most 10 s, 50 by default
@@ -88,6 +93,8 @@ struct Options {
     fix_all: Option<PathBuf>,
     check: bool,
     strict: bool,
+    ros: Distro,
+    upgrade_from: Option<Distro>,
     /// Largest tilt on the way \[rad\].
     upright: Option<f64>,
     from: Option<To>,
@@ -162,6 +169,10 @@ fn options() -> Result<Option<Options>> {
             "--strict" => (options.check, options.strict) = (true, true),
             "--fix-srdf" => options.fix = Some(value()?.into()),
             "--fix" => options.fix_all = Some(value()?.into()),
+            "--ros" => options.ros = value()?.parse()?,
+            "--upgrade-from" => {
+                (options.check, options.upgrade_from) = (true, Some(value()?.parse()?));
+            }
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
             "--box" => {
@@ -189,6 +200,9 @@ fn options() -> Result<Option<Options>> {
         return Ok(None);
     };
     options.file = file.into();
+    if options.upgrade_from == Some(options.ros) {
+        return Err("--upgrade-from needs --ros with another version".into());
+    }
     Ok(Some(options))
 }
 
@@ -434,8 +448,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
 }
 
 /// Writes the YAML files with what leaves no doubt put right.
-fn fix_config(folder: &Path, config: &Config) -> Result<()> {
-    let fixed = config.correct();
+fn fix_config(folder: &Path, config: &Config, from: Option<Distro>) -> Result<()> {
+    let fixed = match from {
+        Some(from) => config.correct_from(from),
+        None => config.correct(),
+    };
     for change in &fixed.changes {
         println!("{}:{}: {change}", change.part.name(), change.line);
     }
@@ -597,7 +614,9 @@ fn run(options: &Options) -> Result<bool> {
         println!("{sign}: {finding}");
     }
     if let (Some(folder), Some(found)) = (&options.fix_all, &options.found) {
-        fix_config(folder, &Config::read(found, &options.setup.package_dirs)?)?;
+        let mut config = Config::read(found, &options.setup.package_dirs)?;
+        config.distro = options.ros;
+        fix_config(folder, &config, None)?;
     }
     if let Some(folder) = &options.fix {
         fix_srdf(folder, options, &setup)?;

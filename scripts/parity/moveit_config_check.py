@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What MoveIt itself makes of the YAML files of a configuration, to compare with `rr-arm --check`.
 
-    source /opt/ros/jazzy/setup.bash
+    source /opt/ros/jazzy/setup.bash    # or humble, kilted, lyrical
     python3 scripts/parity/moveit_config_check.py OUT.json ROBOT.urdf ROBOT.srdf CONFIG...
 
 Each CONFIG is a folder with kinematics.yaml, joint_limits.yaml, ompl_planning.yaml, moveit_controllers.yaml and
@@ -37,7 +37,9 @@ from std_msgs.msg import String
 from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHARE = "/opt/ros/jazzy/share/moveit_configs_utils/default_configs"
+DISTRO = os.environ["ROS_DISTRO"]
+ROOT = f"/opt/ros/{DISTRO}"
+SHARE = f"{ROOT}/share/moveit_configs_utils/default_configs"
 GOOD = 1
 
 
@@ -52,10 +54,10 @@ def load(path):
 
 def reader():
     """The library that notes what is asked for."""
-    built = os.path.join(tempfile.gettempdir(), f"parameters_read_{os.getuid()}.so")
+    built = os.path.join(tempfile.gettempdir(), f"parameters_read_{DISTRO}_{os.getuid()}.so")
     source = os.path.join(HERE, "parameters_read.cpp")
     if not os.path.exists(built) or os.path.getmtime(built) < os.path.getmtime(source):
-        include = [f"-I{d}" for d in glob.glob("/opt/ros/jazzy/include/*/")]
+        include = [f"-I{d}" for d in glob.glob(f"{ROOT}/include/*/")]
         subprocess.run(["g++", "-std=c++17", "-shared", "-fPIC", *include, source, "-o", built + ".new", "-ldl"], check=True)
         os.replace(built + ".new", built)
     return built
@@ -181,7 +183,7 @@ class Check:
             return False
 
         found = {}
-        lib = "/opt/ros/jazzy/lib"
+        lib = f"{ROOT}/lib"
         try:
             given = f"{work}/move_group.yaml"
             try:
@@ -195,8 +197,17 @@ class Check:
             ros2 = f"{folder}/ros2_controllers.yaml"
             if os.path.exists(ros2):
                 names = [n for n, c in load(ros2).get("controller_manager", {}).get("ros__parameters", {}).items() if isinstance(c, dict) and "type" in c]
-                start("control", [f"{lib}/controller_manager/ros2_control_node", "--ros-args", "--params-file", ros2])
-                spawn = {n: subprocess.Popen(["python3.12", f"{lib}/controller_manager/spawner", n, "--controller-manager-timeout", "20"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names}
+                command = [f"{lib}/controller_manager/ros2_control_node", "--ros-args", "--params-file", ros2]
+                if DISTRO == "humble":
+                    # It does not take the robot from the topic yet.
+                    robot = f"{work}/robot.yaml"
+                    with open(robot, "w") as f:
+                        yaml.dump({"controller_manager": {"ros__parameters": {"robot_description": self.urdf}}}, f)
+                    command += ["--params-file", robot]
+                start("control", command)
+                # Since Lyrical, controllers do not get what the manager was given.
+                more = ["--param-file", ros2] if DISTRO not in ("humble", "jazzy", "kilted") and "PLAIN_SPAWNER" not in os.environ else []
+                spawn = {n: subprocess.Popen([sys.executable, f"{lib}/controller_manager/spawner", n, "--controller-manager-timeout", "20", *more], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names}
             else:
                 spawn = {}
             group = start("move_group", [f"{lib}/moveit_ros_move_group/move_group", "--ros-args", "--params-file", given])

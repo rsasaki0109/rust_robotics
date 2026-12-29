@@ -4,13 +4,15 @@
 //! mistakes it only tells once the arm is to move. [`Check`] reads `kinematics.yaml`,
 //! `joint_limits.yaml`, `ompl_planning.yaml`, `moveit_controllers.yaml` and
 //! `ros2_controllers.yaml` together with the robot and its SRDF and names the lines;
-//! [`Check::correct`] puts right what leaves no doubt and keeps everything else in the
+//! [`Config::correct`] puts right what leaves no doubt and keeps everything else in the
 //! files, comments too.
 //!
 //! What is an error here was tried out with the `move_group` and the `ros2_control` of
-//! ROS 2 Jazzy, see `scripts/parity/moveit_config_check.py`.
+//! each [`Distro`], see `scripts/parity/moveit_config_check.py`. [`Config::upgrade`] only
+//! shows what another version of ROS 2 changes.
 
 mod controllers;
+mod distro;
 mod near;
 mod ompl;
 #[cfg(test)]
@@ -30,6 +32,7 @@ use crate::robot_model::RobotModel;
 use crate::setup::Severity;
 use crate::srdf_fix::in_package;
 use crate::xacro;
+pub use distro::Distro;
 use near::near;
 use yaml::{Kind, Node, Word};
 
@@ -185,7 +188,7 @@ impl fmt::Display for Change {
     }
 }
 
-/// What [`Check::correct`] makes.
+/// What [`Config::correct`] makes.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Corrected {
@@ -203,9 +206,21 @@ pub struct Config {
     pub files: ConfigFiles,
     pub model: RobotModel,
     pub srdf: Srdf,
+    /// The version of ROS 2 that they are for.
+    pub distro: Distro,
 }
 
 impl Config {
+    /// For the default version of ROS 2, see [`Config::distro`].
+    pub fn new(files: ConfigFiles, model: RobotModel, srdf: Srdf) -> Self {
+        Self {
+            files,
+            model,
+            srdf,
+            distro: Distro::default(),
+        }
+    }
+
     /// Reads the files of a package that [`crate::moveit::find`] found.
     pub fn read(found: &MoveItFiles, package_dirs: &[PathBuf]) -> RoboticsResult<Self> {
         Self::read_from(found, package_dirs, Source::Disk)
@@ -229,19 +244,90 @@ impl Config {
             urdf = xacro::expand(Some(&urdf), &found.urdf, &around, arguments)?.urdf;
         }
         let around = Packages::new(&found.srdf, package_dirs, source);
-        Ok(Self {
-            files: ConfigFiles::find_from(found, source),
-            model: RobotModel::parse(&urdf, false)?.0,
-            srdf: moveit::read_srdf(&found.srdf, &around, arguments)?,
-        })
+        Ok(Self::new(
+            ConfigFiles::find_from(found, source),
+            RobotModel::parse(&urdf, false)?.0,
+            moveit::read_srdf(&found.srdf, &around, arguments)?,
+        ))
     }
 
     pub fn check(&self) -> Check {
-        Check::new(&self.files, &self.model, &self.srdf)
+        Check::of(self)
     }
 
+    /// What is wrong with this version of ROS 2 and was not with the one `from` which the
+    /// files are.
+    pub fn upgrade(&self, from: Distro) -> Check {
+        let mut now = self.check();
+        let mut before = self.clone();
+        before.distro = from;
+        let before = before.check().findings;
+        now.findings.retain(|new| {
+            let same = |old: &Finding| {
+                (old.part, old.line, &old.setting, old.severity)
+                    == (new.part, new.line, &new.setting, new.severity)
+            };
+            !before.iter().any(same)
+        });
+        now
+    }
+
+    /// Puts right what leaves no doubt.
     pub fn correct(&self) -> Corrected {
-        Check::correct(&self.files, &self.model, &self.srdf)
+        self.correct_all(|now| now.check.findings.clone())
+    }
+
+    /// Of what [`Config::upgrade`] shows, puts right what leaves no doubt.
+    pub fn correct_from(&self, from: Distro) -> Corrected {
+        let is_new = |now: &Corrected| {
+            let now = self.with(now.files.clone());
+            now.upgrade(from)
+        };
+        let mut all = self.correct_all(|now| is_new(now).findings);
+        all.check = is_new(&all);
+        all
+    }
+
+    fn with(&self, files: ConfigFiles) -> Self {
+        Self {
+            files,
+            ..self.clone()
+        }
+    }
+
+    /// Of the findings that `of` picks.
+    fn correct_all(&self, of: impl Fn(&Corrected) -> Vec<Finding>) -> Corrected {
+        let mut now = Corrected {
+            files: self.files.clone(),
+            changes: Vec::new(),
+            check: self.check(),
+        };
+        let mut passed: Vec<Finding> = Vec::new();
+        loop {
+            let mut open = of(&now).into_iter();
+            let open = open.find(|f| f.fix.is_some() && !passed.contains(f));
+            let Some(finding) = open else {
+                return now;
+            };
+            let mut next = now.with(&finding, self);
+            // With its right name, the value may turn out to be of the wrong kind, and
+            // another file may have to say the same.
+            for _ in 0..2 {
+                let follows = |f: &&Finding| {
+                    let near = f.part != finding.part || f.line == finding.line;
+                    near && f.fix.is_some() && !now.check.findings.contains(f)
+                };
+                match next.check.findings.iter().find(follows).cloned() {
+                    Some(more) => next = next.with(&more, self),
+                    None => break,
+                }
+            }
+            let (before, after) = (now.check.bad(), next.check.bad());
+            match after.0 <= before.0 && after < before {
+                true => now = next,
+                false => passed.push(finding),
+            }
+        }
     }
 
     /// Those that are not as they were.
@@ -371,6 +457,7 @@ enum Wrong {
 const NO_START: Wrong = Wrong::Stops("move_group ends right after its start");
 
 struct Looker<'a> {
+    distro: Distro,
     model: &'a RobotModel,
     srdf: &'a Srdf,
     launch: &'a str,
@@ -380,20 +467,6 @@ struct Looker<'a> {
     /// The controllers that MoveIt is told of, each as often as it is.
     moveit_names: Vec<String>,
     findings: Vec<Finding>,
-}
-
-/// The names of `names.tsv`: owner, name, kind.
-fn names() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    let lines = include_str!("moveit_check/names.tsv").lines();
-    lines.filter(|l| !l.starts_with('#')).filter_map(|line| {
-        let mut parts = line.split('\t');
-        Some((parts.next()?, parts.next()?, parts.next()?))
-    })
-}
-
-fn of(owner: &str) -> Vec<(&'static str, &'static str)> {
-    let own = names().filter(|(o, ..)| *o == owner);
-    own.map(|(_, name, kind)| (name, kind)).collect()
 }
 
 fn join(names: &[String]) -> String {
@@ -433,6 +506,24 @@ impl Looker<'_> {
             what: what.into(),
             fix,
         });
+    }
+
+    /// Settings that only other versions of ROS 2 have. Returns them, too.
+    fn of_others<'n>(&mut self, at: &str, map: &'n Node, owner: &str) -> Vec<&'n str> {
+        let mut all = Vec::new();
+        for (key, _) in map.map() {
+            if let Some(others) = self.distro.elsewhere(owner, &key.text) {
+                let what = self.only(&others);
+                let setting = format!("{at}{}", key.text);
+                self.found(Severity::Warning, key.place.line, setting, what, None);
+                all.push(&key.text[..]);
+            }
+        }
+        all
+    }
+
+    fn only(&self, others: &str) -> String {
+        format!("has no effect in ROS 2 {}, only in {others}", self.distro)
     }
 
     /// Looks at the names in a map: those of the `known` that count as `needed` make an
@@ -545,18 +636,16 @@ impl Looker<'_> {
 
     /// The launch system stops at values that are not there.
     fn nothing(&mut self, at: &str, node: &Node) {
+        self.nothing_at(at, node, "has no value, which stops the launch file");
+    }
+
+    fn nothing_at(&mut self, at: &str, node: &Node, what: &str) {
         for (key, value) in node.map() {
             let setting = format!("{at}{}", key.text);
             if value.kind() == Kind::Nothing {
-                self.found(
-                    Severity::Error,
-                    key.place.line,
-                    &setting,
-                    "has no value, which stops the launch file",
-                    None,
-                );
+                self.found(Severity::Error, key.place.line, &setting, what, None);
             }
-            self.nothing(&format!("{setting}."), value);
+            self.nothing_at(&format!("{setting}."), value, what);
         }
     }
 
@@ -666,7 +755,9 @@ impl Looker<'_> {
         for (key, group) in self.group_names(root.map(), what) {
             let at = format!("{}.", key.text);
             let solver = group.get("kinematics_solver").and_then(Node::text);
-            let own = solver.map(of).unwrap_or_default();
+            let own = solver
+                .map(|solver| self.distro.of(solver))
+                .unwrap_or_default();
             let mut known: Vec<_> = SOLVER.to_vec();
             known.extend(&own);
             let mut names: Vec<_> = known.iter().map(|k| k.0).collect();
@@ -682,7 +773,24 @@ impl Looker<'_> {
                 self.found(Severity::Warning, old.place.line, setting, what, None);
                 names.push(OLD);
             }
+            if self.distro == Distro::Humble {
+                names.push("kinematics_solver_ik_links");
+            }
+            if let (Some(solver), false) = (solver, own.is_empty()) {
+                names.extend(self.of_others(&at, group, solver));
+            }
             self.names(&at, group, &names, &["kinematics_solver"], others);
+            if self.distro == Distro::Humble {
+                // It makes a number of whatever is one.
+                known.retain(|(name, _)| {
+                    let own = SOLVER[1..].iter().any(|(own, _)| own == name);
+                    let is_number = |value: &Node| {
+                        let text = value.text().unwrap_or_default();
+                        text.parse::<f64>().is_ok()
+                    };
+                    !(own && group.get(name).is_some_and(is_number))
+                });
+            }
             self.kinds(&at, group, &known, NO_START);
             match group.entry("kinematics_solver") {
                 Some((_, value)) => {
@@ -705,7 +813,10 @@ impl Looker<'_> {
     /// The name of a plugin that is almost one of those that come with MoveIt.
     fn plugin(&mut self, setting: &str, value: &Node, owner: &str, then: &str) {
         let Some(text) = value.text() else { return };
-        let all = of(owner);
+        if self.plugin_of_others(setting, value, owner, then, None) {
+            return;
+        }
+        let all = self.distro.of(owner);
         if all.iter().any(|(name, _)| *name == text) {
             return;
         }
@@ -714,6 +825,28 @@ impl Looker<'_> {
             let fix = Fix::value(value, meant);
             self.found(Severity::Error, value.place.line, setting, what, fix);
         }
+    }
+
+    /// The same for one that only other versions have. Whether it is.
+    fn plugin_of_others(
+        &mut self,
+        setting: &str,
+        value: &Node,
+        owner: &str,
+        then: &str,
+        instead: Option<&str>,
+    ) -> bool {
+        let text = value.text().unwrap_or_default();
+        let Some(others) = self.distro.elsewhere(owner, text) else {
+            return false;
+        };
+        let what = format!(
+            "there is no {text} in ROS 2 {}, only in {others}: {then}",
+            self.distro
+        );
+        let fix = instead.and_then(|new| Fix::value(value, new));
+        self.found(Severity::Error, value.place.line, setting, what, fix);
+        true
     }
 
     fn joint_limits(&mut self, root: &Node, timed: bool) {
@@ -750,7 +883,12 @@ impl Looker<'_> {
             "soft_lower_limit",
             "soft_upper_limit",
         ];
-        self.names("", root, &TOP, &["joint_limits"], Others::Fine);
+        // Humble plans without them.
+        let needed: &[&str] = match self.distro {
+            Distro::Humble => &[],
+            _ => &["joint_limits"],
+        };
+        self.names("", root, &TOP, needed, Others::Fine);
         self.nothing("", root);
         let empty = Node {
             place: yaml::Place::default(),
@@ -836,10 +974,22 @@ impl Looker<'_> {
         if !timed {
             return;
         }
+        let humble = self.distro == Distro::Humble;
+        let useless = |value: f64| value <= 0.0;
         // Without these, no motion of the group comes out of the planner.
-        let wanted: BTreeSet<String> = (self.groups().iter())
+        let mut wanted: BTreeSet<String> = (self.groups().iter())
             .flat_map(|(_, joints)| joints.iter().map(|j| j.to_string()))
             .collect();
+        if humble {
+            // Here those that follow another one count as well.
+            let halves = joints.map().iter().filter(|(key, joint)| {
+                let on = joint.get("has_acceleration_limits");
+                let half =
+                    on.is_some_and(|on| on.is(true)) && joint.get("max_acceleration").is_none();
+                half && self.model.joint(&key.text).is_some()
+            });
+            wanted.extend(halves.map(|(key, _)| key.text.clone()));
+        }
         let mut missing: BTreeMap<&str, (usize, Vec<String>)> = BTreeMap::new();
         for name in &wanted {
             let entry = joints.entry(name);
@@ -860,28 +1010,48 @@ impl Looker<'_> {
                 (joint.entry(has), on.and(value))
             };
             match of("has_acceleration_limits", "max_acceleration") {
+                // It counts as 0.
+                (Some((has, flag)), None) if humble && flag.is(true) => {
+                    say("acceleration above 0", has.place.line)
+                }
                 (Some((has, _)), None) => say("acceleration", has.place.line),
                 (None, _) => say("acceleration", line),
-                (_, Some(value)) if value.number().is_some_and(|v| v <= 0.0) => {
+                (_, Some(value)) if value.number().is_some_and(useless) => {
                     say("acceleration above 0", value.place.line)
                 }
                 _ => {}
             }
             match of("has_velocity_limits", "max_velocity") {
                 (Some((has, flag)), _) if flag.is(false) => say("velocity", has.place.line),
-                (_, Some(value)) if value.number().is_some_and(|v| v <= 0.0) => {
+                (_, Some(value)) if value.number().is_some_and(useless) => {
                     say("velocity above 0", value.place.line)
                 }
                 _ => {}
             }
         }
         for (what, (line, names)) in missing {
+            if humble && !what.ends_with('0') {
+                let unit = match what {
+                    "velocity" => "rad/s",
+                    _ => "rad/s²",
+                };
+                let what = format!(
+                    "no limit on the {what} for {}, so that MoveIt takes 1 {unit}: put in those of the arm (has_{what}_limits: true, max_{what})",
+                    join(&names)
+                );
+                self.found(Severity::Warning, line, "joint_limits", what, None);
+                continue;
+            }
             let (of, one) = match &names[..] {
                 [one] => (one.clone(), "it"),
                 all => (join(all), "them"),
             };
+            let then = match humble {
+                true => "gives motions no time",
+                false => "plans no motion",
+            };
             let what = format!(
-                "no limit on the {what} for {of}, so that MoveIt plans no motion with {one}: put in those of the arm (has_{0}_limits: true, max_{0})",
+                "no limit on the {what} for {of}, so that MoveIt {then} with {one}: put in those of the arm (has_{0}_limits: true, max_{0})",
                 what.split(' ').next().unwrap_or_default()
             );
             self.found(Severity::Error, line, "joint_limits", what, None);
@@ -907,11 +1077,12 @@ enum Others {
 }
 
 impl Check {
-    /// Looks at the files of one robot.
-    pub fn new(files: &ConfigFiles, model: &RobotModel, srdf: &Srdf) -> Self {
+    fn of(config: &Config) -> Self {
+        let files = &config.files;
         let mut looker = Looker {
-            model,
-            srdf,
+            distro: config.distro,
+            model: &config.model,
+            srdf: &config.srdf,
             launch: &files.launch,
             text: "",
             part: Part::Kinematics,
@@ -955,6 +1126,7 @@ impl Check {
         }
         let ros2 = roots.get(&Part::Ros2Controllers).map(|root| {
             looker.part = Part::Ros2Controllers;
+            looker.spawners();
             looker.ros2_controllers(root)
         });
         if let Some(root) = roots.get(&Part::MoveItControllers) {
@@ -975,47 +1147,10 @@ impl Check {
     fn bad(&self) -> (usize, usize) {
         (self.count(Severity::Error), self.count(Severity::Warning))
     }
-
-    /// The files with everything put right that has a [`Finding::fix`], one after the
-    /// other. One that makes more errors than there were is left out.
-    ///
-    /// Settings that had no effect so far have one after that.
-    pub fn correct(files: &ConfigFiles, model: &RobotModel, srdf: &Srdf) -> Corrected {
-        let mut now = Corrected {
-            files: files.clone(),
-            changes: Vec::new(),
-            check: Self::new(files, model, srdf),
-        };
-        let mut passed: Vec<Finding> = Vec::new();
-        loop {
-            let mut open = now.check.findings.iter();
-            let open = open.find(|f| f.fix.is_some() && !passed.contains(f));
-            let Some(finding) = open.cloned() else {
-                return now;
-            };
-            let mut next = now.with(&finding, model, srdf);
-            // With its right name, the value may turn out to be of the wrong kind.
-            for _ in 0..2 {
-                let same = |f: &&Finding| {
-                    (f.part, f.line) == (finding.part, finding.line) && f.fix.is_some()
-                };
-                let more = next.check.findings.iter().find(same).cloned();
-                match more.filter(|more| !now.check.findings.contains(more)) {
-                    Some(more) => next = next.with(&more, model, srdf),
-                    None => break,
-                }
-            }
-            let (before, after) = (now.check.bad(), next.check.bad());
-            match after.0 <= before.0 && after < before {
-                true => now = next,
-                false => passed.push(finding),
-            }
-        }
-    }
 }
 
 impl Corrected {
-    fn with(&self, finding: &Finding, model: &RobotModel, srdf: &Srdf) -> Self {
+    fn with(&self, finding: &Finding, config: &Config) -> Self {
         let mut next = self.clone();
         let fix = finding.fix.clone().expect("it has one");
         let file = next.files.files.iter_mut().find(|f| f.part == finding.part);
@@ -1028,7 +1163,7 @@ impl Corrected {
             setting: finding.setting.clone(),
             fix,
         });
-        next.check = Check::new(&next.files, model, srdf);
+        next.check = config.with(next.files.clone()).check();
         next
     }
 }
