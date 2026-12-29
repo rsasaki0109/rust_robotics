@@ -1109,27 +1109,55 @@ takes the points of a 3D map instead.
 Measured in simulation only, in one made-up building of 25 m x 12 m with two storeys, two
 ramps of 10 degrees, doorways, a shelf and a pipe across the hall. The map came from a
 simulated scanner (2.7 million points), the pose was exact. 300 drives between
-random places, 149 of them between different heights, with up to six boxes that were not
+random places, 148 of them between different heights, with up to six boxes that were not
 on the map, one person who walks to and fro without looking, and in every third drive a
 board across one ramp:
 
 | | Drives |
 |---|---|
-| Arrived | 291 |
-| Gave up, the goal was inside the board | 1 |
-| Touched by or touched the person, while moving | 8 |
+| Arrived | 292 |
+| Gave up rightly: the goal was inside the board, a box stood in the only doorway | 2 |
+| Touched by or touched the person, while moving | 6 |
 | Touched the building, a box or the board | 0 |
 | Fell off an edge | 0 |
 
-It gave up its way and looked for another in 19 of them. The ground was found in 0.7 s, a way through the
+It gave up its way and looked for another in 20 of them. The ground was found in 0.7 s, a way through the
 building in 15 ms.
 
 **Limits.** Not compared with Nav2 or any other 3D navigation, and not tried on a real
 robot or a recorded 3D map. Wheels only: no stairs. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
-such a person is still met in 8 of 300 drives. It cannot be recorded yet, and `explain`
-speaks of the present sheet only.
+such a person is still met in some of the drives. It cannot be recorded yet.
+
+### Why there is no way
+
+`TerrainNavigator::explain`, or `SurfaceMap::why_not` without a robot, names the place, what
+is there, the limit, and one that would do:
+
+```text
+the slope at (15.25, 10.05, 1.23) is 10.9 degrees, the limit is 7.0; 11.1 would do,
+and there is 0.90 m of room above the ground at (14.95, 10.05, 1.27), the robot needs 1.20 m; one of 0.85 m fits
+```
+
+This is `cargo run --release -p rust_robotics --example headless_terrain_explain --features "planning,control"`.
+It also tells a goal without a place, with the nearest one that has; a place that something
+not on the map shuts; and where the ground ends and goes on, as points may be missing there.
+The limits named were tried: with them there is a way (`TerrainNavigator::set_ground` takes
+them). Whether the robot can really do that is for you to say.
+
+In 400 made-up corridors with a ramp, a step, a beam and a doorway, points with 1 cm of
+noise, and a random number seed not used before:
+
+| | Cause named | And its place | The limit named opens the way |
+|---|---|---|---|
+| One of them in the way | 300 of 300 | 300 of 300 | 300 of 300 |
+| Two of them | 98 of 100 | 93 of 100 | 100 of 100 |
+
+Slopes were right to 2.4 degrees, the room above to 2 cm, doorways to 16 cm (the cells are
+10 cm). Steps were right to 2 cm where nothing else was in the way, else in 38 of 49, and the
+others were up to 9 cm off. If there are several ways, only the one that misses the
+least is told. In the building above it takes 2 to 4 s, so do not call it in the control loop.
 
 ## In Gazebo, against all of Nav2
 

@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plans over it.
 - `rust_robotics::navigation::terrain::TerrainNavigator`: drives over ramps, below and
   across bridges and between storeys with a 3D sensor. In simulation only so far.
+- `SurfaceMap::why_not` and `TerrainNavigator::explain`: why there is no way over the
+  ground, with the place, what is there and the limit that would do.
 
 ## [0.4.0] - 2026-12-29
 

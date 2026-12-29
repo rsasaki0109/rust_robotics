@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 
 use building::{building, drive, survey, Solid, Step, EDGE, RAMPS, STOREY};
 use rust_robotics::core::Point3D;
-use rust_robotics::navigation::terrain::{TerrainConfig, TerrainGoal, TerrainNavigator};
+use rust_robotics::navigation::terrain::{
+    Limit, NoWay, TerrainConfig, TerrainGoal, TerrainNavigator,
+};
 use rust_robotics::navigation::NavigationStatus;
 
 static POINTS: OnceLock<Vec<Point3D>> = OnceLock::new();
@@ -64,6 +66,13 @@ fn gives_up_when_both_ramps_are_shut() {
     let (navigator, steps) = upstairs(&[0, 1]);
     assert_eq!(navigator.status(), NavigationStatus::Failed);
     assert!(steps[steps.len() - 1].position.z < 1.0);
+    let why = navigator.explain();
+    println!("{why}");
+    match why.ground[..] {
+        // In front of one of the boards.
+        [NoWay::Taken { at }] => assert!((at.x - EDGE - 11.7).abs() < 1.0, "{at}"),
+        ref other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -97,4 +106,31 @@ fn does_not_take_a_goal_without_ground() {
         );
     }
     assert_eq!(navigator.status(), NavigationStatus::Idle);
+}
+
+/// The ramps have 10 degrees. Take the limit that it names, and it gets there.
+#[test]
+fn says_which_limit_keeps_it_down_and_that_one_is_enough() {
+    let mut navigator = navigator(0.5);
+    let mut ground = *navigator.map().config();
+    ground.max_slope = 8f64.to_radians();
+    navigator.set_ground(ground).unwrap();
+    let goal = TerrainGoal::position(6.5, 2.0, STOREY);
+    navigator.set_goal(goal).unwrap();
+    let from = Point3D::new(EDGE + 11.0, 2.0, building::ground(EDGE + 11.0, 2.0, 1.0));
+    drive(&mut navigator, from, |_| Vec::new(), 100.0).unwrap();
+    assert_eq!(navigator.status(), NavigationStatus::Failed);
+    let why = navigator.explain();
+    println!("{why}");
+    let [NoWay::Limits { short, config }] = &why.ground[..] else {
+        panic!("{why:?}");
+    };
+    assert_eq!(short.len(), 1);
+    assert_eq!(short[0].limit, Limit::Slope);
+    assert!((short[0].found.to_degrees() - 10.0).abs() < 1.0, "{why}");
+    assert!(short[0].enough.to_degrees() < 12.0, "{why}");
+    navigator.set_ground(*config).unwrap();
+    navigator.set_goal(goal).unwrap();
+    drive(&mut navigator, from, |_| Vec::new(), 100.0).unwrap();
+    assert_eq!(navigator.status(), NavigationStatus::Reached);
 }
