@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use super::super::{distance, invalid};
 use super::fix::{Change, Corrected, Fix};
+use super::names::Names;
 use super::upgrade::{Moved, Upgrade};
 use super::{a_word_apart, Check, Finding, Known, Outcome};
 use crate::core::RoboticsResult;
@@ -159,6 +160,8 @@ struct Look<'a> {
     text: &'a str,
     distro: &'static str,
     nodes: &'static Nodes,
+    /// Of the parameter files that go with it.
+    robot: &'a Names,
     /// Whether it is version 4 of BehaviorTree.CPP and not 3.
     four: bool,
     found: Vec<(Finding, Edits)>,
@@ -177,7 +180,7 @@ pub(super) fn parse(text: &str, known: &Known) -> RoboticsResult<Check> {
     Ok(look(text, known)?.check(known))
 }
 
-fn look<'a>(text: &'a str, known: &Known) -> RoboticsResult<Look<'a>> {
+fn look<'a>(text: &'a str, known: &'a Known) -> RoboticsResult<Look<'a>> {
     let mut all = tables().iter();
     let Some((distro, nodes)) = all.find(|(d, _)| *d == known.distro) else {
         return Err(invalid(
@@ -188,6 +191,7 @@ fn look<'a>(text: &'a str, known: &Known) -> RoboticsResult<Look<'a>> {
         text,
         distro,
         nodes,
+        robot: &known.names,
         four: *distro != "humble",
         found: Vec::new(),
         names: 0,
@@ -305,7 +309,7 @@ fn near<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
 }
 
 /// The same where there are only a few, so that a letter is enough.
-fn near_few<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(super) fn near_few<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     nearest(name, all, (name.len() / 4).max(1))
 }
 
@@ -477,6 +481,21 @@ fn is_name(value: &str) -> bool {
         .fold(value.to_string(), |v, f| v.replace(f, "a"));
     let good = good && !left.contains(['{', '}']);
     good && value.chars().all(part) && !value.split('/').any(number)
+}
+
+/// The service of a costmap that is meant, if it has none with this name.
+fn costmap_service(setting: &str, value: &str) -> Option<String> {
+    let verb = match setting {
+        "ClearEntireCostmap service_name" => "clear_entirely",
+        "ClearCostmapExceptRegion service_name" => "clear_except",
+        "ClearCostmapAroundRobot service_name" => "clear_around",
+        _ => return None,
+    };
+    let (place, service) = value.rsplit_once('/')?;
+    let costmap = place.rsplit('/').next()?;
+    let known = ["local_costmap", "global_costmap"].contains(&costmap);
+    let right = format!("{verb}_{costmap}");
+    (known && service.starts_with("clear") && service != right).then(|| format!("{place}/{right}"))
 }
 
 /// How people call a kind.
@@ -945,6 +964,7 @@ impl<'a> Look<'a> {
                 what,
             );
         }
+        self.asks(e, name, node, tree);
         for a in &e.attributes {
             let of = &a.name.text[..];
             if of == "name" || of == "ID" && (explicit || !self.four) {
@@ -963,6 +983,45 @@ impl<'a> Look<'a> {
             match node.ports.get(of) {
                 Some(port) => self.value(a, &setting, port, node, tree, kinds),
                 None => self.no_port(a, name, node, worst(Outcome::Fails)),
+            }
+        }
+    }
+
+    /// What it asks for that the servers of the robot do not have.
+    fn asks(&mut self, e: &Element, name: &str, node: &'static Node, tree: &Tree) {
+        let fails = match tree.used {
+            true => Outcome::Fails,
+            false => Outcome::Unused,
+        };
+        for &port in node.ports.keys() {
+            if e.value(port).is_some_and(|v| !v.is_empty()) {
+                continue;
+            }
+            if name.ends_with("Selector") && port.starts_with("default_") {
+                let what = "without it a drive ends here unless a message on its topic came before";
+                self.found(Outcome::Unused, e.line, &format!("{name} {port}"), what);
+            }
+            if let Some(what) = self.robot.missing(port) {
+                self.found(fails, e.line, &format!("{name} {port}"), what);
+            }
+        }
+        let server = e.get("server_name").filter(|a| !a.value.text.is_empty());
+        if server.is_some_and(|a| a.value.text.contains(['{', '}'])) {
+            return;
+        }
+        let given = server.map(|a| &a.value.text[..]);
+        if let Some((lacking, sure)) = self.robot.behavior(name, given) {
+            let (outcome, then) = match sure {
+                true => (fails, ""),
+                false => (
+                    Outcome::Unused,
+                    " unless something else has a server with this name",
+                ),
+            };
+            let what = format!("{}; Nav2 does not take the tree{then}", lacking.what);
+            self.found(outcome, e.line, name, what);
+            if let (Some(a), Some(meant)) = (server, lacking.meant) {
+                self.revalue(&a.value, &meant);
             }
         }
     }
@@ -1178,6 +1237,26 @@ impl<'a> Look<'a> {
             self.script(value.trim(), a, setting, worst(Outcome::Fails));
             return;
         }
+        if let Some(service) = costmap_service(setting, value) {
+            let what = format!(
+                "costmaps have no such service, it is {service}; Nav2 does not take the tree"
+            );
+            self.found(worst(Outcome::Fails), a.line, setting, what);
+            self.revalue(&a.value, &service);
+            return;
+        }
+        if let Some(lacking) = self
+            .robot
+            .port(of, value)
+            .filter(|_| !value.is_empty() && !braced)
+        {
+            let what = format!("{}; a drive ends where it is asked for", lacking.what);
+            self.found(worst(Outcome::Fails), a.line, setting, what);
+            if let Some(meant) = lacking.meant {
+                self.revalue(&a.value, &meant);
+            }
+            return;
+        }
         // What is only used while it drives.
         let needed = node.run.contains(&a.name.text.as_str());
         let without = match port.default {
@@ -1269,20 +1348,27 @@ impl<'a> Look<'a> {
         if port.direction == "out" || global || tree.written.contains(name) {
             return;
         }
-        let meant = near(name.trim(), tree.written.iter().map(|n| &n[..]));
+        // Not what is only for the nodes themselves.
+        let texts = tree.written.iter().map(|n| &n[..]);
+        let meant = near(name.trim(), texts.filter(|n| *n != "node"));
         let trimmed = Some(name.trim()).filter(|n| *n != name && tree.written.contains(*n));
         let what = format!("nothing in the tree writes {{{name}}}, nor does the navigator");
+        let asked = self.robot.missing(&a.name.text);
+        let (outcome, what) = match asked {
+            Some(asked) => (Outcome::Fails, format!("{what}; {asked}")),
+            None => (Outcome::Ignored, what),
+        };
         match trimmed.or(meant) {
             Some(meant) => {
                 let what = format!("{what}; it is {{{meant}}}");
-                self.found(worst(Outcome::Ignored), a.line, setting, what);
+                self.found(worst(outcome), a.line, setting, what);
                 self.revalue(&a.value, &format!("{{{meant}}}"));
             }
             None if tree.whole && (loads || self.four && a.name.text.ends_with("_topic")) => {
                 let what = format!("{what}, and ROS takes no name that is empty");
                 self.found(worst(Outcome::Fails), a.line, setting, what);
             }
-            None if tree.whole => self.found(worst(Outcome::Ignored), a.line, setting, what),
+            None if tree.whole => self.found(worst(outcome), a.line, setting, what),
             None => {}
         }
     }
@@ -1410,6 +1496,7 @@ impl<'a> Look<'a> {
         let mut own = Look {
             text: self.text,
             distro: self.distro,
+            robot: self.robot,
             nodes: self.nodes,
             four: self.four,
             found: Vec::new(),
@@ -1664,7 +1751,7 @@ mod tests {
             ),
             (
                 "jazzy",
-                "<PlannerSelector topic_name=\"{a}\"/>",
+                "<PlannerSelector topic_name=\"{a}\" default_planner=\"A\"/>",
                 "no value yet when Nav2",
             ),
             (
@@ -1674,7 +1761,7 @@ mod tests {
             ),
             (
                 "jazzy",
-                "<PlannerSelector topic_name=\"{goal\"/>",
+                "<PlannerSelector topic_name=\"{goal\" default_planner=\"A\"/>",
                 "{goal is no name",
             ),
             (
@@ -1872,6 +1959,166 @@ mod tests {
             let mut other = GOOD.to_string();
             other.remove(end);
             let _ = Check::correct(&other, &known);
+        }
+    }
+
+    const ROBOT: &str = "planner_server:
+  ros__parameters:
+    planner_plugins: [GridBased, Smac]
+controller_server:
+  ros__parameters:
+    controller_plugins: [FollowPath]
+    goal_checker_plugins: [goal_checker, precise]
+behavior_server:
+  ros__parameters:
+    behavior_plugins: [spin, wait]
+";
+
+    /// What is found with that robot, and the tree corrected.
+    fn asked(inside: &str) -> (Vec<(Outcome, String)>, String) {
+        let known = of("jazzy").with_parameters("r.yaml", ROBOT);
+        let corrected = Check::correct(&tree(inside), &known).unwrap();
+        let check = Check::parse(&tree(inside), &known).unwrap();
+        let all = check.findings.into_iter();
+        let all = all.map(|f| (f.outcome, format!("{}: {}", f.setting, f.what)));
+        (all.collect(), corrected.text)
+    }
+
+    #[test]
+    fn a_tree_can_only_ask_for_what_the_robot_has() {
+        let path = r#"<ComputePathToPose goal="{goal}" path="{path}""#;
+        let follow = format!(r#"<Sequence>{path} planner_id="Smac"/><FollowPath path="{{path}}""#);
+        for (inside, what, corrected) in [
+            (
+                format!(r#"{path} planner_id="Gridbased"/>"#),
+                "planner_server has no planner Gridbased, only GridBased, Smac (r.yaml line 3)",
+                Some("\"GridBased\""),
+            ),
+            (
+                format!(r#"{path} planner_id="Nav"/>"#),
+                "no planner Nav,",
+                None,
+            ),
+            (format!("{path}/>"), "it has to say which planner", None),
+            (
+                format!(r#"{path} planner_id="{{which}}"/>"#),
+                "writes {which}, nor does the navigator; it has to say which planner",
+                None,
+            ),
+            (
+                format!(r#"{follow} controller_id="RPP" goal_checker_id="precise"/></Sequence>"#),
+                "no controller RPP, only FollowPath (r.yaml line 6)",
+                None,
+            ),
+            (
+                format!("{follow}/></Sequence>"),
+                "FollowPath goal_checker_id: it has to say which goal checker",
+                None,
+            ),
+            (
+                "<BackUp/>".into(),
+                "no behavior backup, only spin, wait",
+                None,
+            ),
+            (
+                r#"<Spin server_name="spinn"/>"#.into(),
+                "no behavior spinn",
+                Some("\"spin\""),
+            ),
+        ] {
+            let (all, text) = asked(&inside);
+            assert!(
+                all.len() == 1 && all[0].0 == Outcome::Fails,
+                "{inside} {all:?}"
+            );
+            assert!(all[0].1.contains(what), "{all:?}");
+            match corrected {
+                Some(right) => assert!(text.contains(right), "{text}"),
+                None => assert_eq!(text, tree(&inside)),
+            }
+        }
+        for right in [
+            format!(r#"{path} planner_id="Smac"/>"#),
+            // There is only one controller, and nothing about smoothers.
+            format!(r#"{follow} goal_checker_id="precise"/></Sequence>"#),
+            r#"<SmoothPath unsmoothed_path="{path}" smoothed_path="{p}" smoother_id="x"/>"#.into(),
+            r#"<Spin server_name="my_own_server"/>"#.into(),
+        ] {
+            let (all, _) = asked(&right);
+            assert!(
+                all.iter()
+                    .all(|f| f.0 == Outcome::Ignored || f.0 == Outcome::Unused),
+                "{right} {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_selector_needs_something_to_start_with() {
+        let node = |more: &str| {
+            tree(&format!(
+                r#"<PlannerSelector selected_planner="{{p}}" topic_name="t" {more}/>"#
+            ))
+        };
+        let all = found("jazzy", &node(""));
+        assert!(all.len() == 1 && all[0].0 == Outcome::Unused, "{all:?}");
+        assert!(all[0].3.contains("unless a message on its topic"));
+        assert!(found("jazzy", &node(r#"default_planner="A""#)).is_empty());
+    }
+
+    #[test]
+    fn one_of_several_robots_is_enough() {
+        let ask = |name: &str, known: &Known| {
+            let inside = format!(
+                r#"<ComputePathToPose goal="{{goal}}" path="{{path}}" planner_id="{name}"/>"#
+            );
+            Check::parse(&tree(&inside), known).unwrap().findings.len()
+        };
+        let with = |known: Known, file: &str, list: &str| {
+            let yaml = format!("/bot/planner_server:\n  ros__parameters:\n    {list}\n");
+            known.with_parameters(file, &yaml)
+        };
+        let two = with(of("jazzy"), "a.yaml", "planner_plugins: [A, B]");
+        let two = with(two, "b.yaml", "planner_plugins: [C]");
+        assert_eq!(
+            [
+                ask("A", &two),
+                ask("C", &two),
+                ask("D", &two),
+                ask("", &two)
+            ],
+            [0, 0, 1, 0]
+        );
+        // The same file again replaces what it said.
+        let again = with(two.clone(), "b.yaml", "planner_plugins: [D]");
+        assert_eq!([ask("C", &again), ask("D", &again)], [1, 0]);
+        // Filled in at launch; and the default if there is no list.
+        let later = with(two, "c.yaml", "planner_plugins: $(var planners)");
+        assert_eq!(ask("D", &later), 0);
+        let default = with(of("jazzy"), "a.yaml", "expected_planner_frequency: 1.0");
+        assert_eq!([ask("GridBased", &default), ask("D", &default)], [0, 1]);
+    }
+
+    #[test]
+    fn costmaps_have_services_with_their_names() {
+        let clear = |service: &str| {
+            tree(&format!(
+                r#"<ClearEntireCostmap service_name="{service}"/>"#
+            ))
+        };
+        let wrong = clear("bot/local_costmap/clear_entire_local_costmap");
+        let all = found("jazzy", &wrong);
+        assert!(all.len() == 1 && all[0].0 == Outcome::Fails, "{all:?}");
+        let corrected = Check::correct(&wrong, &of("jazzy")).unwrap();
+        assert_eq!(
+            corrected.text,
+            clear("bot/local_costmap/clear_entirely_local_costmap")
+        );
+        for other in [
+            "global_costmap/clear_entirely_global_costmap",
+            "mine/clear_it",
+        ] {
+            assert!(found("jazzy", &clear(other)).is_empty());
         }
     }
 }

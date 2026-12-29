@@ -120,14 +120,15 @@ fn capital(word: &str) -> String {
     first.to_uppercase() + rest
 }
 
+fn is_tree(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with('<')
+}
+
 /// Whether this is a parameter file with something of Nav2 in it, or a behavior tree.
 pub fn is_nav2(file: &[u8]) -> bool {
     let text = String::from_utf8_lossy(&file[..file.len().min(LARGEST)]);
-    if text
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .starts_with('<')
-    {
+    if is_tree(&text) {
         return text.contains("<BehaviorTree") || text.contains("BTCPP_format");
     }
     let nodes = ["controller_server:", "local_costmap:", "global_costmap:"];
@@ -233,15 +234,24 @@ impl YourRobotDemo {
     fn look(&mut self) {
         self.saved.clear();
         self.moved.clear();
+        // Trees can only ask for what the parameter files next to them list.
+        let with = |mut known: Known| {
+            for (name, text) in self.found.iter().filter(|(_, text)| !is_tree(text)) {
+                known = known.with_parameters(name, text);
+            }
+            known
+        };
+        let known = with(self.known.clone());
+        let before = self.before.clone().map(with);
         let text = &self.found[self.shown].1;
-        self.check = match &self.before {
-            None => Check::parse(text, &self.known).ok(),
-            Some(before) => Check::upgrade(text, before, &self.known).ok().map(|u| {
+        self.check = match &before {
+            None => Check::parse(text, &known).ok(),
+            Some(before) => Check::upgrade(text, before, &known).ok().map(|u| {
                 self.moved = u.moved;
                 u.check
             }),
         };
-        let corrected = Check::correct_from(text, self.before.as_ref(), &self.known).ok();
+        let corrected = Check::correct_from(text, before.as_ref(), &known).ok();
         self.corrected = corrected.filter(|c| !c.changes.is_empty());
     }
 
@@ -348,10 +358,16 @@ impl YourRobotDemo {
         }
         if self.found.len() > 1 {
             let mut chosen = None;
+            let mut places = Vec::new();
             for (k, (name, _)) in self.found.iter().enumerate() {
-                if ui.selectable_label(k == self.shown, name).clicked() {
+                let label = ui.selectable_label(k == self.shown, name);
+                if label.clicked() {
                     chosen = Some(k);
                 }
+                places.push((format!("file-{k}"), label));
+            }
+            for (name, response) in places {
+                self.place(name, &response);
             }
             if let Some(k) = chosen {
                 self.show(k);
@@ -370,6 +386,13 @@ impl YourRobotDemo {
         });
         self.for_nav2(ui);
         if self.is_tree() {
+            let robots = self.found.iter().filter(|(_, text)| !is_tree(text));
+            let robots: Vec<&str> = robots.map(|(name, _)| &name[..]).collect();
+            let hint = match robots.is_empty() {
+                true => "Drop it together with its nav2_params.yaml, or the folder with both, to see whether the planners, controllers and behaviors that it asks for are in there.".to_owned(),
+                false => format!("The planners, controllers and behaviors that it asks for were looked up in {}.", robots.join(", ")),
+            };
+            ui_kit::hint(ui, &hint);
             ui_kit::how_it_works(
                 ui,
                 "nav2_tree_how",
@@ -755,6 +778,25 @@ mod tests {
         // On to a file that drives.
         demo.choose(Sample::Round);
         assert!(!demo.is_tree() && demo.params.is_some());
+    }
+
+    #[test]
+    fn a_tree_asks_for_what_the_parameters_next_to_it_have() {
+        let tree = Sample::Tree.text().replace("{gaol}", "{goal}");
+        let (from, to) = ("planner_id=\"GridBased\"", "planner_id=\"GridBase\"");
+        let wrong = tree.replace(from, to);
+        assert_ne!(wrong, tree);
+        let params = "planner_server:\n  ros__parameters:\n    planner_plugins: [GridBased]\nlocal_costmap:\n  local_costmap:\n    ros__parameters:\n      robot_radius: 0.2\n";
+        let mut demo = opened(vec![file("r/a.yaml", params), file("r/tree.xml", &wrong)]);
+        demo.show(1);
+        assert!(demo.is_tree());
+        let said = demo.check.as_ref().unwrap().to_string();
+        assert!(said.contains("no planner GridBase, only GridBased (r/a.yaml line 3)"));
+        let corrected = demo.corrected.as_ref().unwrap();
+        assert!(corrected.text.contains(from));
+        // Alone, there is nothing to compare with.
+        let alone = opened(vec![file("tree.xml", &wrong)]);
+        assert!(!alone.check.unwrap().to_string().contains("GridBase"));
     }
 
     #[test]

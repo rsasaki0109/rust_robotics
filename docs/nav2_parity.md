@@ -701,9 +701,52 @@ is loaded; in the round before the last, 583 of 600 answers were the same before
 met the same leftovers. The 50 changed over from an older version all load.
 
 **What it cannot know:** nodes of your own, which it names and leaves alone; files that a tree includes;
-whether the servers with those names run on your robot. Scripts (`_skipIf`, `Script`) are only looked at for an
+without a parameter file, whether your robot has the planners and servers that a tree asks for. Scripts (`_skipIf`, `Script`) are only looked at for an
 end that is missing, not for variables that do not exist. A variable is not followed into a subtree to see
 whether both use it for the same kind of thing. And a tree that loads can still be a bad one.
+
+### The tree and the parameters together
+
+Both files can be right and still not go together: the tree asks for a planner by a name that the parameters do not
+list. Nav2 loads the tree, and each drive ends there. Give both, in any order:
+
+```text
+$ rr-nav nav2_params.yaml navigate.xml --check
+navigate.xml:
+Nav2 does not take the tree, or a drive ends there:
+  line 8, ComputePathToPose planner_id: planner_server has no planner Gridbased, only GridBased (nav2_params.yaml line 3); a drive ends where it is asked for
+  line 16, BackUp: behavior_server has no behavior backup, only spin, wait (nav2_params.yaml line 8); Nav2 does not take the tree
+```
+
+- It compares planners, controllers, goal checkers, progress checkers, path handlers, smoothers and behaviors. If the
+  robot has two planners, a node has to say which; with one alone Nav2 does without.
+- `rr-nav navigate.xml --with nav2_params.yaml --fix right.xml` corrects names that are like only one other. To see only
+  the tree, use `--with` for the parameters. The page takes the folder with both, and the GitHub Action
+  compares what it finds.
+- With several parameter files it is enough if one of them has the name. What is filled in at launch
+  (`$(var planners)`) is not judged.
+- **From the parameters alone:** without a tree of your own, Nav2 drives by the ones it brings. They ask for
+  `GridBased`, `FollowPath`, `spin`, `wait` and `backup`. If `behavior_plugins` lacks `backup`,
+  `bt_navigator` does not start at all, even if you named a tree for `navigate_to_pose` and forgot
+  `default_nav_through_poses_bt_xml`. A tree that is only named when launching it does not know.
+- `ClearEntireCostmap` with a service name that costmaps do not have, and a selector without a default, are said without a
+  parameter file.
+
+**Against Nav2:** `scripts/parity/nav2_pair_check.py` has the real planner, controller, smoother and behavior
+servers drive 10 cm with each tree. The answers compared are whether the tree is taken and whether the drive arrives.
+
+| Pairs made at random, in each of the four versions | Same answer at once | Same once run alone | Not the same |
+|---|---|---|---|
+| First 60 | 230 of 240 | 6 | 4: a selector without a default, which the check now says is worth a look |
+| 72 more, never seen before | 282 of 288 | 2 | 4: one tree whose second mistake, a behavior called `spn`, it did not mention; now it does, as worth a look |
+
+What differed at first and not alone were costmaps that came too late in our test. In both rows the check is right in what it
+calls wrong; the misses are one tree each. Of these trees `--fix` changed 65. Nav2 of Jazzy and Lyrical gave the
+same answer as the check for 127 of 130 of them; two of the others are the tree with `spn`, and for one the
+navigator of Lyrical did not come up in our test.
+
+**None of the 35 published files** below lacks what the default trees ask for. We do not know how often this
+happens on robots: we did not have pairs of such files and trees of their own to compare.
 
 ### How it knows
 

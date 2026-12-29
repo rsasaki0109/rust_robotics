@@ -25,7 +25,8 @@ jobs:
 ```
 
 It finds all YAML files in the repository with parameters for a server of Nav2, and all XML files with a
-tree that plans, drives or recovers with nodes of Nav2. To stay with one
+tree that plans, drives or recovers with nodes of Nav2, and looks whether the trees ask for planners,
+controllers, behaviors and so on that one of the parameter files has. To stay with one
 version, write the hash of a commit instead of `main`.
 
 ```text
@@ -44,7 +45,8 @@ Nav2 takes no notice of these, and does not say so:
 | Notice | what another setting makes useless: plugins and critics that are not in a list, limits that the velocity smoother cuts off, obstacles that are marked further away than they are cleared |
 
 In [behavior trees](../../docs/nav2_parity.md#behavior-trees) errors are what Nav2 does not take or what ends a drive: nodes and
-ports that are not there, values it refuses. Warnings are what it does not mention: variables that nothing writes,
+ports that are not there, values it refuses, a planner or a behavior that no parameter file lists. If the
+repository has trees for robots whose parameters are elsewhere, name the files that belong together in `files`. Warnings are what it does not mention: variables that nothing writes,
 numbers read only in part, another tree used instead of yours.
 
 Plugins and nodes that do not come with Nav2 are left alone, and so is what is only filled in at launch, such as `$(var speed)`.

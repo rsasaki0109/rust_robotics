@@ -48,6 +48,9 @@ Options:
                      with --nav2: only what is different there than with this one,
                      and defaults that have changed. Look before you change over.
                      With --fix a tree also gets what it needs to do as before
+  --with PARAMS.yaml the same, for a tree: whether the planners, controllers, behaviors
+                     and so on that it asks for are in there. That is also looked at
+                     if --check gets both kinds of files; there may be several
   --parameters FILE  compare with these, which scripts/parity/nav2_parameters.py
                      finds, and not with those of ROS 2 Jazzy
 
@@ -104,6 +107,10 @@ fn options() -> Result<Option<Options>> {
             "--fix" => (options.check, options.fix) = (true, Some(value()?.into())),
             "--nav2" => (options.check, options.known.nav2) = (true, Some(value()?)),
             "--upgrade-from" => (options.check, options.known.from) = (true, Some(value()?)),
+            "--with" => {
+                options.check = true;
+                options.known.with.push(value()?.into());
+            }
             "--parameters" => options.known.parameters = Some(value()?.into()),
             _ if word.starts_with("--") => return Err(format!("there is no option {word}").into()),
             _ if options.file.as_os_str().is_empty() => options.file = word.into(),

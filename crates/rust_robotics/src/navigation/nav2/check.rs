@@ -24,6 +24,7 @@
 
 mod fix;
 mod known;
+mod names;
 mod trees;
 mod upgrade;
 
@@ -448,14 +449,7 @@ impl Check {
         if trees::is_tree(yaml) {
             return trees::parse(yaml, known);
         }
-        let mut check = Self {
-            findings: Vec::new(),
-            settings: 0,
-            unchecked: Vec::new(),
-            version: known.version.clone(),
-            owned: Vec::new(),
-            tree: false,
-        };
+        let mut check = Self::new(known);
         let entries = check.entries(yaml);
         if entries.is_empty() && check.findings.is_empty() {
             return Err(invalid("there are no ros__parameters in it"));
@@ -471,6 +465,7 @@ impl Check {
             check.node(node, &entries, known);
         }
         check.together(&entries);
+        check.default_trees(&entries);
         check.findings.sort_by_key(|f| f.line);
         check.unchecked.dedup();
         Ok(check)
@@ -503,6 +498,18 @@ impl Check {
     fn fix(&mut self, fix: Option<Fix>) {
         if let Some(last) = self.findings.last_mut() {
             last.fix = fix;
+        }
+    }
+
+    /// An empty one, for some version.
+    fn new(known: &Known) -> Self {
+        Self {
+            findings: Vec::new(),
+            settings: 0,
+            unchecked: Vec::new(),
+            version: known.version.clone(),
+            owned: Vec::new(),
+            tree: false,
         }
     }
 
@@ -1315,6 +1322,41 @@ impl Check {
         (what, None)
     }
 
+    /// What the trees need that Nav2 drives by if the file names no other.
+    fn default_trees(&mut self, entries: &[Entry]) {
+        let own = |e: &&Entry| is_node(&e.node, "bt_navigator") && !e.replaced;
+        if !entries.iter().any(|e| own(&e)) {
+            return;
+        }
+        let get = |name: &str| entries.iter().filter(own).find(|e| e.name == name);
+        let theirs = |value: &str| {
+            let shipped = ["to_pose", "through_poses"].map(|n| {
+                let file = format!("navigate_{n}_w_replanning_and_recovery.xml");
+                plain(value).ends_with(&file)
+            });
+            value.contains("nav2_bt_navigator") && shipped.contains(&true)
+        };
+        // It has a tree for each, whether they are used or not.
+        let mut trees = Vec::new();
+        for navigator in ["navigate_to_pose", "navigate_through_poses"] {
+            let tree = navigator.replacen("navigate", "default_nav", 1) + "_bt_xml";
+            let other = get("navigators").is_some_and(|e| !e.value.contains(navigator));
+            let named =
+                get(&tree).is_some_and(|e| !plain(&e.value).is_empty() && !theirs(&e.value));
+            if !other && !named {
+                trees.push(tree);
+            }
+        }
+        if trees.is_empty() {
+            return;
+        }
+        let mut names = names::Names::default();
+        names.add("", entries, |_, _| None);
+        for (line, setting, what) in names.of_default_trees(&trees.join(" and ")) {
+            self.found(Outcome::Fails, line, &setting, what);
+        }
+    }
+
     /// Settings that do not go together.
     fn together(&mut self, entries: &[Entry]) {
         let get = |node: &str, name: &str| {
@@ -1415,6 +1457,11 @@ fn a_word_apart(a: &str, b: &str) -> bool {
 }
 
 /// The items of a list, or the words of a text.
+/// The one of these that is meant, if it is only one.
+fn spelt_near<'a>(name: &str, all: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    trees::near_few(name, all)
+}
+
 fn names(value: &str) -> Vec<String> {
     let all = items(plain(value)).into_iter();
     let all = all.flat_map(|v| plain(v).split_whitespace());
@@ -2058,5 +2105,44 @@ velocity_smoother:
         // Read from the filters of a costmap, though only once they run.
         let filter = "local_costmap:\n  local_costmap:\n    ros__parameters:\n      robot_radius: 0.2\n      filters: [f]\n      f: {plugin: \"nav2_costmap_2d::SpeedFilter\", filter_info_topic: a, speed_limit_topic: b}\n";
         assert_eq!(found_in("jazzy", filter), []);
+    }
+
+    #[test]
+    fn the_default_trees_need_what_they_ask_for() {
+        let of = |navigator: &str, planners: &str, behaviors: &str| {
+            let yaml = format!("bt_navigator:\n  ros__parameters:\n    global_frame: map\n{navigator}planner_server:\n  ros__parameters:\n    planner_plugins: [{planners}]\nbehavior_server:\n  ros__parameters:\n    behavior_plugins: [{behaviors}]\n");
+            let check = Check::parse(&yaml, &Known::default()).unwrap();
+            let all = check
+                .findings
+                .into_iter()
+                .filter(|f| f.what.contains("default tree"));
+            all.map(|f| format!("{:?} {}: {}", f.outcome, f.setting, f.what))
+                .collect::<Vec<_>>()
+        };
+        let all = "spin, backup, wait";
+        assert!(of("", "GridBased, Smac", all).is_empty());
+        let said = of("", "Smac", all);
+        assert!(
+            said.len() == 1 && said[0].contains("asks for the planner GridBased"),
+            "{said:?}"
+        );
+        let said = of("", "GridBased", "spin, wait");
+        assert!(
+            said.len() == 1 && said[0].contains("needs backup as well"),
+            "{said:?}"
+        );
+        // One tree of your own is not enough, as bt_navigator loads both.
+        let one = "    default_nav_to_pose_bt_xml: /my.xml\n";
+        let said = of(one, "GridBased", "spin, wait");
+        assert!(
+            said.len() == 1 && said[0].contains("unless default_nav_through_poses_bt_xml of"),
+            "{said:?}"
+        );
+        let both = format!("{one}    default_nav_through_poses_bt_xml: /my.xml\n");
+        assert!(of(&both, "Smac", "spin").is_empty());
+        let alone = format!("{one}    navigators: [navigate_to_pose]\n");
+        assert!(of(&alone, "Smac", "spin").is_empty());
+        let shipped = "    default_nav_to_pose_bt_xml: $(find-pkg-share nav2_bt_navigator)/behavior_trees/navigate_to_pose_w_replanning_and_recovery.xml\n";
+        assert_eq!(of(shipped, "Smac", all).len(), 1);
     }
 }

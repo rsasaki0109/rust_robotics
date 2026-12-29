@@ -33,6 +33,8 @@ pub struct Versions {
     pub from: Option<String>,
     /// A table of another one.
     pub parameters: Option<PathBuf>,
+    /// Parameter files that the trees are used with, which are not checked themselves.
+    pub with: Vec<PathBuf>,
 }
 
 fn version(name: &str) -> Result<Known> {
@@ -54,18 +56,31 @@ pub fn check(
     strict: bool,
     fix: Option<&Path>,
 ) -> Result<bool> {
-    let known = match (&versions.parameters, &versions.nav2) {
+    let mut known = match (&versions.parameters, &versions.nav2) {
         (Some(_), Some(_)) => return Err("--parameters and --nav2 are two versions".into()),
         (Some(file), None) => Known::parse(&std::fs::read_to_string(file)?)?,
         (None, Some(name)) => version(name)?,
         (None, None) => Known::default(),
     };
-    let from = versions.from.as_deref().map(version).transpose()?;
+    let mut from = versions.from.as_deref().map(version).transpose()?;
     if from.is_some() && versions.nav2.is_none() && versions.parameters.is_none() {
         return Err("--upgrade-from needs --nav2 with the new version".into());
     }
     if from.as_ref().is_some_and(|f| f.distro() == known.distro()) {
         return Err("--nav2 and --upgrade-from are the same version".into());
+    }
+    // Trees can only ask for what the parameter files among these list.
+    let given = files.iter().map(|f| (f, false));
+    for (file, needed) in given.chain(versions.with.iter().map(|f| (f, true))) {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if needed => return Err(format!("{}: {e}", file.display()).into()),
+            // It is said below.
+            Err(_) => continue,
+        };
+        let name = plain(&file.display().to_string());
+        known = known.with_parameters(&name, &text);
+        from = from.map(|f| f.with_parameters(&name, &text));
     }
     let github = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
     let mut summary = String::new();

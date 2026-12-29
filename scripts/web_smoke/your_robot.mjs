@@ -172,6 +172,24 @@ export async function checkYourRobot(page, shots, touch) {
     await dropped(page, robot);
     d = await arrived(page, 'robot/config/nav2_params.yaml');
     assert.match(d.nav2Cautions, /only goes forwards/);
+
+    // A tree next to it that asks for a controller with another name.
+    // Jazzy has no wrap_around.
+    const jazzy = xml.replace(' wrap_around="true"', '');
+    await writeFile(join(robot, 'navigate.xml'), jazzy.replace('controller_id="FollowPath"', 'controller_id="FolowPath"'));
+    await dropped(page, robot);
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.nav2Actions.includes('file-1'));
+    await press(page, 'file-1', touch);
+    await waitFor(page, 'nav2File', 'robot/navigate.xml');
+    await checked('no controller FolowPath, only FollowPath \\(robot/config/nav2_params\\.yaml line 3\\)');
+    await page.waitForTimeout(300);
+    await shot('pair');
+    const savingPair = page.waitForEvent('download');
+    await press(page, 'correct', touch);
+    const pair = await readFile(await (await savingPair).path(), 'utf8');
+    assert.match(pair, /controller_id="FollowPath"/);
+    // The other one is for its owner to decide.
+    await checked('Stop it: 1, ignored: 0');
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
