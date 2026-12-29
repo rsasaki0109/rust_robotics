@@ -1436,7 +1436,7 @@ impl YourArmDemo {
                     let on = before == Some(distro);
                     let chip = ui.selectable_label(on, distro.to_string());
                     if chip.clicked() {
-                        self.distros.1 = Some(distro).filter(|_| !on);
+                        self.distros.1 = (!on).then_some(distro);
                     }
                     self.replay.place(format!("from-{}", distro.name()), &chip);
                 }
