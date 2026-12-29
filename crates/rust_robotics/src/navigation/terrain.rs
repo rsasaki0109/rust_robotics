@@ -45,17 +45,21 @@
 //! # }
 //! ```
 //!
+//! When it does not get to its goal, [`TerrainNavigator::explain`] says why, with
+//! the place, what is there and the limit that would do.
+//!
 //! Where the ground ends at a drop, the robot keeps away as from a wall, although
 //! no sensor shows one. That is known from the map only: a hole that is not on
 //! the map is not seen. As with [`Navigator`], this does not replace a
 //! safety-rated stop.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use super::*;
 use rust_robotics_core::Point3D;
 pub use rust_robotics_planning::surface_map::{
-    Sheet, Surface, SurfaceConfig, SurfaceId, SurfaceMap,
+    Limit, NoWay, Sheet, Shortfall, Surface, SurfaceConfig, SurfaceId, SurfaceMap,
 };
 
 /// Ground this far around the way is surely on the sheet \[m\], and if it can be
@@ -202,6 +206,34 @@ pub struct TerrainNavigator {
     status: NavigationStatus,
     scan: Option<PointScan>,
     pitch: f64,
+    /// Where it was at the last update, and where it last had to go.
+    last: Option<Point3D>,
+    asked: Option<Point3D>,
+}
+
+/// Why a [`TerrainNavigator`] does not get to its goal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainExplanation {
+    /// What is wrong with the way over the ground, if there is none. All of it
+    /// has to be put right.
+    pub ground: Vec<NoWay>,
+    /// What is wrong with driving there: sensors, pose, base, and what stands
+    /// around on the present sheet. Its places are seen from above.
+    pub driving: Option<explain::Explanation>,
+}
+
+impl fmt::Display for TerrainExplanation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (k, no_way) in self.ground.iter().enumerate() {
+            write!(f, "{}{no_way}", if k == 0 { "" } else { "\n" })?;
+        }
+        match &self.driving {
+            Some(driving) if self.ground.is_empty() => write!(f, "{driving}"),
+            Some(driving) => write!(f, "\n{driving}"),
+            None if self.ground.is_empty() => write!(f, "there is a way over the ground"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl TerrainNavigator {
@@ -235,11 +267,14 @@ impl TerrainNavigator {
             status: NavigationStatus::Idle,
             scan: None,
             pitch: 0.0,
+            last: None,
+            asked: None,
         })
     }
 
     /// Drive to `goal`, dropping any earlier one. Fails, leaving everything as it
-    /// was, if the robot has no place there.
+    /// was, if the robot has no place there; [`SurfaceMap::why_not`] knows a place
+    /// near by.
     pub fn set_goal(&mut self, goal: TerrainGoal) -> RoboticsResult<()> {
         let p = goal.position;
         let at = self.map.surface_at(p, self.config.ground.robot_height);
@@ -251,6 +286,7 @@ impl TerrainNavigator {
             )));
         }
         self.goal = Some(goal);
+        self.asked = Some(p);
         self.leg = None;
         self.way.clear();
         self.blocked.clear();
@@ -281,6 +317,7 @@ impl TerrainNavigator {
     /// [`period`](Self::period) seconds and send what it returns, zeros included.
     pub fn update(&mut self, state: &TerrainState) -> NavigationUpdate {
         let p = state.position;
+        self.last = Some(p).filter(|p| [p.x, p.y, p.z].iter().all(|v| v.is_finite()));
         let here = self
             .map
             .surface_at(p, self.config.ground.robot_height)
@@ -370,6 +407,42 @@ impl TerrainNavigator {
     /// The ground of the map.
     pub fn map(&self) -> &SurfaceMap {
         &self.map
+    }
+
+    /// Take other limits for the ground, such as those of [`NoWay::Limits`], and
+    /// another radius with them. The robot has to be able to do that. The goal is
+    /// dropped.
+    pub fn set_ground(&mut self, ground: SurfaceConfig) -> RoboticsResult<()> {
+        let mut navigator = self.config.navigator.clone();
+        if ground.robot_radius != self.config.ground.robot_radius {
+            if navigator.footprint.is_some() {
+                return Err(invalid("the radius comes from the footprint"));
+            }
+            navigator.robot_radius = ground.robot_radius;
+            navigator.settle_footprint()?;
+        }
+        self.map = self.map.with_config(ground)?;
+        self.config = TerrainConfig { ground, navigator };
+        self.finish(NavigationStatus::Idle);
+        self.asked = None;
+        self.blocked.clear();
+        Ok(())
+    }
+
+    /// Why it does not get to the goal, also after it has given up. The limits
+    /// named were tried. Not for every period: it can take seconds.
+    pub fn explain(&self) -> TerrainExplanation {
+        let ends = self.last.zip(self.asked);
+        let ground = ends.map_or_else(Vec::new, |(from, to)| {
+            self.map.why_not(from, to, &self.blocked)
+        });
+        // On ground that it cannot leave, the sheet has nothing to add.
+        let seen = ground.iter().all(|w| matches!(w, NoWay::Taken { .. }));
+        let leg = self.leg.as_ref().filter(|_| seen);
+        TerrainExplanation {
+            ground,
+            driving: leg.map(|leg| leg.navigator.explain()),
+        }
     }
 
     /// The whole way to the goal that the robot is on; empty if there is none.

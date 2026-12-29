@@ -24,11 +24,17 @@
 //! # }
 //! ```
 
+//! Where there is no way, [`SurfaceMap::why_not`] says what is in it, where, and
+//! which limit would let the robot through.
+
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use ordered_float::OrderedFloat;
 use rust_robotics_core::{Point2D, Point3D, RoboticsError, RoboticsResult};
+
+mod why;
+pub use why::{Limit, NoWay, Shortfall};
 
 /// Most cells of the grid seen from above.
 const MOST_CELLS: f64 = 1e8;
@@ -48,6 +54,12 @@ const AROUND: [(i64, i64); 8] = [
 const KEEP_OFF: (f64, f64) = (4.0, 5.0);
 /// How much longer a way may be to avoid the steepest slope.
 const KEEP_LEVEL: f64 = 0.5;
+/// Points in one cell this close in height are kept as one \[m\], and those of
+/// the same ground lie within this.
+const SAME: f64 = 0.01;
+const ROUGH: f64 = 0.04;
+/// Least height of a step that is told from a slope \[m\].
+const STEP: f64 = 0.015;
 /// No cell, no surface.
 const NONE: u32 = u32::MAX;
 
@@ -138,6 +150,10 @@ pub struct SurfaceMap {
     first: Vec<u32>,
     cells: Vec<u32>,
     surfaces: Vec<Surface>,
+    /// Heights of the points in cell `i`, upwards and with how many there are,
+    /// are those from `first_seen[i]` to `first_seen[i + 1]`.
+    first_seen: Vec<u32>,
+    seen: Vec<(f32, u32)>,
     /// Joined to the surface in this cell around, or `NONE`.
     next: Vec<[u32; 8]>,
 }
@@ -184,11 +200,55 @@ impl SurfaceMap {
         };
         points.sort_unstable_by(|a, b| cell(a).cmp(&cell(b)).then(a[2].total_cmp(&b[2])));
 
+        let mut first_seen = vec![0; width * height + 1];
+        let mut seen: Vec<(f32, u32)> = Vec::new();
+        for column in points.chunk_by(|a, b| cell(a) == cell(b)) {
+            let before = seen.len();
+            let mut from = 0;
+            for k in 1..=column.len() {
+                if k == column.len() || column[k][2] - column[from][2] > SAME {
+                    let sum: f64 = column[from..k].iter().map(|p| p[2]).sum();
+                    seen.push(((sum / (k - from) as f64) as f32, (k - from) as u32));
+                    from = k;
+                }
+            }
+            first_seen[cell(&column[0]) + 1] = (seen.len() - before) as u32;
+        }
+        for i in 0..width * height {
+            first_seen[i + 1] += first_seen[i];
+        }
+        drop(points);
+        let origin = Point2D::new(origin[0], origin[1]);
+        Self::build(config, origin, (width, height), first_seen, seen)
+    }
+
+    /// The same points for other limits, or another robot. The resolution has to
+    /// stay as it is.
+    pub fn with_config(&self, config: SurfaceConfig) -> RoboticsResult<Self> {
+        config.validate()?;
+        if config.resolution != self.config.resolution {
+            return Err(invalid("the resolution cannot be changed".into()));
+        }
+        let (first, seen) = (self.first_seen.clone(), self.seen.clone());
+        Self::build(config, self.origin, (self.width, self.height), first, seen)
+    }
+
+    fn build(
+        config: SurfaceConfig,
+        origin: Point2D,
+        (width, height): (usize, usize),
+        first_seen: Vec<u32>,
+        seen: Vec<(f32, u32)>,
+    ) -> RoboticsResult<Self> {
+        let res = config.resolution;
         // In each cell, whatever has room for the robot above it.
         let mut columns: Vec<(usize, Vec<f64>, Vec<f64>)> = Vec::new();
-        for column in points.chunk_by(|a, b| cell(a) == cell(b)) {
-            let z: Vec<f64> = column.iter().map(|p| p[2]).collect();
-            columns.push((cell(&column[0]), ground(&z, &config), z));
+        for (at, ends) in first_seen.windows(2).enumerate() {
+            let column = &seen[ends[0] as usize..ends[1] as usize];
+            if !column.is_empty() {
+                let z = column.iter().map(|p| f64::from(p.0)).collect();
+                columns.push((at, ground(column, &config), z));
+            }
         }
         fill_gaps(&mut columns, width, height, &config);
 
@@ -200,8 +260,8 @@ impl SurfaceMap {
                 cells.push(*at as u32);
                 surfaces.push(Surface {
                     position: Point3D::new(
-                        origin[0] + ((at % width) as f64 + 0.5) * res,
-                        origin[1] + ((at / width) as f64 + 0.5) * res,
+                        origin.x + ((at % width) as f64 + 0.5) * res,
+                        origin.y + ((at / width) as f64 + 0.5) * res,
                         z,
                     ),
                     slope: 0.0,
@@ -217,9 +277,11 @@ impl SurfaceMap {
         }
         let mut map = Self {
             config,
-            origin: Point2D::new(origin[0], origin[1]),
+            origin,
             width,
             height,
+            first_seen,
+            seen,
             first,
             cells,
             next: vec![[NONE; 8]; surfaces.len()],
@@ -474,12 +536,75 @@ impl SurfaceMap {
                 }
             }
         }
+        // The rise of a slope over a cell makes no step higher.
+        let limit = self.config.max_step;
+        let steps: Vec<[f64; 8]> = (0..self.surfaces.len())
+            .map(|id| std::array::from_fn(|k| self.step(id, k)))
+            .collect();
+        let mut high = Vec::new();
+        for (id, step) in steps.iter().enumerate() {
+            for k in 0..8 {
+                // Beside high ones there is hardly a gap for the wheels.
+                let beside = |k_side: usize| match self.next[id][k_side % 8] {
+                    NONE => false,
+                    n => steps[n as usize][k] > limit,
+                };
+                let (left, right) = (beside(k + 2), beside(k + 6));
+                if step[k] > limit || left && right || (left || right) && step[k] > 0.5 * limit {
+                    high.push((id, k));
+                }
+            }
+        }
+        for (id, k) in high {
+            self.next[id][k] = NONE;
+        }
     }
 
-    /// Of a plane through the ground that the robot stands on.
+    /// Height of the step on the way to the next surface in direction `k` \[m\],
+    /// or 0 if there is none or it rises there no more than further on.
+    fn step(&self, id: SurfaceId, k: usize) -> f64 {
+        let go = |id: usize, k: usize| match self.next[id][k] {
+            NONE => None,
+            n => Some(n as usize),
+        };
+        let z = |id: usize| self.surfaces[id].position.z;
+        let Some(n) = go(id, k) else { return 0.0 };
+        let back = (k + 4) % 8;
+        // The edge can lie inside of a cell, which is then half up.
+        let before = go(id, back);
+        let after = go(n, k);
+        // The middle one of three, so that the next step does not count.
+        let slope = |from: Option<usize>, k: usize| {
+            let mut rises = [0.0; 3];
+            let (mut at, mut n) = (from?, 0);
+            while let Some(next) = go(at, k).filter(|_| n < 3) {
+                rises[n] = (z(next) - z(at)).abs();
+                (at, n) = (next, n + 1);
+            }
+            rises[..n].sort_unstable_by(f64::total_cmp);
+            (n > 0).then(|| rises[n / 2])
+        };
+        let trend = match (slope(before, back), slope(after, k)) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return 0.0,
+        };
+        let links = 1 + usize::from(before.is_some()) + usize::from(after.is_some());
+        let rise = z(after.unwrap_or(n)) - z(before.unwrap_or(id));
+        let step = rise.abs() - links as f64 * trend;
+        let own = (z(n) - z(id)).abs();
+        if step > STEP && own > (0.25 * step).max(1.5 * trend) {
+            step
+        } else {
+            0.0
+        }
+    }
+
+    /// Of a plane through the ground that the robot stands on, as far as the next
+    /// step.
     fn gradient(&self, id: SurfaceId) -> (f64, f64) {
         let reach = self.config.robot_radius.max(1.5 * self.config.resolution);
-        let near = self.spread(&[id], reach);
+        let near = self.spread_over(&[id], reach, |id, k| self.step(id, k) == 0.0);
         let n = near.len() as f64;
         let at = |k: &(usize, f64)| self.surfaces[k.0].position;
         let mean = near.iter().map(at).fold([0.0; 3], |m, p| {
@@ -557,6 +682,15 @@ impl SurfaceMap {
 
     /// The ground within `reach` of these, going over the ground, nearest first.
     fn spread(&self, from: &[SurfaceId], reach: f64) -> Vec<(SurfaceId, f64)> {
+        self.spread_over(from, reach, |_, _| true)
+    }
+
+    fn spread_over(
+        &self,
+        from: &[SurfaceId],
+        reach: f64,
+        over: impl Fn(SurfaceId, usize) -> bool,
+    ) -> Vec<(SurfaceId, f64)> {
         let mut best: HashMap<usize, f64> = from.iter().map(|id| (*id, 0.0)).collect();
         let mut open: BinaryHeap<_> = from
             .iter()
@@ -577,7 +711,7 @@ impl SurfaceMap {
                             std::f64::consts::SQRT_2
                         };
                 let n = *n as usize;
-                if n == NONE as usize || further > reach {
+                if n == NONE as usize || further > reach || !over(id, k) {
                     continue;
                 }
                 if best.get(&n).map_or(true, |b| further < *b) {
@@ -642,19 +776,23 @@ impl Sheet {
 }
 
 /// Heights in one cell, upwards, that have room for the robot above.
-fn ground(z: &[f64], config: &SurfaceConfig) -> Vec<f64> {
+fn ground(seen: &[(f32, u32)], config: &SurfaceConfig) -> Vec<f64> {
     let mut found = Vec::new();
-    for (i, &top) in z.iter().enumerate() {
-        if z.get(i + 1)
-            .map_or(true, |next| next - top > config.robot_height)
+    for (i, (top, _)) in seen.iter().enumerate() {
+        let top = f64::from(*top);
+        if seen
+            .get(i + 1)
+            .map_or(true, |next| f64::from(next.0) - top > config.robot_height)
         {
             // The top is the highest of many, so take what is just below too.
-            let same = z[..=i]
+            let same = seen[..=i]
                 .iter()
                 .rev()
-                .take_while(|v| top - **v <= config.max_step);
-            let (sum, n) = same.fold((0.0, 0), |(s, n), v| (s + v, n + 1));
-            found.push(sum / n as f64);
+                .take_while(|v| top - f64::from(v.0) <= config.max_step.min(ROUGH));
+            let (sum, n) = same.fold((0.0, 0.0), |(s, n), (z, many)| {
+                (s + f64::from(*z) * f64::from(*many), n + f64::from(*many))
+            });
+            found.push(sum / n);
         }
     }
     found
@@ -817,15 +955,25 @@ mod tests {
 
     #[test]
     fn steps_and_drops_end_the_ground() {
-        let up = |step: f64| {
+        let up = |step: f64, max_step: f64| {
             let mut points = Vec::new();
             plane(&mut points, (0.0, 3.0), (0.0, 2.0), |_, _| 0.0);
             plane(&mut points, (3.0, 6.0), (0.0, 2.0), |_, _| step);
-            let map = SurfaceMap::from_points(points, SurfaceConfig::default()).unwrap();
+            let map = SurfaceMap::from_points(
+                points,
+                SurfaceConfig {
+                    max_step,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             map.plan(Point3D::new(1.0, 1.0, 0.0), Point3D::new(5.0, 1.0, step))
                 .is_ok()
         };
-        assert!(up(0.03) && !up(0.17) && !up(-0.17));
+        assert!(up(0.03, 0.04) && !up(0.17, 0.04) && !up(-0.17, 0.04));
+        // The limit is the limit, for lower and for higher ones.
+        assert!(!up(0.055, 0.04) && !up(-0.055, 0.04));
+        assert!(up(0.09, 0.1) && up(-0.09, 0.1) && !up(0.12, 0.1));
     }
 
     #[test]
