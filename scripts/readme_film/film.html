@@ -1,54 +1,407 @@
 <!doctype html>
-<!-- The film at the top of README.md, drawn for a time t by make.mjs. What the programs say is
-     what they do say, of nav2_params.yaml here and of actions/check-moveit/example, some of it shortened. -->
-<html lang="en"><meta charset="utf-8"><title>RustRobotics</title><style>
-*{box-sizing:border-box}body{margin:0;width:1200px;height:675px;overflow:hidden;background:#0b0e13;color:#dfe5ee;font-family:Inter,sans-serif;position:relative}
-.s{position:absolute;inset:0;opacity:0}.cap{position:absolute;left:64px;right:64px;top:44px;font-weight:700;font-size:42px;line-height:1.2;letter-spacing:-.8px}
-.cap small{display:block;font-weight:500;font-size:27px;color:#9aa6b6;letter-spacing:-.2px;margin-top:8px}
-.box{position:absolute;left:64px;right:64px;background:#141a23;border:1px solid #273142;border-radius:14px;overflow:hidden}
-.bar{height:38px;background:#1b2330;color:#8794a6;font-size:17px;line-height:38px;padding:0 18px;border-bottom:1px solid #273142}
-pre{margin:0;padding:18px 22px;font:21px/1.55 "DejaVu Sans Mono",monospace;white-space:pre-wrap}
-.k{color:#7fb7ff}.c{color:#6d7a8c}.e{color:#ff8a80}.w{color:#ffcf6b}.g{color:#86dba0}.hl{border-radius:5px;padding:2px 3px;margin:-2px -3px}
-.in{padding-left:2em;display:block}
-img{display:block}
+<!-- The film at the top of README.md, drawn for a time t by make.mjs. The drives and the motion
+     of the arm are those that motion/ works out with this library; only the looks are made up. -->
+<html lang="en"><meta charset="utf-8"><title>RustRobotics</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;width:1280px;height:720px;overflow:hidden;background:#04060a;color:#fff;font-family:"Inter Display",Inter,sans-serif;position:relative}
+canvas{position:absolute;inset:0}
+.shade{position:absolute;inset:0;background:radial-gradient(ellipse at 50% 45%,transparent 55%,#02040899 100%),linear-gradient(0deg,#02040acc 0,transparent 38%)}
+.t{position:absolute;left:64px;bottom:52px;opacity:0;transform-origin:0 100%}
+.big{font-weight:800;font-size:104px;line-height:.98;letter-spacing:-4px}
+.code{font:700 92px/1 "DejaVu Sans Mono",monospace;letter-spacing:-4px}
+.sub{font-weight:600;font-size:34px;letter-spacing:-.6px;color:#b9c6d8;margin-top:16px}
+.v{position:absolute;right:64px;bottom:52px;text-align:right;font-weight:800;font-size:92px;letter-spacing:-4px;line-height:1;opacity:0;font-variant-numeric:tabular-nums}
+.v small{font-size:32px;font-weight:600;letter-spacing:0;margin-left:10px;color:#b9c6d8}
+.r{color:#ff4d5e;text-shadow:0 0 34px #ff2d4aa0}.b{color:#4fe3ff;text-shadow:0 0 34px #19c8ff90}
+#flash{position:absolute;inset:0;opacity:0}
+#end{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;opacity:0;text-align:center;background:radial-gradient(ellipse at center,#02040ac4 0,#02040a22 72%)}
+#end b{font-weight:800;font-size:138px;letter-spacing:-6px;line-height:1}
+#end span{font-weight:600;font-size:38px;letter-spacing:-.7px;margin-top:20px;color:#dfe8f4}
 </style>
-<div class=s id=A><div class=cap id=ac></div><div class=box style="top:180px"><div class=bar>nav2_params.yaml</div><pre id=ay style="font-size:24px"></pre></div></div>
-<div class=s id=B><div class=cap id=bc></div><div class=box style="top:180px;height:390px"><div class=bar>Terminal</div><pre id=bt style="font-size:24px"></pre></div></div>
-<div class=s id=C><div class=cap id=cc></div><div class=box style="top:180px;height:390px"><div class=bar>Terminal</div><pre id=ct style="font-size:24px"></pre></div></div>
-<div class=s id=D><div class=cap>The same for MoveIt.<small>rr-arm my_moveit_config --check --fix fixed</small></div>
-<div class=box style="top:178px;right:592px;height:440px"><div class=bar>What it found</div><pre id=dt style="font-size:19px"></pre></div>
-<div class=box style="top:178px;left:628px;height:440px"><img id=di style="position:absolute;height:690px;left:-535px;top:-64px"><div style="position:absolute;left:18px;top:14px;font-size:19px;color:#9aa6b6">It also plans, from the URDF alone</div></div></div>
-<div class=s id=E><img id=ei style="width:1200px;height:675px"><div style="position:absolute;left:343px;right:0;bottom:0;height:134px;background:#0b0e13;padding:16px 24px 0;font-weight:700;font-size:36px;letter-spacing:-.6px">Or drop the file in your browser.<div style="font-weight:500;font-size:24px;color:#9aa6b6;margin-top:6px;letter-spacing:0">Nothing to install. It stays on your computer.</div></div></div>
-<div class=s id=F><div style="position:absolute;top:170px;width:100%;text-align:center"><div style="font-weight:800;font-size:72px;letter-spacing:-2px">RustRobotics</div><div style="font-size:34px;font-weight:600;margin-top:18px">Find the mistake before the robot does.</div><div style="font-size:25px;color:#9aa6b6;margin-top:36px">Humble · Jazzy · Kilted · Lyrical<br><span style="display:inline-block;margin-top:10px">Compared with the real Nav2 and MoveIt. No ROS needed.</span></div></div></div>
-<script>
-const $=i=>document.getElementById(i),L=(a,b,t)=>Math.max(0,Math.min(1,(t-a)/(b-a)));
-const pad=(n,k)=>String(n).padStart(k,'0');
-const T={A:[0,5],B:[5,10],C:[10,14.6],D:[14.6,19],E:[19,23],F:[23,26]};
-const esc=s=>s.replace(/</g,'&lt;');
-const yaml=(line)=>`<span class=k>controller_server:</span>
-  <span class=k>ros__parameters:</span>
-    <span class=k>controller_plugins:</span> ["FollowPath"]
-    <span class=k>FollowPath:</span>
-      <span class=k>plugin:</span> "nav2_mppi_controller::MPPIController"
-      <span class=k>motion_model:</span> "DiffDrive"
-      <span class=k>critics:</span> ["GoalCritic", "PathFollowCritic", "CostCritic"]
-      ${line}   <span class=c># slowly, please</span>`;
-const type=(s,t0,t)=>{const n=Math.floor(L(t0,t0+.9,t)*s.length);return `<span class=g>$ ${esc(s.slice(0,n))}</span>${n<s.length?'▌':''}`};
-const imgs={};
-async function load(){for(const [d,n,f] of [['drive',72,'drive'],['arm',48,'arm']])for(let i=0;i<n;i++){const m=new Image();m.src=`/shots/${f}/${pad(i,4)}.png`;await m.decode();imgs[d+i]=m.src}}
-async function render(t){
- for(const [k,[a,b]] of Object.entries(T)){$(k).style.opacity=t>=a&&(t<b||k==='F')?(k==='A'?1:L(a-.05,a+.2,t)):0}
- let u=t;
- $('ac').innerHTML=u<1.5?'You set the speed to 0.3 m/s.':u<3.1?'The robot still drives at 0.5.':'One letter too many. Nav2 does not say a word.';
- $('ay').innerHTML=yaml(u<3.1?'<span class=k>vx_maxx:</span> 0.3':'<span class="hl e" style="background:#4a1f24">vx_maxx:</span> 0.3');
- u=t-5;$('bc').innerHTML=u<3?'<span class=k>rr-nav</span> names the line.':'And corrects it.';
- $('bt').innerHTML=type('rr-nav nav2_params.yaml --fix corrected.yaml',.3,u)+(u>1.5?`\n\n<span class=w>Nav2 takes no notice of these, and does not say so:</span><span class=in>line 8, controller_server FollowPath.vx_maxx: Nav2 has no such setting, it is vx_max</span>`:'')+(u>3?`\n<span class=g>corrected line 8, controller_server FollowPath.vx_maxx: vx_maxx -> vx_max</span>`:'');
- u=t-10;$('cc').innerHTML='Moving to a newer ROS 2?<small>See what will not start, before you change over.</small>';
- $('ct').innerHTML=type('rr-nav corrected.yaml --upgrade-from jazzy --nav2 lyrical',.3,u)+(u>1.5?`\n\n<span class=e>Nav2 does not start with these:</span><span class=in>line 6, controller_server FollowPath.motion_model: motion models are plugins in this version, and FollowPath.DiffDrive.plugin does not say which; the node does not start without DiffDrive: {plugin: "mppi::DiffDriveMotionModel"}</span>`:'');
- u=t-14.6;const it=[['e','kinematics.yaml:5','1 → 1.0, or move_group ends right after its start'],['e','moveit_controllers.yaml:13','no joint jont3 → joint3'],['e','arm.srdf:14','says never, but shoulder and wrist do touch'],['w','ros2_controllers.yaml:16','goal_tme → goal_time']];
- $('dt').innerHTML=it.filter((_,i)=>u>.3+i*.55).map(([c,a,b])=>`<span class=${c}>${a}</span><span style="display:block;padding:0 0 10px 1em">${b}</span>`).join('');
- $('di').src=imgs['arm'+Math.round(L(.4,3.9,u)*47)];
- u=t-19;$('ei').src=imgs['drive'+Math.round(L(.1,3.8,u)*71)];
- await Promise.all([$('di').decode(),$('ei').decode()]);
+<canvas id="c" width="1280" height="720"></canvas><div class="shade"></div>
+<div class="t" id="t1"><div class="code">vx_max<span class="r" id="x">x</span>: 0.3</div><div class="sub">One letter too many. Nav2 says nothing.</div></div>
+<div class="t" id="t2"><div class="code"><span class="b">vx_max</span>: 0.3</div><div class="sub">rr-nav finds the line and fixes it.</div></div>
+<div class="t" id="t3"><div class="big">Then try it.</div><div class="sub">Your own settings, driving. No ROS needed.</div></div>
+<div class="t" id="t4"><div class="big">Arms, too.</div><div class="sub">MoveIt settings checked. Motions planned.</div></div>
+<div class="v" id="v"><span id="vn"></span><small>m/s</small></div>
+<div id="flash"></div>
+<div id="end"><b>RustRobotics</b><span>Find the mistake before your robot does.</span></div>
+<script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import { ColladaLoader } from 'three/addons/loaders/ColladaLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const ramp = (a, b, t) => clamp((t - a) / (b - a));
+const ease = (u) => 1 - (1 - u) ** 3;
+const mix = (a, b, u) => a + (b - a) * u;
+const RED = 0xff2d48, BLUE = 0x22d3ff, VIOLET = 0xa36bff;
+
+const renderer = new THREE.WebGLRenderer({ canvas: $('c'), antialias: false, preserveDrawingBuffer: true });
+renderer.setSize(1280, 720, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const metal = (color, roughness = 0.45, metalness = 0.5) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
+const glow = (color, power = 1, opacity = 1) => new THREE.MeshBasicMaterial({
+  color: new THREE.Color(color).multiplyScalar(power), transparent: true, opacity,
+  blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+});
+function solid(geometry, material, x = 0, y = 0, z = 0) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = mesh.receiveShadow = true;
+  return mesh;
 }
+
+function world(size, light) {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x05080e);
+  scene.fog = new THREE.FogExp2(0x05080e, 0.055);
+  scene.environment = environment;
+  scene.environmentIntensity = 0.22;
+  // A wet floor: a mirror, and a dark sheet over it that takes shadows.
+  const mirror = new Reflector(new THREE.PlaneGeometry(size, size), { textureWidth: 640, textureHeight: 360, color: 0x7f8894, multisample: 0 });
+  mirror.position.z = -0.004;
+  scene.add(mirror);
+  const paint = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+  const g = paint.getContext('2d');
+  g.fillStyle = '#141b26'; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = '#2c3a4e'; g.lineWidth = 2; g.strokeRect(0, 0, 256, 256);
+  const map = new THREE.CanvasTexture(paint);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(size, size);
+  map.anisotropy = 8;
+  map.colorSpace = THREE.SRGBColorSpace;
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(size, size),
+    new THREE.MeshStandardMaterial({ map, roughness: 0.6, metalness: 0.2, transparent: true, opacity: 0.8 }));
+  floor.receiveShadow = true;
+  scene.add(floor);
+  const key = new THREE.SpotLight(0xdfeaff, 420, 40, 0.75, 0.6);
+  key.position.set(...light);
+  key.castShadow = true;
+  key.shadow.mapSize.set(2048, 2048);
+  key.shadow.bias = -0.0004;
+  key.shadow.normalBias = 0.02;
+  scene.add(key, key.target);
+  scene.userData = { key, floor, mirror };
+  return scene;
+}
+
+// ---- The hall ----
+const data = await (await fetch('/motion.json')).json();
+const hall = world(60, [4, -2, 9]);
+hall.userData.floor.position.set(7, 4, 0);
+hall.userData.mirror.position.set(7, 4, -0.004);
+for (const [k, [x0, y0, x1, y1]] of data.walls.entries()) {
+  const [w, h, x, y] = [x1 - x0, y1 - y0, (x0 + x1) / 2, (y0 + y1) / 2];
+  if (k < 6) {
+    const high = k < 4 ? 0.5 : 0.9;
+    hall.add(solid(new THREE.BoxGeometry(w, h, high), metal(0x2a3648, 0.7, 0.1), x, y, high / 2));
+    hall.add(solid(new THREE.BoxGeometry(w + 0.01, h + 0.01, 0.025), glow(0x3d7dff, 1.3), x, y, high)).castShadow = false;
+    continue;
+  }
+  // A rack with crates.
+  for (const z of [0.06, 0.62, 1.18]) hall.add(solid(new THREE.BoxGeometry(w, h, 0.05), metal(0x3a4658), x, y, z));
+  for (const dx of [-1, 1]) for (const dy of [-1, 1]) {
+    hall.add(solid(new THREE.BoxGeometry(0.05, 0.05, 1.7), metal(0xff7a1a, 0.4), x + dx * (w / 2 - 0.03), y + dy * (h / 2 - 0.03), 0.85));
+  }
+  for (const [i, z] of [0.09, 0.65, 1.21].entries()) for (let n = 0; n < 3; n++) {
+    const high = 0.3 + 0.12 * ((n * 7 + i * 5 + k) % 3) / 2;
+    hall.add(solid(new RoundedBoxGeometry(w / 3 - 0.12, h - 0.18, high, 2, 0.02),
+      metal([0x8d6a45, 0x33557a, 0x6d7683][(n + i * 2 + k) % 3], 0.8, 0), x - w / 3 + n * w / 3, y, z + high / 2));
+  }
+}
+for (const [x0, y0, x1, y1] of data.boxes) {
+  const [w, h] = [x1 - x0, y1 - y0];
+  hall.add(solid(new RoundedBoxGeometry(w, h, 0.55, 2, 0.02), metal(0xa87a4c, 0.85, 0), (x0 + x1) / 2, (y0 + y1) / 2, 0.275));
+  hall.add(solid(new THREE.BoxGeometry(w + 0.004, 0.07, 0.553), metal(0xd9c49a, 0.6, 0), (x0 + x1) / 2, (y0 + y1) / 2, 0.275));
+}
+const person = new THREE.Group();
+person.add(solid(new THREE.CapsuleGeometry(0.17, 0.5, 8, 20).rotateX(Math.PI / 2), metal(0xe9b44c, 0.7, 0), 0, 0, 1.08));
+person.add(solid(new THREE.SphereGeometry(0.125, 24, 16), metal(0xe6c3a5, 0.7, 0), 0, 0, 1.63));
+const legs = [-1, 1].map((s) => {
+  const leg = new THREE.Group();
+  leg.add(solid(new THREE.CapsuleGeometry(0.075, 0.6, 6, 14).rotateX(Math.PI / 2), metal(0x2b3448, 0.8, 0), 0, 0, -0.38));
+  leg.position.set(s * 0.09, 0, 0.8);
+  person.add(leg);
+  return leg;
+});
+hall.add(person);
+
+let near = () => {};
+function robot(color) {
+  const g = new THREE.Group();
+  const turned = (r0, r1, h, m, z) => solid(new THREE.CylinderGeometry(r1, r0, h, 64).rotateX(Math.PI / 2), m, 0, 0, z);
+  g.add(turned(0.2, 0.22, 0.1, metal(0x1a202b, 0.5), 0.1), turned(0.22, 0.2, 0.1, metal(0x9aa5b5, 0.35, 0.3), 0.21));
+  g.add(turned(0.221, 0.221, 0.018, glow(color, 2), 0.155));
+  g.add(turned(0.11, 0.1, 0.05, metal(0x1a202b, 0.4), 0.285), turned(0.075, 0.075, 0.075, metal(0x0b0e14, 0.15, 0.8), 0.345));
+  g.add(turned(0.076, 0.076, 0.012, glow(color, 3), 0.35), turned(0.08, 0.07, 0.02, metal(0xe8edf4, 0.3, 0.1), 0.392));
+  for (const s of [-1, 1]) {
+    g.add(solid(new THREE.CylinderGeometry(0.075, 0.075, 0.04, 32), metal(0x0c0f15, 0.8), 0, s * 0.2, 0.075));
+    g.add(solid(new THREE.SphereGeometry(0.018, 16, 12), glow(0xffffff, 3), 0.205, s * 0.07, 0.115));
+  }
+  const lamp = new THREE.PointLight(color, 1.1, 4);
+  lamp.position.z = 0.75;
+  g.add(lamp);
+  const beam = new THREE.SpotLight(0xf2f7ff, 2.5, 4, 0.5, 0.7);
+  beam.position.set(0.2, 0, 0.13);
+  beam.target.position.set(2, 0, 0);
+  g.add(beam, beam.target);
+  hall.add(g);
+
+  const lines = new THREE.Group();
+  hall.add(lines);
+  const at = (frames, i) => {
+    const k = clamp(Math.floor(i), 0, frames.length - 2), u = clamp(i - k), a = frames[k].at, b = frames[k + 1].at;
+    return a.map((v, n) => mix(v, b[n], u));
+  };
+  return {
+    at,
+    show(visible) { g.visible = lines.visible = visible; },
+    set(frames, i) {
+      const [x, y, yaw, v, px, py] = at(frames, i);
+      g.position.set(x, y, 0);
+      g.rotation.z = yaw;
+      const next = at(frames, i + 1), walk = Math.sign(next[5] - py) || 1;
+      person.position.set(px, py, 0);
+      person.rotation.z = walk > 0 ? 0 : Math.PI;
+      legs.forEach((leg, n) => { leg.rotation.x = 0.5 * Math.sin(i * 0.62 + n * Math.PI); });
+      for (const old of [...lines.children]) { lines.remove(old); old.geometry.dispose(); old.material.dispose(); }
+      const f = frames[clamp(Math.round(i), 0, frames.length - 1)];
+      // What the scanner sees: rays, and where they end.
+      const n = f.scan.length, fan = [], tint = [], ends = [];
+      const c = new THREE.Color(color);
+      const end = (k) => {
+        const r = f.scan[k % n] || 6, a = f.at[2] + (k % n) * 2 * Math.PI / n;
+        return [x + r * Math.cos(a), y + r * Math.sin(a), 0.35, r];
+      };
+      for (let k = 0; k < n; k++) {
+        const [ax, ay, , ar] = end(k), [bx, by, , br] = end(k + 1);
+        const sweep = 0.05 + 0.32 * Math.max(0, Math.cos(k * 2 * Math.PI / n - i * 1.1)) ** 24;
+        fan.push(x, y, 0.35, ax, ay, 0.35, bx, by, 0.35);
+        tint.push(c.r * sweep, c.g * sweep, c.b * sweep);
+        for (const r of [ar, br]) { const q = sweep * 0.45 * (1 - r / 7); tint.push(c.r * q, c.g * q, c.b * q); }
+        if (f.scan[k]) ends.push(end(k));
+      }
+      const fg = new THREE.BufferGeometry();
+      fg.setAttribute('position', new THREE.Float32BufferAttribute(fan, 3));
+      fg.setAttribute('color', new THREE.Float32BufferAttribute(tint, 3));
+      const fm = glow(0xffffff); fm.vertexColors = true;
+      lines.add(new THREE.Mesh(fg, fm));
+      const dots = new THREE.InstancedMesh(new THREE.SphereGeometry(0.013, 8, 6), glow(color, 2.2), ends.length);
+      // Not right in front of the camera, which is only placed afterwards.
+      near = () => {
+        ends.forEach(([ex, ey, ez], k) => {
+          const size = ramp(0.9, 2, camera.position.distanceTo(new THREE.Vector3(ex, ey, ez)));
+          dots.setMatrixAt(k, new THREE.Matrix4().makeScale(size, size, size).setPosition(ex, ey, ez));
+        });
+      };
+      dots.frustumCulled = false;
+      lines.add(dots);
+      // Where it goes and where it came from.
+      const ribbon = (points, wide, material) => {
+        const p = [];
+        for (let k = 0; k + 1 < points.length; k++) {
+          const [ax, ay] = points[k], [bx, by] = points[k + 1], l = Math.hypot(bx - ax, by - ay) || 1;
+          const [nx, ny] = [-(by - ay) / l * wide, (bx - ax) / l * wide];
+          p.push(ax + nx, ay + ny, 0.012, ax - nx, ay - ny, 0.012, bx + nx, by + ny, 0.012, bx + nx, by + ny, 0.012, ax - nx, ay - ny, 0.012, bx - nx, by - ny, 0.012);
+        }
+        const rg = new THREE.BufferGeometry();
+        rg.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+        lines.add(new THREE.Mesh(rg, material));
+      };
+      const path = [];
+      for (let k = 0; k < f.path.length; k += 2) path.push([f.path[k], f.path[k + 1]]);
+      ribbon(path, 0.028, glow(color, 1.5, 0.9));
+      ribbon(frames.slice(Math.max(0, Math.floor(i) - 80), Math.floor(i) + 1).map((q) => q.at), 0.012, glow(0xffffff, 0.8, 0.5));
+      return { x, y, yaw, v };
+    },
+  };
+}
+const wrong = robot(RED), right = robot(BLUE);
+// Where the camera looks: the middle of where the robot is before and after.
+function calm(frames, i, wide) {
+  let [x, y, c, s] = [0, 0, 0, 0], n = 0;
+  for (let k = -wide; k <= wide; k += 2, n++) {
+    const p = wrong.at(frames, clamp(i + k, 0, frames.length - 1.01));
+    x += p[0]; y += p[1]; c += Math.cos(p[2]); s += Math.sin(p[2]);
+  }
+  return [x / n, y / n, Math.atan2(s, c)];
+}
+
+// ---- The arms ----
+const cell = world(40, [2.5, -3, 7]);
+const loader = new ColladaLoader();
+const part = async (name) => {
+  const { scene } = await loader.loadAsync(`/panda/${name}.dae`);
+  scene.quaternion.identity();
+  const drop = [];
+  scene.traverse((o) => {
+    if (o.isLight || o.isCamera) drop.push(o);
+    if (!o.isMesh) return;
+    o.castShadow = o.receiveShadow = true;
+    const better = (m) => new THREE.MeshStandardMaterial({ color: m.color.clone().multiplyScalar(0.72), roughness: 0.32, metalness: 0.12 });
+    o.material = Array.isArray(o.material) ? o.material.map(better) : better(o.material);
+  });
+  drop.forEach((o) => o.removeFromParent());
+  return scene;
+};
+const names = [...Array(8).keys()].map((k) => `link${k}`);
+const [hand, finger, ...links] = await Promise.all(['hand', 'finger', ...names].map(part));
+hand.rotation.z = -Math.PI / 4;
+const RING = 5;
+const arms = [...Array(RING).keys()].map((n) => {
+  const g = new THREE.Group(), a = n * 2 * Math.PI / RING;
+  g.position.set(1.35 * Math.cos(a), 1.35 * Math.sin(a), 0.12);
+  g.rotation.z = a;
+  g.add(solid(new THREE.CylinderGeometry(0.2, 0.24, 0.12, 48).rotateX(Math.PI / 2), metal(0x1b2230), 0, 0, -0.06));
+  g.add(solid(new THREE.TorusGeometry(0.215, 0.008, 8, 64), glow(VIOLET, 2.6), 0, 0, -0.005));
+  const parts = links.map((l) => { const c = l.clone(); g.add(c); return c; });
+  const tool = new THREE.Group();
+  const grip = new THREE.Group();
+  grip.add(hand.clone());
+  for (const s of [1, -1]) {
+    const f = new THREE.Group();
+    f.add(finger.clone());
+    f.rotation.z = -Math.PI / 4 + (s < 0 ? Math.PI : 0);
+    f.position.set(0, 0, 0.0584).add(new THREE.Vector3(0, s * 0.03, 0).applyAxisAngle(new THREE.Vector3(0, 0, 1), -Math.PI / 4));
+    grip.add(f);
+  }
+  tool.add(grip);
+  g.add(tool);
+  for (const [x, y, z, sx, sy, sz] of data.pillars) {
+    g.add(solid(new RoundedBoxGeometry(2 * sx, 2 * sy, 2 * sz, 2, 0.01), metal(0x35425a, 0.35, 0.4), x, y, z - 0.06));
+    g.add(solid(new THREE.BoxGeometry(2 * sx + 0.004, 2 * sy + 0.004, 0.014), glow(0xff8a2a, 2), x, y, 2 * sz - 0.1)).castShadow = false;
+  }
+  const trail = new THREE.Group();
+  g.add(trail);
+  cell.add(g);
+  return { g, parts, tool, trail };
+});
+const M = data.arm.frames, tip = M.map((f) => {
+  const [x, y, z, a, b, c, d] = f.slice(56, 63);
+  return new THREE.Vector3(0, 0, 0.1).applyQuaternion(new THREE.Quaternion(a, b, c, d)).add(new THREE.Vector3(x, y, z));
+});
+function pose(arm, at, color) {
+  const k = ((Math.floor(at) % M.length) + M.length) % M.length, f = M[k];
+  const put = (o, n) => {
+    o.position.set(f[7 * n], f[7 * n + 1], f[7 * n + 2]);
+    o.quaternion.set(f[7 * n + 3], f[7 * n + 4], f[7 * n + 5], f[7 * n + 6]);
+  };
+  arm.parts.forEach(put);
+  put(arm.tool, 8);
+  for (const old of [...arm.trail.children]) { arm.trail.remove(old); old.geometry.dispose(); old.material.dispose(); }
+  for (let s = 0; s < 12; s++) {
+    const points = [];
+    for (let n = 0; n <= 6; n++) points.push(tip[(k - s * 6 - n + 10 * M.length) % M.length]);
+    if (points[0].distanceTo(points[6]) < 0.004) continue;
+    const u = 1 - s / 12;
+    arm.trail.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 8, 0.005 + 0.011 * u, 8), glow(color, 0.4 + 2.4 * u * u)));
+  }
+}
+
+const camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.05, 80);
+camera.up.set(0, 0, 1);
+const target = new THREE.WebGLRenderTarget(1280, 720, { type: THREE.HalfFloatType, samples: 4 });
+const composer = new EffectComposer(renderer, target);
+const pass = new RenderPass(hall, camera);
+composer.addPass(pass);
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(1280, 720), 0.38, 0.5, 1.25));
+composer.addPass(new OutputPass());
+
+function look(from, to, fov) {
+  camera.position.set(...from);
+  camera.lookAt(...to);
+  camera.fov = fov;
+  camera.updateProjectionMatrix();
+}
+function lit(scene, x, y, from) {
+  const { key } = scene.userData;
+  key.position.set(x + from[0], y + from[1], from[2]);
+  key.target.position.set(x, y, 0);
+}
+function words(id, a, b, t) {
+  const u = ease(ramp(a, a + 0.35, t));
+  $(id).style.opacity = t < b ? u : 0;
+  $(id).style.transform = `translateY(${(1 - u) * 46}px)`;
+}
+
+export const SECONDS = 17;
+window.render = (t) => {
+  // [from, to) of each shot.
+  const CUT = [0, 3.8, 7.2, 10.6, 14, SECONDS];
+  const shot = CUT.findIndex((_, k) => t < CUT[k + 1]), u = t - CUT[shot], part = u / (CUT[shot + 1] - CUT[shot]);
+  let speed = null;
+  if (shot === 0) {
+    // Low, right behind the one that is too fast.
+    const i = 288 + u * 27, s = wrong.set(data.wrong, i), [x, y, a] = calm(data.wrong, i, 12);
+    right.show(false); wrong.show(true);
+    const back = mix(1.15, 1.75, part), side = mix(0.75, -0.55, ease(part));
+    look([x - back * Math.cos(a) - side * Math.sin(a), y - back * Math.sin(a) + side * Math.cos(a), mix(0.46, 0.66, part)],
+      [x + 0.6 * Math.cos(a), y + 0.6 * Math.sin(a), 0.22], 50);
+    lit(hall, x, y, [-2, -3, 6]);
+    speed = s.v;
+  } else if (shot === 1) {
+    // From in front: the corrected one, and the other running away.
+    const i = 216 + u * 26, s = right.set(data.right, i), [x, y, a] = calm(data.right, i, 12);
+    wrong.show(false); right.show(true);
+    const b = a + mix(0.75, -0.35, part);
+    look([x + 2.0 * Math.cos(b), y + 2.0 * Math.sin(b), mix(0.38, 0.8, part)], [x, y, 0.2], 42);
+    lit(hall, x, y, [3, -2, 6]);
+    speed = s.v;
+  } else if (shot === 2) {
+    // From above, past the person.
+    const i = 340 + u * 46;
+    right.set(data.right, i);
+    const [x, y] = calm(data.right, i, 40), b = mix(2.45, 1.15, part);
+    wrong.show(false); right.show(true);
+    look([x + 5.4 * Math.cos(b), y + 5.4 * Math.sin(b), mix(4.4, 2.7, part)], [x + 0.2, y + 0.2, 0.3], 42);
+    lit(hall, x, y, [-2, 3, 8]);
+  } else {
+    const at = (t - CUT[3]) * 88 + 60;
+    arms.forEach((arm, n) => pose(arm, at + (n * 2 % RING) * 100, n % 2 ? BLUE : VIOLET));
+    lit(cell, 0, 0, [2.5, -3, 7.5]);
+    if (shot === 3) {
+      const b = mix(-0.75, 0.25, ease(part));
+      const r = mix(2.75, 3.9, ease(part));
+      look([r * Math.cos(b), r * Math.sin(b), mix(0.6, 1.55, ease(part))], [mix(1.0, 0, ease(part)), 0, mix(0.6, 0.38, part)], 44);
+    } else {
+      const b = 0.25 + 0.4 * part;
+      look([mix(3.9, 4.5, part) * Math.cos(b), mix(3.9, 4.5, part) * Math.sin(b), mix(1.55, 2.3, part)], [0, 0, 0.5], 44);
+    }
+  }
+  if (shot < 3) near();
+  pass.scene = shot < 3 ? hall : cell;
+  renderer.toneMappingExposure = shot < 3 ? 1.35 : 1.5;
+  composer.render();
+
+  words('t1', 0.0, CUT[1], t + (t < 0.4 ? 0.4 : 0));
+  words('t2', CUT[1] + 0.12, CUT[2], t);
+  words('t3', CUT[2] + 0.12, CUT[3], t);
+  words('t4', CUT[3] + 0.12, CUT[4], t);
+  const beat = Math.max(0, Math.sin(t * 7)) ** 3;
+  $('x').style.cssText = `display:inline-block;transform:scale(${1 + 0.28 * beat});transform-origin:50% 75%`;
+  $('v').style.opacity = speed === null ? 0 : 1;
+  $('v').className = `v ${shot ? 'b' : 'r'}`;
+  if (speed !== null) $('vn').textContent = speed.toFixed(2);
+  const flash = [1, 2, 3].reduce((m, k) => Math.max(m, t >= CUT[k] ? 1 - ramp(CUT[k], CUT[k] + 0.22, t) : 0), 0);
+  $('flash').style.background = shot === 3 ? '#a36bff' : '#4fe3ff';
+  $('flash').style.opacity = 0.55 * flash ** 2;
+  const end = ease(ramp(CUT[4], CUT[4] + 0.5, t));
+  $('end').style.opacity = end;
+  $('end').style.transform = `scale(${mix(1.12, 1, end)})`;
+};
+window.SECONDS = SECONDS;
 </script>
