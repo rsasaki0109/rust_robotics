@@ -17,6 +17,7 @@ every result with the same code.
 | 2i. Tasks that fail | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --failed` |
 | 2j. Parameter files | ROS 2 Humble, Jazzy, Kilted or Lyrical with all of Nav2, one at a time or each in a container without network, since they would talk to each other | `nav2_parameters.py` writes the table that `rr-nav --check` compares with; `nav2_check.py OUT.json FILE...` notes what Nav2 makes of files, and `nav2_mistakes.py FOLDER COUNT SEED FILE...` makes some with a mistake each |
 | 2k. Behavior trees | same as 2j, and the headers of `nav2_behavior_tree` with a compiler | `nav2_trees.py` writes the table of nodes and ports that the check of trees compares with; `nav2_tree_check.py OUT.json FILE...` notes what Nav2 makes of trees, with `NAV2_TREES_ALONE=1` each in a process of its own |
+| 2l. Parameters and trees together | same as 2j | `nav2_pair_check.py OUT.json PARAMS.yaml TREE...` drives 10 cm with the real servers and each tree, and notes whether it is taken and how the drive ends; `-` with `NAV2_DEFAULT_TREES=1` is the tree that Nav2 brings |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if

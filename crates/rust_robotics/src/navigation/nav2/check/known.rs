@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use super::super::invalid;
+use super::names::Names;
+use super::Check;
 use crate::core::RoboticsResult;
 
 /// The parameters that a version of Nav2 has. The default is that of ROS 2 Jazzy.
@@ -17,6 +19,8 @@ pub struct Known {
     pub(super) version: String,
     /// By node, kind of plugin, or kind of section.
     pub(super) owners: HashMap<String, BTreeMap<String, Parameter>>,
+    /// Of the parameter files that go with a tree.
+    pub(super) names: Names,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +65,31 @@ impl Known {
         all().iter().find(|k| k.distro == distro).cloned()
     }
 
+    /// With a parameter file that trees are used with: they can only ask for the
+    /// planners, controllers and so on that it lists. With several files, one of them has
+    /// to. A file that is no parameter file says nothing.
+    ///
+    /// ```
+    /// use rust_robotics::navigation::nav2::check::{Check, Known};
+    ///
+    /// let yaml = "planner_server:\n  ros__parameters:\n    planner_plugins: [GridBased]\n";
+    /// let known = Known::default().with_parameters("nav2_params.yaml", yaml);
+    /// let tree = r#"<root BTCPP_format="4"><BehaviorTree ID="MainTree">
+    ///     <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBase"/>
+    /// </BehaviorTree></root>"#;
+    /// let check = Check::parse(tree, &known).unwrap();
+    /// assert!(check.findings[0].what.contains("no planner GridBase, only GridBased"));
+    /// ```
+    pub fn with_parameters(mut self, file: &str, yaml: &str) -> Self {
+        let entries = Check::new(&self).entries(yaml);
+        let mut names = std::mem::take(&mut self.names);
+        names.add(file, &entries, |node, name| {
+            self.get(node, name).map(|p| &p.default[..])
+        });
+        self.names = names;
+        self
+    }
+
     /// The version of Nav2, such as `1.3.14`.
     pub fn version(&self) -> &str {
         &self.version
@@ -77,6 +106,7 @@ impl Known {
             distro: String::new(),
             version: String::new(),
             owners: HashMap::new(),
+            names: Names::default(),
         };
         for line in table.lines() {
             if let Some(about) = line.strip_prefix('#') {

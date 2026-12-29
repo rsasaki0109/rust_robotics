@@ -93,3 +93,33 @@ fn says_what_is_wrong() {
     assert!(code == Some(0) && said.contains("Usage: rr-nav"), "{said}");
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn looks_whether_a_tree_goes_with_the_parameters() {
+    let folder = folder("pair", false);
+    let yaml = "planner_server:\n  ros__parameters:\n    planner_plugins: [GridBased]\n";
+    std::fs::write(folder.join("robot.yaml"), yaml).unwrap();
+    let tree = |planner: &str| {
+        format!("<root BTCPP_format=\"4\"><BehaviorTree ID=\"MainTree\">\n<ComputePathToPose goal=\"{{goal}}\" path=\"{{path}}\" planner_id=\"{planner}\"/>\n</BehaviorTree></root>\n")
+    };
+    std::fs::write(folder.join("tree.xml"), tree("GridBase")).unwrap();
+    let what = "line 2, ComputePathToPose planner_id: planner_server has no planner GridBase, only GridBased (robot.yaml line 3)";
+
+    let (code, said) = run(&folder, &["tree.xml", "--check"]);
+    assert!(code == Some(0) && !said.contains(what), "{said}");
+    let (code, said) = run(&folder, &["robot.yaml", "tree.xml", "--check"]);
+    assert!(code == Some(1) && said.contains(what), "{said}");
+    let (code, said) = run(&folder, &["tree.xml", "--with", "nowhere.yaml"]);
+    assert!(code == Some(2) && said.contains("nowhere.yaml"), "{said}");
+    // It is no news when changing over.
+    let newer = ["--upgrade-from", "jazzy", "--nav2", "lyrical"];
+    let arguments = ["tree.xml", "--with", "robot.yaml"];
+    let (code, said) = run(&folder, &[&arguments[..], &newer].concat());
+    assert!(code == Some(0) && !said.contains(what), "{said}");
+
+    let (code, said) = run(&folder, &[&arguments[..], &["--fix", "right.xml"]].concat());
+    assert!(code == Some(0) && said.contains("GridBased"), "{said}");
+    let right = std::fs::read_to_string(folder.join("right.xml")).unwrap();
+    assert_eq!(right, tree("GridBased"));
+    std::fs::remove_dir_all(folder).unwrap();
+}

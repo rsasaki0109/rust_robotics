@@ -109,6 +109,35 @@ jobs:
           files: actions/check-nav2/example/navigate.xml
           strict: "true"
 
+      - name: The robot has a controller with that name
+        uses: ./actions/check-nav2
+        with:
+          files: |
+            actions/check-nav2/example/nav2_params.yaml
+            actions/check-nav2/example/navigate.xml
+          strict: "true"
+
+      - name: Call it something else
+        shell: bash
+        run: |
+          sed -e 's/"FollowPath"/"Follow"/' -e 's/^    FollowPath:/    Follow:/' \
+            actions/check-nav2/example/nav2_params.yaml > actions/check-nav2/example/other.yaml
+
+      - name: Now the tree asks for one that is not there
+        id: pair
+        continue-on-error: true
+        uses: ./actions/check-nav2
+        with:
+          files: |
+            actions/check-nav2/example/other.yaml
+            actions/check-nav2/example/navigate.xml
+
+      - name: That was found
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.pair.outcome }}
+        run: test "$OUTCOME" = failure
+
       - name: It does something else in a newer one
         id: newer
         continue-on-error: true
