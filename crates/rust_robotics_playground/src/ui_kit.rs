@@ -259,6 +259,9 @@ mod tests {
             include_str!("ui_kit.rs"),
             include_str!("your_arm.rs"),
             include_str!("your_robot.rs"),
+            include_str!("your_map.rs"),
+            include_str!("your_map/map.rs"),
+            include_str!("your_map/view.rs"),
         ] {
             for line in source.lines() {
                 if line.trim_start().starts_with("//") {

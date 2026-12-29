@@ -80,6 +80,10 @@ pub struct SurfaceConfig {
     /// sides, no further apart than this \[m\]. A hole that is not wider is
     /// not seen, so keep it below what the wheels get over.
     pub fill_gaps: f64,
+    /// How far the points of even ground scatter in height \[m\], which
+    /// [`SurfaceMap::scatter`] estimates. The ground is smoothed by that much, so
+    /// steps that are lower are not seen, whatever `max_step` is.
+    pub scatter: f64,
 }
 
 impl Default for SurfaceConfig {
@@ -91,6 +95,7 @@ impl Default for SurfaceConfig {
             max_step: 0.04,
             max_slope: 15f64.to_radians(),
             fill_gaps: 0.25,
+            scatter: 0.0,
         }
     }
 }
@@ -106,7 +111,11 @@ impl SurfaceConfig {
                 return Err(invalid(format!("{name} must be positive and finite")));
             }
         }
-        for (name, value) in [("max_step", self.max_step), ("fill_gaps", self.fill_gaps)] {
+        for (name, value) in [
+            ("max_step", self.max_step),
+            ("fill_gaps", self.fill_gaps),
+            ("scatter", self.scatter),
+        ] {
             if !(value.is_finite() && value >= 0.0) {
                 return Err(invalid(format!("{name} must be finite and not negative")));
             }
@@ -114,6 +123,11 @@ impl SurfaceConfig {
         if !(self.max_slope > 0.0 && self.max_slope < 1.5) {
             return Err(invalid(
                 "max_slope must be above 0 and below 1.5 rad".into(),
+            ));
+        }
+        if self.scatter >= 0.5 * self.robot_height {
+            return Err(invalid(
+                "scatter must be less than half of robot_height".into(),
             ));
         }
         if self.max_step >= self.robot_height {
@@ -287,6 +301,7 @@ impl SurfaceMap {
             next: vec![[NONE; 8]; surfaces.len()],
             surfaces,
         };
+        map.smooth();
         map.join();
         map.measure_slopes();
         map.measure_edges();
@@ -370,26 +385,27 @@ impl SurfaceMap {
         }
         let end = self.surfaces[goal].position;
         let left = |id: usize| self.surfaces[id].position.distance(&end);
-        let mut best: HashMap<usize, (f64, usize)> = HashMap::from([(start, (0.0, start))]);
+        let mut best = vec![(f64::INFINITY, NONE); self.surfaces.len()];
+        best[start] = (0.0, start as u32);
         let mut open = BinaryHeap::from([(Reverse(OrderedFloat(left(start))), start)]);
-        let mut done = HashSet::new();
+        let mut done = vec![false; self.surfaces.len()];
         while let Some((_, id)) = open.pop() {
             if id == goal {
                 let mut way = vec![goal];
                 let mut at = goal;
                 while at != start {
-                    at = best[&at].1;
+                    at = best[at].1 as usize;
                     way.push(at);
                 }
                 way.reverse();
                 return Ok(way);
             }
-            if !done.insert(id) {
+            if std::mem::replace(&mut done[id], true) {
                 continue;
             }
-            let so_far = best[&id].0;
+            let so_far = best[id].0;
             for n in self.neighbours(id) {
-                if done.contains(&n) || !inside(n) {
+                if done[n] || !inside(n) {
                     continue;
                 }
                 let s = &self.surfaces[n];
@@ -398,8 +414,8 @@ impl SurfaceMap {
                     + KEEP_OFF.0 * (-KEEP_OFF.1 * spare).exp()
                     + KEEP_LEVEL * s.slope / self.config.max_slope;
                 let cost = so_far + dearer * self.surfaces[id].position.distance(&s.position);
-                if best.get(&n).map_or(true, |(b, _)| cost < *b) {
-                    best.insert(n, (cost, id));
+                if cost < best[n].0 {
+                    best[n] = (cost, id as u32);
                     open.push((Reverse(OrderedFloat(cost + left(n))), n));
                 }
             }
@@ -486,7 +502,7 @@ impl SurfaceMap {
 
     /// Slope along the heading `yaw` \[rad\], positive uphill.
     pub fn pitch(&self, id: SurfaceId, yaw: f64) -> f64 {
-        let (gx, gy) = self.gradient(id);
+        let (gx, gy) = self.gradient(id, |id, k| self.step(id, k) > 0.0, None);
         (gx * yaw.cos() + gy * yaw.sin()).atan()
     }
 
@@ -508,6 +524,63 @@ impl SurfaceMap {
                 p.x, p.y, p.z, self.config.robot_height
             ))
         })
+    }
+
+    /// Two surfaces on opposite sides of this one, for each direction in which
+    /// there are, that differ from it by no more than `most` over a cell.
+    fn beside(&self, id: SurfaceId, most: f64) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let cell = self.cells[id] as usize;
+        let z = self.surfaces[id].position.z;
+        let near = move |k: usize| {
+            let (dx, dy) = AROUND[k];
+            let other = (cell as i64 + dy * self.width as i64 + dx) as usize;
+            let all = self.stack(other).map(|n| self.surfaces[n].position.z);
+            let away = |v: &f64| (v - z).abs();
+            all.min_by(|a, b| away(a).total_cmp(&away(b)))
+                .filter(|v| away(v) <= most * (dx as f64).hypot(dy as f64))
+        };
+        (0..4).filter_map(move |k| Some([near(k)?, near(k + 4)?]))
+    }
+
+    /// Take out what the points scatter. Steps that are higher stay sharp.
+    fn smooth(&mut self) {
+        /// So often: the more, the wider.
+        const TIMES: usize = 4;
+        if self.config.scatter == 0.0 {
+            return;
+        }
+        let rise = self.config.max_slope.tan() * self.config.resolution;
+        for _ in 0..TIMES {
+            let smooth: Vec<f64> = (0..self.surfaces.len())
+                .map(|id| {
+                    // In pairs, or the edge of a slope would sink.
+                    let pairs = self.beside(id, self.config.scatter + rise);
+                    let (sum, n) = pairs.fold((0.0, 0.0), |(s, n), [a, b]| (s + a + b, n + 2.0));
+                    (self.surfaces[id].position.z + sum) / (1.0 + n)
+                })
+                .collect();
+            for (surface, z) in self.surfaces.iter_mut().zip(smooth) {
+                surface.position.z = z;
+            }
+        }
+    }
+
+    /// An estimate of how far the points of even ground scatter in height, for
+    /// [`SurfaceConfig::scatter`] \[m\]: nine out of ten cells are that close to
+    /// the mean of two at their sides. Ask a map that was made without any.
+    pub fn scatter(&self) -> f64 {
+        let mut off: Vec<f64> = (0..self.surfaces.len())
+            .flat_map(|id| {
+                let z = self.surfaces[id].position.z;
+                self.beside(id, 0.15)
+                    .map(move |[a, b]| (0.5 * (a + b) - z).abs())
+            })
+            .collect();
+        let at = off.len() * 9 / 10;
+        if off.is_empty() {
+            return 0.0;
+        }
+        *off.select_nth_unstable_by(at, f64::total_cmp).1
     }
 
     /// Join each surface to those that the wheels get to from it.
@@ -573,6 +646,10 @@ impl SurfaceMap {
         // The edge can lie inside of a cell, which is then half up.
         let before = go(id, back);
         let after = go(n, k);
+        let rise = z(after.unwrap_or(n)) - z(before.unwrap_or(id));
+        if rise.abs() <= STEP {
+            return 0.0;
+        }
         // The middle one of three, so that the next step does not count.
         let slope = |from: Option<usize>, k: usize| {
             let mut rises = [0.0; 3];
@@ -590,7 +667,6 @@ impl SurfaceMap {
             (None, None) => return 0.0,
         };
         let links = 1 + usize::from(before.is_some()) + usize::from(after.is_some());
-        let rise = z(after.unwrap_or(n)) - z(before.unwrap_or(id));
         let step = rise.abs() - links as f64 * trend;
         let own = (z(n) - z(id)).abs();
         if step > STEP && own > (0.25 * step).max(1.5 * trend) {
@@ -602,9 +678,14 @@ impl SurfaceMap {
 
     /// Of a plane through the ground that the robot stands on, as far as the next
     /// step.
-    fn gradient(&self, id: SurfaceId) -> (f64, f64) {
+    fn gradient(
+        &self,
+        id: SurfaceId,
+        step: impl Fn(SurfaceId, usize) -> bool,
+        marks: Option<&mut Marks>,
+    ) -> (f64, f64) {
         let reach = self.config.robot_radius.max(1.5 * self.config.resolution);
-        let near = self.spread_over(&[id], reach, |id, k| self.step(id, k) == 0.0);
+        let near = self.ball(id, reach, step, marks);
         let n = near.len() as f64;
         let at = |k: &(usize, f64)| self.surfaces[k.0].position;
         let mean = near.iter().map(at).fold([0.0; 3], |m, p| {
@@ -631,8 +712,13 @@ impl SurfaceMap {
     }
 
     fn measure_slopes(&mut self) {
+        let steps: Vec<u8> = (0..self.surfaces.len())
+            .map(|id| (0..8).fold(0, |all, k| all | u8::from(self.step(id, k) > 0.0) << k))
+            .collect();
+        let mut marks = Marks::new(self.surfaces.len());
         for id in 0..self.surfaces.len() {
-            let (gx, gy) = self.gradient(id);
+            let step = |id: usize, k: usize| steps[id] >> k & 1 == 1;
+            let (gx, gy) = self.gradient(id, step, Some(&mut marks));
             self.surfaces[id].slope = gx.hypot(gy).atan();
         }
     }
@@ -680,17 +766,59 @@ impl SurfaceMap {
         }
     }
 
-    /// The ground within `reach` of these, going over the ground, nearest first.
-    fn spread(&self, from: &[SurfaceId], reach: f64) -> Vec<(SurfaceId, f64)> {
-        self.spread_over(from, reach, |_, _| true)
+    /// The ground within `reach` of one place without going over a step. With `marks`
+    /// it is faster if there are many cells, which pays if it is asked for often.
+    fn ball(
+        &self,
+        id: SurfaceId,
+        reach: f64,
+        step: impl Fn(SurfaceId, usize) -> bool,
+        mut marks: Option<&mut Marks>,
+    ) -> Vec<(SurfaceId, f64)> {
+        let mut all = Vec::with_capacity(32);
+        all.push((id, 0.0));
+        let mut open = Vec::with_capacity(32);
+        open.push(0);
+        if let Some(marks) = marks.as_deref_mut() {
+            marks.clear();
+            marks.set(id, 0);
+        }
+        let mut next = 0;
+        while let Some(&at) = open.get(next) {
+            next += 1;
+            let (id, away) = all[at];
+            for (k, n) in self.next[id].iter().enumerate() {
+                let further =
+                    away + self.config.resolution * [1.0, std::f64::consts::SQRT_2][k % 2];
+                let n = *n as usize;
+                if n == NONE as usize || further > reach || step(id, k) {
+                    continue;
+                }
+                let old = match marks.as_deref() {
+                    Some(marks) => marks.get(n),
+                    None => all.iter().position(|a| a.0 == n),
+                };
+                match old {
+                    Some(old) if all[old].1 <= further + 1e-9 => continue,
+                    Some(old) => {
+                        all[old].1 = further;
+                        open.push(old);
+                    }
+                    None => {
+                        if let Some(marks) = marks.as_deref_mut() {
+                            marks.set(n, all.len());
+                        }
+                        all.push((n, further));
+                        open.push(all.len() - 1);
+                    }
+                }
+            }
+        }
+        all
     }
 
-    fn spread_over(
-        &self,
-        from: &[SurfaceId],
-        reach: f64,
-        over: impl Fn(SurfaceId, usize) -> bool,
-    ) -> Vec<(SurfaceId, f64)> {
+    /// The ground within `reach` of these, going over the ground, nearest first.
+    fn spread(&self, from: &[SurfaceId], reach: f64) -> Vec<(SurfaceId, f64)> {
         let mut best: HashMap<usize, f64> = from.iter().map(|id| (*id, 0.0)).collect();
         let mut open: BinaryHeap<_> = from
             .iter()
@@ -711,7 +839,7 @@ impl SurfaceMap {
                             std::f64::consts::SQRT_2
                         };
                 let n = *n as usize;
-                if n == NONE as usize || further > reach || !over(id, k) {
+                if n == NONE as usize || further > reach {
                     continue;
                 }
                 if best.get(&n).map_or(true, |b| further < *b) {
@@ -728,6 +856,34 @@ impl SurfaceMap {
         let from: Vec<usize> = blocked.iter().copied().collect();
         let near = self.spread(&from, self.config.robot_radius);
         near.into_iter().map(|(id, _)| id).collect()
+    }
+}
+
+/// Where each surface is in a list, forgotten at once for the next list.
+struct Marks {
+    list: u32,
+    at: Vec<(u32, u32)>,
+}
+
+impl Marks {
+    fn new(surfaces: usize) -> Self {
+        Self {
+            list: 0,
+            at: vec![(0, 0); surfaces],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.list += 1;
+    }
+
+    fn set(&mut self, id: SurfaceId, at: usize) {
+        self.at[id] = (self.list, at as u32);
+    }
+
+    fn get(&self, id: SurfaceId) -> Option<usize> {
+        let (list, at) = self.at[id];
+        (list == self.list).then_some(at as usize)
     }
 }
 
@@ -777,6 +933,7 @@ impl Sheet {
 
 /// Heights in one cell, upwards, that have room for the robot above.
 fn ground(seen: &[(f32, u32)], config: &SurfaceConfig) -> Vec<f64> {
+    let same = config.max_step.min(ROUGH).max(config.scatter);
     let mut found = Vec::new();
     for (i, (top, _)) in seen.iter().enumerate() {
         let top = f64::from(*top);
@@ -788,7 +945,7 @@ fn ground(seen: &[(f32, u32)], config: &SurfaceConfig) -> Vec<f64> {
             let same = seen[..=i]
                 .iter()
                 .rev()
-                .take_while(|v| top - f64::from(v.0) <= config.max_step.min(ROUGH));
+                .take_while(|v| top - f64::from(v.0) <= same);
             let (sum, n) = same.fold((0.0, 0.0), |(s, n), (z, many)| {
                 (s + f64::from(*z) * f64::from(*many), n + f64::from(*many))
             });
@@ -833,8 +990,10 @@ fn fill_gaps(
         };
         // Something is there already, on the ground or in the robot's way.
         let taken = |z: f64, new: &[f64]| {
-            let near =
-                |v: &f64| *v > z - 2.0 * config.max_step - rise && *v < z + config.robot_height;
+            let near = |v: &f64| {
+                *v > z - 2.0 * config.max_step - config.scatter - rise
+                    && *v < z + config.robot_height
+            };
             here.iter().any(near) || new.iter().any(near)
         };
         let mut new: Vec<f64> = Vec::new();
@@ -845,7 +1004,9 @@ fn fill_gaps(
                         for &zb in look(k + 4, b) {
                             let far = (a + b) as f64;
                             let z = (za * b as f64 + zb * a as f64) / far;
-                            if (za - zb).abs() <= config.max_step + rise * far && !taken(z, &new) {
+                            if (za - zb).abs() <= config.max_step + config.scatter + rise * far
+                                && !taken(z, &new)
+                            {
                                 new.push(z);
                             }
                         }
@@ -884,7 +1045,12 @@ mod tests {
     use super::*;
 
     /// Points on a plane over a rectangle, 5 cm apart.
-    fn plane(points: &mut Vec<Point3D>, x: (f64, f64), y: (f64, f64), z: impl Fn(f64, f64) -> f64) {
+    fn plane(
+        points: &mut Vec<Point3D>,
+        x: (f64, f64),
+        y: (f64, f64),
+        mut z: impl FnMut(f64, f64) -> f64,
+    ) {
         let n = |r: (f64, f64)| ((r.1 - r.0) / 0.05).round() as usize;
         for i in 0..n(x) {
             for j in 0..n(y) {
@@ -1034,6 +1200,53 @@ mod tests {
             .map(|id| map.surfaces()[*id].position.y)
             .fold(0.0, f64::max);
         assert!(most > 2.6, "{most}");
+    }
+
+    /// As in maps that were made while driving: even ground is some centimetres
+    /// thick there.
+    #[test]
+    fn smooths_ground_that_scatters() {
+        let mut state = 7u64;
+        let mut noise = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            0.12 * ((state >> 33) as f64 / (1u64 << 31) as f64 - 0.5)
+        };
+        // Level, a slope of 10 degrees, and a step of 0.2 m at the end.
+        let ground = |x: f64| match x {
+            x if x < 4.0 => 0.0,
+            x if x < 8.0 => (x - 4.0) * 10f64.to_radians().tan(),
+            x if x < 12.0 => 4.0 * 10f64.to_radians().tan(),
+            _ => 4.0 * 10f64.to_radians().tan() + 0.2,
+        };
+        let mut points = Vec::new();
+        plane(&mut points, (0.0, 15.0), (0.0, 3.0), |x, _| {
+            ground(x) + noise()
+        });
+        let raw = SurfaceMap::from_points(points, SurfaceConfig::default()).unwrap();
+        let (from, on_top) = (Point3D::new(1.0, 1.5, 0.0), Point3D::new(10.0, 1.5, 0.7));
+        assert!(raw.plan(from, on_top).is_err());
+        let scatter = raw.scatter();
+        assert!((0.015..0.07).contains(&scatter), "{scatter}");
+        let config = SurfaceConfig {
+            scatter,
+            ..Default::default()
+        };
+        let map = raw.with_config(config).unwrap();
+        assert!(map.scatter() < 0.5 * scatter, "{}", map.scatter());
+        let way = map.plan(from, on_top).unwrap();
+        for p in &way {
+            // Within what it was smoothed by; the points on top were taken.
+            assert!((p.z - ground(p.x)).abs() < 0.06, "{p}");
+        }
+        assert!(map.plan(from, Point3D::new(13.5, 1.5, 0.9)).is_err());
+
+        // Ground that is even needs none.
+        assert!(bridge(0.2).scatter() < 0.005);
+        let thick = SurfaceConfig {
+            scatter: 0.3,
+            ..Default::default()
+        };
+        assert!(raw.with_config(thick).is_err());
     }
 
     #[test]

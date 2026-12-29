@@ -1106,6 +1106,10 @@ takes the points of a 3D map instead.
 - **Shut.** If it cannot get through, it remembers what stands there and takes another
   ramp if there is one.
 
+[Drop your own map on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=map3d) (PCD, PLY or LAS; it stays on
+your computer) to see where a robot of your size can go, click a start and a goal, and read
+what is in the way. `core::point_cloud_file::read` reads the same files in a program.
+
 Measured in simulation only, in one made-up building of 25 m x 12 m with two storeys, two
 ramps of 10 degrees, doorways, a shelf and a pipe across the hall. The map came from a
 simulated scanner (2.7 million points), the pose was exact. 300 drives between
@@ -1125,7 +1129,7 @@ It gave up its way and looked for another in 20 of them. The ground was found in
 building in 15 ms.
 
 **Limits.** Not compared with Nav2 or any other 3D navigation, and not tried on a real
-robot or a recorded 3D map. Wheels only: no stairs. The pose has to come from elsewhere,
+robot. Wheels only: no stairs. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
 such a person is still met in some of the drives. It cannot be recorded yet.
@@ -1154,10 +1158,25 @@ noise, and a random number seed not used before:
 | One of them in the way | 300 of 300 | 300 of 300 | 300 of 300 |
 | Two of them | 98 of 100 | 93 of 100 | 100 of 100 |
 
+With another seed it was 299 and 299 of 300 for one, 94 and 91 of 100 for two, and the limit named
+opened the way in all 400. There a step was taken for a passage that is too narrow.
+
 Slopes were right to 2.4 degrees, the room above to 2 cm, doorways to 16 cm (the cells are
 10 cm). Steps were right to 2 cm where nothing else was in the way, else in 38 of 49, and the
 others were up to 9 cm off. If there are several ways, only the one that misses the
-least is told. In the building above it takes 2 to 4 s, so do not call it in the control loop.
+least is told. In the building above it takes 0.6 to 3 s, longest for a wide robot, so do not call it in the control loop.
+
+### On a recorded map
+
+The ground was also looked for in the outdoor map that comes with
+[hdl_localization](https://github.com/koide3/hdl_localization) (2 million points, 197 m x
+256 m, made while moving). Its even ground is about 8 cm thick, which fell into steps: the
+largest area for a robot that takes steps of 4 cm was 9 m². `SurfaceMap::scatter` measures
+that thickness, and with it as `SurfaceConfig::scatter` the ground is smoothed: about
+840 m² around the start then, and 1770 m² for an off-road robot of 0.8 m. Steps lower than
+the thickness are not seen any more. In a browser on this server the file is open after 4 s.
+Whether the ground found there can really be driven on was not checked, and nothing was
+driven there, not even in simulation.
 
 ## In Gazebo, against all of Nav2
 

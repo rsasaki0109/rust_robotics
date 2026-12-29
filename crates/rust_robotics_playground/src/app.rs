@@ -15,6 +15,7 @@ use crate::pushing::PushingDemo;
 use crate::sampling::SamplingDemo;
 use crate::slam::SlamDemo;
 use crate::your_arm::YourArmDemo;
+use crate::your_map::YourMapDemo;
 use crate::your_robot::YourRobotDemo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,7 @@ enum PlaygroundTab {
     PlanReplay,
     YourArm,
     YourRobot,
+    YourMap,
 }
 
 pub struct PlaygroundApp {
@@ -53,6 +55,7 @@ pub struct PlaygroundApp {
     plan_replay_demo: PlanReplayDemo,
     your_arm_demo: YourArmDemo,
     your_robot_demo: YourRobotDemo,
+    your_map_demo: YourMapDemo,
     share_status: Option<&'static str>,
     onboarding_step: Option<u8>,
     recent_experiments: Vec<Experiment>,
@@ -100,6 +103,8 @@ impl PlaygroundApp {
         your_arm_demo.apply_share_query(&query);
         let mut your_robot_demo = YourRobotDemo::default();
         your_robot_demo.apply_share_query(&query);
+        let mut your_map_demo = YourMapDemo::default();
+        your_map_demo.apply_share_query(&query);
         #[cfg(target_arch = "wasm32")]
         crate::files::listen(&cc.egui_ctx);
         crate::engagement::track("playground_loaded");
@@ -124,6 +129,7 @@ impl PlaygroundApp {
             plan_replay_demo,
             your_arm_demo,
             your_robot_demo,
+            your_map_demo,
             share_status: None,
             onboarding_step: (!crate::engagement::onboarding_complete() && query.is_empty())
                 .then_some(0),
@@ -147,6 +153,10 @@ impl PlaygroundApp {
 
     /// Shows a recording in the tab it is for.
     fn open(&mut self, file: crate::files::Opened) {
+        if matches!(&file, Ok((name, _)) if crate::your_map::is_cloud(name)) {
+            self.your_map_demo.open(file);
+            return self.select_tab(PlaygroundTab::YourMap);
+        }
         let file = match file {
             Ok((name, bytes)) if crate::files::of_robot(&name) => {
                 let drives = crate::your_robot::is_nav2(&bytes);
@@ -213,6 +223,11 @@ impl PlaygroundApp {
         let file = file
             .or_else(|| self.drive_replay_demo.picked())
             .or_else(|| self.plan_replay_demo.picked());
+        #[cfg(target_arch = "wasm32")]
+        if let Some(file) = self.your_map_demo.picked() {
+            // Whatever its name is.
+            return self.your_map_demo.open(file);
+        }
         if let Some(file) = file {
             self.open(file);
         }
@@ -235,6 +250,7 @@ impl PlaygroundApp {
             PlaygroundTab::PlanReplay => "Plan Replay",
             PlaygroundTab::YourArm => "Your Arm",
             PlaygroundTab::YourRobot => "Your Robot",
+            PlaygroundTab::YourMap => "Your 3D Map",
         }
     }
 
@@ -255,6 +271,7 @@ impl PlaygroundApp {
             PlaygroundTab::PlanReplay => self.plan_replay_demo.share_query(),
             PlaygroundTab::YourArm => self.your_arm_demo.share_query(),
             PlaygroundTab::YourRobot => self.your_robot_demo.share_query(),
+            PlaygroundTab::YourMap => self.your_map_demo.share_query(),
         }
     }
 
@@ -283,6 +300,7 @@ impl PlaygroundApp {
         self.plan_replay_demo.apply_share_query(query);
         self.your_arm_demo.apply_share_query(query);
         self.your_robot_demo.apply_share_query(query);
+        self.your_map_demo.apply_share_query(query);
         self.share_status = None;
     }
 
@@ -408,6 +426,9 @@ impl PlaygroundApp {
             PlaygroundTab::YourRobot => {
                 "Does your robot drive with Nav2? Drop its nav2_params.yaml or a behavior tree: see what Nav2 itself would refuse or ignore, save it corrected, and watch it drive."
             }
+            PlaygroundTab::YourMap => {
+                "Drop a 3D map of your site: see where your robot can drive, over ramps and between storeys, and what is in its way where it cannot."
+            }
         }
     }
 }
@@ -430,12 +451,13 @@ impl PlaygroundTab {
             "plan" => Some(Self::PlanReplay),
             "urdf" => Some(Self::YourArm),
             "nav2" => Some(Self::YourRobot),
+            "map3d" => Some(Self::YourMap),
             _ => None,
         }
     }
 }
 
-const TABS: [PlaygroundTab; 15] = [
+const TABS: [PlaygroundTab; 16] = [
     PlaygroundTab::GridPlanners,
     PlaygroundTab::Sampling,
     PlaygroundTab::Parking,
@@ -451,13 +473,14 @@ const TABS: [PlaygroundTab; 15] = [
     PlaygroundTab::PlanReplay,
     PlaygroundTab::YourArm,
     PlaygroundTab::YourRobot,
+    PlaygroundTab::YourMap,
 ];
 
 /// Below this width \[points\] the controls move below the scene (phones).
 const NARROW_WIDTH: f32 = 700.0;
 /// Below this width \[points\] the tab row no longer fits the header and
 /// becomes a drop-down.
-const TAB_ROW_WIDTH: f32 = 1840.0;
+const TAB_ROW_WIDTH: f32 = 1950.0;
 
 impl PlaygroundApp {
     fn controls_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -477,6 +500,7 @@ impl PlaygroundApp {
             PlaygroundTab::PlanReplay => self.plan_replay_demo.controls(ctx, ui),
             PlaygroundTab::YourArm => self.your_arm_demo.controls(ctx, ui),
             PlaygroundTab::YourRobot => self.your_robot_demo.controls(ctx, ui),
+            PlaygroundTab::YourMap => self.your_map_demo.controls(ctx, ui),
         }
     }
 
@@ -497,6 +521,7 @@ impl PlaygroundApp {
             PlaygroundTab::PlanReplay => self.plan_replay_demo.scene(ctx, ui),
             PlaygroundTab::YourArm => self.your_arm_demo.scene_ui(ctx, ui),
             PlaygroundTab::YourRobot => self.your_robot_demo.scene(ctx, ui),
+            PlaygroundTab::YourMap => self.your_map_demo.scene(ctx, ui),
         }
     }
 

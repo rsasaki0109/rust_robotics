@@ -85,6 +85,16 @@ impl Eye {
         Pos2::new(self.middle.x + seen.x * k, self.middle.y - seen.y * k)
     }
 
+    /// From the eye through this place in the picture.
+    pub fn ray(&self, at: Vec2) -> (Point, Point) {
+        let (x, y) = (at.x - self.middle.x, self.middle.y - at.y);
+        let [right, up, forward] = self.axes;
+        (
+            self.at,
+            right * (x / self.scale) + up * (y / self.scale) + forward,
+        )
+    }
+
     /// Place in the picture, if it is in front of the eye.
     pub fn place(&self, p: &Point) -> Option<Pos2> {
         let seen = self.seen(p);
@@ -197,6 +207,28 @@ impl Layer {
                 }
             }
             y += 1.0;
+        }
+    }
+
+    /// A square `width` pixels wide.
+    pub fn dot(&mut self, eye: &Eye, p: &Point, width: f32, color: Color32) {
+        let seen = eye.seen(p);
+        if seen.z <= NEAR {
+            return;
+        }
+        let (at, near) = (eye.flat(&seen), 1.0 / seen.z);
+        let range = |v: f32, most: usize| {
+            let from = (v - width / 2.0).round().max(0.0) as usize;
+            let to = (v + width / 2.0).round().max(0.0) as usize;
+            from.min(most)..to.max(from + usize::from(v >= 0.0)).min(most)
+        };
+        for y in range(at.y, self.size[1]) {
+            for x in range(at.x, self.size[0]) {
+                let k = y * self.size[0] + x;
+                if near > self.near[k] {
+                    (self.near[k], self.color[k]) = (near, color);
+                }
+            }
         }
     }
 

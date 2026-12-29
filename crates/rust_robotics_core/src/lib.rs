@@ -14,6 +14,7 @@ pub mod error;
 #[cfg(feature = "std")]
 pub mod experiments;
 pub mod lie;
+pub mod point_cloud_file;
 pub mod traits;
 pub mod types;
 
