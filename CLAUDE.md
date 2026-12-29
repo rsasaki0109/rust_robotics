@@ -42,6 +42,7 @@ cargo run -p rust_robotics --example headless_navigation_loop --features "planni
 cargo run -p rust_robotics --example headless_costmap_navigation --features "planning,control"   # Nav2 相当 (docs/nav2_parity.md)
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
+cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"  # 3D の点群地図で坂・橋・2 階をまたいで走る (`navigation::terrain::TerrainNavigator`、面の抽出は `planning::surface_map`)。テストは `cargo test --release -p rust_robotics --test terrain` (遅い 2 件は release だけ)
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)
 # 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map MAP.yaml --from 0,0 --to 5,2   # Nav2 の設定ファイルを引き継いで走る (`navigation::nav2::Nav2Params`、navigator_node では NAVIGATOR_NAV2_PARAMS)。引き継いだもの・挙動が変わるもの・使わないもの・つづり間違いを報告

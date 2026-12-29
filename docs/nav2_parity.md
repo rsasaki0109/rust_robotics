@@ -17,6 +17,9 @@ cargo run --release -p rust_robotics --example headless_navigator --features "pl
 # Drives that fail, why, and what helps; recorded and done again
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"
 
+# In 3D: a map of points, two storeys, ramps and a 3D lidar
+cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"
+
 # With the parameter file of a robot that has Nav2
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map map.yaml --from 0,0 --to 5,2
 
@@ -42,7 +45,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `StaticLayer` (trinary, `lethal_cost_threshold`, `track_unknown_space`, `use_maximum`) | `StaticLayer` | done |
 | `ObstacleLayer` (marking, ray-trace clearing, `obstacle_max_range`, `raytrace_max_range`, `updateWithMax`) | `ObstacleLayer` (+ `add_laser_scan`) | done; 2-D only |
 | `InflationLayer` (`inflation_radius`, `cost_scaling_factor`, `inflate_unknown`) | `InflationLayer` | done, **exact Euclidean distances** |
-| `VoxelLayer` | — | todo |
+| `VoxelLayer` | `navigation::terrain::TerrainNavigator` for a robot with a 3D sensor | another way: height above the ground, see [In 3D](#in-3d-ramps-bridges-and-storeys); no layer for `LayeredCostmap` |
 | Rolling-window local costmap | `LayeredCostmap::with_rolling_window`, `Costmap2D::update_origin` | done; static layer samples a global prior by world coordinates |
 | Footprint polygons, `footprint_padding`, `FootprintCollisionChecker` | `Footprint`, `FootprintCollisionChecker` | done; **checks the interior too**. `NavigatorConfig::footprint` drives such a robot, see [below](#robots-that-are-not-round) |
 | Keepout / speed filters | `navigation::zones::Zones`, also from the filters' parameter files | done, see [Zones](#zones); no binary filter |
@@ -1081,6 +1084,52 @@ used to choose anything). The robots drive at 0.5 m/s at most, so not every cont
   had 167 of 240, and told all that they will do, 175. Better sensing and prediction alone would therefore not bring it
   near 240 either: they walk faster than the robot can get away, and in the corridor there is often no room to pass.
 - Nav2 did not come up in one drive of each set, which was repeated.
+
+## In 3D: ramps, bridges and storeys
+
+Nav2 plans on a flat grid: one value for each place seen from above. A bridge and
+the floor below it, or two storeys, do not fit on one such map, and a ramp seen by
+a flat laser looks like a wall. `rust_robotics::navigation::terrain::TerrainNavigator`
+takes the points of a 3D map instead.
+
+- **Ground.** `planning::surface_map::SurfaceMap` finds what the robot can stand on:
+  flat or sloped up to a limit, steps up to a limit, with room for its height above.
+  Each place can have several such surfaces above one another. The goal is a point in
+  3D, and its height says which storey is meant.
+- **Driving.** The ground along the way is spread out flat as far as nothing lies above
+  it, and the `Navigator` described above drives on that. The next sheet takes over
+  before the way crosses itself.
+- **Obstacles.** Points of a 3D lidar or depth camera count by their height above the
+  ground at that place, so a ramp is ground, a pipe at the height of the robot is an
+  obstacle, and the storey above is neither.
+- **Drops.** Where the ground ends on the map, the robot keeps away as from a wall.
+- **Shut.** If it cannot get through, it remembers what stands there and takes another
+  ramp if there is one.
+
+Measured in simulation only, in one made-up building of 25 m x 12 m with two storeys, two
+ramps of 10 degrees, doorways, a shelf and a pipe across the hall. The map came from a
+simulated scanner (2.7 million points), the pose was exact. 300 drives between
+random places, 149 of them between different heights, with up to six boxes that were not
+on the map, one person who walks to and fro without looking, and in every third drive a
+board across one ramp:
+
+| | Drives |
+|---|---|
+| Arrived | 291 |
+| Gave up, the goal was inside the board | 1 |
+| Touched by or touched the person, while moving | 8 |
+| Touched the building, a box or the board | 0 |
+| Fell off an edge | 0 |
+
+It gave up its way and looked for another in 19 of them. The ground was found in 0.7 s, a way through the
+building in 15 ms.
+
+**Limits.** Not compared with Nav2 or any other 3D navigation, and not tried on a real
+robot or a recorded 3D map. Wheels only: no stairs. The pose has to come from elsewhere,
+in 3D, since scans are not aligned to the map here. A hole that the map does not show is
+not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
+such a person is still met in 8 of 300 drives. It cannot be recorded yet, and `explain`
+speaks of the present sheet only.
 
 ## In Gazebo, against all of Nav2
 

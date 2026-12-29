@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `rust_robotics_planning::surface_map::SurfaceMap`: finds the ground that a wheeled
+  robot can drive on in the points of a 3D map, storeys and bridges included, and
+  plans over it.
+- `rust_robotics::navigation::terrain::TerrainNavigator`: drives over ramps, below and
+  across bridges and between storeys with a 3D sensor. In simulation only so far.
+
 ## [0.4.0] - 2026-12-29
 
 Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared
