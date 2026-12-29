@@ -42,6 +42,9 @@
 //! When it does not get to its goal, [`Navigator::explain`] says why, and
 //! [`record`] keeps a drive so that it can be gone through again.
 //!
+//! With ramps, bridges and storeys above one another, use a
+//! [`TerrainNavigator`](terrain::TerrainNavigator).
+//!
 //! Places to keep out of, or to go slowly in, are given as
 //! [`zones`]; those made for Nav2 can be read from their files.
 //!
@@ -62,6 +65,7 @@ mod files;
 pub mod nav2;
 pub mod record;
 mod shape;
+pub mod terrain;
 pub mod zones;
 
 pub use files::MapFile;
@@ -506,6 +510,8 @@ pub struct Navigator {
     /// very slowly \[s\].
     slowed: f64,
     watch: explain::Watch,
+    /// On ground in 3D, where that ends.
+    edges: Option<terrain::Edges>,
 }
 
 impl Navigator {
@@ -711,6 +717,7 @@ impl Navigator {
             allowed: f64::INFINITY,
             slowed: 0.0,
             watch: explain::Watch::default(),
+            edges: None,
             config,
         })
     }
@@ -807,13 +814,16 @@ impl Navigator {
         // What goes up and down will be elsewhere when the robot gets there.
         let mut shuttling = moving.clone();
         shuttling.retain(|o| o.turns.is_some());
-        let seen = Seen {
+        let mut seen = Seen {
             sensor: s,
             time: scan.time,
             fixed: fixed_points(&hits, &moving, MOVING_MARGIN),
             hits: fixed_points(&hits, &shuttling, MOVING_MARGIN),
             misses,
         };
+        if let Some(edges) = &self.edges {
+            seen.fixed.extend(edges.near(s));
+        }
         self.show_walls_in_zones();
         mark(&mut self.local, &seen, s);
         self.see_corners();
