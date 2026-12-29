@@ -1,0 +1,8 @@
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      motion_model: "DiffDrive"
+      critics: ["GoalCritic", "PathFollowCritic", "CostCritic"]
+      vx_maxx: 0.3   # slowly, please

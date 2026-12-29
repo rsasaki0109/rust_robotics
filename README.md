@@ -12,6 +12,10 @@ No ROS needed, but works with it. Plus localization, SLAM, control and many more
 to try in your browser.
 
 <p align="center">
+  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2"><img src="docs/assets/intro.gif" width="900" alt="The speed is set to 0.3 m/s as vx_maxx, one letter too many: Nav2 says nothing and drives at 0.5. rr-nav names the line and corrects it, shows what will not start with a newer ROS 2, rr-arm does the same for MoveIt, and so does a page in the browser."></a>
+</p>
+
+<p align="center">
   <a href="https://rsasaki0109.github.io/rust_robotics/playground/"><b>Open the playground</b></a>
   ·
   <a href="#quick-start"><b>Run locally</b></a>
