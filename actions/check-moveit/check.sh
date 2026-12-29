@@ -80,7 +80,7 @@ check() {
   [[ "${CHECK_STRICT:-false}" == "true" ]] && options=(--strict)
   local fixed="${RUNNER_TEMP:-/tmp}/rr-arm-fixed"
   rm -rf "$fixed"
-  options+=(--fix-srdf "$fixed")
+  options+=(--fix-srdf "$fixed" --fix "$fixed")
 
   # Everything in the workspace that has a package next to it.
   local dir
@@ -129,7 +129,7 @@ check() {
   done
   if [[ -d "$fixed" ]]; then
     echo "fixed=$fixed" >> "$output"
-    echo "SRDF files as they should be are in $fixed"
+    echo "Files as they should be are in $fixed"
   fi
   exit "$worst"
 }

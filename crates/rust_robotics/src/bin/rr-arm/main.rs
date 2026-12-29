@@ -11,6 +11,7 @@ use rust_robotics::manipulation::constrained::{ConstrainedRrtConnect, ToolConstr
 use rust_robotics::manipulation::explain::{explain, ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::IkConfig;
 use rust_robotics::manipulation::moveit;
+use rust_robotics::manipulation::moveit_check::Config;
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, SetupConfig, Severity};
 use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
@@ -55,6 +56,9 @@ Options:
   --fix-srdf FOLDER    look at all links that the SRDF calls Never, and write its
                        files there again without the lines for those that do
                        touch, so that MoveIt checks them
+  --fix FOLDER         write the YAML files for MoveIt there again (kinematics,
+                       joint limits, OMPL and controllers), with everything put
+                       right that leaves no doubt. Comments stay
   --save FOLDER        write a program to start from (main.rs), an SRDF and the
                        plan (plan.rrarm, to look at in the playground)
   --tries N            random goals to try for at most 10 s, 50 by default
@@ -80,6 +84,8 @@ struct Options {
     /// What was found there.
     found: Option<moveit::MoveItFiles>,
     fix: Option<PathBuf>,
+    /// For the YAML files.
+    fix_all: Option<PathBuf>,
     check: bool,
     strict: bool,
     /// Largest tilt on the way \[rad\].
@@ -155,6 +161,7 @@ fn options() -> Result<Option<Options>> {
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
             "--fix-srdf" => options.fix = Some(value()?.into()),
+            "--fix" => options.fix_all = Some(value()?.into()),
             "--save" => options.save = Some(value()?.into()),
             "--tries" => options.tries = value()?.parse()?,
             "--box" => {
@@ -204,6 +211,9 @@ fn use_moveit(options: &mut Options) -> Result<()> {
     let (path, urdf) = match &options.moveit {
         Some(path) => (path, Some(file.as_path())),
         None if is_one => (file, None),
+        None if options.fix_all.is_some() => {
+            return Err("--fix needs a *_moveit_config: name it, or add --moveit".into())
+        }
         None if options.fix.is_some() => {
             return Err("--fix-srdf needs a *_moveit_config: name it, or add --moveit".into())
         }
@@ -423,6 +433,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
     )
 }
 
+/// Writes the YAML files with what leaves no doubt put right.
+fn fix_config(folder: &Path, config: &Config) -> Result<()> {
+    let fixed = config.correct();
+    for change in &fixed.changes {
+        println!("{}:{}: {change}", change.part.name(), change.line);
+    }
+    let changed = config.changed(&fixed);
+    if changed.is_empty() {
+        println!("Nothing in the YAML files to put right without a doubt");
+    }
+    for file in changed {
+        let to = folder.join(&file.in_package);
+        if to.canonicalize().ok() == file.path.canonicalize().ok() {
+            return Err(format!(
+                "'{}' would be written over: give another folder to --fix",
+                to.display()
+            )
+            .into());
+        }
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&to, &file.text)?;
+        println!("Wrote {}", to.display());
+    }
+    Ok(())
+}
+
 /// Writes the files of the SRDF without the lines that are wrong.
 fn fix_srdf(folder: &Path, options: &Options, setup: &ArmSetup) -> Result<()> {
     let Some(found) = &options.found else {
@@ -557,6 +595,9 @@ fn run(options: &Options) -> Result<bool> {
         };
         fine &= finding.severity() < Severity::Error;
         println!("{sign}: {finding}");
+    }
+    if let (Some(folder), Some(found)) = (&options.fix_all, &options.found) {
+        fix_config(folder, &Config::read(found, &options.setup.package_dirs)?)?;
     }
     if let Some(folder) = &options.fix {
         fix_srdf(folder, options, &setup)?;

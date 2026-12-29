@@ -340,7 +340,8 @@ WARNING: panda_link2 and panda_link6 do touch, in less than 1 % of all states, s
   are not checked against each other, limits on positions, velocities, accelerations and jerks, and
   the default scaling factors: with `ArmSetup::timing`, as `rr-arm` uses it, the arm moves as fast as
   before. The robot is found from what the Setup Assistant noted down, or by the names in the SRDF; `rr-arm robot.urdf --moveit FOLDER` names it.
-- **What is not:** planners, solvers, controllers and sensors, which are settings of MoveIt's plugins.
+- **What is not:** planners, solvers, controllers and sensors, which are settings of MoveIt's plugins. For those who
+  stay with MoveIt they are [checked](#are-your-files-for-moveit-right).
   Groups that branch, such as an arm with its fingers, are no arm here.
 - **What is checked:** poses beyond the limits or in collision, names that the robot does not have,
   and pairs of links that the SRDF calls `Never`. The Setup Assistant writes that if they did not
@@ -352,6 +353,67 @@ WARNING: panda_link2 and panda_link6 do touch, in less than 1 % of all states, s
 - **Links that touch although they are called `Never`:** see [below](#an-srdf-that-misses-collisions).
 - **In the browser**, drop the `*_moveit_config` together with the robot's folder, or one after the other. 12
   such pairs opened within 1.7 to 7.2 s. There are buttons for groups and poses.
+
+### Are your files for MoveIt right?
+
+A `*_moveit_config` has five YAML files that have to go with the robot and with each other. MoveIt says little about
+mistakes in them: it ends right after its start, or takes no notice. `rr-arm --check` looks at all five, without ROS:
+
+```text
+$ rr-arm my_moveit_config --check --fix fixed
+kinematics.yaml:5: error: arm.kinematics_solver_timeout: has to be a number with a point, like 1.0: move_group ends
+  right after its start (1 -> 1.0)
+moveit_controllers.yaml:13: error: ...joints: the robot has no joint jont3 ... (jont3 -> joint3)
+ros2_controllers.yaml:16: warning: arm_controller.constraints.goal_tme: this controller has no such setting (goal_tme -> goal_time)
+```
+
+| File | What is looked for |
+|---|---|
+| `kinematics.yaml` | groups that the SRDF does not have, solvers that do not exist, misspelt settings, kinds of values |
+| `joint_limits.yaml` | joints that the robot does not have, limits without `has_...: true`, joints without an acceleration limit, kinds of values |
+| `ompl_planning.yaml` | plugins and adapters, as before ROS 2 Jazzy too, planners and their settings, groups |
+| `moveit_controllers.yaml` | joints that no controller moves, types and names of actions, controllers without a section |
+| `ros2_controllers.yaml` | types, interfaces, settings of each controller, joints that differ from those of `moveit_controllers.yaml` |
+
+What MoveIt 2.12 makes of such mistakes, tried out one by one:
+
+- **`max_velocity: 1` instead of `1.0`** ends `move_group` right after its start; so do `"1.0"`, and `max_solver_iterations: 100.0`
+  the other way round.
+- **No `max_acceleration`, or `has_acceleration_limits: false`:** everything starts, and no motion can be planned.
+- **`longest_valid_segment_fraction: 1`** is left out, and with a point, `1.0`, MoveIt plans through collisions and then refuses its own path.
+- **A misspelt name of a setting** is ignored without a word. So is `has_position_limits: false`: positions count all the same.
+- **One joint more or fewer in one of the two controller files:** the controller refuses each motion.
+- **`planning_plugin` and adapters in one text, as in Humble and Iron:** `move_group` ends. `--fix` writes the lists for Jazzy.
+
+`--fix FOLDER` writes the files with what is beyond doubt corrected; comments and all else stay, and your files are left alone. Limits that are missing are left to you, as only you know the arm.
+The [GitHub Action](../actions/check-moveit/README.md) looks at the same files and marks the lines, and the
+[Your Arm page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) shows them for a dropped `*_moveit_config`, with a button to save the corrected ones. In programs: `moveit_check::Config`.
+
+**Published packages:** the 16 `*_moveit_config` for ROS 2 Jazzy that we got hold of, of the Panda, UR, KUKA, Kinova, Elite, TurtleBot3 and others:
+
+- 2 of 16 cannot move the arm as they are. **TurtleBot3 manipulation** has no acceleration limits, and its launch files still set up planning as before Jazzy; the **KUKA iiwa** has no acceleration limits. Real MoveIt says
+  the same: `move_group` ends, or every motion fails with "No acceleration limit". For the iiwa, planning works with limits put in.
+- 7 more have settings without effect, such as `start_state_max_bounds_error`, or settings for groups of another robot. The Panda has a hand without a controller in the default file.
+- We found no wrong alarm in the 16, having looked at each finding.
+
+**Against MoveIt:** `scripts/parity/moveit_config_check.py` starts the real `move_group` and ros2_control with
+simulated hardware, asks for inverse kinematics, plans and moves, and notes which settings were read. What is compared is whether something breaks, something is ignored or all is well:
+
+| Files of the Panda | Same answer at once | Once run alone |
+|---|---|---|
+| 106 mistakes made on purpose, from which the rules were made | | 100 |
+| 100 with one or two mistakes made at random | 90 | 94 |
+| 100 more, never seen before | 96 | 97 |
+
+- What differed at first and not alone were controllers that did not come up in our test, as three robots ran at once.
+- **In the last row all 3 differences are harmless:** two are settings of planners that were not in use, which MoveIt does not mention and the check does, and one is
+  a `max_jerk` that is switched off, which the check takes for wanted. In both random rows the check named everything that broke, and called nothing an error that worked.
+- One of the 106 breaks and is only mentioned as a note: a `kinematics.yaml` wrapped in `/**`, which is right for some launch files and not for others.
+- **Corrected files:** of all these `--fix` changed 241, and 234 had nothing left to do by hand. 208 of them then said the same as the good files; the other 26 went
+  back to MoveIt, and all started and moved. Two corrections did harm or were the wrong way round when we tried that first, and are not made any more.
+
+**What it cannot know:** only ROS 2 Jazzy (MoveIt 2.12.4) was tried; in Humble and Iron the plugins of `ompl_planning.yaml` are written in another way. Solvers, planners and controllers of your own are named
+and left alone. What launch files change is not seen, but for `planning_plugin` and `planning_plugins`. Whether limits are right for the arm, it cannot say. Sensors, Pilz, STOMP and CHOMP files are not looked at.
 
 ### An SRDF that misses collisions
 

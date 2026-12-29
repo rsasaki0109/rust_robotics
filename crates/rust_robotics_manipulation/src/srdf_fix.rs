@@ -130,6 +130,16 @@ fn sorted(a: &str, b: &str) -> Pair {
     }
 }
 
+/// The path of a file from the folder that its package is in, or its name.
+pub(crate) fn in_package(source: Source, file: &Path) -> PathBuf {
+    let mut up = file.ancestors().skip(1);
+    let package = up.find(|dir| source.is_file(&dir.join("package.xml")));
+    let above = package.and_then(Path::parent);
+    let inside = above.and_then(|dir| file.strip_prefix(dir).ok());
+    let name = file.file_name().unwrap_or_default();
+    inside.unwrap_or(Path::new(name)).to_path_buf()
+}
+
 /// What the SRDF `path` has to become for MoveIt to check these links.
 pub(crate) fn fix(
     path: &Path,
@@ -186,18 +196,11 @@ pub(crate) fn fix(
     }
     let edited = std::mem::take(&mut packages.edited);
     let source = packages.source;
-    let entry = |original: &Path, text: String, lines: Vec<usize>| {
-        let mut up = original.ancestors().skip(1);
-        let package = up.find(|dir| source.is_file(&dir.join("package.xml")));
-        let above = package.and_then(Path::parent);
-        let inside = above.and_then(|dir| original.strip_prefix(dir).ok());
-        let name = original.file_name().unwrap_or_default();
-        FixedFile {
-            path: inside.unwrap_or(Path::new(name)).to_path_buf(),
-            original: original.to_path_buf(),
-            text,
-            lines,
-        }
+    let entry = |original: &Path, text: String, lines: Vec<usize>| FixedFile {
+        path: in_package(source, original),
+        original: original.to_path_buf(),
+        text,
+        lines,
     };
     let Some(checked) = checked else {
         let (text, changed) = without(&whole, &pairs);

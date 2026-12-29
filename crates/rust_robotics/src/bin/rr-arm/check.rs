@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rust_robotics::manipulation::moveit;
+use rust_robotics::manipulation::moveit_check::Config;
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, Severity};
 
 use super::{read, use_moveit, Options, Result};
@@ -57,11 +58,39 @@ fn line_of_pose(file: &Path, name: &str) -> Option<usize> {
     text.lines().position(is_it).map(|k| k + 1)
 }
 
-/// What is wrong with one robot and its settings, and how many pairs were looked at.
-fn problems(options: &Options) -> Result<(Vec<Problem>, usize)> {
+/// What is wrong with the YAML files, and how many there are.
+fn in_config(options: &Options) -> Result<(Vec<Problem>, Vec<&'static str>)> {
+    let Some(found) = &options.found else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let config = Config::read(found, &options.setup.package_dirs)?;
+    if let Some(folder) = &options.fix_all {
+        super::fix_config(folder, &config)?;
+    }
+    let path = |part| config.files.get(part).map(|file| file.path.clone());
+    let problems = config.check().findings.into_iter().map(|finding| Problem {
+        severity: finding.severity,
+        file: path(finding.part).unwrap_or_default(),
+        line: Some(finding.line),
+        what: finding.to_string(),
+    });
+    let names = config.files.files.iter().map(|file| file.part.name());
+    Ok((problems.collect(), names.collect()))
+}
+
+/// What is wrong with one robot and its settings, and what was looked at.
+fn problems(options: &Options) -> Result<(Vec<Problem>, usize, Vec<&'static str>)> {
     let (urdf, _) = read(options)?;
-    let setup = ArmSetup::from_urdf_str(&urdf, &options.file, &options.setup)?;
-    let mut problems = Vec::new();
+    let (mut problems, parts) = in_config(options)?;
+    let mut setup = ArmSetup::from_urdf_str(&urdf, &options.file, &options.setup);
+    let broken = |p: &Problem| p.severity == Severity::Error;
+    if setup.is_err() && options.setup.joint_limits.is_some() && problems.iter().any(broken) {
+        // It is no YAML, which was said.
+        let mut without = options.setup.clone();
+        without.joint_limits = None;
+        setup = ArmSetup::from_urdf_str(&urdf, &options.file, &without);
+    }
+    let setup = setup?;
     let srdf = options.found.as_ref().map(|found| &found.srdf);
     for finding in &setup.findings {
         let robot = (options.file.clone(), None);
@@ -86,7 +115,7 @@ fn problems(options: &Options) -> Result<(Vec<Problem>, usize)> {
         });
     }
     let Some(found) = &options.found else {
-        return Ok((problems, 0));
+        return Ok((problems, 0, parts));
     };
     for pair in setup.overlooked(&options.setup) {
         let one = std::slice::from_ref(&pair);
@@ -126,7 +155,7 @@ fn problems(options: &Options) -> Result<(Vec<Problem>, usize)> {
     let settings = setup.moveit.iter().flat_map(|m| &m.srdf.disabled);
     let never = settings.filter(|(.., reason)| reason == "Never").count();
     problems.sort_by_key(|p| std::cmp::Reverse(p.severity));
-    Ok((problems, never))
+    Ok((problems, never, parts))
 }
 
 /// All SRDF files in a folder.
@@ -251,7 +280,7 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
         let _ = writeln!(report.summary, "\n### {}\n", name.replace('<', "&lt;"));
         let rows = "| | Where | What |\n|---|---|---|\n";
         match looked {
-            Ok((problems, never)) => {
+            Ok((problems, never, parts)) => {
                 let count = |severity| problems.iter().filter(|p| p.severity == severity).count();
                 let now = (count(Severity::Error), count(Severity::Warning));
                 if now != (0, 0) {
@@ -260,8 +289,12 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
                 for problem in &problems {
                     report.problem(problem);
                 }
+                let parts = match parts.is_empty() {
+                    true => "none".to_owned(),
+                    false => parts.join(", "),
+                };
                 let what = format!(
-                    "errors: {}, warnings: {}, pairs of links called Never that were looked at: {never}",
+                    "errors: {}, warnings: {}, pairs of links called Never that were looked at: {never}, files of settings: {parts}",
                     now.0, now.1
                 );
                 println!("{name}: {what}");

@@ -7,6 +7,7 @@ on:
       - .github/workflows/check-moveit.yml
       - actions/check-moveit/**
       - crates/rust_robotics/src/bin/rr-arm/**
+      - crates/rust_robotics_manipulation/src/moveit_check**
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Finds the line that is wrong
+      - name: Finds the lines that are wrong
         id: wrong
         continue-on-error: true
         uses: ./actions/check-moveit
@@ -43,6 +44,8 @@ jobs:
           test "$OUTCOME" = failure
           cp -R "$FIXED"/. actions/check-moveit/example/
           grep "They do touch" actions/check-moveit/example/arm_moveit_config/config/arm.srdf
+          grep "timeout: 1.0" actions/check-moveit/example/arm_moveit_config/config/kinematics.yaml
+          grep "goal_time" actions/check-moveit/example/arm_moveit_config/config/ros2_controllers.yaml
 
       - name: Finds nothing any more, and the packages by itself
         id: right

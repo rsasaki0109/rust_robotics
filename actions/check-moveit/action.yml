@@ -1,7 +1,8 @@
 name: Check MoveIt configurations
 description: >-
-  Finds links that an SRDF calls Never and that do touch, poses that MoveIt refuses,
-  and mistakes in URDF files. Needs no ROS.
+  Finds mistakes in the YAML files for MoveIt and ros2_control, links that an SRDF
+  calls Never and that do touch, poses that MoveIt refuses, and mistakes in URDF
+  files. Needs no ROS.
 branding:
   icon: check-circle
   color: orange
@@ -25,8 +26,8 @@ inputs:
 outputs:
   fixed:
     description: >-
-      Folder with the SRDF files as they should be, by their packages. Empty if there
-      is nothing to correct.
+      Folder with the SRDF and YAML files as they should be, by their packages. Empty if
+      there is nothing to correct.
     value: ${{ steps.check.outputs.fixed }}
 
 runs:
