@@ -32,6 +32,7 @@ the program xacro. It can also be the folder of a *_moveit_config, or an SRDF fi
 in one: then the groups, poses, limits and pairs of links in it are used.
 
 Options:
+  --version            which one this is
   --packages FOLDER    where the packages with the meshes are, if they are not
                        found around the file or in $AMENT_PREFIX_PATH
   --moveit FOLDER      settings made for MoveIt, where FILE is the robot
@@ -151,6 +152,11 @@ fn options() -> Result<Option<Options>> {
         };
         match &word[..] {
             "--help" | "-h" => return Ok(None),
+            "--version" => {
+                let commit = option_env!("RUST_ROBOTICS_COMMIT").unwrap_or("built from source");
+                println!("rr-arm {} ({commit})", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--packages" => options.setup.package_dirs.push(value()?.into()),
             "--base" => options.setup.base = Some(value()?),
             "--tip" => options.setup.tip = Some(value()?),

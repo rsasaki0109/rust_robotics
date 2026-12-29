@@ -30,6 +30,25 @@ dependency order and wait for the crates.io index to update between layers.
 > machine, `--no-verify` is acceptable after a separate `cargo build` and
 > `cargo test`.
 
+## The programs, with or without crates.io
+
+`rr-nav` and `rr-arm` for Linux (x86_64 and ARM), Mac and Windows are built by the workflow
+`Binaries`, which needs no token. Any run tries them out: on each of these systems, and in plain Ubuntu 20.04 to
+24.04 and Debian 12 without Rust. Its artifact `release` has the files. Started by hand from `main` with `publish`, it also
+tags the version of the workspace and puts them into its GitHub Release. The workflow `Release` runs it at its end.
+
+A tag stays with its commit. If the programs come out before the crates, those need the same commit or
+a new version.
+
+With a release, the actions `check-nav2` and `check-moveit` take the programs from there instead of building them, as
+long as the sources are the same. On `@main` that ends with the next change, on `@v0.4.0` it does not. After the first
+one, `README.md` and `actions/*/README.md` should say how to download them (`scripts/release/notes.md`).
+
+```bash
+bash scripts/release/build.sh target/dist        # here; on Linux with Docker, for its old libraries
+bash scripts/release/try.sh target/dist/rust_robotics-linux-x86_64
+```
+
 ## Preflight
 
 The preferred path is the manually triggered `Release` GitHub Actions

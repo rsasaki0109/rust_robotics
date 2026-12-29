@@ -1,0 +1,152 @@
+name: Binaries
+
+# rr-nav and rr-arm for those who have no Rust. They are only put on GitHub for
+# everybody by a run that is started by hand from main with "publish".
+on:
+  push:
+    paths:
+      - .github/workflows/binaries.yml
+      - scripts/release/**
+      - actions/check-moveit/**
+      - actions/check-nav2/example/**
+      - crates/rust_robotics/src/bin/**
+      - Cargo.lock
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Tag this version, and put the programs into its GitHub Release"
+        required: true
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      publish:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Otherwise Windows gets other ends of lines, which Bash does not take.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Build and pack
+        run: bash scripts/release/build.sh target/dist
+
+      - name: Unpack as anybody would, and try it out
+        run: |
+          mkdir target/unpacked
+          case "$RUNNER_OS" in
+            Windows) (cd target/unpacked && 7z x ../dist/*.zip > /dev/null) ;;
+            *) tar -xzf target/dist/*.tar.gz -C target/unpacked ;;
+          esac
+          bash scripts/release/try.sh target/unpacked/*
+
+      - name: On a Mac of the other kind
+        if: runner.os == 'macOS'
+        run: RUN="arch -x86_64" bash scripts/release/try.sh target/unpacked/*
+
+      - name: Where there is nothing but the system
+        if: runner.os == 'Linux'
+        run: |
+          folder="$(echo "$PWD"/target/unpacked/*)"
+          for image in ubuntu:20.04 ubuntu:22.04 ubuntu:24.04 debian:12; do
+            echo "== $image"
+            docker run --rm --network none -v "$folder:/given:ro" -v "$PWD/scripts/release/try.sh:/try.sh:ro" \
+              "$image" bash /try.sh /given
+          done
+
+      - name: Tests of both
+        if: runner.os != 'Linux'
+        run: cargo test --release --locked -p rust_robotics --test rr_arm --test rr_nav
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packed-${{ matrix.os }}
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.zip
+          if-no-files-found: error
+
+  collect:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packed-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and sources
+        run: bash scripts/release/collect.sh dist
+
+      - name: The actions take them
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          mkdir released && ln -s "$PWD/dist" "released/v$version"
+          export RR_RELEASES="file://$PWD/released" GITHUB_OUTPUT="$PWD/output"
+          bash actions/check-moveit/check.sh fetch
+          CHECK_PROGRAM=rr-nav bash actions/check-moveit/check.sh fetch
+          test "$(grep -c fetched=true output)" = 2
+          ~/.cache/rr-arm/rr-arm --version
+          ~/.cache/rr-nav/rr-nav --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
+
+  publish:
+    needs: collect
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Tag, and put them into the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main || { echo "releases must run from main" >&2; exit 1; }
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if git rev-parse "$tag" > /dev/null 2>&1; then
+            test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA" || {
+              echo "$tag is another commit already: raise the version" >&2
+              exit 1
+            }
+          fi
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --notes-file scripts/release/notes.md
+          fi

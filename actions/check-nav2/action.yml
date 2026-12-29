@@ -47,12 +47,20 @@ runs:
         path: ~/.cache/rr-nav
         key: rr-nav-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.key }}
 
+    - name: Take the released rr-nav if it is the same
+      id: fetch
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../check-moveit/check.sh" fetch
+      env:
+        CHECK_PROGRAM: rr-nav
+
     - name: Install Rust
-      if: steps.cache.outputs.cache-hit != 'true' && steps.version.outputs.cargo != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.fetch.outputs.fetched != 'true' && steps.version.outputs.cargo != 'true'
       uses: dtolnay/rust-toolchain@stable
 
     - name: Build rr-nav
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.fetch.outputs.fetched != 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/../check-moveit/check.sh" build
       env:

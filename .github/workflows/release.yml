@@ -73,3 +73,10 @@ jobs:
         fi
         gh release view "$tag" >/dev/null 2>&1 || \
           gh release create "$tag" --verify-tag --generate-notes --title "$tag"
+
+  # After it, so that nothing is tagged if the crates cannot be published.
+  binaries:
+    needs: release
+    uses: ./.github/workflows/binaries.yml
+    with:
+      publish: ${{ inputs.publish }}

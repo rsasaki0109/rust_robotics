@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Your Arm tab and [`actions/check-moveit`](actions/check-moveit/README.md) do so too.
 - All this for MoveIt of ROS 2 Humble, Jazzy, Kilted and Lyrical (`--ros`, `Config::distro`), and what is different before one changes over:
   `rr-arm my_moveit_config --ros lyrical --upgrade-from humble`, `Config::upgrade` and `Config::correct_from`, also in the browser and as inputs of the action.
+- `rr-nav` and `rr-arm` as programs for Linux (x86_64 and ARM), Mac and Windows that need no Rust, made and tried out by the workflow `Binaries`.
+  The actions take them from the release of their version instead of building them, if the sources are the same. `--version` says which one it is.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.

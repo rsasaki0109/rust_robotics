@@ -55,12 +55,18 @@ runs:
         path: ~/.cache/rr-arm
         key: rr-arm-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.key }}
 
+    - name: Take the released rr-arm if it is the same
+      id: fetch
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh" fetch
+
     - name: Install Rust
-      if: steps.cache.outputs.cache-hit != 'true' && steps.version.outputs.cargo != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.fetch.outputs.fetched != 'true' && steps.version.outputs.cargo != 'true'
       uses: dtolnay/rust-toolchain@stable
 
     - name: Build rr-arm
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' && steps.fetch.outputs.fetched != 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/check.sh" build
 
