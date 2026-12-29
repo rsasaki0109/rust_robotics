@@ -84,6 +84,8 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ./scripts/generate_gallery_gifs.sh   # media/gallery/*.gif を全再生成
 ```
 
+README 冒頭の動画 `docs/assets/intro.gif` は `xvfb-run node scripts/readme_film/make.mjs DIST FOLDER` で作り直す (DIST は `trunk build` した playground。画面や出力を変えたら `film.html` の文も合わせる)
+
 ## no_std (組み込み)
 
 - `rust_robotics_core` / `rust_robotics_localization` / `rust_robotics_control` は `--no-default-features` で no_std (+alloc) ビルド可能
