@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rust_robotics::manipulation::moveit;
 use rust_robotics::manipulation::moveit_check::Config;
+use rust_robotics::manipulation::real_path;
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, Severity};
 
 use super::{read, use_moveit, Options, Result};
@@ -193,19 +194,22 @@ impl Report {
         let on_github = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
         let workspace = std::env::var_os("GITHUB_WORKSPACE").filter(|_| on_github);
         Self {
-            workspace: workspace.and_then(|dir| Path::new(&dir).canonicalize().ok()),
-            here: std::env::current_dir()
-                .and_then(|dir| dir.canonicalize())
-                .unwrap_or_default(),
+            workspace: workspace.map(|dir| real_path(Path::new(&dir))),
+            here: std::env::current_dir().map_or(PathBuf::new(), |dir| real_path(&dir)),
             summary: String::new(),
         }
     }
 
     /// As short as it can be named.
     fn name(&self, file: &Path) -> String {
-        let full = file.canonicalize().unwrap_or(file.to_path_buf());
+        let full = real_path(file);
         let root = self.workspace.as_ref().unwrap_or(&self.here);
-        plain(&full.strip_prefix(root).unwrap_or(&full).to_string_lossy())
+        let name = plain(&full.strip_prefix(root).unwrap_or(&full).to_string_lossy());
+        // GitHub wants them so on Windows, too.
+        match cfg!(windows) {
+            true => name.replace('\\', "/"),
+            false => name,
+        }
     }
 
     fn problem(&mut self, problem: &Problem) {
@@ -292,7 +296,7 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
         let asked = one.moveit.as_ref().unwrap_or(&one.file).clone();
         let looked = use_moveit(&mut one).and_then(|()| problems(&one));
         let known = one.found.as_ref().map_or(&asked, |f| &f.srdf);
-        looked_at.push(known.canonicalize().unwrap_or(known.clone()));
+        looked_at.push(real_path(known));
         let name = report.name(one.found.as_ref().map_or(&asked, |f| &f.srdf));
         let _ = writeln!(report.summary, "\n### {}\n", name.replace('<', "&lt;"));
         let rows = "| | Where | What |\n|---|---|---|\n";
@@ -335,7 +339,7 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
         let mut others = Vec::new();
         srdfs_in(srdf, 5, &mut others);
         others.retain(|path| {
-            let full = path.canonicalize().unwrap_or(path.clone());
+            let full = real_path(path);
             !looked_at.contains(&full)
         });
         others.sort_unstable();

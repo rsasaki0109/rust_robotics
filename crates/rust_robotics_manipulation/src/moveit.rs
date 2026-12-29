@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
 pub use crate::collision::Overlooked;
-use crate::files::{Files, Packages, Source};
+use crate::files::{real_path, Files, Packages, Source};
 use crate::robot_model::{Joint, JointLimits, JointType, RobotModel};
 use crate::setup::{Arm, SetupConfig};
 use crate::srdf_fix;
@@ -508,7 +508,7 @@ pub fn find(
     package_dirs: &[PathBuf],
 ) -> Result<MoveItFiles, MoveItError> {
     let path = path.as_ref();
-    let full = path.canonicalize().unwrap_or(path.to_path_buf());
+    let full = real_path(path);
     // Those around the folder itself are looked at as well.
     let packages = Packages::new(&full.join("package.xml"), package_dirs, Source::Disk);
     find_in(&packages, &full, urdf, arguments)

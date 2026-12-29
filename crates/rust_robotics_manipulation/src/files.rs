@@ -154,10 +154,21 @@ pub(crate) struct Packages<'a> {
     pub edited: BTreeMap<PathBuf, String>,
 }
 
+/// The whole path without links, or the same if there is no such file. Without the
+/// `\\?\` that Windows puts before `C:\`, which not all programs understand.
+pub fn real_path(path: &Path) -> PathBuf {
+    let full = path.canonicalize().unwrap_or(path.to_path_buf());
+    let drive = full.to_str().and_then(|name| name.strip_prefix(r"\\?\"));
+    match drive {
+        Some(name) if name.get(1..3) == Some(r":\") => name.into(),
+        _ => full,
+    }
+}
+
 impl<'a> Packages<'a> {
     pub fn new(urdf: &Path, given: &[PathBuf], source: Source<'a>) -> Self {
         let full = match source {
-            Source::Disk => urdf.canonicalize().unwrap_or(urdf.to_path_buf()),
+            Source::Disk => real_path(urdf),
             Source::Files(_) => plain(urdf),
         };
         let around: Vec<PathBuf> = full.ancestors().skip(1).map(Path::to_path_buf).collect();

@@ -10,7 +10,7 @@ name="${CHECK_PROGRAM:-rr-arm}"
 if [[ "$name" == "rr-nav" ]]; then
   program="${RR_NAV:-$HOME/.cache/rr-nav/rr-nav}"
   features="planning,control"
-  crates=(rust_robotics{,_core,_planning,_control})
+  crates=(rust_robotics{,_core,_planning,_control,_optimization})
 else
   program="${RR_ARM:-$HOME/.cache/rr-arm/rr-arm}"
   features="manipulation"
@@ -23,24 +23,62 @@ sums() {
   if command -v sha256sum > /dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
 }
 
-# What the program is made of, and the system that it is made for.
+# What the program is made of.
+sources() {
+  (
+    cd "$repository"
+    find Cargo.toml Cargo.lock "${crates[@]/#/crates/}" \
+      \( -name '*.rs' -o -name '*.tsv' -o -name 'Cargo.*' \) -type f | LC_ALL=C sort | while IFS= read -r file; do
+        echo "$file"
+        cat "$file"
+      done
+  ) | sums | cut -c1-16
+}
+
+# That, and the system that it is made for.
 version() {
   local key
-  key="$(
-    cd "$repository"
-    {
-      find Cargo.toml Cargo.lock "${crates[@]/#/crates/}" \
-        \( -name '*.rs' -o -name '*.tsv' -o -name 'Cargo.*' \) -type f | LC_ALL=C sort | while IFS= read -r file; do
-          echo "$file"
-          cat "$file"
-        done
-      cat /etc/os-release 2>/dev/null || uname -a
-    } | sums | cut -c1-16
-  )"
+  key="$({ sources; cat /etc/os-release 2>/dev/null || uname -a; } | sums | cut -c1-16)"
   echo "key=$key" >> "$output"
   if command -v cargo > /dev/null; then
     echo "cargo=true" >> "$output"
   fi
+}
+
+# Takes the program from the release of this version, if it is there, was made of
+# the same sources and runs here. Not on Windows. Otherwise it has to be built.
+fetch() {
+  if fetch_released; then
+    echo "fetched=true" >> "$output"
+  else
+    echo "$name has to be built"
+  fi
+}
+
+fetch_released() {
+  local archive release temporary number
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) archive=rust_robotics-linux-x86_64 ;;
+    Linux-aarch64) archive=rust_robotics-linux-aarch64 ;;
+    Darwin-*) archive=rust_robotics-macos ;;
+    *) return 1 ;;
+  esac
+  command -v curl > /dev/null || return 1
+  number="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repository/Cargo.toml" | head -n 1)"
+  release="${RR_RELEASES:-https://github.com/rsasaki0109/rust_robotics/releases/download}/v$number"
+  temporary="$(mktemp -d)" || return 1
+  curl -fsSL --retry 2 -o "$temporary/SOURCES" "$release/SOURCES" || return 1
+  if ! grep -qx "$name $(sources)" "$temporary/SOURCES"; then
+    echo "The one of v$number was made of other sources"
+    return 1
+  fi
+  curl -fsSL --retry 2 -o "$temporary/SHA256SUMS" "$release/SHA256SUMS" || return 1
+  curl -fsSL --retry 2 -o "$temporary/$archive.tar.gz" "$release/$archive.tar.gz" || return 1
+  (cd "$temporary" && grep " $archive.tar.gz\$" SHA256SUMS > sum && sums -c sum) || return 1
+  tar -xzf "$temporary/$archive.tar.gz" -C "$temporary" || return 1
+  "$temporary/$archive/$name" --version || return 1
+  mkdir -p "$(dirname "$program")" || return 1
+  cp "$temporary/$archive/$name" "$program" || return 1
 }
 
 build() {
@@ -173,7 +211,7 @@ check_nav2() {
 }
 
 case "${1:-}" in
-  version | build | check) "$1" ;;
+  sources | version | fetch | build | check) "$1" ;;
   check-nav2) check_nav2 ;;
-  *) echo "Usage: check.sh version|build|check|check-nav2" >&2; exit 2 ;;
+  *) echo "Usage: check.sh sources|version|fetch|build|check|check-nav2" >&2; exit 2 ;;
 esac

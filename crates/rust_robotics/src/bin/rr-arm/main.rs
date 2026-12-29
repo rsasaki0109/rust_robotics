@@ -16,7 +16,7 @@ use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, SetupConfig, Severity};
 use rust_robotics::manipulation::time_parameterization::parameterize_collision_free;
 use rust_robotics::manipulation::xacro::{self, Argument};
-use rust_robotics::manipulation::{PlanRecord, Shape, WorldObject};
+use rust_robotics::manipulation::{real_path, PlanRecord, Shape, WorldObject};
 
 mod check;
 
@@ -32,6 +32,7 @@ the program xacro. It can also be the folder of a *_moveit_config, or an SRDF fi
 in one: then the groups, poses, limits and pairs of links in it are used.
 
 Options:
+  --version            which one this is
   --packages FOLDER    where the packages with the meshes are, if they are not
                        found around the file or in $AMENT_PREFIX_PATH
   --moveit FOLDER      settings made for MoveIt, where FILE is the robot
@@ -151,6 +152,11 @@ fn options() -> Result<Option<Options>> {
         };
         match &word[..] {
             "--help" | "-h" => return Ok(None),
+            "--version" => {
+                let commit = option_env!("RUST_ROBOTICS_COMMIT").unwrap_or("built from source");
+                println!("rr-arm {} ({commit})", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--packages" => options.setup.package_dirs.push(value()?.into()),
             "--base" => options.setup.base = Some(value()?),
             "--tip" => options.setup.tip = Some(value()?),
@@ -314,7 +320,7 @@ fn program(
         ("joint_limits", &options.setup.joint_limits),
     ] {
         if let Some(path) = path {
-            let path = path.canonicalize().unwrap_or(path.clone());
+            let path = real_path(path);
             let _ = write!(config, "\n        {name}: Some({path:?}.into()),");
         }
     }
@@ -326,7 +332,7 @@ fn program(
         config.push_str("\n        ],");
     }
     for dir in &options.setup.package_dirs {
-        let dir = dir.canonicalize().unwrap_or(dir.clone());
+        let dir = real_path(dir);
         let _ = write!(config, "\n        package_dirs: vec![{dir:?}.into()],");
     }
     let mut boxes = String::new();
@@ -738,7 +744,7 @@ fn run(options: &Options) -> Result<bool> {
 
     if let Some(folder) = &options.save {
         std::fs::create_dir_all(folder)?;
-        let file = options.file.canonicalize()?;
+        let file = real_path(&options.file);
         if made {
             // For other programs; the one written here starts from the xacro file.
             std::fs::write(folder.join("robot.urdf"), &urdf)?;

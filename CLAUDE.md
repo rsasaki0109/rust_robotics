@@ -102,6 +102,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
 - `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF と YAML) で実際に動かす (全ブランチ)。`check-nav2.yml` は `actions/check-nav2` を同様に
+- `.github/workflows/binaries.yml`: `rr-nav` / `rr-arm` の実行ファイルを Linux (x86_64・ARM)・Mac・Windows で組み立てて試す (`scripts/release/`)。手動で `publish` を付けて `main` から動かしたときだけ、タグと GitHub Release に載せる。Action は同じソースから作られた公開版があればそれを使い、なければビルドする
 - 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
 - Clippy/doc/fmtは `-D warnings` でエラー扱い
 

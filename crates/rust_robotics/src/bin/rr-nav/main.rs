@@ -29,6 +29,7 @@ not used.
 FILE can also be a behavior tree of Nav2 (.xml), for --check and the options after it.
 
 Options:
+  --version          which one this is
   --map MAP.yaml     a map as map_server reads it, PGM or PNG
   --from X,Y[,YAW]   with it: drive a made-up robot from here [m, rad]
   --to X,Y[,YAW]     to there; without YAW any heading will do
@@ -98,6 +99,11 @@ fn options() -> Result<Option<Options>> {
         };
         match &word[..] {
             "--help" | "-h" => return Ok(None),
+            "--version" => {
+                let commit = option_env!("RUST_ROBOTICS_COMMIT").unwrap_or("built from source");
+                println!("rr-nav {} ({commit})", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--map" => options.map = Some(value()?.into()),
             "--from" => options.from = Some(place(&value()?)?),
             "--to" => options.to = Some(place(&value()?)?),

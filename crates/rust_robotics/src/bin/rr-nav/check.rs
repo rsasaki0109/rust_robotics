@@ -21,6 +21,11 @@ fn on_github(file: &Path) -> Option<String> {
     let top = Path::new(&top).canonicalize().ok()?;
     let file = file.canonicalize().ok()?;
     let name = plain(&file.strip_prefix(top).ok()?.to_string_lossy());
+    let name = if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name
+    };
     let name = name.replace('%', "%25").replace(':', "%3A");
     Some(name.replace(',', "%2C"))
 }
