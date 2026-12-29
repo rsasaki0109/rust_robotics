@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   across bridges and between storeys with a 3D sensor. In simulation only so far.
 - `SurfaceMap::why_not` and `TerrainNavigator::explain`: why there is no way over the
   ground, with the place, what is there and the limit that would do.
+- `rust_robotics_core::point_cloud_file`: reads the points of PCD (ascii, binary and
+  compressed), PLY, LAS and text files.
+- `SurfaceConfig::scatter` and `SurfaceMap::scatter`: ground whose points scatter by some
+  centimetres, as in maps made while driving, is smoothed instead of falling into steps.
+- Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
+  between two places, and what is in it where there is none.
 
 ## [0.4.0] - 2026-12-29
 

@@ -4,9 +4,9 @@
 //! `rust_robotics::manipulation::record`; some failures are made here.
 
 pub mod case;
-mod raster;
+pub mod raster;
 mod sample;
-mod solid;
+pub mod solid;
 pub mod view;
 
 #[cfg(target_arch = "wasm32")]

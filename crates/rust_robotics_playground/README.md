@@ -11,6 +11,7 @@ cargo run -p rust_robotics_playground
 cargo run --release -p rust_robotics_playground -- drive.rrnav   # look at a recorded drive
 cargo run --release -p rust_robotics_playground -- plan.rrarm    # or at a recorded plan of an arm
 cargo run --release -p rust_robotics_playground -- task.rrtask   # or at a task of many steps
+cargo run --release -p rust_robotics_playground -- map.pcd       # or where a robot can drive in a 3D map
 ```
 
 ## Run in the browser (WASM)
@@ -39,7 +40,7 @@ interactive demos by what a visitor wants to try:
 
 | Topic | Experiments |
 | --- | --- |
-| Planning | Grid planners, sampling planners, parking |
+| Planning | Grid planners, sampling planners, parking, your 3D map (from a PCD, PLY or LAS file) |
 | Localization & SLAM | Belief update lab, live PF/EKF, LiDAR SLAM and classical SLAM replays |
 | Control | Controller arena, drive replay, MPPI, ADMM formation |
 | Manipulation & flight | Arm lab, your arm (from its URDF or xacro file), plan replay, box pushing, drone race |
