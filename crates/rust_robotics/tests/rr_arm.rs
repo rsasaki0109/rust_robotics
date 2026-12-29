@@ -240,6 +240,7 @@ fn checks_as_the_action_does() {
     let srdf = "arm_moveit_config/config/arm.srdf";
     for file in [
         srdf,
+        "arm_moveit_config/config/joint_limits.yaml",
         "arm_moveit_config/package.xml",
         "arm_description/package.xml",
         "arm_description/urdf/arm.urdf",
@@ -312,5 +313,73 @@ fn checks_as_the_action_does() {
     let (code, said) = check(&[config, "--check"], true);
     assert_eq!(code, Some(2), "{said}");
     assert!(said.contains("::error file=arm_moveit_config,title=rr-arm::could not be checked"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn checks_and_corrects_the_files_for_moveit() {
+    let folder = folder("config");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actions/check-moveit/example");
+    let config = "arm_moveit_config/config";
+    let names = [
+        "kinematics",
+        "joint_limits",
+        "moveit_controllers",
+        "ros2_controllers",
+    ];
+    let names = names.map(|name| format!("{config}/{name}.yaml"));
+    let others = [
+        "arm_moveit_config/config/arm.srdf",
+        "arm_moveit_config/package.xml",
+    ];
+    let robot = [
+        "arm_description/package.xml",
+        "arm_description/urdf/arm.urdf",
+    ];
+    let all = names.iter().map(|n| &n[..]).chain(others).chain(robot);
+    for file in all {
+        let to = folder.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(example.join(file), to).unwrap();
+    }
+    let check = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+        command.args(arguments).current_dir(&folder);
+        for name in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+            command.env_remove(name);
+        }
+        let output = command.output().unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(said).unwrap())
+    };
+    let package = "arm_moveit_config";
+    let (code, said) = check(&[package, "--check", "--fix", "fixed", "--fix-srdf", "fixed"]);
+    assert_eq!(code, Some(1), "{said}");
+    for place in [
+        "kinematics.yaml:5: error: arm.kinematics_solver_timeout: has to be a number with a point",
+        "moveit_controllers.yaml:13: error: ",
+        "ros2_controllers.yaml:16: warning: arm_controller.constraints.goal_tme: ",
+    ] {
+        assert!(said.contains(&format!("{config}/{place}")), "{said}");
+    }
+    let untouched = folder.join("fixed").join(&names[1]);
+    assert!(!untouched.exists(), "nothing is wrong with it");
+    for file in [&names[0], &names[2], &names[3], others[0]] {
+        std::fs::copy(folder.join("fixed").join(file), folder.join(file)).unwrap();
+    }
+    let kinematics = std::fs::read_to_string(folder.join(&names[0])).unwrap();
+    assert!(kinematics.contains("# Wrong: without a point"));
+    assert!(kinematics.contains("kinematics_solver_timeout: 1.0\n"));
+    let (code, said) = check(&[package, "--strict"]);
+    assert_eq!(code, Some(0), "{said}");
+
+    // Not even YAML any more.
+    std::fs::write(folder.join(&names[1]), "joint_limits:\n\tjoint1: {}\n").unwrap();
+    let (code, said) = check(&[package, "--check"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains(&format!("{}:2: error: is no YAML", names[1])),
+        "{said}"
+    );
     std::fs::remove_dir_all(folder).unwrap();
 }

@@ -40,6 +40,7 @@ pub mod ik;
 pub mod load;
 pub mod mesh;
 pub mod moveit;
+pub mod moveit_check;
 pub mod pick_place;
 pub mod planner;
 pub mod record;

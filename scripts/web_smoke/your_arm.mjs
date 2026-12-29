@@ -215,6 +215,16 @@ export async function checkYourArm(page, shots, touch) {
       <group name="six"><chain base_link="l0" tip_link="l6"/></group>
       <group_state name="bent" group="six">${joints.map((j) => `<joint name="${j}" value="0.3"/>`).join('')}</group_state>
       ${[0, 1, 2, 3, 4].map((k) => `<disable_collisions link1="l${k}" link2="l6" reason="Never"/>`).join('\n')}</robot>`);
+    // The first number without a point, a joint that is not there, and a setting that is misspelt.
+    await writeFile(join(moveit, 'config', 'joint_limits.yaml'), `joint_limits:\n${joints.map((j, k) => `  ${k === 5 ? 'j55' : j}: # joint ${k}
+    has_velocity_limits: true
+    max_velocity: ${k ? 1.5 : 1}
+    has_acceleration_limits: true
+    max_acceleration: 3.0\n`).join('')}`);
+    await writeFile(join(moveit, 'config', 'kinematics.yaml'), `six:
+  kinematics_solver: kdl_kinematics_plugin/KDLKinematicsPlugin
+  kinematics_solver_search_resolution: 0.005
+  kinematics_solver_timout: 0.05\n`);
     await dropped(page, [moveit]);
     await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfGroup === 'six');
     d = await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
@@ -225,6 +235,20 @@ export async function checkYourArm(page, shots, touch) {
     await page.waitForFunction((old) => document.querySelector('canvas').dataset.urdfGoal !== old, goal);
     await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
     await shot('moveit');
+    assert.match(d.urdfConfig, /joint_limits.yaml:4 joint_limits.j0.max_velocity: has to be a number with a point/);
+    assert.match(d.urdfConfig, /kinematics.yaml:4 six.kinematics_solver_timout: /);
+    const both = new Map();
+    const saved = (file) => both.set(file.suggestedFilename(), file);
+    page.on('download', saved);
+    await press(page, 'fix_config', touch);
+    for (let i = 0; both.size < 2 && i < 100; i++) await page.waitForTimeout(100);
+    page.off('download', saved);
+    assert.deepEqual([...both.keys()].sort(), ['joint_limits.yaml', 'kinematics.yaml']);
+    const limits = await readFile(await both.get('joint_limits.yaml').path(), 'utf8');
+    assert.match(limits, /j0: # joint 0\n    has_velocity_limits: true\n    max_velocity: 1.0\n/);
+    assert.match(limits, /  j55: # joint 5/, 'too short a name to be sure');
+    await page.waitForTimeout(300);
+    await shot('config');
     const fixing = page.waitForEvent('download', { timeout: 60000 });
     await press(page, 'fix_srdf', touch);
     const fixed = await fixing;

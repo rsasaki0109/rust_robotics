@@ -36,6 +36,7 @@ to try in your browser.
 | The tree asks for a planner that the parameters call something else | `rr-nav nav2_params.yaml tree.xml --check` [compares the two files](docs/nav2_parity.md#the-tree-and-the-parameters-together) and names both lines; the page and the action too | Same answer as Nav2 in 284 of 288 cases with random pairs, in four versions; none of the 35 published files had it on its own |
 | A setup assistant before the first motion | [`rr-arm robot.urdf`](#your-arm-from-nothing-but-its-urdf), and it plans | Right arm chosen on 42 of 44 robots it had never seen, 0.3 s each |
 | The SRDF lets the robot hit itself | [It finds the pairs of links and corrects the file](docs/moveit_parity.md#an-srdf-that-misses-collisions), for MoveIt too | 13 of 59 published combinations had this |
+| `move_group` ends right after its start, or no motion can be planned | [`rr-arm YOUR_moveit_config --check`](docs/moveit_parity.md#are-your-files-for-moveit-right) names the line in the YAML files, `--fix` corrects them, and [so does this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf) | Same answer as MoveIt itself for 97 of 100 random mistakes never seen before, the other 3 harmless; 2 of 16 published packages could not move the arm |
 | Navigation takes a whole computer | One process | 30 MB on a map of 100 m x 100 m, Nav2 347 to 701 MB; 8 % of a core on one of 200 m, Nav2 122 % or more ([more](docs/nav2_parity.md#memory)) |
 | The robot is not round, and the stock settings get it stuck | [Its corners, and nothing else to set](docs/nav2_parity.md#robots-that-are-not-round) | Arrived in 50 of 50 drives through narrow doors, dead ends and bays; Nav2 46 with the footprint alone, 49 set up with care |
 | People and carts walk into the way | Predicts where they go and keeps clear | 3 hits in 32 drives among moving posts in Gazebo, Nav2 51 ([more](docs/nav2_parity.md#again-after-the-wait-was-added)) |
@@ -126,7 +127,9 @@ that are there. On 328 real cases it made exactly what the original `xacro` make
 Coming from MoveIt? Give it your `*_moveit_config`: `rr-arm ur_moveit_config ur_type:=ur10e --to up`.
 Groups, poses, limits and ignored pairs of links are taken over, and checked.
 
-**Staying with MoveIt?** Let it look at your SRDF: MoveIt does not check links that it calls `Never`, and
+**Staying with MoveIt?** `rr-arm YOUR_moveit_config --check` looks at your YAML files, with the names and kinds of values that
+MoveIt and ros2_control of ROS 2 Jazzy read, and `--fix fixed` writes them corrected where there is no doubt
+([details](docs/moveit_parity.md#are-your-files-for-moveit-right)). It also looks at your SRDF: MoveIt does not check links that it calls `Never`, and
 `rr-arm YOUR_moveit_config --fix-srdf fixed` finds those that do touch and writes the files without these
 lines. In 13 of 59 published combinations of a robot and its settings, among them the Panda and 9 KUKA
 Agilus, MoveIt took states for good in which the robot touches itself. With the files written here it

@@ -36,7 +36,14 @@ pub fn of_robot(path: &str) -> bool {
     let endings = [
         "urdf", "xacro", "srdf", "xml", "yaml", "yml", "stl", "obj", "dae", "zip",
     ];
-    !hidden && endings.contains(&&ending(path)[..])
+    !hidden && (endings.contains(&&ending(path)[..]) || is_launch(path))
+}
+
+/// A launch file, which may have some of the settings for MoveIt.
+pub fn is_launch(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    name.ends_with(".py") && parts.next() == Some("launch")
 }
 
 /// A file read, or why it was not.
@@ -171,7 +178,8 @@ mod web {
 const ENDINGS = /\.(urdf|xacro|srdf|xml|ya?ml|stl|obj|dae|zip)$/i;
 const SKIPPED = new Set(['node_modules', 'build', 'log']);
 const MOST = 20000;
-const wanted = (path) => /(^|\/)[^.][^/]*\/\.setup_assistant$/.test(path) || ENDINGS.test(path) && !/(^|\/)\.[^.]/.test(path);
+const LAUNCH = /(^|\/)launch\/[^/]*\.py$/;
+const wanted = (path) => LAUNCH.test(path) || /(^|\/)[^.][^/]*\/\.setup_assistant$/.test(path) || ENDINGS.test(path) && !/(^|\/)\.[^.]/.test(path);
 async function walk(entry, all) {
   if (all.length >= MOST) return;
   if (entry.isFile) {

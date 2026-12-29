@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Both together: `rr-nav nav2_params.yaml tree.xml --check`, `--with` and `Known::with_parameters` find planners, controllers,
   checkers, smoothers and behaviors that a tree asks for and the parameters do not list, and parameters
   that lack what the trees of Nav2 itself need.
+- `rr-arm --check` and `moveit_check::Config` look at `kinematics.yaml`, `joint_limits.yaml`, `ompl_planning.yaml`,
+  `moveit_controllers.yaml` and `ros2_controllers.yaml` for those who stay with MoveIt: settings that keep it from starting or moving, those that nothing
+  reads, and files that do not go together. `--fix FOLDER` and `Config::correct` write them with what is beyond doubt corrected. The
+  Your Arm tab and [`actions/check-moveit`](actions/check-moveit/README.md) do so too. The names are those of ROS 2 Jazzy.
 - `HeadingMask` and `OrientedPlanner`: where a robot fits with which heading, and paths by that.
 - `CollisionMonitor::with_outline`, `EvasiveMonitor::with_outline`, `DiffDriveMppi::set_outline` and
   `set_backward`, `CostGrid::with_headings`.
@@ -65,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variants `MorePostures`, `Constraint` and `Together`, `Change` the variant `Together`.
 - `rust_robotics::navigation::explain`: `Obstacle` has the new variant `Zone`, `Fix` the variant
   `OpenZones`. `Reason` has `CornerBlocked`, `HeadingBlocked` and `NoRoomToTurn`, `Fix` has `TurnGoal`.
+- `moveit::Srdf` has the new field `passive_joints`.
 - `CollisionMonitor` and `EvasiveMonitor` are no longer `Copy`, and `NavigatorConfig` has the new field `footprint`.
 
 ### Fixed

@@ -1,6 +1,9 @@
 # Check MoveIt configurations on GitHub
 
-MoveIt does not check links against each other that an SRDF calls `Never`. If the robot, its meshes or
+A number without its point in `joint_limits.yaml`, and `move_group` ends right after its start. A misspelt setting, and nobody
+is told. This action compares the YAML files for MoveIt and ros2_control with the robot, with each other and with what they are read by.
+
+It also looks at the SRDF. MoveIt does not check links against each other that an SRDF calls `Never`. If the robot, its meshes or
 its joint limits changed since the Setup Assistant wrote that, or if it was wrong from the start, a
 robot can touch itself and nobody is told. This action looks at that whenever something changes, and
 marks the line. It needs no ROS.
@@ -25,6 +28,8 @@ It finds all packages with an SRDF in the repository, and the robots that they a
 version, write the hash of a commit instead of `main`.
 
 ```text
+config/kinematics.yaml:5: error: arm.kinematics_solver_timeout: has to be a number with a point, like 1.0:
+move_group ends right after its start (1 -> 1.0)
 config/arm.srdf:14: error: The SRDF says never, but shoulder and wrist do touch, in 5 % of all states,
 such as at joint2=2.9181, joint3=1.9797, where MoveIt sees nothing wrong. Take the line out, so that it is
 checked. If they cannot touch on the real arm, write reason="User"
@@ -34,8 +39,8 @@ checked. If they cannot touch on the real arm, write reason="User"
 
 | | |
 |---|---|
-| Error | links called `Never` that touch in a state that MoveIt takes for a good one; meshes that are missing; joints without a velocity limit; limits in degrees |
-| Warning | the same links where MoveIt sees by others that something is wrong; named poses that are beyond the limits or in collision; joint limits wider than those of the URDF; meshes in millimetres |
+| Error | links called `Never` that touch in a state that MoveIt takes for a good one; meshes that are missing; joints without a velocity limit; limits in degrees; settings with which MoveIt or a controller does not start, has no inverse kinematics or cannot move, such as missing acceleration limits, controllers that do not go together and values of the wrong kind |
+| Warning | the same links where MoveIt sees by others that something is wrong; named poses that are beyond the limits or in collision; joint limits wider than those of the URDF; meshes in millimetres; settings that nothing reads |
 
 Links that cannot touch on the real arm, whatever their shapes say, are left alone with
 `reason="User"`, which is the same to MoveIt.
@@ -48,7 +53,9 @@ Links that cannot touch on the real arm, whatever their shapes say, are left alo
 | `packages` | more folders with packages that robots are described in, one a line |
 | `strict` | `true` lets warnings fail as well |
 
-The output `fixed` is a folder with the SRDF files as they should be. This is a robot whose xacro
+The files are read as MoveIt 2.12 of ROS 2 Jazzy does; for older versions, `ompl_planning.yaml` is written in another way.
+
+The output `fixed` is a folder with the SRDF and YAML files as they should be, as far as there is no doubt. This is a robot whose xacro
 file wants to know which one it is and whose description is in another repository, and keeps those files:
 
 ```yaml
@@ -66,7 +73,7 @@ file wants to know which one it is and whose description is in another repositor
       - if: always() && steps.moveit.outputs.fixed != ''
         uses: actions/upload-artifact@v4
         with:
-          name: srdf
+          name: moveit-files
           path: ${{ steps.moveit.outputs.fixed }}
 ```
 
@@ -78,8 +85,9 @@ CI, or your own computer, can do the same with Rust:
 ```bash
 cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
 rr-arm my_moveit_config --check                      # ends with 1 if something is wrong, with 2 if it cannot be read
-rr-arm my_moveit_config --check --fix-srdf fixed     # and writes the files without those lines
+rr-arm my_moveit_config --check --fix-srdf fixed --fix fixed    # and writes the files as they should be
 ```
 
 How it looks, what came of it for 59 published configurations and what it cannot know:
-[An SRDF that misses collisions](../../docs/moveit_parity.md#an-srdf-that-misses-collisions).
+[An SRDF that misses collisions](../../docs/moveit_parity.md#an-srdf-that-misses-collisions) and
+[Are your files for MoveIt right?](../../docs/moveit_parity.md#are-your-files-for-moveit-right)

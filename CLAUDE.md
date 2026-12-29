@@ -52,6 +52,7 @@ cargo run --release -p rust_robotics --example replay_drive -- FILE   # 記録�
 cargo run --release -p rust_robotics_playground -- FILE   # 記録した走行を画面で見返す (ブラウザ版は playground の Drive Replay タブ。腕の計画 .rrarm と作業 .rrtask は Plan Replay タブ、URDF・xacro とそのフォルダ・.zip は Your Arm タブ、nav2_params.yaml は Your Robot タブ)
 cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER   # 大きな地図をタイルに分割 (Navigator::with_tiles)
 cargo run --release -p rust_robotics --bin rr-arm -- robot.urdf --to 0.4,0.2,0.4              # 自分の腕の URDF を渡すだけで設定・問題の指摘・計画まで (xacro も ROS・Python なしでそのまま読める: `robot.urdf.xacro 名前:=値`、`--urdf OUT` で変換だけ。MoveIt の `*_moveit_config` フォルダも渡せて、グループ・姿勢・上限を引き継ぎ、SRDF の見落としを指摘。`--fix-srdf FOLDER` で、当たるのに Never とされた行を外した SRDF を書き出し、MoveIt でそのまま使える。`--from 場所 --upright 5` で工具を傾けずに運ぶ計画。`--check` は問題の指摘だけで終了コード 0/1/2 (GitHub Action `actions/check-moveit` が使う)。`--save FOLDER` でプログラムと SRDF も書く。MoveIt Setup Assistant 相当)
+cargo run --release -p rust_robotics --bin rr-arm -- my_moveit_config --check --fix FOLDER   # MoveIt を使い続ける人向けの YAML 検査 (`manipulation::moveit_check::Config`): kinematics / joint_limits / ompl_planning / moveit_controllers / ros2_controllers を行番号つきで指摘し、疑いのない間違いだけを直したファイルを書く (Your Arm タブのボタンと actions/check-moveit も同じ)。Jazzy のみ。設定名の一覧 `moveit_check/names.tsv` は `scripts/parity/moveit_parameters.py` が作る (手で直さない)。照合は `scripts/parity/moveit_config_check.py` と `moveit_check_compare.py`
 cargo run -p rust_robotics --example headless_arm_motion_planning --features manipulation        # MoveIt 相当 (docs/moveit_parity.md)
 cargo run --release -p rust_robotics --example headless_arm_constraints --features manipulation  # 工具を傾けずに運ぶ (拘束つき計画)
 cargo run --release -p rust_robotics --example headless_pick_and_place --features manipulation   # つかむ・運ぶ・置く
@@ -100,7 +101,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 - 同じブランチ・PR に新しい push が来ると古い CI / ROS2 Smoke は取り消される。`main` では始まったものは最後まで走り、待ちは最新の1件だけ残る (Pages も同じ)。続けてマージすると途中のコミットの結果は残らないことがある
 - build-test: build → test → test (no-default-features) → headless examples
 - lint: clippy → rustdoc → fmt / deny: cargo-deny
-- `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF) で実際に動かす (全ブランチ)。`check-nav2.yml` は `actions/check-nav2` を同様に
+- `.github/workflows/check-moveit.yml`: `actions/check-moveit` を例 (わざと誤った SRDF と YAML) で実際に動かす (全ブランチ)。`check-nav2.yml` は `actions/check-nav2` を同様に
 - 別ジョブ: package-check, wasm-check, web-smoke (Playwright で playground 全タブ, `scripts/web_smoke/`), embedded-check (thumbv7em no_std), embedded-demo (QEMU), benchmark-gate (代表 benchmark 12本の回帰ゲート), coverage (cargo-tarpaulin → Codecov), semver
 - Clippy/doc/fmtは `-D warnings` でエラー扱い
 

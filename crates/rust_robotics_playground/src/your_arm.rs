@@ -14,6 +14,7 @@ use rust_robotics::manipulation::constrained::{
 use rust_robotics::manipulation::explain::{ExplainConfig, Goal};
 use rust_robotics::manipulation::ik::{solve_ik, IkConfig};
 use rust_robotics::manipulation::moveit::{self, MoveItError, MoveItFiles};
+use rust_robotics::manipulation::moveit_check::{Check, Config};
 use rust_robotics::manipulation::planner::{RrtConnect, RrtConnectConfig};
 use rust_robotics::manipulation::sample_robots::{arm6_with_fingers, ARM6_URDF};
 use rust_robotics::manipulation::setup::{
@@ -224,6 +225,8 @@ pub struct YourArmDemo {
     lacking: Vec<String>,
     /// The settings that were made for MoveIt, if there are any for this robot.
     moveit: Option<MoveItFiles>,
+    /// Its YAML files and what is wrong with them.
+    config: Option<(Config, Check)>,
     /// The group in them that was chosen.
     group: Option<String>,
     /// First and last link that were chosen.
@@ -272,6 +275,7 @@ impl Default for YourArmDemo {
             guessed: Vec::new(),
             lacking: Vec::new(),
             moveit: None,
+            config: None,
             group: None,
             links: None,
             setup: None,
@@ -345,6 +349,7 @@ impl YourArmDemo {
     /// The robot stays, what was made of it does not.
     fn drop_setup(&mut self) {
         self.step = Step::Idle;
+        self.config = None;
         (self.setup, self.start, self.aim) = (None, None, None);
         self.obstacle = None;
         (self.trial, self.trying, self.saved) = (None, false, None);
@@ -606,7 +611,7 @@ impl YourArmDemo {
                 ctx.request_repaint();
                 let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
                 let texts = ["urdf", "xacro", "srdf", "yaml", "yml", "setup_assistant"];
-                let is_text = |p: &str| texts.contains(&&ending(p)[..]);
+                let is_text = |p: &str| texts.contains(&&ending(p)[..]) || files::is_launch(p);
                 if self.ask(ctx, |p| is_text(p) || name(p) == "package.xml") {
                     return;
                 }
@@ -678,6 +683,12 @@ impl YourArmDemo {
             },
             None => config,
         };
+        let checked = self.moveit.as_ref().and_then(|moveit| {
+            let config = Config::read_in_files(moveit, &self.files).ok()?;
+            let check = config.check();
+            Some((config, check)).filter(|(config, _)| !config.files.files.is_empty())
+        });
+        self.config = checked;
         let begin = web_time::Instant::now();
         let setup = ArmSetup::from_files(&self.files, &self.urdf, &config);
         self.took = begin.elapsed();
@@ -973,6 +984,9 @@ impl YourArmDemo {
         self.arguments_ui(ui);
         if self.setup.is_some() {
             self.robot_ui(ui);
+        }
+        self.config_ui(ui);
+        if self.setup.is_some() {
             self.goal_ui(ui);
             self.trial_ui(ui);
             self.save_ui(ui);
@@ -980,7 +994,7 @@ impl YourArmDemo {
         crate::ui_kit::how_it_works(
             ui,
             "urdf_how",
-            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer. A xacro file is made into a URDF here as well, without ROS or Python.",
+            "Which joints make up the arm, where its tool is, which links can touch each other and a posture to start from are worked out from the URDF alone: what the MoveIt Setup Assistant asks for. Links are brought to touch in 5000 random states, and by a search for those that never do in them; pairs that cannot are not checked in plans. Shapes are the ones for collisions, each as its convex hull when it plans. The same Rust code runs in this page, on one core and with nothing sent anywhere; the command rr-arm does the same on your computer. The YAML files of a *_moveit_config are compared with the robot, with each other and with the names that MoveIt and ros2_control of ROS 2 Jazzy read. A xacro file is made into a URDF here as well, without ROS or Python.",
         );
     }
 
@@ -1002,7 +1016,7 @@ impl YourArmDemo {
         let _ = ctx;
         hint(
             ui,
-            "Or drop them anywhere here: a .urdf or .xacro with the folder that it is in, or a .zip of it. With a *_moveit_config next to it, its groups, poses and limits are used. They stay on your computer.",
+            "Or drop them anywhere here: a .urdf or .xacro with the folder that it is in, or a .zip of it. With a *_moveit_config next to it, its groups, poses and limits are used and its YAML files checked. They stay on your computer.",
         );
         ui.horizontal_wrapped(|ui| {
             hint(ui, "Or try");
@@ -1387,6 +1401,60 @@ impl YourArmDemo {
         }
     }
 
+    /// What is wrong with the YAML files for MoveIt.
+    fn config_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((config, check)) = &self.config else {
+            return;
+        };
+        section(ui, "YOUR MOVEIT FILES");
+        let name = |part| {
+            let file = config.files.get(part);
+            let name = file.and_then(|file| file.path.file_name());
+            name.unwrap_or_default().to_string_lossy().into_owned()
+        };
+        let names: Vec<_> = config.files.files.iter().map(|f| name(f.part)).collect();
+        hint(ui, &format!("Looked at {}.", names.join(", ")));
+        let mut shown = check.findings.clone();
+        shown.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        for (k, finding) in shown.iter().enumerate() {
+            let color = match finding.severity {
+                Severity::Error => view::WRONG,
+                Severity::Warning => WARNING,
+                Severity::Note => ui.visuals().weak_text_color(),
+            };
+            let text = format!("{}:{} {finding}", name(finding.part), finding.line);
+            let line = ui.colored_label(color, text);
+            self.replay.place(format!("config-{k}"), &line);
+        }
+        if check.findings.is_empty() {
+            hint(ui, "MoveIt can do with them as they are.");
+        } else if check.findings.iter().any(|f| f.fix.is_some()) {
+            let fix = ui.button("Save the files put right").on_hover_text(
+                "Only what leaves no doubt is changed. All else stays as it is, comments too",
+            );
+            self.replay.place("fix_config", &fix);
+            if fix.clicked() {
+                let now = config.correct();
+                let mut said = Vec::new();
+                for file in config.changed(&now) {
+                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let saved = files::save(&name, file.text.as_bytes());
+                    said.push(format!("{saved}, to replace {}", file.in_package.display()));
+                }
+                let changes: Vec<_> = now.changes.iter().map(|c| c.to_string()).collect();
+                said.push(changes.join(", "));
+                let left = now.check.findings.len();
+                if left > 0 {
+                    said.push(format!("{left} left for you"));
+                }
+                self.saved = Some(said.join(". "));
+            }
+            if let Some(saved) = &self.saved {
+                hint(ui, saved);
+            }
+        }
+    }
+
     fn save_ui(&mut self, ui: &mut egui::Ui) {
         section(ui, "TAKE IT WITH YOU");
         let Some(setup) = &self.setup else { return };
@@ -1501,6 +1569,9 @@ impl YourArmDemo {
         let moveit = self.moveit.as_ref();
         let srdf = moveit.map(|m| m.srdf.display().to_string());
         set("srdf", srdf.unwrap_or_default());
+        let config = self.config.iter().flat_map(|(_, check)| &check.findings);
+        let config = config.map(|f| format!("{}:{} {f}", f.part.name(), f.line));
+        set("config", config.collect::<Vec<_>>().join("\n"));
         let known = self.setup.as_ref().and_then(|s| s.moveit.as_ref());
         let group = known.and_then(|m| m.group.clone());
         set("group", group.unwrap_or_default());

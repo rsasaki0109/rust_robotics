@@ -35,6 +35,8 @@ pub struct Srdf {
     /// Joints between the robot and the world that only MoveIt knows of. Here the
     /// robot stands where it stands.
     pub virtual_joints: Vec<String>,
+    /// Joints without a motor.
+    pub passive_joints: Vec<String>,
     /// Links that are not checked against each other, and the reason given.
     pub disabled: Vec<(String, String, String)>,
 }
@@ -109,6 +111,7 @@ impl Srdf {
                     });
                 }
                 "virtual_joint" => srdf.virtual_joints.push(text(node, "name")),
+                "passive_joint" => srdf.passive_joints.push(text(node, "name")),
                 "disable_collisions" => {
                     let pair = (text(node, "link1"), text(node, "link2"));
                     srdf.disabled.push((pair.0, pair.1, text(node, "reason")));
@@ -120,7 +123,7 @@ impl Srdf {
     }
 
     /// All joints of a group, those that do not move as well.
-    fn joints_of<'a>(
+    pub(crate) fn joints_of<'a>(
         &self,
         group: &Group,
         model: &'a RobotModel,
@@ -291,7 +294,7 @@ fn moves(joint: &Joint) -> bool {
 }
 
 /// Moves, and does not just follow another joint.
-fn leads(joint: &Joint) -> bool {
+pub(crate) fn leads(joint: &Joint) -> bool {
     moves(joint) && joint.mimic.is_none()
 }
 
