@@ -5,7 +5,7 @@ dependency order and wait for the crates.io index to update between layers.
 
 > **Release status (2026-12-26):** `0.3.0` is live on crates.io for nine
 > crates. (`0.2.0` was tagged on GitHub but never published to crates.io, so
-> crates.io went `0.1.0` -> `0.3.0`.) `0.4.0` is prepared and adds a tenth,
+> crates.io went `0.1.0` -> `0.3.0`.) `0.4.0` is on GitHub only, with its programs, and adds a tenth,
 > `rust_robotics_manipulation`. `vendor/nearest_neighbor` has a
 > version of its own and goes from `0.1.0` to `0.1.1`. Raise it, and the pin in
 > `crates/rust_robotics_slam/Cargo.toml`, whenever its source changes; the
@@ -41,8 +41,8 @@ A tag stays with its commit. If the programs come out before the crates, those n
 a new version.
 
 With a release, the actions `check-nav2` and `check-moveit` take the programs from there instead of building them, as
-long as the sources are the same. On `@main` that ends with the next change, on `@v0.4.0` it does not. After the first
-one, `README.md` and `actions/*/README.md` should say how to download them (`scripts/release/notes.md`).
+long as the sources are the same. On `@main` that ends with the next change, on `@v0.4.0` it does not. With a new
+version, raise it in `README.md` and `actions/*/README.md`.
 
 ```bash
 bash scripts/release/build.sh target/dist        # here; on Linux with Docker, for its old libraries

@@ -53,6 +53,15 @@ to try in your browser.
 - **Where MoveIt is ahead:** two arms in one task, planners to choose from, and controllers around it.
   Its Task Constructor ends sooner on a task that fails, 0.7 against 3.3 s, as ours also tries what helps.
 
+**Get the two commands,** `rr-nav` and `rr-arm`. They need neither Rust nor ROS:
+
+```bash
+curl -L https://github.com/rsasaki0109/rust_robotics/releases/latest/download/rust_robotics-linux-x86_64.tar.gz | tar xz
+```
+
+That is for Linux on a PC; [the others are here](https://github.com/rsasaki0109/rust_robotics/releases/latest): Linux on ARM (Jetson, Raspberry Pi), Mac and Windows.
+The folder has them and files with mistakes in them to try: `./rr-nav examples/nav2/nav2_params.yaml --check`.
+
 **Try it on your own**
 
 | You have | Do this |
@@ -114,11 +123,8 @@ To carry a cup, say from where to where, and how far it may tilt on the way:
 `rr-arm robot.urdf --from 0.4,-0.3,0.4 --to 0.4,0.3,0.4 --upright 5`. If that cannot be done, it says
 why, and what would help.
 
-To have `rr-arm` as a command, without a copy of this repository:
-
-```bash
-cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
-```
+To have `rr-arm` as a command, [download it](https://github.com/rsasaki0109/rust_robotics/releases/latest), or build it with
+`cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics`.
 
 Xacro files work as they are, without ROS and without Python:
 `rr-arm ur_description/urdf/ur.urdf.xacro ur_type:=ur10e`. If you leave the type out, it lists the 17
@@ -139,13 +145,13 @@ your robot changes, without ROS, add a [GitHub Action](actions/check-moveit/READ
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+- uses: rsasaki0109/rust_robotics/actions/check-moveit@v0.4.0
 ```
 
 **Staying with Nav2?** The same for its parameters, whose misspelt names it ignores without a word, and its behavior trees:
 [drop the file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2) and save it corrected, for
 Humble, Jazzy, Kilted or Lyrical, also before you change over from one to the other; or add the
-[GitHub Action](actions/check-nav2/README.md) `rsasaki0109/rust_robotics/actions/check-nav2@main`.
+[GitHub Action](actions/check-nav2/README.md) `rsasaki0109/rust_robotics/actions/check-nav2@v0.4.0`.
 
 **Nothing to install:** [drop the folder with your URDF or xacro file on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=urdf),
 and the same happens in the browser. Drag the tool, and the arm plans its way there;

@@ -19,15 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rsasaki0109/rust_robotics/actions/check-nav2@main
+      - uses: rsasaki0109/rust_robotics/actions/check-nav2@v0.4.0
         with:
           nav2: jazzy   # or humble, kilted, lyrical
 ```
 
 It finds all YAML files in the repository with parameters for a server of Nav2, and all XML files with a
 tree that plans, drives or recovers with nodes of Nav2, and looks whether the trees ask for planners,
-controllers, behaviors and so on that one of the parameter files has. To stay with one
-version, write the hash of a commit instead of `main`.
+controllers, behaviors and so on that one of the parameter files has. `@main` instead of
+`@v0.4.0` takes the newest.
 
 ```text
 Nav2 does not start with these:
@@ -79,11 +79,12 @@ rr-nav nav2_params.yaml --upgrade-from jazzy --nav2 lyrical --fix lyrical.yaml
 
 ## Elsewhere
 
-The action builds `rr-nav` the first time and keeps it after that. Any other CI, or your own
-computer, can do the same with Rust:
+The action takes `rr-nav` from the release. With `@main` instead of a version it may have to build it the first time. Any other CI,
+or your own computer, can do the same; [there are others for ARM, Mac and Windows](https://github.com/rsasaki0109/rust_robotics/releases/latest):
 
 ```bash
-cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
+curl -L https://github.com/rsasaki0109/rust_robotics/releases/latest/download/rust_robotics-linux-x86_64.tar.gz | tar xz
+export PATH="$PWD/rust_robotics-linux-x86_64:$PATH"
 rr-nav nav2_params.yaml --check     # ends with 1 if Nav2 would not start, with 2 if the file cannot be read
 rr-nav nav2_params.yaml --fix corrected.yaml   # writes it with what is beyond doubt corrected
 rr-nav nav2_params.yaml --strict    # and with 1 if something is ignored
