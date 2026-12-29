@@ -1,0 +1,12 @@
+# Works out the motions in the film at the top of README.md.
+[package]
+name = "readme_film_motion"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nalgebra = "0.33"
+rust_robotics = { path = "../../../crates/rust_robotics", default-features = false, features = ["planning", "control", "manipulation"] }
+
+[workspace]

@@ -12,7 +12,7 @@ No ROS needed, but works with it. Plus localization, SLAM, control and many more
 to try in your browser.
 
 <p align="center">
-  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2"><img src="docs/assets/intro.gif" width="900" alt="The speed is set to 0.3 m/s as vx_maxx, one letter too many: Nav2 says nothing and drives at 0.5. rr-nav names the line and corrects it, shows what will not start with a newer ROS 2, rr-arm does the same for MoveIt, and so does a page in the browser."></a>
+  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2"><img src="docs/assets/intro.webp" width="900" alt="A robot told to keep to 0.3 m/s drives at 0.45, because of one letter too many in vx_maxx. rr-nav corrects the line and it keeps to 0.3, drives round boxes and past a person; arms move round pillars."></a>
 </p>
 
 <p align="center">

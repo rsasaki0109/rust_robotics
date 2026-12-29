@@ -84,7 +84,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ./scripts/generate_gallery_gifs.sh   # media/gallery/*.gif を全再生成
 ```
 
-README 冒頭の動画 `docs/assets/intro.gif` は `xvfb-run node scripts/readme_film/make.mjs DIST FOLDER` で作り直す (DIST は `trunk build` した playground。画面や出力を変えたら `film.html` の文も合わせる)
+README 冒頭の動画 `docs/assets/intro.webp` は `node scripts/readme_film/make.mjs THREE PACKAGES FOLDER` で作り直す (引数は `make.mjs` の先頭を参照。動きは `scripts/readme_film/motion` がこのライブラリで計算し、`film.html` が three.js で描く)
 
 ## no_std (組み込み)
 
