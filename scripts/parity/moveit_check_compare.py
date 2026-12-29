@@ -3,7 +3,7 @@
 
     python3 scripts/parity/moveit_check_compare.py RR_ARM ROBOT.urdf ROBOT.srdf RESULT.json...
 
-The results are those of moveit_config_check.py. The first configuration in them has to be a good one. For MoveIt, a
+The results are those of moveit_config_check.py, and ROS_DISTRO is the version of ROS 2 that it ran with (Jazzy without). The first configuration in them has to be a good one. For MoveIt, a
 configuration is `broken` if move_group or a controller does not start, there is no inverse kinematics, or a motion
 fails that the good one makes; `ignored` if there is a setting that nothing asked for. For the check, it is `broken`
 with errors and `ignored` with warnings about the YAML files only.
@@ -25,6 +25,7 @@ FILES = {
     "ompl_planning.yaml": "ompl.",
     "moveit_controllers.yaml": "",
 }
+DISTRO = os.environ.get("ROS_DISTRO", "jazzy")
 # These are for the programs that talk to move_group.
 CLIENTS = [f"robot_description_planning.default_{name}_scaling_factor" for name in ("velocity", "acceleration")]
 
@@ -67,14 +68,16 @@ def made_by_moveit(result, good):
     wrong += [name for name in good["controllers"] if name not in result["controllers"]]
     wrong += [group for group, code in result["kinematics"].items() if code != good["kinematics"].get(group)]
     for group, moves in result["moves"].items():
-        wrong += [group for a, b in zip(moves, good["moves"][group]) if a["code"] != b["code"]]
+        # A motion that takes no time is none, whatever move_group says.
+        pairs = list(zip(moves, good["moves"][group]))
+        wrong += [group for a, b in pairs if a["code"] != b["code"] or b["seconds"] and a["seconds"] == 0]
     return "broken" if wrong else None
 
 
 def checked(program, urdf, srdf, folder):
     own = f"{folder}/robot.srdf"
     shutil.copy(srdf, own)
-    done = subprocess.run([program, urdf, "--moveit", own, "--check"], capture_output=True, text=True)
+    done = subprocess.run([program, urdf, "--moveit", own, "--check", "--ros", DISTRO], capture_output=True, text=True)
     lines = [line for line in done.stdout.splitlines() if re.search(r"\.yaml:\d+: (error|warning)", line)]
     if done.returncode not in (0, 1):
         lines.append(f"error: could not be checked: {done.stderr}")
@@ -99,7 +102,7 @@ def main():
         own, lines = ours[folder]
         same += own == moveit
         if own != moveit:
-            print(f"{os.path.basename(folder)}: MoveIt {moveit} {useless[:3]}, rr-arm {own}")
+            print(f"{os.path.basename(folder.rstrip("/"))}: MoveIt {moveit} {useless[:3]}, rr-arm {own}")
             for line in lines[:3]:
                 print("   ", line[-260:])
     print(f"{same} of {len(results)} the same")

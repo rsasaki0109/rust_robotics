@@ -373,6 +373,41 @@ fn checks_and_corrects_the_files_for_moveit() {
     let (code, said) = check(&[package, "--strict"]);
     assert_eq!(code, Some(0), "{said}");
 
+    // As it was for Humble. With --upgrade-from, only that is told and put right.
+    let ompl = folder.join(config).join("ompl_planning.yaml");
+    let old = "\
+planning_plugin: ompl_interface/OMPLPlanner
+request_adapters: >-
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/FixStartStateBounds
+# Ours.
+";
+    std::fs::write(&ompl, old).unwrap();
+    let wrong = kinematics.replace("solver_timeout: 1.0", "solver_timout: 1.0");
+    std::fs::write(folder.join(&names[0]), wrong).unwrap();
+    let (code, said) = check(&[package, "--check", "--ros", "humble"]);
+    assert_eq!(code, Some(0), "{said}");
+    let to = ["--ros", "lyrical", "--upgrade-from", "humble"];
+    let all = [&[package, "--fix", "renewed"], &to[..]].concat();
+    let (code, said) = check(&all);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("from ROS 2 Humble to Lyrical"), "{said}");
+    assert!(said.contains("ompl_planning.yaml:1: error: ") && !said.contains("timout: "));
+    let renewed = folder.join("renewed").join(config);
+    assert!(!renewed.join("kinematics.yaml").exists());
+    let new = std::fs::read_to_string(renewed.join("ompl_planning.yaml")).unwrap();
+    assert!(new.starts_with("planning_plugins: [ompl") && new.ends_with("# Ours.\n"));
+    std::fs::write(&ompl, new).unwrap();
+    let (code, said) = check(&[&[package], &to[..]].concat());
+    assert_eq!(code, Some(0), "{said}");
+    for bad in [
+        &["--ros", "iron"][..],
+        &["--upgrade-from", "jazzy"],
+        &["--ros"],
+    ] {
+        assert_eq!(check(&[&[package], bad].concat()).0, Some(2));
+    }
+
     // Not even YAML any more.
     std::fs::write(folder.join(&names[1]), "joint_limits:\n\tjoint1: {}\n").unwrap();
     let (code, said) = check(&[package, "--check"]);

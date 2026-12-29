@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::yaml::{Kind, Node, Word};
-use super::{names, near, of, open, Fix, Looker, Others, Severity, Wrong, NO_START};
+use super::{near, open, Distro, Fix, Looker, Others, Severity, Wrong, NO_START};
 
 const TIMES: &str = "default_planning_response_adapters/AddTimeOptimalParameterization";
 
@@ -69,10 +69,46 @@ fn renewed<'a>(old: impl Iterator<Item = &'a str>) -> Option<(Vec<String>, Vec<S
     Some((requests, responses))
 }
 
+/// The other way round. `OLD` has them in the order of what comes after them.
+fn as_before<'a>(new: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+    let mut old = Vec::new();
+    for name in new {
+        let (kind, short) = name.split_once('/')?;
+        let mut pairs = OLD.iter().filter(|_| kind.starts_with("default_planning_"));
+        let pair =
+            pairs.find(|(_, request, response)| [*request, *response].contains(&Some(short)));
+        match pair {
+            Some((name, ..)) => old.push(format!("default_planner_request_adapters/{name}")),
+            // They only look, or are for people to look at.
+            None if [
+                "ValidateSolution",
+                "DisplayMotionPath",
+                "CheckForStackedConstraints",
+            ]
+            .contains(&short) => {}
+            None => return None,
+        }
+    }
+    // The first gets the motion last.
+    old.sort_by_key(|name| match name.rsplit('/').next() {
+        Some("AddRuckigTrajectorySmoothing") => 0,
+        Some("AddTimeOptimalParameterization") => 1,
+        _ => 2,
+    });
+    Some(old)
+}
+
 impl Looker<'_> {
     /// Whether motions get their times from MoveIt's own adapter, which needs limits.
     pub(super) fn times(&self, root: &Node) -> bool {
-        match root.get("response_adapters") {
+        let list = match self.distro {
+            Distro::Humble => root.get("request_adapters"),
+            _ => root.get("response_adapters"),
+        };
+        if let (Distro::Humble, Some(text)) = (self.distro, list.and_then(Node::text)) {
+            return text.contains("/AddTimeOptimalParameterization");
+        }
+        match list {
             Some(all) => all.words().iter().any(|word| word.text == TIMES),
             None => true,
         }
@@ -83,33 +119,49 @@ impl Looker<'_> {
         self.launch.contains(name)
     }
 
+    /// Whether launch files give the plugin as it was up to ROS 2 Iron.
+    fn launched_old(&self) -> bool {
+        self.launch
+            .replace("planning_plugins", "")
+            .contains("planning_plugin")
+    }
+
     pub(super) fn ompl(&mut self, root: &Node) {
         self.nothing("", root);
-        const TOP: [&str; 15] = [
-            "planning_plugins",
+        const BOTH: [&str; 5] = [
             "request_adapters",
-            "response_adapters",
             "planner_configs",
-            "progress_topic",
             "default_workspace_bounds",
-            "fix_start_state",
-            "display_contacts_topic",
-            "display_path_topic",
             "capabilities",
             "disable_capabilities",
-            "totg",
-            "path_tolerance",
-            "resample_dt",
-            "min_angle_change",
         ];
-        const GONE: [&str; 6] = [
+        // Up to ROS 2 Iron, and since Jazzy.
+        const OLD: [&str; 5] = [
             "planning_plugin",
             "start_state_max_bounds_error",
             "start_state_max_dt",
             "jiggle_fraction",
             "max_sampling_attempts",
-            "default_planner_config",
         ];
+        const NEW: [&str; 7] = [
+            "planning_plugins",
+            "response_adapters",
+            "progress_topic",
+            "fix_start_state",
+            "display_contacts_topic",
+            "display_path_topic",
+            "totg",
+        ];
+        const TOTG: [&str; 3] = ["path_tolerance", "resample_dt", "min_angle_change"];
+        let humble = self.distro == Distro::Humble;
+        let top: Vec<&str> = match humble {
+            true => BOTH.into_iter().chain(OLD).chain(TOTG).collect(),
+            false => BOTH.into_iter().chain(NEW).collect(),
+        };
+        let other: Vec<&str> = match humble {
+            true => NEW.to_vec(),
+            false => OLD.into_iter().chain(TOTG).collect(),
+        };
         let groups: Vec<&str> = self.srdf.groups.iter().map(|g| &g.name[..]).collect();
         // Those that could be groups are looked at below.
         let plain = Node {
@@ -118,27 +170,83 @@ impl Looker<'_> {
                 (root.map().iter())
                     .filter(|(key, value)| {
                         let group = near(&key.text, groups.iter().copied()).is_some();
-                        !group && (!value.is_map() || near(&key.text, TOP.into_iter()).is_some())
+                        !group
+                            && (!value.is_map() || near(&key.text, top.iter().copied()).is_some())
                     })
                     .cloned()
                     .collect(),
             ),
         };
-        let known: Vec<&str> = TOP.into_iter().chain(GONE).collect();
-        let needed = ["response_adapters"];
+        let known: Vec<&str> = (top.iter().chain(&other).copied())
+            .chain(["default_planner_config"])
+            .collect();
+        let needed: Vec<&str> = match humble {
+            true => vec!["planning_plugin"],
+            false => vec!["planning_plugins", "response_adapters"],
+        };
+        let needed: Vec<&str> = (needed.into_iter())
+            .filter(|name| !self.launched(name))
+            .collect();
         self.names("", &plain, &known, &needed, Others::Fine);
 
-        self.plugins(root);
-        self.adapters(root);
-        for name in &GONE[1..5] {
-            if let Some((key, _)) = root.entry(name) {
-                let what = "MoveIt does not read this any more";
-                self.found(Severity::Warning, key.place.line, *name, what, None);
+        match humble {
+            true => {
+                self.old_plugin(root);
+                self.old_adapters(root);
             }
+            false => {
+                self.plugins(root);
+                self.adapters(root);
+            }
+        }
+        const KINDS: [(&str, &str); 9] = [
+            ("default_workspace_bounds", "double"),
+            ("start_state_max_bounds_error", "double"),
+            ("start_state_max_dt", "double"),
+            ("jiggle_fraction", "double"),
+            ("max_sampling_attempts", "integer"),
+            ("path_tolerance", "double"),
+            ("resample_dt", "double"),
+            ("min_angle_change", "double"),
+            ("fix_start_state", "bool"),
+        ];
+        let read = KINDS.iter().filter(|(name, _)| top.contains(name));
+        let read: Vec<_> = read.copied().collect();
+        self.kinds("", root, &read, NO_START);
+        if let Some(totg) = root.get("totg").filter(|_| !humble) {
+            self.names(
+                "totg.",
+                totg,
+                &TOTG,
+                &[],
+                Others::Useless("nothing reads this name"),
+            );
+            self.kinds("totg.", totg, &TOTG.map(|name| (name, "double")), NO_START);
+        }
+        for name in other {
+            let Some((key, _)) = root.entry(name) else {
+                continue;
+            };
+            // Something is said of these already.
+            if ["planning_plugin", "planning_plugins", "response_adapters"].contains(&name) {
+                continue;
+            }
+            let (what, fix) = match (humble, TOTG.contains(&name)) {
+                (true, _) => ("MoveIt only reads this since ROS 2 Jazzy".to_owned(), None),
+                (false, true) => (
+                    format!("is totg.{name} since ROS 2 Jazzy, and has no effect like this"),
+                    Fix::word(key, &format!("totg.{name}")).filter(|_| root.get("totg").is_none()),
+                ),
+                (false, false) => (
+                    "MoveIt does not read this since ROS 2 Jazzy".to_owned(),
+                    None,
+                ),
+            };
+            self.found(Severity::Warning, key.place.line, name, what, fix);
         }
 
         let configs = root.entry("planner_configs").map(|(_, value)| value);
-        let planners = of("ompl");
+        let planners = self.distro.of("ompl");
         for (key, config) in configs.map_or(&[][..], Node::map) {
             let at = format!("planner_configs.{}.", key.text);
             let what = "it cannot be used";
@@ -162,7 +270,7 @@ impl Looker<'_> {
                 }
                 continue;
             }
-            let own = names().filter(|(owner, ..)| *owner == kind);
+            let own = self.distro.names().filter(|(owner, ..)| *owner == kind);
             let known: Vec<&str> = (own.map(|(_, name, _)| name))
                 .chain(["type"])
                 .chain(OF_GROUP)
@@ -181,7 +289,8 @@ impl Looker<'_> {
             let known = groups.iter().any(&named);
             let settings = ["planner_configs", "default_planner_config"];
             value.is_map()
-                && !TOP.iter().any(named)
+                && !top.iter().any(named)
+                && !NEW.iter().any(named)
                 && (known
                     || near(&key.text, groups.iter().copied()).is_some()
                     || settings.iter().any(|name| value.get(name).is_some()))
@@ -259,6 +368,142 @@ impl Looker<'_> {
         self.found(Severity::Warning, word.place.line, setting, what, fix);
     }
 
+    /// The plugin as MoveIt had it up to ROS 2 Iron.
+    fn old_plugin(&mut self, root: &Node) {
+        const NAME: &str = "planning_plugin";
+        const NEW: &str = "planning_plugins";
+        if let Some((key, value)) = root.entry(NEW) {
+            let one = match value.list() {
+                [one] => one.text(),
+                _ => value.text(),
+            };
+            let at = key.place.at.start;
+            let fix = one.zip(self.end_of(key)).map(|(one, end)| Fix {
+                from: NEW.into(),
+                to: format!("{NAME}: {one}"),
+                edits: vec![(at..end, format!("{NAME}: {one}\n"))],
+            });
+            let there = root.get(NAME).is_some() || self.launched_old();
+            let severity = match there {
+                true => Severity::Warning,
+                false => Severity::Error,
+            };
+            let what = "MoveIt only reads this since ROS 2 Jazzy, and before it planning_plugin with one name: move_group ends without it";
+            let fix = fix.filter(|_| !there);
+            self.found(severity, key.place.line, NEW, what, fix);
+        }
+        match root.entry(NAME) {
+            Some((_, value)) => {
+                self.kind(NAME, value, "string", NO_START);
+                let then = "move_group ends right after its start";
+                self.plugin(NAME, value, "planner", then);
+            }
+            None if self.launched_old() || root.get(NEW).is_some() => {}
+            None if self.launched(NEW) => {
+                let what = "the launch files give planning_plugins as a list, as it is since ROS 2 Jazzy, with which move_group ends right after its start: planning_plugin and request_adapters have to be texts";
+                self.found(Severity::Error, 1, "", what, None);
+            }
+            None if near_in(root, NAME).is_some() => {}
+            None => {
+                let what = "there is no planning_plugin, without which move_group ends: ompl_interface/OMPLPlanner";
+                self.found(Severity::Error, 1, "", what, None);
+            }
+        }
+    }
+
+    /// The adapters as MoveIt had them up to ROS 2 Iron: one text for all.
+    fn old_adapters(&mut self, root: &Node) {
+        const NAME: &str = "request_adapters";
+        const NEW: &str = "response_adapters";
+        const UNTIMED: &str =
+            "motions have no times without default_planner_request_adapters/AddTimeOptimalParameterization, and the controllers refuse them";
+        let responses = root.entry(NEW);
+        let is_new = |name: &str| name.starts_with("default_planning_");
+        let requests = root.entry(NAME);
+        let Some((key, value)) = requests else {
+            if !self.launched(NAME) && near_in(root, NAME).is_none() {
+                let what = format!("there are no {NAME}: {UNTIMED}");
+                self.found(Severity::Error, 1, "", what, None);
+            }
+            if let Some((key, _)) = responses {
+                let what = "MoveIt only reads this since ROS 2 Jazzy";
+                self.found(Severity::Warning, key.place.line, NEW, what, None);
+            }
+            return;
+        };
+        let texts = |node: &Node| match node.text() {
+            Some(text) => text.split_whitespace().map(str::to_owned).collect(),
+            None => {
+                let all = node.list().iter().filter_map(Node::text);
+                all.map(str::to_owned).collect::<Vec<_>>()
+            }
+        };
+        let mut all = texts(value);
+        if value.kind() != Kind::Text || all.iter().any(|name| is_new(name)) {
+            // Some may be written as before in a list.
+            let (new, mut old): (Vec<_>, Vec<_>) = all.drain(..).partition(|name| is_new(name));
+            let after = responses.map(|(_, node)| texts(node)).unwrap_or_default();
+            let renewed = as_before(new.iter().chain(&after).map(|name| &name[..]));
+            let fix = renewed.and_then(|more| {
+                old.extend(more);
+                let mut lines = format!("{NAME}: >-\n");
+                for name in &old {
+                    lines += &format!("  {name}\n");
+                }
+                let mut edits = vec![(key.place.at.start..self.end_of(key)?, lines)];
+                if let Some((key, _)) = responses {
+                    edits.push((key.place.at.start..self.end_of(key)?, String::new()));
+                }
+                (!old.is_empty()).then(|| Fix {
+                    from: "the adapters of ROS 2 Jazzy".into(),
+                    to: "those of before".into(),
+                    edits,
+                })
+            });
+            let what = format!(
+                "before ROS 2 Jazzy these are one text with other names, and with {NEW} in it: {}",
+                match value.kind() {
+                    Kind::Text => "MoveIt leaves out what it does not know",
+                    _ => "move_group ends right after its start",
+                }
+            );
+            self.found(Severity::Error, key.place.line, NAME, what, fix);
+            return;
+        }
+        if let Some((key, _)) = responses {
+            let what = "MoveIt only reads this since ROS 2 Jazzy";
+            self.found(Severity::Warning, key.place.line, NEW, what, None);
+        }
+        let known = self.distro.of("request_adapter");
+        for name in &all {
+            if known.iter().any(|(known, _)| known == name) {
+                continue;
+            }
+            if let Some(meant) = near(name, known.iter().map(|k| k.0)) {
+                let what = format!("there is no plugin {name}: it is left out");
+                // In the text, however it is folded.
+                let end = self.end_of(key).unwrap_or(key.place.at.start);
+                let start = key.place.at.start;
+                let mut places = self.text[start..end].match_indices(&name[..]);
+                let fix = match (places.next(), places.next()) {
+                    (Some((at, _)), None) => Some(Fix {
+                        from: name.clone(),
+                        to: meant.to_owned(),
+                        edits: vec![(start + at..start + at + name.len(), meant.to_owned())],
+                    }),
+                    _ => None,
+                };
+                self.found(Severity::Warning, value.place.line, NAME, what, fix);
+            }
+        }
+        let times =
+            |name: &str| name == "default_planner_request_adapters/AddTimeOptimalParameterization";
+        let own = |name: &str| near(name, known.iter().map(|k| k.0)).is_none();
+        if !all.iter().any(|name| times(name) || own(name)) {
+            self.found(Severity::Error, key.place.line, NAME, UNTIMED, None);
+        }
+    }
+
     fn plugins(&mut self, root: &Node) {
         const NAME: &str = "planning_plugins";
         match (root.entry(NAME), root.entry("planning_plugin")) {
@@ -334,7 +579,7 @@ impl Looker<'_> {
                     let at = key.place.at.start..self.end_of(key)?;
                     (!requests.is_empty()).then(|| Fix {
                         from: "the adapters of before".into(),
-                        to: "those of Jazzy that do the same or only check".into(),
+                        to: "those of now that do the same or only check".into(),
                         edits: vec![(at, lines + "\n")],
                     })
                 });
@@ -350,6 +595,21 @@ impl Looker<'_> {
             Some((_, value)) => {
                 self.kind(RESPONSES, value, "strings", NO_START);
                 self.adapter_names(RESPONSES, value, "response_adapter", "request_adapter");
+                let known = self.distro.of("response_adapter");
+                // Those of others may do it as well.
+                let own = |name: &str| near(name, known.iter().map(|k| k.0)).is_none();
+                let words = value.words();
+                let any = words.iter().any(|word| {
+                    let text = &word.text[..];
+                    let almost = near(text, known.iter().map(|k| k.0));
+                    almost == Some(TIMES) || own(text)
+                });
+                if !any && value.kind() != Kind::Nothing {
+                    let what = format!(
+                        "motions have no times without {TIMES}, and the controllers refuse them"
+                    );
+                    self.found(Severity::Error, value.place.line, RESPONSES, what, None);
+                }
             }
             None if told || self.launched(RESPONSES) || near_in(root, RESPONSES).is_some() => {}
             // Then the launch file is likely to say it all.
@@ -367,7 +627,7 @@ impl Looker<'_> {
         const ENDS: &str = "move_group ends right after its start";
         for item in list.list() {
             let text = item.text().unwrap_or_default();
-            if of(other).iter().any(|(name, _)| *name == text) {
+            if self.distro.of(other).iter().any(|(name, _)| *name == text) {
                 let what = format!("{text} belongs into the {other}s: {ENDS}");
                 self.found(Severity::Error, item.place.line, setting, what, None);
                 continue;

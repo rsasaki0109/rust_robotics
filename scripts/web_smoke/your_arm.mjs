@@ -257,6 +257,31 @@ export async function checkYourArm(page, shots, touch) {
     assert.match(srdf, /<!-- They do touch: <disable_collisions link1="l\d" link2="l6" reason="Never"\/> -->/);
     await page.waitForTimeout(300);
     await shot('fixed');
+
+    // What is good for Humble has to change before Lyrical, and only that is shown and put right.
+    await writeFile(join(moveit, 'config', 'ompl_planning.yaml'), `planning_plugin: ompl_interface/OMPLPlanner
+request_adapters: >-
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/FixStartStateBounds\n`);
+    await dropped(page, [moveit]);
+    const about = (wanted) => page.waitForFunction((wanted) => {
+      const said = document.querySelector('canvas').dataset.urdfConfig ?? '';
+      return said.includes('ompl_planning.yaml:1') === wanted.ompl && said.includes('kinematics.yaml:4') === wanted.solver;
+    }, wanted);
+    await about({ ompl: true, solver: true });
+    await press(page, 'for-humble', touch);
+    await about({ ompl: false, solver: true });
+    await press(page, 'for-lyrical', touch);
+    await about({ ompl: true, solver: true });
+    await press(page, 'from-humble', touch);
+    await about({ ompl: true, solver: false });
+    await page.waitForTimeout(300);
+    await shot('upgrade');
+    const renewing = page.waitForEvent('download', { timeout: 60000 });
+    await press(page, 'fix_config', touch);
+    const renewed = await renewing;
+    assert.equal(renewed.suggestedFilename(), 'ompl_planning.yaml');
+    assert.match(await readFile(await renewed.path(), 'utf8'), /^planning_plugins: \[ompl_interface\/OMPLPlanner\]\nrequest_adapters:\n  - default_planning_request_adapters\/CheckStartStateBounds\nresponse_adapters:/);
   } finally {
     await rm(folder, { recursive: true });
   }

@@ -3,9 +3,11 @@
 use std::collections::BTreeSet;
 
 use super::yaml::{Node, Word};
-use super::{join, near, of, open, Fix, Looker, Others, Severity, Wrong, NO_START};
+use super::{join, near, open, Distro, Fix, Looker, Others, Severity, Wrong, NO_START};
 
 const JTC: &str = "joint_trajectory_controller/JointTrajectoryController";
+const PARALLEL: &str = "parallel_gripper_action_controller/GripperActionController";
+const GRIPPER: &str = "position_controllers/GripperActionController";
 
 /// A controller of ros2_control.
 pub(super) struct Controller {
@@ -26,9 +28,7 @@ fn action(kind: &str) -> Option<(&'static str, &'static str)> {
         _ if kind.ends_with("_controllers/GripperActionController") => {
             Some(("gripper_cmd", "GripperCommand"))
         }
-        "parallel_gripper_action_controller/GripperActionController" => {
-            Some(("gripper_cmd", "ParallelGripperCommand"))
-        }
+        PARALLEL => Some(("gripper_cmd", "ParallelGripperCommand")),
         _ => None,
     }
 }
@@ -47,6 +47,11 @@ fn walk<'n>(node: &'n Node, at: &str, found: &mut Vec<(String, &'n Word, &'n Nod
 impl Looker<'_> {
     pub(super) fn ros2_controllers(&mut self, root: &Node) -> Vec<Controller> {
         const PARAMETERS: &str = "ros__parameters";
+        self.nothing_at(
+            "",
+            root,
+            "has no value: ros2_control_node cannot read the file",
+        );
         // The nodes, by the last part of their names.
         let mut nodes: Vec<(&Word, &str, &Node)> = Vec::new();
         let mut open_maps = vec![root];
@@ -112,7 +117,7 @@ impl Looker<'_> {
 
     /// The controllers that the manager knows.
     fn manager(&mut self, own: &Node, nodes: &[(&Word, &str, &Node)]) -> Vec<Controller> {
-        let mut known = of("controller_manager");
+        let mut known = self.distro.of("controller_manager");
         known.extend([
             ("use_sim_time", "bool"),
             ("lock_memory", "bool"),
@@ -162,7 +167,25 @@ impl Looker<'_> {
             let setting = format!("{}.type", key.text);
             let line = value.get("type").map_or(0, |v| v.place.line);
             if let Some(value) = value.get("type") {
-                self.plugin(&setting, value, "controller", "it cannot be loaded");
+                let then = "it cannot be loaded";
+                // They have the same settings and move the same joint.
+                let instead = match kind {
+                    GRIPPER => Some(PARALLEL),
+                    PARALLEL => Some(GRIPPER),
+                    _ => None,
+                };
+                let then_ = match kind {
+                    GRIPPER | PARALLEL => format!(
+                        "{then}. With the other one, its type in moveit_controllers.yaml is {}",
+                        instead.and_then(action).map_or("", |(_, type_)| type_)
+                    ),
+                    "effort_controllers/GripperActionController" => format!("{then}. {PARALLEL} is there, but gives the position to the hardware and not the effort"),
+                    "position_controllers/JointGroupPositionController" => format!("{then}. forward_command_controller/ForwardCommandController with interface_name: position does the same"),
+                    _ => then.to_owned(),
+                };
+                if !self.plugin_of_others(&setting, value, "controller", &then_, instead) {
+                    self.plugin(&setting, value, "controller", then);
+                }
             }
             all.push(Controller {
                 name: key.text.clone(),
@@ -181,16 +204,16 @@ impl Looker<'_> {
             .kind
             .ends_with("_controllers/GripperActionController");
         let owner = match gripper {
-            true => "position_controllers/GripperActionController",
+            true => GRIPPER,
             false => &controller.kind,
         };
-        let known = of(owner);
+        let known = self.distro.of(owner);
         if known.is_empty() {
             return;
         }
         let needed: &[&str] = match (&controller.kind[..], gripper) {
             (JTC, _) => &["joints", "command_interfaces", "state_interfaces"],
-            (_, true) => &["joint"],
+            (_, true) | (PARALLEL, _) => &["joint"],
             ("forward_command_controller/ForwardCommandController", _) => {
                 &["joints", "interface_name"]
             }
@@ -258,7 +281,8 @@ impl Looker<'_> {
         ];
         // Those in maps are looked at with their whole names below.
         let tops: BTreeSet<&str> = known.iter().filter_map(|k| k.0.split('.').next()).collect();
-        let tops: Vec<&str> = tops.into_iter().chain(ANY).collect();
+        let mut tops: Vec<&str> = tops.into_iter().chain(ANY).collect();
+        tops.extend(self.of_others(&at, own, owner));
         let what = "this controller has no such setting";
         self.names(&at, own, &tops, needed, Others::Useless(what));
         let mut found = Vec::new();
@@ -274,6 +298,9 @@ impl Looker<'_> {
             let setting = format!("{at}{name}");
             if let Some((_, kind)) = known.iter().find(|(known, _)| fits(known)) {
                 self.kind(&setting, value, kind, wrong);
+            } else if let (Some(others), true) = (self.others_with(owner, &fits), parts.len() > 1) {
+                let what = self.only(&others);
+                self.found(Severity::Warning, key.place.line, setting, what, None);
             } else if parts.len() > 1 && tops.contains(&parts[0]) && !ANY.contains(&parts[0]) {
                 let last = parts[parts.len() - 1];
                 let beside = known.iter().filter_map(|(known, _)| {
@@ -316,6 +343,9 @@ impl Looker<'_> {
                 }
             }
         }
+        if controller.kind == JTC {
+            self.combinations(&at, own);
+        }
         let then = "the controller cannot be started";
         let words = match (own.get("joints"), own.get("joint")) {
             (Some(all), _) => all.words(),
@@ -327,7 +357,10 @@ impl Looker<'_> {
             }),
             _ => return,
         };
-        let name = if gripper { "joint" } else { "joints" };
+        let name = match needed {
+            ["joint"] => "joint",
+            _ => "joints",
+        };
         let there = self.joints(&format!("{at}{name}"), &words, then);
         if there.len() == words.len() && !there.iter().any(|name| open(name)) {
             controller.joints = Some(there);
@@ -335,6 +368,75 @@ impl Looker<'_> {
         controller.partial = own
             .get("allow_partial_joints_goal")
             .is_some_and(|v| v.is(true));
+    }
+
+    /// Which interfaces go together, as in `validate_jtc_parameters.hpp`.
+    fn combinations(&mut self, at: &str, own: &Node) {
+        let all = |name: &str| -> Option<Vec<String>> {
+            let words = own.get(name)?.words().into_iter().map(|word| word.text);
+            Some(words.collect()).filter(|all: &Vec<String>| !all.iter().any(|name| open(name)))
+        };
+        let mut wrong = Vec::new();
+        if let Some(all) = all("command_interfaces") {
+            let has = |name: &str| all.iter().any(|own| own == name);
+            if has("velocity") && all.len() > 1 && !has("position") {
+                wrong.push(("command_interfaces", "velocity goes alone or with position"));
+            }
+            if has("acceleration") && !has("velocity") && !has("position") {
+                let what = "acceleration only goes with position and velocity";
+                wrong.push(("command_interfaces", what));
+            }
+            let with_position = all.len() == 2 && has("position");
+            if has("effort") && all.len() > 1 {
+                match self.distro {
+                    Distro::Humble => wrong.push(("command_interfaces", "effort goes alone")),
+                    _ if !with_position => {
+                        wrong.push(("command_interfaces", "effort goes alone or with position"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(all) = all("state_interfaces") {
+            let has = |name: &str| all.iter().any(|own| own == name);
+            if has("velocity") && !has("position") {
+                wrong.push(("state_interfaces", "velocity only goes with position"));
+            } else if has("acceleration") && !(has("position") && has("velocity")) {
+                let what = "acceleration only goes with position and velocity";
+                wrong.push(("state_interfaces", what));
+            }
+        }
+        for (name, what) in wrong {
+            let line = own.get(name).map_or(1, |list| list.place.line);
+            let what = format!("{what}: the controller cannot be loaded");
+            self.found(Severity::Error, line, format!("{at}{name}"), what, None);
+        }
+    }
+
+    /// The other versions whose table has a setting that fits.
+    fn others_with(&self, owner: &str, fits: &dyn Fn(&str) -> bool) -> Option<String> {
+        let all = Distro::ALL.into_iter();
+        let own = all.filter(|other| other.of(owner).iter().any(|(name, _)| fits(name)));
+        let own: Vec<String> = own.map(|other| other.to_string()).collect();
+        (!own.is_empty()).then(|| join(&own))
+    }
+
+    /// Since ROS 2 Lyrical, controllers do not get the settings of `ros2_control_node`.
+    pub(super) fn spawners(&mut self) {
+        let named = |name: &str| {
+            let quoted = [format!("\"{name}\""), format!("'{name}'")];
+            quoted.iter().any(|name| self.launch.contains(name))
+        };
+        let given = ["--param-file", "\"-p\"", "'-p'"];
+        if self.distro < Distro::Lyrical
+            || !(named("spawner") || self.launch.contains("controller_manager spawner "))
+            || !named("ros2_control_node")
+            || given.iter().any(|option| self.launch.contains(option))
+        {
+            return;
+        }
+        let what = "since ROS 2 Lyrical, controllers do not get what ros2_control_node was given, and the launch files start the spawner without --param-file and this file: the controllers cannot be loaded";
+        self.found(Severity::Error, 1, "", what, None);
     }
 
     pub(super) fn moveit_controllers(&mut self, root: &Node, ros2: Option<&Vec<Controller>>) {
@@ -353,22 +455,34 @@ impl Looker<'_> {
         self.nothing("", root);
         self.names("", root, &top, &[SIMPLE], Others::Fine);
         if let Some(execution) = root.get(EXECUTION) {
-            let known = [
+            let mut known = vec![
                 ("allowed_execution_duration_scaling", "double"),
                 ("allowed_goal_duration_margin", "double"),
                 ("allowed_start_tolerance", "double"),
                 ("execution_duration_monitoring", "bool"),
                 ("execution_velocity_scaling", "double"),
                 ("wait_for_trajectory_completion", "bool"),
+            ];
+            // Read as a setting of the whole.
+            let mut more = vec!["moveit_manage_controllers"];
+            let later = [
                 ("control_multi_dof_joint_variables", "bool"),
                 ("allowed_start_tolerance_joints", "any"),
             ];
-            let names = known.map(|k| k.0);
-            // Read as a setting of the whole.
-            let more: Vec<&str> = names
-                .into_iter()
-                .chain(["moveit_manage_controllers"])
-                .collect();
+            match self.distro {
+                Distro::Humble => {
+                    more.extend(later.map(|k| k.0));
+                    for (name, _) in later {
+                        if let Some((key, _)) = execution.entry(name) {
+                            let what = "MoveIt only reads this since ROS 2 Jazzy";
+                            let setting = format!("{EXECUTION}.{name}");
+                            self.found(Severity::Warning, key.place.line, setting, what, None);
+                        }
+                    }
+                }
+                _ => known.extend(later),
+            }
+            more.extend(known.iter().map(|k| k.0));
             let what = "nothing reads this name";
             let at = format!("{EXECUTION}.");
             self.names(&at, execution, &more, &[], Others::Useless(what));
@@ -521,7 +635,7 @@ impl Looker<'_> {
         listed: &BTreeSet<&str>,
         ros2: Option<&Vec<Controller>>,
     ) -> Option<BTreeSet<String>> {
-        const KNOWN: [(&str, &str); 10] = [
+        const KNOWN: [(&str, &str); 11] = [
             ("action_ns", "string"),
             ("type", "string"),
             ("default", "bool"),
@@ -529,6 +643,7 @@ impl Looker<'_> {
             ("allowed_execution_duration_scaling", "double"),
             ("allowed_goal_duration_margin", "double"),
             ("max_effort", "double"),
+            ("max_velocity", "double"),
             ("allow_failure", "bool"),
             ("parallel", "bool"),
             ("command_joint", "string"),
@@ -552,8 +667,49 @@ impl Looker<'_> {
                 self.found(Severity::Error, key.place.line, setting, what, None);
             }
         }
+        let given = entry
+            .get("type")
+            .and_then(Node::text)
+            .unwrap_or_default()
+            .to_owned();
+        let mut read = KNOWN.to_vec();
+        if self.distro == Distro::Humble {
+            for name in ["allow_failure", "parallel", "command_joint"] {
+                read.retain(|(known, _)| *known != name);
+                if let Some((key, _)) = entry.entry(name) {
+                    let what = "MoveIt of ROS 2 Humble reads this beside controller_names, for all grippers";
+                    let setting = format!("{at}{name}");
+                    self.found(Severity::Warning, key.place.line, setting, what, None);
+                }
+            }
+            if let Some((key, _)) = entry.entry("max_velocity") {
+                let what = "MoveIt only reads this since ROS 2 Jazzy";
+                let setting = format!("{at}max_velocity");
+                self.found(Severity::Warning, key.place.line, setting, what, None);
+            }
+            read.retain(|(known, _)| *known != "max_velocity");
+        } else {
+            let mut only = |type_: &str, names: &[&str]| {
+                if given == type_ || !given.ends_with("GripperCommand") {
+                    return;
+                }
+                read.retain(|(known, _)| !names.contains(known));
+                for name in names {
+                    if let Some((key, _)) = entry.entry(name) {
+                        let what = format!("MoveIt only reads this for a {type_}");
+                        let setting = format!("{at}{name}");
+                        self.found(Severity::Warning, key.place.line, setting, what, None);
+                    }
+                }
+            };
+            only(
+                "GripperCommand",
+                &["allow_failure", "parallel", "command_joint"],
+            );
+            only("ParallelGripperCommand", &["max_velocity"]);
+        }
         let wrong = Wrong::Stops("MoveIt does not use this controller");
-        self.kinds(&at, entry, &KNOWN, wrong);
+        self.kinds(&at, entry, &read, wrong);
         let kind = entry.get("type");
         let action_ns = entry.get("action_ns");
         let own = ros2.and_then(|all| all.iter().find(|c| c.name == *name));
@@ -561,11 +717,13 @@ impl Looker<'_> {
         // What both have to say.
         let text = |node: Option<&Node>| node.and_then(Node::text).unwrap_or_default().to_owned();
         let (kind_, action_) = (text(kind), text(action_ns));
-        let types = [
+        let mut types = vec![
             ("FollowJointTrajectory", "follow_joint_trajectory"),
             ("GripperCommand", "gripper_cmd"),
-            ("ParallelGripperCommand", "gripper_cmd"),
         ];
+        if self.distro > Distro::Humble {
+            types.push(("ParallelGripperCommand", "gripper_cmd"));
+        }
         let wanted = own.and_then(|own| action(&own.kind));
         if let (Some(value), false) = (kind, open(&kind_)) {
             let line = value.place.line;
@@ -581,11 +739,15 @@ impl Looker<'_> {
                     self.found(Severity::Error, line, setting, what, fix);
                 }
                 None if !known => {
-                    let fix = near(&kind_, types.iter().map(|t| t.0))
-                        .and_then(|meant| Fix::value(value, meant));
+                    let meant = match &kind_[..] {
+                        "ParallelGripperCommand" => Some("GripperCommand"),
+                        _ => near(&kind_, types.iter().map(|t| t.0)),
+                    };
+                    let fix = meant.and_then(|meant| Fix::value(value, meant));
+                    let all: Vec<&str> = types.iter().map(|t| t.0).collect();
                     let what = format!(
                         "MoveIt knows no {kind_}, only {}: it does not use this controller",
-                        types.map(|t| t.0).join(", ")
+                        all.join(", ")
                     );
                     self.found(Severity::Error, line, setting, what, fix);
                 }

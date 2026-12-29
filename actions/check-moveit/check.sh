@@ -81,6 +81,8 @@ check() {
   local fixed="${RUNNER_TEMP:-/tmp}/rr-arm-fixed"
   rm -rf "$fixed"
   options+=(--fix-srdf "$fixed" --fix "$fixed")
+  [[ -n "${CHECK_ROS:-}" ]] && options+=(--ros "$CHECK_ROS")
+  [[ -n "${CHECK_UPGRADE_FROM:-}" ]] && options+=(--upgrade-from "$CHECK_UPGRADE_FROM")
 
   # Everything in the workspace that has a package next to it.
   local dir
