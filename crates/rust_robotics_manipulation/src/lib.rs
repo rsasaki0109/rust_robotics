@@ -36,6 +36,8 @@ mod dae;
 pub mod detour;
 pub mod explain;
 mod files;
+#[doc(hidden)]
+pub use files::real_path;
 pub mod ik;
 pub mod load;
 pub mod mesh;

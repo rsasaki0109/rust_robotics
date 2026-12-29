@@ -76,7 +76,7 @@ jobs:
 
       - name: Tests of both
         if: runner.os != 'Linux'
-        run: cargo test --release --locked -p rust_robotics --test rr_arm --test rr_nav
+        run: cargo test --release --locked --no-fail-fast -p rust_robotics --test rr_arm --test rr_nav
 
       - uses: actions/upload-artifact@v4
         with:
