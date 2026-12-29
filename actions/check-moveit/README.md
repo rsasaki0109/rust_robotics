@@ -21,11 +21,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+      - uses: rsasaki0109/rust_robotics/actions/check-moveit@v0.4.0
 ```
 
-It finds all packages with an SRDF in the repository, and the robots that they are for. To stay with one
-version, write the hash of a commit instead of `main`.
+It finds all packages with an SRDF in the repository, and the robots that they are for. `@main` instead of
+`@v0.4.0` takes the newest.
 
 ```text
 config/kinematics.yaml:5: error: arm.kinematics_solver_timeout: has to be a number with a point, like 1.0:
@@ -58,7 +58,7 @@ Links that cannot touch on the real arm, whatever their shapes say, are left alo
 To see what the next version of ROS 2 will not take, without stopping anybody yet:
 
 ```yaml
-      - uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+      - uses: rsasaki0109/rust_robotics/actions/check-moveit@v0.4.0
         continue-on-error: true
         with:
           ros: lyrical
@@ -75,7 +75,7 @@ file wants to know which one it is and whose description is in another repositor
           repository: UniversalRobots/Universal_Robots_ROS2_Description
           path: description/ur_description
       - id: moveit
-        uses: rsasaki0109/rust_robotics/actions/check-moveit@main
+        uses: rsasaki0109/rust_robotics/actions/check-moveit@v0.4.0
         with:
           config: |
             my_moveit_config ur_type:=ur5e
@@ -89,11 +89,12 @@ file wants to know which one it is and whose description is in another repositor
 
 ## Elsewhere
 
-The action builds `rr-arm`, which takes about a minute the first time and is kept after that. Any other
-CI, or your own computer, can do the same with Rust:
+The action takes `rr-arm` from the release. With `@main` instead of a version it may have to build it, which takes about a minute the
+first time. Any other CI, or your own computer, can do the same; [there are others for ARM, Mac and Windows](https://github.com/rsasaki0109/rust_robotics/releases/latest):
 
 ```bash
-cargo install --git https://github.com/rsasaki0109/rust_robotics rust_robotics
+curl -L https://github.com/rsasaki0109/rust_robotics/releases/latest/download/rust_robotics-linux-x86_64.tar.gz | tar xz
+export PATH="$PWD/rust_robotics-linux-x86_64:$PATH"
 rr-arm my_moveit_config --check                      # ends with 1 if something is wrong, with 2 if it cannot be read
 rr-arm my_moveit_config --check --fix-srdf fixed --fix fixed    # and writes the files as they should be
 rr-arm my_moveit_config --ros lyrical --upgrade-from jazzy      # what will be wrong with a newer ROS 2

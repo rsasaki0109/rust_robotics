@@ -7,12 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared
+with both on the same problems, and that say why something failed. See
+[docs/nav2_parity.md](docs/nav2_parity.md) and
+[docs/moveit_parity.md](docs/moveit_parity.md). Nothing was tried on a real robot.
+
+New crate: `rust_robotics_manipulation`, which is also the feature `manipulation` of
+`rust_robotics`, on by default.
+
+### Breaking
+Found by `cargo semver-checks` against 0.3.0:
+- `rust_robotics_optimization`: `LinearSolver` has the new variant
+  `BlockSparseCholesky`. A `match` without `_` needs an arm for it.
+- `rust_robotics_slam`: `LidarGraphSlamConfig` has the new fields
+  `loop_drift_rate`, `loop_yaw_drift_rate`, `loop_wide_radius`,
+  `loop_wide_min_score`, `loop_wide_max_mean_residual` and `loop_wide_agreement`.
+  Where all fields are written out, add `..Default::default()`.
+
+### Changed
+- `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
+  instead of a dense solve: the same results, and graph SLAM on the Intel log
+  takes 17 s instead of about half an hour.
+- `LidarGraphSlam` also finds loops that drift has moved out of reach of the
+  local search (`loop_drift_rate`, on by default; 0 turns it off). The ACES
+  log's error drops from 0.55 m to 0.047 m.
+- A\*, Greedy Best-First, BFS and DFS grid planners keep their closed set in a
+  grid bitmap instead of a hash map: the same paths, 1.4–2.5x faster (A\* on
+  the 100x100 speed-comparison map: 2.78 ms → 1.54 ms).
+- Theta\*, Lazy Theta\*, Enhanced Lazy Theta\* and Bidirectional A\* keep their
+  closed sets and g-values in dense per-cell arrays instead of hash maps: the
+  same paths, 1.7–2.7x faster for Theta\*, Lazy Theta\* and Bidirectional A\*
+  on 200x200 / 400x400 random maps (Enhanced Lazy Theta\*, dominated by
+  line-of-sight checks, about 1.1x).
+- JPS, Fringe Search, IDA\* and LPA\* do the same: the same paths, 1.3–3.3x
+  faster (Fringe Search on a 400x400 random map: 690 ms → 210 ms). ARA\* and
+  Bidirectional BFS are unchanged: they iterate their hash maps, so their
+  tie-breaking depends on hash order and cannot be compared before and after.
+- `calc_spline_course` no longer clones the spline three times per sample
+  (about 12x faster).
+
+### Fixed
+- `rust_robotics_nearest_neighbor` 0.1.1, which `rust_robotics_slam` uses: building
+  the KD-tree never ended and took all memory when points shared a coordinate, such
+  as three points at a right angle.
+- The playground's PRM uses its seed (`PRMPlanner::with_rng`), so its test no longer fails now and then.
+- The ROS 2 demo no longer downloads the ground and the sun from fuel.gazebosim.org at each start, so it also starts when that is down.
+
 ### Added
 - `explain` and `PlanRecord` also take motions that have to keep a constraint, such as
   a cup carried upright (`ExplainConfig::constraints`): which constraint does not hold and
   by how much, and changes that were tried, such as the tilt that would do. The Plan
   Replay tab has two of them. `ConstrainedRrtConnect` says in its errors what is wrong.
-
 - `explain` copes with several things wrong at once, such as a goal in contact behind a wall:
   a problem for each, whose first fixes together give a path, and `Fix::Together` where only several changes help.
 - `Navigator::explain` does so too: a sensor, clock or pose that is wrong no longer hides
@@ -66,68 +113,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Your Arm tab keeps the tool upright as well, and starts from any place.
 - `ConstrainedRrtConnect::plan_to_pose` finds goals for arms with fewer than six joints
   (`IkConfig::position_only`), whose inverse kinematics leaves open how the tool is turned.
-
-### Breaking
-- `rust_robotics_manipulation`: `ExplainConfig` has the new fields `constraints` and
-  `constrained`, `Reason` the variants `StartBreaks`, `GoalBreaks` and `NoWayKeeping`, `Fix` the
-  variants `MorePostures`, `Constraint` and `Together`, `Change` the variant `Together`.
-- `rust_robotics::navigation::explain`: `Obstacle` has the new variant `Zone`, `Fix` the variant
-  `OpenZones`. `Reason` has `CornerBlocked`, `HeadingBlocked` and `NoRoomToTurn`, `Fix` has `TurnGoal`.
-- `moveit::Srdf` has the new field `passive_joints`.
-- `CollisionMonitor` and `EvasiveMonitor` are no longer `Copy`, and `NavigatorConfig` has the new field `footprint`.
-
-### Fixed
-
-- The playground's PRM uses its seed (`PRMPlanner::with_rng`), so its test no longer fails now and then.
-- The ROS 2 demo no longer downloads the ground and the sun from fuel.gazebosim.org at each start, so it also starts when that is down.
-
-## [0.4.0] - 2026-12-26
-
-Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared
-with both on the same problems, and that say why something failed. See
-[docs/nav2_parity.md](docs/nav2_parity.md) and
-[docs/moveit_parity.md](docs/moveit_parity.md). Nothing was tried on a real robot.
-
-New crate: `rust_robotics_manipulation`, which is also the feature `manipulation` of
-`rust_robotics`, on by default.
-
-### Breaking
-Found by `cargo semver-checks` against 0.3.0:
-- `rust_robotics_optimization`: `LinearSolver` has the new variant
-  `BlockSparseCholesky`. A `match` without `_` needs an arm for it.
-- `rust_robotics_slam`: `LidarGraphSlamConfig` has the new fields
-  `loop_drift_rate`, `loop_yaw_drift_rate`, `loop_wide_radius`,
-  `loop_wide_min_score`, `loop_wide_max_mean_residual` and `loop_wide_agreement`.
-  Where all fields are written out, add `..Default::default()`.
-
-### Changed
-- `PoseGraphConfig` defaults to the new `LinearSolver::BlockSparseCholesky`
-  instead of a dense solve: the same results, and graph SLAM on the Intel log
-  takes 17 s instead of about half an hour.
-- `LidarGraphSlam` also finds loops that drift has moved out of reach of the
-  local search (`loop_drift_rate`, on by default; 0 turns it off). The ACES
-  log's error drops from 0.55 m to 0.047 m.
-- A\*, Greedy Best-First, BFS and DFS grid planners keep their closed set in a
-  grid bitmap instead of a hash map: the same paths, 1.4–2.5x faster (A\* on
-  the 100x100 speed-comparison map: 2.78 ms → 1.54 ms).
-- Theta\*, Lazy Theta\*, Enhanced Lazy Theta\* and Bidirectional A\* keep their
-  closed sets and g-values in dense per-cell arrays instead of hash maps: the
-  same paths, 1.7–2.7x faster for Theta\*, Lazy Theta\* and Bidirectional A\*
-  on 200x200 / 400x400 random maps (Enhanced Lazy Theta\*, dominated by
-  line-of-sight checks, about 1.1x).
-- JPS, Fringe Search, IDA\* and LPA\* do the same: the same paths, 1.3–3.3x
-  faster (Fringe Search on a 400x400 random map: 690 ms → 210 ms). ARA\* and
-  Bidirectional BFS are unchanged: they iterate their hash maps, so their
-  tie-breaking depends on hash order and cannot be compared before and after.
-- `calc_spline_course` no longer clones the spline three times per sample
-  (about 12x faster).
-
-### Fixed
-- `rust_robotics_nearest_neighbor` 0.1.1, which `rust_robotics_slam` uses: building
-  the KD-tree never ended and took all memory when points shared a coordinate, such
-  as three points at a right angle.
-
-### Added
 - [`actions/check-moveit`](actions/check-moveit/README.md), a GitHub Action that
   checks the MoveIt configurations of a repository without ROS and marks the lines
   that are wrong, and `rr-arm --check` and `--strict` for other CI.
