@@ -1203,6 +1203,65 @@ after that, in the same buildings. Ten more, without ROS, went without a fault, 
 - **It found faults of ours.** On their first drives SLAM Toolbox was more exact than we were in three of five.
   See [what was wrong](datasets.md#the-other-side-of-a-wall).
 
+### On records of real robots
+
+So far this was simulation. `scripts/recorded_robots/slam.py` gives the scans and the odometry of 11 public records
+of three real robots to our SLAM and to SLAM Toolbox: a warehouse robot of Magazino, a PR2 in offices and a
+Pioneer in a hall. [How to run it](../scripts/recorded_robots/README.md#maps-and-positions).
+
+Where a robot came back to a place, two scans half a minute or more apart tell how it really moved between them.
+Off by, mean and most:
+
+| Record | Compared | Odometry | SLAM Toolbox | RustRobotics |
+|---|---|---|---|---|
+| Magazino, corridor of 80 m and back, front laser | 81 | 46 m | 50 cm, 59 cm | **2.4 cm, 6.8 cm** |
+| the same drive, rear laser | 91 | 39 m | 31 cm, 43 cm | **0.9 cm, 4.9 cm** |
+| PR2, 170 m | 2 | 80 cm | 27 cm, 40 cm | **1.7 cm, 3.0 cm** |
+| PR2, 113 m | 3 | 2.3 cm | 2.2 cm, **2.8 cm** | 2.1 cm, 3.7 cm |
+| PR2, 75 m | 31 | 2.8 cm | 3.1 cm, 21 cm | **1.2 cm, 8.9 cm** |
+| PR2, 110 m | 78 | 2.2 cm | 2.3 cm, 6.1 cm | **0.9 cm, 3.1 cm** |
+
+Motion capture watched the Pioneer. Off by, mean, with the two faults that
+[the check of the robot](ros2_integration.md#is-the-robot-ready) finds in these records put right, and as recorded:
+
+| Drive | Odometry | SLAM Toolbox | RustRobotics | As recorded: SLAM Toolbox | RustRobotics |
+|---|---|---|---|---|---|
+| 1 | 12.7 cm | 4.4 cm | **3.0 cm** | **7.1 cm** | 8.0 cm |
+| 2 | 19.0 cm | 2.2 cm | 2.0 cm | 15.6 cm | 15.9 cm |
+| 3 | 35.9 cm | 4.2 cm | 4.1 cm | 14.5 cm | 14.9 cm |
+| 4 | **1.9 cm** | 6.8 cm | 2.6 cm | 14.9 cm | **10.1 cm** |
+
+So a clock that is 0.26 s late does more harm than the choice between the two.
+
+Then the robot's place on a finished map, that of drive 2, with `Navigator` next to
+AMCL (`nav2_amcl`). Off by, mean and 95 % below:
+
+| Drive | Map made by | AMCL | RustRobotics |
+|---|---|---|---|
+| 1 | ours | 6.2 cm, 12.8 cm | **3.6 cm, 6.2 cm** |
+| 1 | SLAM Toolbox | 6.8 cm, 13.5 cm | **3.9 cm, 7.1 cm** |
+| 3 | ours | 8.0 cm, 17.2 cm | **3.8 cm, 7.3 cm** |
+| 3 | SLAM Toolbox | 8.4 cm, 17.6 cm | **3.8 cm, 6.3 cm** |
+| 4 | ours | 5.6 cm, 18.6 cm | 5.8 cm, **8.3 cm** |
+| 4 | SLAM Toolbox | 5.3 cm, 16.6 cm | **4.7 cm, 7.6 cm** |
+
+- **These are replays.** Nothing was driven by our commands.
+- **All have the settings they come with**, and nobody tuned SLAM Toolbox or AMCL for these robots. SLAM Toolbox takes
+  a scan every half second by default, ours takes each. A pose is what was known before the next scan came.
+- **CPU time** for a record of the PR2 or Magazino is 4 to 16 s with ours, 5 to 15 s with SLAM Toolbox. On the
+  longest drives ours needs as much or up to a quarter more, on the short ones of the Pioneer 0.1 to 0.4 s against
+  2 to 3 s.
+- **It found faults of ours**, and we mended them on the records of the Pioneer, so the numbers there flatter us. Our
+  maps put a far wall up to 9 cm beside its place, and the gaps between the beams wiped out legs of chairs.
+  On such a map our own localization was worse than AMCL in two of three drives.
+- **In simulation the change helps the worst case and costs a little on average**: eight offices before and after were
+  all explored without a touch. The position while exploring was off by 3.2 instead of 2.8 cm (root mean square) and
+  at most 11 instead of 15 cm, on the finished map by 4.5 instead of 3.9 cm and at most 8 instead of 16 cm. The table
+  of the section above was measured before the change.
+- On two of the records, one of each larger robot, no place was seen again, so nothing can be said about them.
+
+To make a map while somebody else drives, call `Explorer::look_on` in place of `update`.
+
 ## What it remembers from one drive to the next
 
 A map shows the walls. That the short way is blocked by a trolley on most days, or where

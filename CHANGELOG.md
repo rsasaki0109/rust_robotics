@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NAVIGATOR_CMD_STAMPED` for bases that take `TwistStamped`; the place of the laser from `/tf_static`. **Without
   a transform and without `NAVIGATOR_LASER_*` it now stands still**, instead of taking the laser to be in the middle.
 - `Explorer::set_sensor`.
+- `Explorer::look_on`: makes a map while someone else drives.
+- `scripts/recorded_robots/slam.py`: maps and positions from public records of three real robots, next to SLAM Toolbox
+  and AMCL.
+- `OccupancyGrid::insert_beams`: like `insert_ranges`, with the angle that each beam really had.
 - `explore_bench`: our explorer next to SLAM Toolbox, Nav2 and explore_lite in the same simulated offices.
 - `rust_robotics_planning::surface_map::SurfaceMap`: finds the ground that a wheeled
   robot can drive on in the points of a 3D map, storeys and bridges included, and
@@ -55,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between two places, and what is in it where there is none.
 
 ### Fixed
+- `Explorer` put walls in the middle of the sector of a beam, up to 9 cm beside their place at 10 m, and wiped
+  out thin things such as legs of chairs that lay between two beams. Seen on records of real robots.
 - `LidarGraphSlam` and `ScanToMapMatcher` no longer match one side of a wall with the other, which bent
   maps by up to the thickness of the wall.
 - `CollisionMonitor::limit_escape`: a robot that touched something and was told to go on, as when it retraced its

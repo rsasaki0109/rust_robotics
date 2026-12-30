@@ -267,6 +267,10 @@ name = "explore_bench"
 required-features = ["planning", "control", "slam"]
 
 [[example]]
+name = "recorded_drive"
+required-features = ["planning", "control", "slam"]
+
+[[example]]
 name = "headless_explore"
 required-features = ["planning", "control", "slam"]
 

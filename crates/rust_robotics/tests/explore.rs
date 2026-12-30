@@ -7,7 +7,7 @@ mod floor;
 use floor::{Base, Block, Floor};
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus, LeftOut};
-use rust_robotics::navigation::{MapFile, Scan};
+use rust_robotics::navigation::{MapFile, NavigationStatus, NavigationUpdate, RobotState, Scan};
 
 const START: Pose2D = Pose2D {
     x: 1.5,
@@ -259,4 +259,41 @@ fn waits_for_a_scan_and_refuses_nonsense() {
     for config in bad {
         assert!(Explorer::new(config).is_err());
     }
+}
+
+#[test]
+fn makes_a_map_while_someone_else_drives() {
+    let floor = two_rooms(1.0);
+    let mut explorer = Explorer::new(ExplorerConfig::default()).unwrap();
+    let mut base = Base::new(START, 5);
+    assert!(!explorer.look_on(&base.state()), "there is no scan yet");
+    let period = explorer.period();
+    let ways = [(2.4, 2.5), (6.0, 2.5), (6.0, 1.0), (6.0, 4.0), (3.0, 2.5)];
+    for (x, y) in ways {
+        let mut steps = 0;
+        while (x - base.truth.x).hypot(y - base.truth.y) > 0.1 {
+            assert!(steps < 2000, "did not get to {x}, {y}");
+            let ahead = (y - base.truth.y).atan2(x - base.truth.x) - base.truth.yaw;
+            let ahead = ahead.sin().atan2(ahead.cos());
+            let by_hand = NavigationUpdate {
+                linear: if ahead.abs() < 0.3 { 0.3 } else { 0.0 },
+                angular: (2.0 * ahead).clamp(-1.0, 1.0),
+                status: NavigationStatus::Driving,
+                planned: false,
+            };
+            if steps % 4 == 0 {
+                explorer.observe_scan(&base.scan(&floor, &[], 8.0));
+            }
+            assert!(explorer.look_on(&base.state()));
+            base.step(&by_hand, period);
+            steps += 1;
+        }
+    }
+    let broken = RobotState {
+        time: f64::NAN,
+        ..base.state()
+    };
+    assert!(!explorer.look_on(&broken));
+    let (free, wrong) = compare(&explorer.map(), &floor, START);
+    assert!(free > 0.95 && wrong < 0.01, "{free} {wrong}");
 }

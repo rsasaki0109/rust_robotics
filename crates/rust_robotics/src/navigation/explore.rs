@@ -206,12 +206,15 @@ enum Failure {
     Because(String),
 }
 
+/// Pose by odometry, beams, and the pose that was matched.
+type Matched = (Pose2D, Vec<(f64, f64)>, Pose2D);
+
 /// A scan that is in the map: which node of the graph it hangs on, and where.
 #[derive(Debug, Clone)]
 struct Shot {
     node: usize,
     offset: Pose2D,
-    ranges: Vec<f64>,
+    beams: Vec<(f64, f64)>,
 }
 
 /// A map in the making.
@@ -247,9 +250,9 @@ pub struct Explorer {
     stale: bool,
     /// Where the matcher's frame is on the map in use: the same place in both.
     anchor: (Pose2D, Pose2D),
-    /// The last scan that was matched: pose by odometry, ranges and the matched
+    /// The last scan that was matched: pose by odometry, beams and the matched
     /// pose.
-    matched: Option<(Pose2D, Vec<f64>, Pose2D)>,
+    matched: Option<Matched>,
     scan: Option<Scan>,
     state: Option<RobotState>,
     start: Point2D,
@@ -376,17 +379,12 @@ impl Explorer {
         if self.matched.is_some() && still {
             return;
         }
-        let mut ranges = ranges(scan, &self.config);
-        self.leave_out_what_moves(&mut ranges, body);
-        let count = ranges.len();
-        let points: Vec<Vector2<f64>> = ranges
+        let mut beams = beams(scan, &self.config);
+        self.leave_out_what_moves(&mut beams, body);
+        let points: Vec<Vector2<f64>> = beams
             .iter()
-            .enumerate()
             .filter(|(_, r)| r.is_finite())
-            .map(|(k, r)| {
-                let (sin, cos) = beam(k, count).sin_cos();
-                Vector2::new(r * cos, r * sin)
-            })
+            .map(|(angle, r)| Vector2::new(r * angle.cos(), r * angle.sin()))
             .collect();
         let first = self.slam.is_none();
         let config = self.config.slam;
@@ -401,7 +399,7 @@ impl Explorer {
             let here = Vector2::new(body.x, body.y);
             self.grid = blank_grid(&self.config, here, here);
         }
-        self.matched = Some((body, ranges, front));
+        self.matched = Some((body, beams, front));
         if is_node {
             self.placed.push(compose_pose(
                 self.anchor.0,
@@ -420,8 +418,19 @@ impl Explorer {
         }
     }
 
-    /// The command for the next control period. `state` is by the odometry.
-    pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
+    /// In place of [`update`](Self::update) while someone else drives, by hand or in a
+    /// record: only the map is made. To be called as often as that. `false` if there is
+    /// no scan yet, or the state is not finite.
+    pub fn look_on(&mut self, state: &RobotState) -> bool {
+        let sound = self.take_in(state) && self.matched.is_some();
+        if sound {
+            self.work_on_map();
+        }
+        sound
+    }
+
+    /// Whether the state can be used.
+    fn take_in(&mut self, state: &RobotState) -> bool {
         let p = state.pose;
         let sound = [p.x, p.y, p.yaw, state.time].iter().all(|v| v.is_finite());
         if let (Some(before), true) = (&self.state, sound) {
@@ -430,6 +439,13 @@ impl Explorer {
         if sound {
             self.state = Some(*state);
         }
+        sound
+    }
+
+    /// The command for the next control period. `state` is by the odometry.
+    pub fn update(&mut self, state: &RobotState) -> NavigationUpdate {
+        let p = state.pose;
+        let sound = self.take_in(state);
         let stop = |status| NavigationUpdate {
             linear: 0.0,
             angular: 0.0,
@@ -580,18 +596,17 @@ impl Explorer {
 
     /// Points where the map shows free space are of something that has come there,
     /// unless the pose is wrong.
-    fn leave_out_what_moves(&self, ranges: &mut [f64], body: Pose2D) {
+    fn leave_out_what_moves(&self, beams: &mut [(f64, f64)], body: Pose2D) {
         if self.matched.is_none() {
             return;
         }
         let pose = on_map(&self.anchor, &self.matched, body);
         let (width, height) = self.grid.size();
-        let count = ranges.len();
-        let moves = |(k, r): (usize, &f64)| {
+        let moves = |(k, (angle, r)): (usize, &(f64, f64))| {
             if !r.is_finite() {
                 return None;
             }
-            let (sin, cos) = (pose.yaw + beam(k, count)).sin_cos();
+            let (sin, cos) = (pose.yaw + angle).sin_cos();
             let at = Vector2::new(pose.x + r * cos, pose.y + r * sin);
             let (x, y) = self.grid.cell_of(at)?;
             if self.grid.log_odds(x, y) > MOVES.0 {
@@ -602,18 +617,18 @@ impl Explorer {
                 near(y, height).any(|y| near(x, width).any(|x| self.grid.log_odds(x, y) > 0.0));
             Some((k, !wall))
         };
-        let all: Vec<(usize, bool)> = ranges.iter().enumerate().filter_map(moves).collect();
+        let all: Vec<(usize, bool)> = beams.iter().enumerate().filter_map(moves).collect();
         let gone = all.iter().filter(|p| p.1).count();
         if (gone as f64) < MOVES.1 * all.len() as f64 {
             for (k, _) in all.iter().filter(|p| p.1) {
-                ranges[*k] = f64::NAN;
+                beams[*k].1 = f64::NAN;
             }
         }
     }
 
     /// Put the last scan into the map, for good.
     fn keep_shot(&mut self) {
-        let (Some(slam), Some((_, ranges, front))) = (&self.slam, &self.matched) else {
+        let (Some(slam), Some((_, beams, front))) = (&self.slam, &self.matched) else {
             return;
         };
         let fronts = slam.node_front_end_poses();
@@ -622,9 +637,9 @@ impl Explorer {
         self.shots.push(Shot {
             node: fronts.len() - 1,
             offset: relative_pose(*last, *front),
-            ranges: ranges.clone(),
+            beams: beams.clone(),
         });
-        self.grid.insert_ranges(pose, ranges, self.config.range);
+        self.grid.insert_beams(pose, beams, self.config.range);
         // Before it reaches the edge.
         let (width, height) = self.grid.size();
         let size = Vector2::new(width as f64, height as f64) * self.grid.resolution();
@@ -689,7 +704,7 @@ impl Explorer {
             let pose = compose_pose(node, shot.offset);
             making
                 .grid
-                .insert_ranges(pose, &shot.ranges, self.config.range);
+                .insert_beams(pose, &shot.beams, self.config.range);
             making.done += 1;
         }
         if making.done < self.shots.len() {
@@ -959,11 +974,7 @@ impl Explorer {
 }
 
 /// Where the robot is on the map in use, by its odometry since the last match.
-fn on_map(
-    anchor: &(Pose2D, Pose2D),
-    matched: &Option<(Pose2D, Vec<f64>, Pose2D)>,
-    odometry: Pose2D,
-) -> Pose2D {
+fn on_map(anchor: &(Pose2D, Pose2D), matched: &Option<Matched>, odometry: Pose2D) -> Pose2D {
     let Some((before, _, front)) = matched else {
         return odometry;
     };
@@ -987,6 +998,9 @@ fn blank_grid(config: &ExplorerConfig, low: Vector2<f64>, high: Vector2<f64>) ->
         high + Vector2::new(room, room),
         OccupancyConfig {
             resolution: r,
+            // A leg of a chair is hit by one beam in five or so from far away.
+            miss: -0.2,
+            free_threshold: -0.15,
             ..Default::default()
         },
     )
@@ -1019,9 +1033,10 @@ fn known_part_of(grid: &OccupancyGrid) -> ((usize, usize), (usize, usize)) {
     )
 }
 
-/// The scan at equal angles all round, as seen from the robot's centre. Infinite
-/// where it hit nothing and not a number where it did not look.
-fn ranges(scan: &Scan, config: &ExplorerConfig) -> Vec<f64> {
+/// A beam for each of so many sectors all round: its angle and range as seen from the
+/// robot's centre. The range is infinite where it hit nothing and not a number where it
+/// did not look.
+fn beams(scan: &Scan, config: &ExplorerConfig) -> Vec<(f64, f64)> {
     let (sin, cos) = config.sensor.yaw.sin_cos();
     let seen = |p: &Point2D, hit: bool| {
         let (x, y) = (
@@ -1045,13 +1060,15 @@ fn ranges(scan: &Scan, config: &ExplorerConfig) -> Vec<f64> {
     gaps.sort_by(f64::total_cmp);
     let gap = gaps.get(gaps.len() / 2).copied().unwrap_or(0.1).max(1e-3);
     let count = (std::f64::consts::TAU / (1.05 * gap)).clamp(36.0, 2880.0) as usize;
-    let mut ranges = vec![f64::NAN; count];
+    let mut beams: Vec<(f64, f64)> = (0..count).map(|k| (beam(k, count), f64::NAN)).collect();
     for (angle, far) in all {
         let k = (angle + std::f64::consts::PI) / std::f64::consts::TAU * count as f64;
-        let range = &mut ranges[k.round() as usize % count];
-        *range = far.min(*range);
+        let nearest = &mut beams[k.round() as usize % count];
+        if nearest.1.is_nan() || far < nearest.1 {
+            *nearest = (angle, far);
+        }
     }
-    ranges
+    beams
 }
 
 /// A distance that can be sorted.
