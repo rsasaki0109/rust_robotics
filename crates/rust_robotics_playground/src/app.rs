@@ -153,7 +153,7 @@ impl PlaygroundApp {
 
     /// Shows a recording in the tab it is for.
     fn open(&mut self, file: crate::files::Opened) {
-        if matches!(&file, Ok((name, _)) if crate::your_map::is_cloud(name)) {
+        if matches!(&file, Ok((name, bytes)) if crate::your_map::is_for_it(name, bytes)) {
             self.your_map_demo.open(file);
             return self.select_tab(PlaygroundTab::YourMap);
         }

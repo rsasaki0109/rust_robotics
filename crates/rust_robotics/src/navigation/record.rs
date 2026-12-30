@@ -23,6 +23,8 @@
 //! # }
 //! ```
 //!
+//! Drives in 3D have a [recorder of their own](super::terrain::record).
+//!
 //! Navigators [with tiles](Navigator::with_tiles) cannot be recorded, as the map
 //! goes into the recording.
 //!
@@ -32,8 +34,10 @@
 use std::io::{self, Read, Write};
 use std::ops::Deref;
 
+use super::terrain::{SurfaceConfig, TerrainGoal, TerrainState};
 use super::zones::{Mask, Rule, SpeedUnit};
 use super::*;
+use rust_robotics_core::Point3D;
 
 const MAGIC: &[u8; 8] = b"RRNAV\x00\x00\x02";
 /// Of a robot that is not round, whose corners follow.
@@ -194,7 +198,10 @@ impl<R: Read> Replay<R> {
             .read_exact(&mut magic)
             .map_err(RoboticsError::IoError)?;
         if &magic != MAGIC && &magic != MAGIC_CORNERS {
-            return Err(invalid("not a recording of a drive, or of another version"));
+            return Err(invalid(match super::terrain::record::is_terrain(&magic) {
+                true => "a recording of a drive in 3D, which is for a TerrainReplay",
+                false => "not a recording of a drive, or of another version",
+            }));
         }
         let head = |source: &mut R| -> io::Result<_> {
             // Also as it was read, for the checksum.
@@ -289,14 +296,14 @@ enum Event {
 }
 
 #[derive(Clone, Copy)]
-struct Outcome {
-    linear: f64,
-    angular: f64,
+pub(super) struct Outcome {
+    pub(super) linear: f64,
+    pub(super) angular: f64,
     status: u8,
 }
 
 impl Outcome {
-    fn of(update: &NavigationUpdate) -> Self {
+    pub(super) fn of(update: &NavigationUpdate) -> Self {
         Self {
             linear: update.linear,
             angular: update.angular,
@@ -312,20 +319,20 @@ impl Outcome {
         }
     }
 
-    fn bits(self) -> (u64, u64, u8) {
+    pub(super) fn bits(self) -> (u64, u64, u8) {
         (self.linear.to_bits(), self.angular.to_bits(), self.status)
     }
 }
 
 /// FNV-1a: tells accidents, not intent.
-fn checksum(bytes: &[u8]) -> u64 {
+pub(super) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| {
         (sum ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
 /// Reads and keeps what was read.
-struct Tee<'a, R>(&'a mut R, &'a mut Vec<u8>);
+pub(super) struct Tee<'a, R>(pub(super) &'a mut R, pub(super) &'a mut Vec<u8>);
 
 impl<R: Read> Read for Tee<'_, R> {
     fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
@@ -336,7 +343,7 @@ impl<R: Read> Read for Tee<'_, R> {
 }
 
 /// To bytes and back.
-trait Code: Sized {
+pub(super) trait Code: Sized {
     fn put(&self, to: &mut Vec<u8>);
     fn get(from: &mut impl Read) -> io::Result<Self>;
 }
@@ -374,7 +381,7 @@ macro_rules! structs {
     )*};
 }
 
-numbers!(u8, i8, u64, f64);
+numbers!(u8, i8, i16, u16, u64, f32, f64);
 
 impl Code for usize {
     fn put(&self, to: &mut Vec<u8>) {
@@ -435,7 +442,7 @@ impl<T: Code> Code for Vec<T> {
     }
 }
 
-fn broken() -> io::Error {
+pub(super) fn broken() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "broken recording")
 }
 
@@ -471,11 +478,17 @@ structs! {
     EvasiveMonitorConfig { fixed, horizon, dt, vx_max, vx_min, wz_max, ax_max, az_max }
     CollisionMonitorConfig { robot_radius, time_before_collision, simulation_time_step, min_points }
     RecoveryMotionConfig { drive_speed, spin_speed, spin_decel, look_ahead, time_allowance }
+    SurfaceConfig {
+        resolution, robot_radius, robot_height, max_step, max_slope, fill_gaps, scatter,
+    }
     Point2D { x, y }
+    Point3D { x, y, z }
     Pose2D { x, y, yaw }
     Goal { position, yaw }
     Scan { sensor, time, hits, misses }
     RobotState { pose, linear, angular, time }
+    TerrainGoal { position, yaw }
+    TerrainState { position, yaw, linear, angular, time }
     Outcome { linear, angular, status }
     Zones { masks }
     Mask { rule, width, height, resolution, origin, cells }

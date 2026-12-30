@@ -2,6 +2,7 @@
 //! places, and what is in it where there is none.
 
 mod map;
+mod recorded;
 mod view;
 
 #[path = "../../rust_robotics/examples/support/building.rs"]
@@ -9,18 +10,24 @@ mod view;
 mod building;
 
 use egui::Color32;
+use rust_robotics::navigation::terrain::record::is_terrain;
 use rust_robotics::navigation::terrain::{Limit, MapFault, NoWay, Shortfall, SurfaceConfig};
+use rust_robotics::navigation::NavigationStatus;
 use rust_robotics_core::Point3D;
 
 use crate::drive_replay::view::{BETTER, WRONG};
+use crate::drive_replay::{kind, SPEEDS};
 use crate::files::{self, Opened};
 use crate::share;
 use crate::ui_kit;
 use map::{Cloud, Map};
+use recorded::Recorded;
 use view::View;
 
 /// The limits are tried while a slider moves if that takes less than this \[s\].
 const QUICK: f64 = 0.12;
+/// Time for going through a recording in each frame of the screen \[s\].
+const GOING: f64 = 0.03;
 /// Sides of a cell \[m\].
 const CELLS: [f64; 5] = [0.05, 0.1, 0.2, 0.3, 0.5];
 
@@ -28,15 +35,18 @@ const CELLS: [f64; 5] = [0.05, 0.1, 0.2, 0.3, 0.5];
 enum Sample {
     Storeys,
     Sign,
+    /// A recorded drive.
+    Drive,
 }
 
 impl Sample {
-    const ALL: [Self; 2] = [Self::Storeys, Self::Sign];
+    const ALL: [Self; 3] = [Self::Storeys, Self::Sign, Self::Drive];
 
     fn label(self) -> &'static str {
         match self {
             Self::Storeys => "Two storeys",
             Self::Sign => "With low signs",
+            Self::Drive => "A drive that failed",
         }
     }
 
@@ -44,6 +54,7 @@ impl Sample {
         match self {
             Self::Storeys => "storeys",
             Self::Sign => "signs",
+            Self::Drive => "drive",
         }
     }
 
@@ -80,11 +91,18 @@ enum Work {
     Cells(Option<f64>),
     Limits,
     Why,
+    /// From the bytes of a file.
+    Recording,
+    /// Why the recorded robot gave up.
+    Ask,
 }
 
 impl Work {
     fn says(&self) -> &'static str {
         match self {
+            Self::Sample(Sample::Drive) => "Driving through the building…",
+            Self::Recording => "Reading the ground in the recording…",
+            Self::Ask => "Finding out why it gave up…",
             Self::Sample(_) => "Walking through the building with a scanner…",
             Self::Cells(_) => "Looking for the ground…",
             Self::Limits => "Trying these limits…",
@@ -100,6 +118,10 @@ pub struct YourMapDemo {
     /// The file has y upwards, as many scans with phones.
     y_up: bool,
     file: Option<Vec<Point3D>>,
+    recording: Vec<u8>,
+    drive: Option<Recorded>,
+    /// The picture stays with the robot.
+    along_with: bool,
     map: Option<Map>,
     limits: SurfaceConfig,
     start: Option<Point3D>,
@@ -133,6 +155,9 @@ impl Default for YourMapDemo {
             cloud: None,
             y_up: false,
             file: None,
+            recording: vec![],
+            drive: None,
+            along_with: false,
             map: None,
             limits: SurfaceConfig::default(),
             start: None,
@@ -155,10 +180,10 @@ impl Default for YourMapDemo {
     }
 }
 
-/// Whether a file of this name has points.
-pub fn is_cloud(name: &str) -> bool {
+/// Whether a file is shown here: points, or a drive in 3D.
+pub fn is_for_it(name: &str, bytes: &[u8]) -> bool {
     let end = files::ending(name);
-    ["pcd", "ply", "las", "laz", "xyz", "pts"].contains(&&end[..])
+    ["pcd", "ply", "las", "laz", "xyz", "pts"].contains(&&end[..]) || is_terrain(bytes)
 }
 
 impl YourMapDemo {
@@ -218,6 +243,13 @@ impl YourMapDemo {
     /// Shows the ground in a file with points.
     pub fn open(&mut self, file: Opened) {
         self.playing = false;
+        if let Ok((name, bytes)) = &file {
+            if is_terrain(bytes) {
+                self.title.clone_from(name);
+                self.recording.clone_from(bytes);
+                return self.begin(Work::Recording);
+            }
+        }
         let read = file.and_then(|(name, bytes)| {
             let points = rust_robotics_core::point_cloud_file::read(&bytes);
             let points = points.map_err(|e| format!("{name}: {e}"))?;
@@ -227,6 +259,7 @@ impl YourMapDemo {
             Ok((name, points)) => {
                 self.title = name;
                 self.sample = None;
+                self.drive = None;
                 self.y_up = false;
                 self.file = Some(points);
                 (self.start, self.goal) = (None, None);
@@ -260,7 +293,24 @@ impl YourMapDemo {
         }
         self.work = None;
         match work {
+            Work::Sample(Sample::Drive) => {
+                self.sample = Some(Sample::Drive);
+                self.title = Sample::Drive.label().to_owned();
+                let made = Recorded::made(Sample::Storeys.points());
+                self.watch(made);
+            }
+            Work::Recording => {
+                self.sample = None;
+                let bytes = std::mem::take(&mut self.recording);
+                self.watch(Recorded::open(bytes));
+            }
+            Work::Ask => {
+                if let Some(drive) = &mut self.drive {
+                    drive.ask();
+                }
+            }
             Work::Sample(sample) => {
+                self.drive = None;
                 self.sample = Some(sample);
                 self.title = sample.label().to_owned();
                 self.y_up = false;
@@ -285,6 +335,148 @@ impl YourMapDemo {
                     self.faults = map.faults(a, b);
                 }
             }
+        }
+    }
+
+    /// Shows a drive.
+    fn watch(&mut self, drive: Result<Recorded, String>) {
+        self.y_up = false;
+        self.file = None;
+        (self.start, self.goal) = (None, None);
+        match drive {
+            Ok(drive) => {
+                let (map, cloud) = Map::recorded(drive.map().clone());
+                self.limits = *map.config();
+                (self.map, self.cloud) = (Some(map), Some(cloud));
+                (self.drive, self.error) = (Some(drive), None);
+                self.view.reset();
+                self.playing = true;
+            }
+            Err(e) => {
+                (self.map, self.drive, self.playing) = (None, None, false);
+                self.error = Some(format!("{}: {e}", self.title));
+            }
+        }
+        self.why.clear();
+        self.faults.clear();
+        self.asks_why = false;
+    }
+
+    /// Looks at the map as it is for the robot where it is now.
+    fn leave_drive(&mut self) {
+        let Some(drive) = self.drive.take() else {
+            return;
+        };
+        self.playing = false;
+        if let Some(frame) = drive.frame() {
+            self.start = Some(frame.state.position);
+            self.goal = drive.goals[frame.goal];
+        }
+        self.plan();
+    }
+
+    /// Goes through as much of the drive as there is time for, and on with the
+    /// playback.
+    fn go_through(&mut self, ctx: &egui::Context) {
+        let Some(drive) = &mut self.drive else { return };
+        let begin = web_time::Instant::now();
+        while begin.elapsed().as_secs_f64() < GOING && drive.advance() {}
+        // What it could get to from where it began.
+        if let (Some(map), Some(frame), None) = (&mut self.map, drive.frames.first(), self.start) {
+            self.start = Some(frame.state.position);
+            map.plan(frame.state.position, None);
+            self.view.reset();
+        }
+        if drive.asks_why() && self.work.is_none() {
+            self.work = Some(Work::Ask);
+            self.said = false;
+        }
+        if !drive.complete() {
+            ctx.request_repaint();
+        }
+        if self.playing {
+            let dt = f64::from(ctx.input(|i| i.stable_dt)).min(0.1);
+            self.playing = drive.play(dt);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The drive: what the robot did, and why it gave up.
+    fn driven(&mut self, ui: &mut egui::Ui) {
+        let Some(mut drive) = self.drive.take() else {
+            return;
+        };
+        ui_kit::section(ui, "THE DRIVE");
+        let (before, was_playing) = (drive.cursor, self.playing);
+        let last = drive.last();
+        ui_kit::playback(ui, &mut self.playing, &mut drive.cursor, last);
+        if drive.cursor != before || self.playing != was_playing {
+            drive.clock = drive.time(drive.cursor);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for speed in SPEEDS {
+                ui.selectable_value(&mut drive.speed, speed, format!("{speed}x"));
+            }
+            let with = ui.checkbox(&mut self.along_with, "Stay with it");
+            self.places.push(("stay".into(), with.rect.center()));
+        });
+        if let Some(frame) = drive.frame() {
+            let p = frame.state.position;
+            let color = match frame.status {
+                NavigationStatus::Reached => BETTER,
+                NavigationStatus::Failed => WRONG,
+                _ => ui.visuals().text_color(),
+            };
+            let status = sentence(kind(frame.status));
+            ui.label(egui::RichText::new(status).color(color).strong());
+            ui.label(format!(
+                "{:.1} s, at ({:.2}, {:.2}, {:.2}). Speed {:.2} m/s, told {:.2} m/s and {:.2} rad/s",
+                drive.time(drive.cursor),
+                p.x,
+                p.y,
+                p.z,
+                frame.state.linear,
+                frame.sent.0,
+                frame.sent.1
+            ));
+            if frame.detours > 0 {
+                ui.label(format!(
+                    "It took another way {} time(s), as the one before was shut.",
+                    frame.detours
+                ));
+            }
+        }
+        let text = drive.answer().map(ToString::to_string);
+        for line in text.iter().flat_map(|t| t.lines()) {
+            match line.trim_start().strip_prefix("- ") {
+                Some(fix) => ui.label(format!("• {fix}")),
+                None => ui.label(egui::RichText::new(sentence(line)).color(WRONG)),
+            };
+        }
+        if let Some(error) = &drive.error {
+            ui.colored_label(WRONG, format!("The recording ends early: {error}"));
+        }
+        if self.sample.is_none() && drive.complete() {
+            let text = match drive.differ {
+                0 => "Done again here, all commands are those of the recording.".to_owned(),
+                n => format!(
+                    "Worked out again here, {n} of {} commands differ from the recorded ones, by up to {:.5} m/s and {:.5} rad/s, since this computer rounds differently. Poses, scans and what was sent are as recorded.",
+                    drive.frames.len(),
+                    drive.off.0,
+                    drive.off.1
+                ),
+            };
+            ui_kit::hint(ui, &text);
+        }
+        let leave = ui.button("Plan from here");
+        self.places.push(("from-here".into(), leave.rect.center()));
+        ui_kit::hint(
+            ui,
+            "Shows the ground for the robot where it is now, to try other limits, goals and cells. What stands in the way but is not on the map does not count there.",
+        );
+        self.drive = Some(drive);
+        if leave.clicked() {
+            self.leave_drive();
         }
     }
 
@@ -345,7 +537,7 @@ impl YourMapDemo {
         ui_kit::section(ui, "YOUR 3D MAP");
         #[cfg(target_arch = "wasm32")]
         {
-            let open = ui.button("Open a PCD, PLY or LAS file");
+            let open = ui.button("Open a PCD, PLY or LAS file, or a drive");
             self.place("open", &open);
             if open.clicked() {
                 self.picker.show(ctx);
@@ -360,7 +552,7 @@ impl YourMapDemo {
             let _ = ctx;
             ui_kit::hint(
                 ui,
-                "Drop a PCD, PLY or LAS file here, or name it when starting.",
+                "Drop a PCD, PLY or LAS file or a recorded drive here, or name it when starting.",
             );
         }
         if let Some(error) = &self.error {
@@ -379,9 +571,13 @@ impl YourMapDemo {
         if self.map.is_none() {
             return;
         }
-        self.ends(ui);
-        self.answer(ui);
-        self.robot(ui);
+        if self.drive.is_some() {
+            self.driven(ui);
+        } else {
+            self.ends(ui);
+            self.answer(ui);
+            self.robot(ui);
+        }
         self.points(ui);
         ui_kit::how_it_works(
             ui,
@@ -597,11 +793,18 @@ impl YourMapDemo {
         }
         let dots = ui.checkbox(&mut self.view.dots, "Points that are no ground");
         let (now, scatter) = (map.config().resolution, map.scatter());
+        if self.drive.is_some() {
+            self.place("cut", &slider);
+            self.place("dots", &dots);
+            return;
+        }
         let mut cell = None;
         let mut chips = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.label("Cells of");
-            for size in CELLS {
+            // From a recording no finer ones can be made.
+            let coarse = |size: &f64| self.file.is_some() || *size >= now - 1e-9;
+            for size in CELLS.into_iter().filter(coarse) {
                 let chip = ui.selectable_label(now == size, format!("{:.0} cm", 100.0 * size));
                 if chip.clicked() && now != size {
                     cell = Some(size);
@@ -626,7 +829,8 @@ impl YourMapDemo {
             );
         }
         let mut y_up = self.y_up;
-        let up = ui.checkbox(&mut y_up, "Up is y in the file, not z");
+        let turns = egui::Checkbox::new(&mut y_up, "Up is y in the file, not z");
+        let up = ui.add_enabled(self.file.is_some(), turns);
         self.place("cut", &slider);
         self.place("dots", &dots);
         self.place("y-up", &up);
@@ -651,6 +855,9 @@ impl YourMapDemo {
 
     pub fn scene(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         self.go_on(ctx);
+        if self.work.is_none() {
+            self.go_through(ctx);
+        }
         // Not while a slider is held: that would be slow.
         if self.asks_why && self.work.is_none() && !ctx.input(|i| i.pointer.any_down()) {
             self.asks_why = false;
@@ -658,7 +865,7 @@ impl YourMapDemo {
             self.said = false;
             ctx.request_repaint();
         }
-        if self.playing {
+        if self.playing && self.drive.is_none() {
             let length = self
                 .map
                 .as_ref()
@@ -672,7 +879,8 @@ impl YourMapDemo {
             }
             ctx.request_repaint();
         }
-        if let Some(at) = self.draw(ui) {
+        let clicked = self.draw(ui).filter(|_| self.drive.is_none());
+        if let Some(at) = clicked {
             *(if self.for_start {
                 &mut self.start
             } else {
@@ -702,7 +910,21 @@ impl YourMapDemo {
         let set = |name: &str, value: String| {
             let _ = canvas.set_attribute(&format!("data-map3d-{name}"), &value);
         };
-        let ready = self.work.is_none() && !self.asks_why;
+        let drive = self.drive.as_ref();
+        let through = drive.map_or(true, Recorded::complete);
+        let ready = self.work.is_none() && !self.asks_why && through;
+        let driven = drive.map_or(String::new(), |d| {
+            let status = d.frame().map_or("", |f| kind(f.status));
+            let answer = d.answer().map_or(String::new(), ToString::to_string);
+            format!(
+                "{}/{} differ {} {status}\n{answer}\noff {:?}",
+                d.cursor,
+                d.last(),
+                d.differ,
+                d.off
+            )
+        });
+        set("drive", driven);
         set("ready", u8::from(ready).to_string());
         set("title", self.title.clone());
         set("error", self.error.clone().unwrap_or_default());

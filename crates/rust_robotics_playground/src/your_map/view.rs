@@ -7,6 +7,7 @@ use rust_robotics::navigation::terrain::{MapFault, NoWay};
 use rust_robotics_core::Point3D;
 
 use super::map::{Kind, Map};
+use super::recorded::Recorded;
 use super::{YourMapDemo, APART, REACHED, STEEP, TIGHT};
 use crate::drive_replay::view::{BETTER, WRONG};
 use crate::plan_replay::raster::{Camera, Layer};
@@ -27,6 +28,8 @@ const PIXELS: [f32; 2] = [0.3e6, 1.2e6];
 const PIECES: [usize; 2] = [50_000, 400_000];
 /// So long after the last move it is still \[s\].
 const REST: f64 = 0.2;
+/// No further from the robot when the picture stays with it \[m\].
+const CLOSE: f32 = 14.0;
 
 #[derive(Clone, PartialEq)]
 struct Drawn {
@@ -37,6 +40,8 @@ struct Drawn {
     dots: bool,
     cut: Option<f64>,
     along: Option<f64>,
+    /// Frame of the drive, and which scan is the last that is known.
+    drive: Option<(usize, usize)>,
     ends: [Option<Point3D>; 2],
     marks: Vec<Point3D>,
 }
@@ -173,7 +178,7 @@ fn overview(map: &Map, size: Vec2) -> Camera {
     }
 }
 
-fn picture(map: &Map, wanted: &Drawn) -> egui::ColorImage {
+fn picture(map: &Map, drive: Option<&Recorded>, wanted: &Drawn) -> egui::ColorImage {
     let size = wanted.size;
     let eye = wanted.camera.eye(Vec2::new(size[0] as f32, size[1] as f32));
     let width = (size[1] as f32 / 420.0).max(1.0);
@@ -240,6 +245,38 @@ fn picture(map: &Map, wanted: &Drawn) -> egui::ColorImage {
             let pose = Isometry3::translation(p.x, p.y, p.z + 0.5 * c.robot_height + 0.03);
             front.solid(&eye, &solid::moved(&shape, &pose), ROBOT);
         }
+    }
+    if let Some((drive, frame)) = drive.and_then(|d| Some((d, d.frame()?))) {
+        for w in drive.ways[frame.way].windows(2) {
+            front.line(&eye, &raised(w[0]), &raised(w[1]), 2.0 * width, ROUTE);
+        }
+        // Where it was so far, in pieces that can be seen.
+        let piece = 0.002 * f64::from(wanted.camera.distance);
+        let mut last = drive.frames[0].state.position;
+        for f in &drive.frames[..=drive.cursor.min(drive.last())] {
+            let p = f.state.position;
+            if p.distance(&last) > piece {
+                front.line(&eye, &raised(last), &raised(p), 4.0 * width, START);
+                last = p;
+            }
+        }
+        for p in &drive.seen[frame.seen] {
+            front.dot(&eye, &point(*p), 3.0 * width, WRONG);
+        }
+        let c = map.config();
+        let shape = solid::of_geometry(&Geometry::Cylinder {
+            radius: c.robot_radius,
+            length: c.robot_height,
+        });
+        let p = frame.state.position;
+        let middle = p.z + 0.5 * c.robot_height + 0.03;
+        let pose = Isometry3::translation(p.x, p.y, middle);
+        front.solid(&eye, &solid::moved(&shape, &pose), ROBOT);
+        let (sin, cos) = frame.state.yaw.sin_cos();
+        let ahead = 2.2 * c.robot_radius;
+        let nose = Point3D::new(p.x + ahead * cos, p.y + ahead * sin, middle);
+        let from = Point3D::new(p.x, p.y, middle);
+        front.line(&eye, &point(from), &point(nose), 3.0 * width, ROBOT);
     }
     let tall = 0.04 * wanted.camera.distance;
     let colors = [START, BETTER];
@@ -312,6 +349,14 @@ impl YourMapDemo {
             self.view.camera = None;
         }
         let now = ui.input(|i| i.time);
+        let robot = self
+            .drive
+            .as_ref()
+            .and_then(|d| d.frame()?.state.position.into());
+        if let (Some(camera), Some(p), true) = (&mut self.view.camera, robot, self.along_with) {
+            camera.target = point(p);
+            camera.distance = camera.distance.min(CLOSE);
+        }
         if self.view.turn(ui, &response) || self.playing {
             self.view.moved = now;
         }
@@ -334,7 +379,17 @@ impl YourMapDemo {
         let sharp = 2.0 * ui.ctx().pixels_per_point();
         let most = PIXELS[usize::from(!moves)];
         let scale = (most / rect.area()).sqrt().min(sharp);
-        let marks = marks(&self.why, &self.faults);
+        let frame = self.drive.as_ref().and_then(Recorded::frame);
+        let answer = self.drive.as_ref().and_then(Recorded::answer);
+        let marks = match answer {
+            Some(answer) => marks(&answer.ground, &answer.map),
+            None => marks(&self.why, &self.faults),
+        };
+        let goal = |d: &Recorded| d.goals[d.frame()?.goal];
+        let ends = match (&self.drive, frame) {
+            (Some(drive), frame) => [frame.map(|f| f.state.position), goal(drive)],
+            _ => [self.start, self.goal],
+        };
         let wanted = Drawn {
             version: map.version,
             camera,
@@ -343,13 +398,14 @@ impl YourMapDemo {
             dots: self.view.dots,
             cut: self.view.cut,
             along: (self.playing || self.along > 0.0).then_some(self.along),
-            ends: [self.start, self.goal],
+            drive: self.drive.as_ref().map(|d| (d.cursor, d.seen.len())),
+            ends,
             marks: marks.iter().map(|m| m.0).collect(),
         };
         let texture = match self.view.drawn.take() {
             Some((drawn, texture)) if drawn == wanted => texture,
             old => {
-                let image = picture(map, &wanted);
+                let image = picture(map, self.drive.as_ref(), &wanted);
                 let options = egui::TextureOptions::LINEAR;
                 match old {
                     Some((_, mut texture)) => {
@@ -365,7 +421,12 @@ impl YourMapDemo {
             .image(texture.id(), rect, whole, Color32::WHITE);
         self.view.drawn = Some((wanted, texture));
 
-        let ends = [(self.start, "start", START), (self.goal, "goal", BETTER)];
+        let from = if self.drive.is_some() {
+            "robot"
+        } else {
+            "start"
+        };
+        let ends = [(ends[0], from, START), (ends[1], "goal", BETTER)];
         let ends = ends
             .into_iter()
             .filter_map(|(p, text, color)| Some((p?, text.to_owned(), color, 0.04)));
@@ -389,6 +450,9 @@ impl YourMapDemo {
             ],
         );
         let mut caption = self.title.clone();
+        if self.drive.is_some() {
+            caption += " · blue: where it was, yellow: its way, red: obstacles in the last scan";
+        }
         if let Some([x, y]) = map.corner {
             caption += &format!(" · coordinates count from ({x:.0}, {y:.0})");
         }
@@ -431,6 +495,7 @@ impl YourMapDemo {
         let map = self.map.as_ref().unwrap();
         picture(
             map,
+            self.drive.as_ref(),
             &Drawn {
                 version: 0,
                 camera: overview(map, Vec2::new(size[0] as f32, size[1] as f32)),
@@ -439,6 +504,7 @@ impl YourMapDemo {
                 dots: true,
                 cut: self.view.cut,
                 along: (self.along > 0.0).then_some(self.along),
+                drive: None,
                 ends: [self.start, self.goal],
                 marks: marks(&self.why, &self.faults).iter().map(|m| m.0).collect(),
             },

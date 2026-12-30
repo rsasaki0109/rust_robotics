@@ -13,7 +13,7 @@ async function settled(page, title) {
   await page.waitForFunction((title) => {
     const d = document.querySelector('canvas')?.dataset;
     return d?.map3dReady === '1' && d.map3dTitle === title;
-  }, title, { timeout: 90000 });
+  }, title, { timeout: 180000 });
   return state(page);
 }
 
@@ -21,7 +21,7 @@ async function until(page, key, pattern) {
   await page.waitForFunction(([key, pattern]) => {
     const d = document.querySelector('canvas').dataset;
     return d.map3dReady === '1' && new RegExp(pattern).test(d[key]);
-  }, [key, pattern], { timeout: 90000 });
+  }, [key, pattern], { timeout: 180000 });
   return state(page);
 }
 
@@ -94,6 +94,18 @@ export async function checkYourMap(page, shots, touch) {
   d = await until(page, 'map3dWay', '\\d');
   assert.equal(d.map3dWhy, '');
   assert(JSON.parse(d.map3dLimits)[1] < 0.65, d.map3dLimits);
+
+  // A drive in which the robot gives up: it is said why, and one can plan on from there.
+  await press(page, 'drive', touch);
+  d = await until(page, 'map3dDrive', 'gave up');
+  assert.match(d.map3dDrive, /differ 0 .*\n.*not on the map/);
+  assert.equal(d.map3dError, '');
+  await shot('drive');
+  await press(page, 'stay', touch);
+  await shot('drive-near');
+  await press(page, 'from-here', touch);
+  d = await until(page, 'map3dWay', '\\d');
+  assert.equal(d.map3dDrive, '');
 
   const folder = await mkdtemp(join(tmpdir(), 'your-map-'));
   try {

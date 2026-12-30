@@ -11,13 +11,14 @@ use rust_robotics::navigation::explain::Fix;
 #[cfg(target_arch = "wasm32")]
 use crate::files;
 use crate::files::Opened;
-use timeline::{kind, Timeline};
+pub use timeline::kind;
+use timeline::Timeline;
 pub use world::Case;
 use world::Sample;
 
 /// Time for going through a recording in each frame of the screen \[s\].
 const WORK: f64 = 0.03;
-const SPEEDS: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
+pub const SPEEDS: [f64; 4] = [1.0, 2.0, 5.0, 10.0];
 
 pub struct DriveReplayDemo {
     /// Where the first cell of the map is on the screen, and points per metre.

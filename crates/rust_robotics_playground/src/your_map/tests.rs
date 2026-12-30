@@ -166,6 +166,94 @@ fn opens_files_and_says_what_is_wrong_with_them() {
     assert!(error.starts_with("photo.ply: "), "{error}");
 }
 
+/// All of a drive, and what is asked in it.
+fn gone_through(demo: &mut YourMapDemo) {
+    let ctx = egui::Context::default();
+    demo.playing = false;
+    for _ in 0..100_000 {
+        demo.go_on(&ctx);
+        if demo.work.is_none() {
+            demo.go_through(&ctx);
+        }
+        if demo.work.is_none() && demo.drive.as_ref().unwrap().complete() {
+            return;
+        }
+    }
+    panic!("it does not end");
+}
+
+/// A drive as a file: a short one, or that of the example.
+fn recording(shut: bool) -> Vec<u8> {
+    use rust_robotics::navigation::terrain::{record::TerrainRecorder, *};
+    let points = Sample::Storeys.points();
+    let navigator = TerrainNavigator::new(TerrainConfig::default(), points).unwrap();
+    let mut file = Vec::new();
+    let mut navigator = TerrainRecorder::new(navigator, &mut file).unwrap();
+    let (from, goal, things) = match shut {
+        true => (recorded::FROM, recorded::TO, recorded::boards()),
+        false => ([8.5, 6.0, 0.0], [11.0, 6.0, 0.0], vec![]),
+    };
+    let goal = TerrainGoal::position(goal[0], goal[1], goal[2]);
+    navigator.set_goal(goal).unwrap();
+    let from = Point3D::new(from[0], from[1], from[2]);
+    building::drive(&mut navigator, from, |_| things.clone(), 300.0).unwrap();
+    drop(navigator);
+    file
+}
+
+#[test]
+fn shows_a_recorded_drive_and_plans_on_from_it() {
+    let mut demo = YourMapDemo::default();
+    let file = recording(false);
+    assert!(is_for_it("anything", &file));
+    demo.open(Ok(("drive.rrnav".into(), file.clone())));
+    gone_through(&mut demo);
+    let drive = demo.drive.as_mut().unwrap();
+    assert_eq!((drive.differ, &drive.error), (0, &None));
+    assert!(drive.answers.is_empty());
+    let last = drive.last();
+    assert_eq!(drive.frames[last].status, NavigationStatus::Reached);
+    // In the middle, and as time goes.
+    drive.cursor = last / 2;
+    let p = drive.frame().unwrap().state.position;
+    assert!(p.x > 8.6 && p.x < 10.9, "{p}");
+    let time = drive.time(last / 2);
+    assert_eq!(drive.frame_at(time), last / 2);
+    (drive.clock, drive.speed) = (time, 1.0);
+    assert!(drive.play(0.1) && drive.cursor > last / 2);
+    assert!(!drive.play(1000.0) && drive.cursor == last);
+    drive.cursor = last / 2;
+    demo.leave_drive();
+    settled(&mut demo);
+    assert_eq!(demo.start, Some(p));
+    assert_eq!(demo.goal, Some(Point3D::new(11.0, 6.0, 0.0)));
+    assert!(demo.map.as_ref().unwrap().way().is_some());
+
+    // Broken files say so, and leave nothing behind.
+    demo.open(Ok(("cut.rrnav".into(), file[..5000].to_vec())));
+    settled(&mut demo);
+    assert!(demo.drive.is_none() && demo.error.unwrap().starts_with("cut.rrnav: "));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn says_why_the_recorded_robot_gave_up() {
+    let mut demo = YourMapDemo::default();
+    demo.open(Ok(("drive.rrnav".into(), recording(true))));
+    gone_through(&mut demo);
+    let drive = demo.drive.as_mut().unwrap();
+    assert_eq!(drive.differ, 0);
+    drive.cursor = drive.last();
+    assert_eq!(drive.frame().unwrap().status, NavigationStatus::Failed);
+    let why = drive.answer().unwrap().to_string();
+    println!("{why}");
+    assert!(why.contains("not on the map"), "{why}");
+    assert!(!drive.seen[drive.frame().unwrap().seen].is_empty());
+    // Not before that.
+    drive.cursor = 10;
+    assert!(drive.answer().is_none());
+}
+
 /// `MAP=file.pcd OUT=picture.ppm cargo test ... -- --ignored writes_a_picture`
 #[test]
 #[ignore = "only to look at"]

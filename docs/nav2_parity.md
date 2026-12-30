@@ -1132,7 +1132,8 @@ building in 15 ms.
 robot. Wheels only: no stairs. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
-such a person is still met in some of the drives. It cannot be recorded yet.
+such a person is still met in some of the drives. If a wall that is not on the map shuts the
+whole hall, the robot can go to and fro in front of it without giving up: seen in one drive, not solved.
 
 ### Why there is no way
 
@@ -1165,6 +1166,34 @@ Slopes were right to 2.4 degrees, the room above to 2 cm, doorways to 16 cm (the
 10 cm). Steps were right to 2 cm where nothing else was in the way, else in 38 of 49, and the
 others were up to 9 cm off. If there are several ways, only the one that misses the
 least is told. In the building above it takes 0.6 to 3 s, longest for a wide robot, so do not call it in the control loop.
+
+### The same drive in 3D again
+
+`navigation::terrain::record::TerrainRecorder` stands in for a `TerrainNavigator`, and
+`TerrainReplay` goes through the file, as [on flat maps](#the-same-drive-again):
+
+```bash
+cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control" -- drive.rrnav
+cargo run --release -p rust_robotics --example replay_drive --features "planning,control" -- drive.rrnav
+```
+
+The file has the ground of the map, and of each 3D scan only what the robot goes by: in each of 360
+directions the nearest obstacle, or the furthest ground. So the other points cannot be looked at again.
+
+| Drive, in simulation | Map as it came | Recording, map included | Commands that differ |
+|---|---|---|---|
+| Building, 443 s, 16 million points | 193 MB | 31 MB | 0 of 8854 |
+| Garage, 200 s, 8 million points | 90 MB | 6 MB | 0 of 3992 |
+| Street 1, 90 s, 1.5 million points | 38 MB | 5 MB | 0 of 1795 |
+
+After the map it is at most 70 MB an hour, for 5 scans and 20 updates a second.
+
+[Your 3D Map](https://rsasaki0109.github.io/rust_robotics/playground/?tab=map3d&map3d_sample=drive)
+in the playground shows such a file: the robot in the map, where it was, its way, the obstacles it saw,
+and why it gave up. From any moment you can go on to plan on that map, with other limits, goals or cells. A
+browser rounds differently: in three drives most commands differed, by up to 0.0007 m/s and
+0.0002 rad/s. The drives of 90 to 222 s were gone through in 21 to 43 s in Chromium on this server, with
+three at once; the building took 108 s. They can be looked at meanwhile.
 
 ### On recorded maps
 

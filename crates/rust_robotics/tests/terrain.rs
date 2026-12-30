@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 use building::{building, drive, survey, Solid, Step, EDGE, RAMPS, STOREY};
 use rust_robotics::core::Point3D;
+use rust_robotics::navigation::record::Replay;
+use rust_robotics::navigation::terrain::record::{is_terrain, TerrainRecorder, TerrainReplay};
 use rust_robotics::navigation::terrain::{
     Limit, MapFault, NoWay, TerrainConfig, TerrainGoal, TerrainNavigator, TerrainState,
 };
@@ -167,4 +169,134 @@ fn says_that_the_map_is_rough_and_what_helps() {
     navigator.update(&state);
     assert!(!navigator.way().is_empty());
     assert!(navigator.explain().map.is_empty());
+}
+
+/// Everything from a file again: how many updates there are, and whether all were the same.
+fn again(file: &[u8]) -> (TerrainReplay<&[u8]>, usize) {
+    let mut replay = TerrainReplay::new(file).unwrap();
+    let mut n = 0;
+    while let Some(step) = replay.step().unwrap() {
+        assert!(step.same, "{n}: {step:?}");
+        n += 1;
+    }
+    (replay, n)
+}
+
+/// Over more than one sheet, with another way when the ramp is shut, and then nowhere.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn a_recorded_drive_is_the_same_again() {
+    let boards = |shut: &[usize]| -> Vec<Solid> {
+        let board = |k: &usize| {
+            let [y0, y1] = RAMPS[*k];
+            Solid::block([EDGE + 11.5, y0, 0.0], [EDGE + 11.9, y1, 1.8])
+        };
+        shut.iter().map(board).collect()
+    };
+    let from = Point3D::new(22.8, 8.0, 0.0);
+    let goal = TerrainGoal::position(6.5, 10.0, STOREY);
+    let mut file = Vec::new();
+    let mut live = TerrainRecorder::new(navigator(0.5), &mut file).unwrap();
+    let mut plain = navigator(0.5);
+    let mut ends = Vec::new();
+    for shut in [&[1][..], &[0, 1]] {
+        live.set_goal(goal).unwrap();
+        plain.set_goal(goal).unwrap();
+        let steps = drive(&mut live, from, |_| boards(shut), 300.0).unwrap();
+        // Recording changes nothing.
+        let same = drive(&mut plain, from, |_| boards(shut), 300.0).unwrap();
+        assert_eq!(steps.len(), same.len());
+        let place = |all: &[Step]| all[all.len() - 1].position;
+        assert_eq!(place(&steps), place(&same));
+        ends.push((steps.len(), live.status(), live.detours()));
+    }
+    assert_eq!(ends[0].1, NavigationStatus::Reached);
+    assert_eq!(ends[0].2, 1);
+    assert_eq!(ends[1].1, NavigationStatus::Failed);
+    let (why, seen) = (live.explain(), live.obstacles());
+    assert!(live.error().is_none() && !seen.is_empty());
+    drop(live);
+
+    let map = {
+        let mut map = Vec::new();
+        navigator(0.5).map().save(&mut map).unwrap();
+        map.len()
+    };
+    let updates = ends[0].0 + ends[1].0;
+    let each = (file.len() - map) as f64 / updates as f64;
+    println!("{map} bytes for the map, {each:.0} for each of {updates} updates");
+    assert!(each < 1000.0, "{each}");
+    let (replay, n) = again(&file);
+    assert_eq!(n, updates);
+    assert_eq!(replay.navigator().explain(), why);
+    assert_eq!(replay.navigator().obstacles(), seen);
+}
+
+#[test]
+fn says_what_is_wrong_with_a_recording() {
+    let mut file = Vec::new();
+    let mut live = TerrainRecorder::new(navigator(0.5), &mut file).unwrap();
+    live.set_goal(TerrainGoal::position(6.5, 10.0, 0.0))
+        .unwrap();
+    // Not when it is on its way.
+    let mut busy = navigator(0.5);
+    busy.set_goal(TerrainGoal::position(6.5, 10.0, 0.0))
+        .unwrap();
+    assert!(TerrainRecorder::new(busy, Vec::new()).is_err());
+    let from = Point3D::new(4.0, 10.0, 0.0);
+    drive(&mut live, from, |_| vec![], 1.0).unwrap();
+    // Other limits, and then on.
+    let mut ground = *live.map().config();
+    ground.max_slope = 8f64.to_radians();
+    live.set_ground(ground).unwrap();
+    live.cancel();
+    live.set_goal(TerrainGoal::position(6.5, 10.0, 0.0))
+        .unwrap();
+    let steps = drive(&mut live, from, |_| vec![], 1.0).unwrap().len();
+    drop(live);
+
+    assert!(is_terrain(&file));
+    let (replay, n) = again(&file);
+    assert_eq!(n, 2 * steps);
+    assert_eq!(replay.navigator().map().config(), &ground);
+    // Broken off, as when the power went.
+    let (_, n) = again(&file[..file.len() - 40]);
+    assert_eq!(n, 2 * steps - 1);
+    // Broken in the parameters and in the map, and for the other replay.
+    for at in [20, file.len() / 4] {
+        let mut other = file.clone();
+        other[at] ^= 1;
+        assert!(TerrainReplay::new(&other[..]).is_err(), "{at}");
+    }
+    let error = Replay::new(&file[..]).unwrap_err().to_string();
+    assert!(error.contains("TerrainReplay"), "{error}");
+}
+
+/// The disk is full: the robot drives on.
+#[test]
+fn drives_on_when_nothing_can_be_written() {
+    struct Full(usize);
+    impl std::io::Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 < bytes.len() {
+                return Err(std::io::Error::other("full"));
+            }
+            self.0 -= bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    assert!(TerrainRecorder::new(navigator(0.5), Full(1000)).is_err());
+    let mut map = Vec::new();
+    navigator(0.5).map().save(&mut map).unwrap();
+    let mut live = TerrainRecorder::new(navigator(0.5), Full(map.len() + 3000)).unwrap();
+    live.set_goal(TerrainGoal::position(6.5, 10.0, 0.0))
+        .unwrap();
+    let from = Point3D::new(4.0, 10.0, 0.0);
+    let steps = drive(&mut live, from, |_| vec![], 5.0).unwrap();
+    assert!(live.error().is_some());
+    assert!(steps[steps.len() - 1].position.distance(&from) > 0.3);
 }
