@@ -2,8 +2,9 @@
 
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{Point3D, Pose2D};
+use rust_robotics::navigation::terrain::record::TerrainRecorder;
 use rust_robotics::navigation::terrain::{PointScan, TerrainNavigator, TerrainState};
-use rust_robotics::navigation::NavigationStatus;
+use rust_robotics::navigation::{NavigationStatus, NavigationUpdate};
 
 /// Height of the upper storey, and length of the ramps to it \[m\]: 10 degrees.
 pub const STOREY: f64 = 2.5;
@@ -14,6 +15,41 @@ pub const SIZE: [f64; 2] = [25.0, 12.0];
 pub const RAMPS: [[f64; 2]; 2] = [[1.0, 3.0], [9.0, 11.0]];
 const SENSOR: f64 = 0.45;
 const RANGE: f64 = 12.0;
+
+/// What drives: a navigator, recorded or not.
+pub trait Drives {
+    fn see(&mut self, scan: &PointScan);
+    fn go(&mut self, state: &TerrainState) -> NavigationUpdate;
+    fn navigator(&self) -> &TerrainNavigator;
+}
+
+impl Drives for TerrainNavigator {
+    fn see(&mut self, scan: &PointScan) {
+        self.observe_points(scan);
+    }
+
+    fn go(&mut self, state: &TerrainState) -> NavigationUpdate {
+        self.update(state)
+    }
+
+    fn navigator(&self) -> &TerrainNavigator {
+        self
+    }
+}
+
+impl<W: std::io::Write> Drives for TerrainRecorder<W> {
+    fn see(&mut self, scan: &PointScan) {
+        self.observe_points(scan);
+    }
+
+    fn go(&mut self, state: &TerrainState) -> NavigationUpdate {
+        self.update(state)
+    }
+
+    fn navigator(&self) -> &TerrainNavigator {
+        self
+    }
+}
 
 /// What a ray can hit: the inside of `normal * p <= limit` for each side.
 #[derive(Debug, Clone)]
@@ -218,12 +254,14 @@ pub struct Step {
     pub yaw: f64,
     pub speed: f64,
     pub status: NavigationStatus,
+    /// The command that came back.
+    pub sent: (f64, f64),
 }
 
 /// Drive until it arrives or gives up. `things` are those that the map does not
 /// show, at a time. Fails if the robot drives off an edge or into something.
 pub fn drive(
-    navigator: &mut TerrainNavigator,
+    navigator: &mut impl Drives,
     from: Point3D,
     things: impl Fn(f64) -> Vec<Solid>,
     longest: f64,
@@ -235,28 +273,72 @@ pub fn drive(
 /// and what the lidar saw last.
 pub fn drive_in(
     known: &[Solid],
-    navigator: &mut TerrainNavigator,
+    navigator: &mut impl Drives,
     from: Point3D,
     things: impl Fn(f64) -> Vec<Solid>,
     longest: f64,
     mut watch: impl FnMut(&TerrainNavigator, &[Point3D]),
 ) -> Result<Vec<Step>, String> {
-    let dt = navigator.period();
-    let limits = (3.0 * dt, 3.5 * dt);
-    let mut seen = Vec::new();
-    let mut noise = Noise(7);
-    let (mut pose, mut z) = (Pose2D::new(from.x, from.y, 0.0), from.z);
-    let (mut v, mut w) = (0.0f64, 0.0f64);
+    let mut trip = Trip::from(from);
     let mut steps = Vec::new();
-    for k in 0..(longest / dt) as usize {
-        let time = k as f64 * dt;
+    for _ in 0..(longest / navigator.navigator().period()) as usize {
+        let Some(step) = trip.step(known, navigator, &things)? else {
+            break;
+        };
+        watch(navigator.navigator(), &trip.seen);
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+/// A drive, step by step.
+pub struct Trip {
+    k: usize,
+    pose: Pose2D,
+    z: f64,
+    v: f64,
+    w: f64,
+    /// By the lidar at last.
+    seen: Vec<Point3D>,
+    noise: Noise,
+    over: bool,
+}
+
+impl Trip {
+    pub fn from(from: Point3D) -> Self {
+        Self {
+            k: 0,
+            pose: Pose2D::new(from.x, from.y, 0.0),
+            z: from.z,
+            v: 0.0,
+            w: 0.0,
+            seen: Vec::new(),
+            noise: Noise(7),
+            over: false,
+        }
+    }
+
+    /// `None` once it has arrived or given up. Fails if it falls or hits something.
+    pub fn step(
+        &mut self,
+        known: &[Solid],
+        navigator: &mut impl Drives,
+        things: impl Fn(f64) -> Vec<Solid>,
+    ) -> Result<Option<Step>, String> {
+        if self.over {
+            return Ok(None);
+        }
+        let dt = navigator.navigator().period();
+        let limits = (3.0 * dt, 3.5 * dt);
+        let (pose, z, v, w) = (self.pose, self.z, self.v, self.w);
+        let time = self.k as f64 * dt;
         let ahead = ground(
             pose.x + 0.1 * pose.yaw.cos(),
             pose.y + 0.1 * pose.yaw.sin(),
             z,
         );
         let pitch = ((ahead - z) / 0.1).atan();
-        if k % 4 == 0 {
+        if self.k % 4 == 0 {
             let solids: Vec<Solid> = known.iter().cloned().chain(things(time)).collect();
             let sensor = Point3D::new(pose.x, pose.y, z + SENSOR);
             let points = lidar(
@@ -265,46 +347,48 @@ pub fn drive_in(
                 (pose.yaw, pitch),
                 (24, -30.0, 10.0),
                 240,
-                &mut noise,
+                &mut self.noise,
             );
-            seen.clone_from(&points);
-            navigator.observe_points(&PointScan {
+            self.seen.clone_from(&points);
+            navigator.see(&PointScan {
                 sensor,
                 time,
                 points,
             });
         }
+        self.k += 1;
         let position = Point3D::new(pose.x, pose.y, z);
-        let update = navigator.update(&TerrainState {
+        let update = navigator.go(&TerrainState {
             position,
             yaw: pose.yaw,
             linear: v,
             angular: w,
             time,
         });
-        watch(navigator, &seen);
-        steps.push(Step {
+        let step = Step {
             time,
             position,
             yaw: pose.yaw,
             speed: v,
             status: update.status,
-        });
-        if matches!(
+            sent: (update.linear, update.angular),
+        };
+        self.over = matches!(
             update.status,
             NavigationStatus::Reached | NavigationStatus::Failed
-        ) {
-            break;
+        );
+        if self.over {
+            return Ok(Some(step));
         }
-        v += (update.linear - v).clamp(-limits.0, limits.0);
-        w += (update.angular - w).clamp(-limits.1, limits.1);
-        pose = unicycle_step(pose, v * pitch.cos(), w, dt);
+        let v = v + (update.linear - v).clamp(-limits.0, limits.0);
+        let w = w + (update.angular - w).clamp(-limits.1, limits.1);
+        let pose = unicycle_step(pose, v * pitch.cos(), w, dt);
         let below = ground(pose.x, pose.y, z);
         if z - below > 0.1 {
             return Err(format!("it fell at ({:.2}, {:.2}, {z:.2})", pose.x, pose.y));
         }
-        z = below;
-        let now = Point3D::new(pose.x, pose.y, z);
+        (self.pose, self.z, self.v, self.w) = (pose, below, v, w);
+        let now = Point3D::new(pose.x, pose.y, below);
         let near = known.iter().cloned().chain(things(time + dt));
         let touched = near.enumerate().find(|(_, s)| s.touches(now, 0.2, 0.5));
         // Whoever walks into a robot that stands is to blame.
@@ -317,6 +401,6 @@ pub fn drive_in(
                 }
             ));
         }
+        Ok(Some(step))
     }
-    Ok(steps)
 }

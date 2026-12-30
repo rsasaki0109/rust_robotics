@@ -12,13 +12,17 @@
 //! the command sets the size of the cells, which else suits the map, and `SCATTER=0.04`
 //! has all of the ground smoothed, for maps of places without kerbs. With `TRY=1` a drive
 //! without a way is made again with what is said to help against a rough or patchy map.
+//! `RECORD=FILE` records the drive, for `replay_drive` or the playground.
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{point_cloud_file, Point3D, Pose2D};
+use rust_robotics::navigation::terrain::record::TerrainRecorder;
 use rust_robotics::navigation::terrain::{
     PointScan, SurfaceConfig, SurfaceMap, TerrainConfig, TerrainGoal, TerrainNavigator,
     TerrainState,
@@ -159,9 +163,21 @@ fn main() -> Result<()> {
     );
     match (what.as_str(), rest) {
         ("drive", [from, to]) => {
-            let (from, to, mut navigator) = (place(from)?, place(to)?, navigator);
+            let (from, to) = (place(from)?, place(to)?);
             let help = std::env::var_os("TRY").is_some();
-            drive(&mut navigator, &Room::new(&points), from, to, help)
+            let mut navigator = match std::env::var_os("RECORD") {
+                Some(path) => {
+                    let file: Box<dyn Write> = Box::new(BufWriter::new(File::create(path)?));
+                    TerrainRecorder::new(navigator, file)?
+                }
+                None => TerrainRecorder::off(navigator),
+            };
+            drive(&mut navigator, &Room::new(&points), from, to, help)?;
+            navigator.flush();
+            match navigator.error() {
+                Some(e) => Err(format!("the recording broke off: {e}").into()),
+                None => Ok(()),
+            }
         }
         ("ground", [out]) => {
             let map = navigator.map();
@@ -192,7 +208,7 @@ fn place(text: &str) -> Result<Point3D> {
 /// In a simulation whose lidar sees the points of the map. If there is no way, it may
 /// `help` to take the map otherwise.
 fn drive(
-    navigator: &mut TerrainNavigator,
+    navigator: &mut TerrainRecorder<Box<dyn Write>>,
     room: &Room,
     from: Point3D,
     to: Point3D,

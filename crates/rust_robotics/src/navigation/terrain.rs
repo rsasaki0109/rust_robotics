@@ -48,12 +48,14 @@
 //! When it does not get to its goal, [`TerrainNavigator::explain`] says why, with
 //! the place, what is there and the limit that would do.
 //!
+//! A drive can be [recorded](record) and gone through again.
+//!
 //! Where the ground ends at a drop, the robot keeps away as from a wall, although
 //! no sensor shows one. That is known from the map only: a hole that is not on
 //! the map is not seen. As with [`Navigator`], this does not replace a
 //! safety-rated stop.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
 use super::*;
@@ -61,6 +63,8 @@ use rust_robotics_core::Point3D;
 pub use rust_robotics_planning::surface_map::{
     Limit, MapFault, NoWay, Sheet, Shortfall, Surface, SurfaceConfig, SurfaceId, SurfaceMap,
 };
+
+pub mod record;
 
 /// Ground this far around the way is surely on the sheet \[m\], and if it can be
 /// any further off, as far as this.
@@ -176,6 +180,27 @@ impl Edges {
     }
 }
 
+/// What of a 3D scan counts on a sheet, as seen from above and from the sensor. With
+/// few digits, since it is recorded: the robot then does the same with and without.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Sight {
+    pub(super) sensor: Point3D,
+    pub(super) time: f64,
+    /// The nearest obstacle in each direction, and its height above the sensor \[cm\].
+    pub(super) hits: Vec<([f32; 2], i16)>,
+    /// The furthest ground in the others.
+    pub(super) misses: Vec<[f32; 2]>,
+}
+
+/// Whether what the legs see is kept, or comes from a recording.
+#[derive(Debug)]
+enum Tape {
+    Off,
+    Keep(Vec<Sight>),
+    /// For the next legs.
+    Give(VecDeque<Sight>),
+}
+
 /// The part of the way that is driven on one sheet.
 #[derive(Debug)]
 struct Leg {
@@ -205,6 +230,8 @@ pub struct TerrainNavigator {
     detours: usize,
     status: NavigationStatus,
     scan: Option<PointScan>,
+    sight: Option<Sight>,
+    tape: Tape,
     pitch: f64,
     /// Where it was at the last update, and where it last had to go.
     last: Option<Point3D>,
@@ -251,6 +278,21 @@ impl TerrainNavigator {
         config.navigator.align_to_map = false;
         config.ground.robot_radius = config.navigator.robot_radius;
         let map = SurfaceMap::from_points(points, config.ground)?;
+        Self::on(config.navigator, map)
+    }
+
+    /// On ground that was found before, as [loaded](SurfaceMap::load) from a file. The
+    /// radius of the robot has to be that of the map.
+    pub fn on(mut navigator: NavigatorConfig, map: SurfaceMap) -> RoboticsResult<Self> {
+        navigator.settle_footprint()?;
+        navigator.align_to_map = false;
+        let config = TerrainConfig {
+            ground: *map.config(),
+            navigator,
+        };
+        if config.ground.robot_radius != config.navigator.robot_radius {
+            return Err(invalid("the map is for a robot of another radius"));
+        }
         // Checked now, since a later failure would strand the robot.
         let blank = OccupancyMap {
             width: 10,
@@ -271,6 +313,8 @@ impl TerrainNavigator {
             detours: 0,
             status: NavigationStatus::Idle,
             scan: None,
+            sight: None,
+            tape: Tape::Off,
             pitch: 0.0,
             last: None,
             asked: None,
@@ -314,10 +358,21 @@ impl TerrainNavigator {
         if ![s.x, s.y, s.z, scan.time].iter().all(|v| v.is_finite()) {
             return;
         }
-        if let Some(leg) = &mut self.leg {
-            leg.observe(scan, &self.config, self.map.scatter());
+        if let Some(leg) = &self.leg {
+            let sight = leg.sight(scan, &self.config, self.map.scatter());
+            self.see(sight);
         }
         self.scan = Some(scan.clone());
+    }
+
+    fn see(&mut self, sight: Sight) {
+        if let Some(leg) = &mut self.leg {
+            leg.navigator.observe_scan(&sight.flat());
+        }
+        if let Tape::Keep(all) = &mut self.tape {
+            all.push(sight.clone());
+        }
+        self.sight = Some(sight);
     }
 
     /// The command for the next period, along the ground. Call it every
@@ -457,6 +512,11 @@ impl TerrainNavigator {
         }
     }
 
+    /// Where it is on its way to; none once it has arrived or given up.
+    pub fn goal(&self) -> Option<TerrainGoal> {
+        self.goal
+    }
+
     /// The whole way to the goal that the robot is on; empty if there is none.
     pub fn way(&self) -> Vec<Point3D> {
         let all = self.map.surfaces();
@@ -473,6 +533,21 @@ impl TerrainNavigator {
     /// [explain](Navigator::explain) why.
     pub fn navigator(&self) -> Option<&Navigator> {
         self.leg.as_ref().map(|leg| &leg.navigator)
+    }
+
+    /// What stood in the way in the last scan, the nearest in each direction.
+    pub fn obstacles(&self) -> Vec<Point3D> {
+        let all = self.sight.iter().flat_map(|sight| {
+            let s = sight.sensor;
+            sight.hits.iter().map(move |([x, y], z)| {
+                Point3D::new(
+                    s.x + f64::from(*x),
+                    s.y + f64::from(*y),
+                    s.z + 0.01 * f64::from(*z),
+                )
+            })
+        });
+        all.collect()
     }
 
     /// How often another way was taken as the one before was shut, since the goal
@@ -549,17 +624,23 @@ impl TerrainNavigator {
         if let Some(before) = self.leg.take() {
             navigator.carry_on(before.navigator);
         }
-        let mut leg = Leg {
+        let leg = Leg {
             navigator,
             floor: floor(&sheet, &self.map),
             sheet,
             last,
             switch: last.saturating_sub(overlap),
         };
-        if let Some(scan) = &self.scan {
-            leg.observe(scan, &self.config, self.map.scatter());
-        }
+        let sight = match (&mut self.tape, &self.scan) {
+            (Tape::Give(all), _) => all.pop_front(),
+            (_, scan) => scan
+                .as_ref()
+                .map(|scan| leg.sight(scan, &self.config, self.map.scatter())),
+        };
         self.leg = Some(leg);
+        if let Some(sight) = sight {
+            self.see(sight);
+        }
         Ok(())
     }
 
@@ -590,8 +671,8 @@ impl TerrainNavigator {
 }
 
 impl Leg {
-    /// Hand a 3D scan on as a flat one.
-    fn observe(&mut self, scan: &PointScan, config: &TerrainConfig, scatter: f64) {
+    /// Make a 3D scan flat.
+    fn sight(&self, scan: &PointScan, config: &TerrainConfig, scatter: f64) -> Sight {
         let s = scan.sensor;
         let ground = &config.ground;
         // Lower things are taken for ground: the wheels get over them, or it is only
@@ -599,8 +680,8 @@ impl Leg {
         let low = ground.max_step + ground.max_slope.tan() * ground.resolution + scatter;
         let own = 0.5 * config.navigator.robot_radius;
         // The nearest obstacle and the furthest ground each way.
-        let mut hits = [(f64::INFINITY, Point2D::origin()); DIRECTIONS];
-        let mut free = [(0.0f64, Point2D::origin()); DIRECTIONS];
+        let mut hits = [(f64::INFINITY, [0.0; 2], 0); DIRECTIONS];
+        let mut free = [(0.0f64, [0.0; 2]); DIRECTIONS];
         for p in &scan.points {
             let Some(cell) = self.sheet.cell_at(p.x, p.y) else {
                 continue;
@@ -614,26 +695,39 @@ impl Leg {
             }
             let turn = seen.y.atan2(seen.x) / std::f64::consts::TAU;
             let k = (turn.rem_euclid(1.0) * DIRECTIONS as f64) as usize % DIRECTIONS;
+            let short = [seen.x as f32, seen.y as f32];
             if above > low {
                 if away < hits[k].0 {
-                    hits[k] = (away, seen);
+                    hits[k] = (away, short, (100.0 * (p.z - s.z)).round() as i16);
                 }
             } else if away > free[k].0 {
-                free[k] = (away, seen);
+                free[k] = (away, short);
             }
         }
         let open = hits.iter().zip(&free);
         let misses = open.filter(|(hit, free)| hit.0.is_infinite() && free.0 > 0.0);
-        self.navigator.observe_scan(&Scan {
-            sensor: Pose2D::new(s.x, s.y, 0.0),
+        Sight {
+            sensor: s,
             time: scan.time,
             misses: misses.map(|(_, free)| free.1).collect(),
             hits: hits
                 .iter()
                 .filter(|h| h.0.is_finite())
-                .map(|h| h.1)
+                .map(|h| (h.1, h.2))
                 .collect(),
-        });
+        }
+    }
+}
+
+impl Sight {
+    fn flat(&self) -> Scan {
+        let point = |p: &[f32; 2]| Point2D::new(f64::from(p[0]), f64::from(p[1]));
+        Scan {
+            sensor: Pose2D::new(self.sensor.x, self.sensor.y, 0.0),
+            time: self.time,
+            misses: self.misses.iter().map(point).collect(),
+            hits: self.hits.iter().map(|(p, _)| point(p)).collect(),
+        }
     }
 }
 

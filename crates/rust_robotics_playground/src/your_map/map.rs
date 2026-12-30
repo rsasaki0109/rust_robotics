@@ -164,6 +164,21 @@ impl Map {
         };
         let made = SurfaceMap::from_points(cloud.points.iter().copied(), config);
         let surfaces = made.map_err(|e| e.to_string())?;
+        Ok(Self::of(surfaces, cloud, clock))
+    }
+
+    /// The ground that a recording has.
+    pub fn recorded(surfaces: SurfaceMap) -> (Self, Cloud) {
+        let clock = Instant::now();
+        let cloud = Cloud {
+            points: surfaces.points().collect(),
+            corner: None,
+        };
+        (Self::of(surfaces, &cloud, clock), cloud)
+    }
+
+    fn of(surfaces: SurfaceMap, cloud: &Cloud, clock: Instant) -> Self {
+        let cell = surfaces.config().resolution;
         let every = (cloud.points.len() / 1_000_000).max(1);
         let some = cloud.points.iter().step_by(every);
         let near = 0.05 + surfaces.scatter() + 0.3 * cell;
@@ -189,7 +204,7 @@ impl Map {
             corner: cloud.corner,
         };
         map.sort_out();
-        Ok(map)
+        map
     }
 
     /// What the ground is smoothed by \[m\].

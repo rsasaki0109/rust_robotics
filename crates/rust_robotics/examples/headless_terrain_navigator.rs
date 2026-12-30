@@ -4,14 +4,19 @@
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"
 //! ```
+//!
+//! With `-- FILE` the drive is recorded there, for `replay_drive` or the playground.
 
 #[path = "support/building.rs"]
 mod building;
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 use building::{drive, person, survey, Solid, EDGE, STOREY};
 use rust_robotics::core::Point3D;
+use rust_robotics::navigation::terrain::record::TerrainRecorder;
 use rust_robotics::navigation::terrain::{TerrainConfig, TerrainGoal, TerrainNavigator};
 use rust_robotics::navigation::NavigationStatus;
 
@@ -19,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let points = survey(&building::building(), 480);
     let count = points.len();
     let begin = Instant::now();
-    let mut navigator = TerrainNavigator::new(TerrainConfig::default(), points)?;
+    let navigator = TerrainNavigator::new(TerrainConfig::default(), points)?;
     let map = navigator.map();
     println!(
         "{count} points, {} cells of ground, {:.0} ms",
@@ -49,6 +54,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             person([19.5, 6.0 + 2.0 * (0.4 * time).sin(), 0.0]),
         ]
     };
+    let mut navigator = match std::env::args_os().nth(1) {
+        Some(path) => {
+            let file: Box<dyn Write> = Box::new(BufWriter::new(File::create(path)?));
+            TerrainRecorder::new(navigator, file)?
+        }
+        None => TerrainRecorder::off(navigator),
+    };
     navigator.set_goal(TerrainGoal::position(2.0, 6.0, STOREY))?;
     let begin = Instant::now();
     let steps = drive(&mut navigator, start, things, 300.0)?;
@@ -68,5 +80,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         1e3 * spent / steps.len() as f64
     );
     assert_eq!(navigator.status(), NavigationStatus::Reached);
+    navigator.flush();
+    if let Some(e) = navigator.error() {
+        return Err(format!("the recording broke off: {e}").into());
+    }
     Ok(())
 }

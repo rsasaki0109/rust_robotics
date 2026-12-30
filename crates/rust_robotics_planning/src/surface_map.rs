@@ -33,6 +33,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use ordered_float::OrderedFloat;
 use rust_robotics_core::{Point2D, Point3D, RoboticsError, RoboticsResult};
 
+mod file;
 mod why;
 pub use why::{Limit, MapFault, NoWay, Shortfall};
 
@@ -441,6 +442,23 @@ impl SurfaceMap {
     /// All ground that was found, also where the robot cannot go.
     pub fn surfaces(&self) -> &[Surface] {
         &self.surfaces
+    }
+
+    /// The points it was made from, as far as they are kept: in the middle of their
+    /// cell, those at nearly the same height as one.
+    pub fn points(&self) -> impl Iterator<Item = Point3D> + '_ {
+        let middle = |k: usize| (k as f64 + 0.5) * self.config.resolution;
+        self.first_seen
+            .windows(2)
+            .enumerate()
+            .flat_map(move |(cell, ends)| {
+                let x = self.origin.x + middle(cell % self.width);
+                let y = self.origin.y + middle(cell / self.width);
+                let column = &self.seen[ends[0] as usize..ends[1] as usize];
+                column
+                    .iter()
+                    .map(move |p| Point3D::new(x, y, f64::from(p.0)))
+            })
     }
 
     /// Corner of the first cell.
