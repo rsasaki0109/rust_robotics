@@ -1190,7 +1190,7 @@ slam:=True`, in real time. [How to run it](../scripts/parity/README.md#exploring
   one process without ROS. SLAM Toolbox by itself took 30 s, our SLAM 9 s on the same scans.
 - **We have the home advantage**: the buildings, the scanner and the tuning of the explorer are ours, there were only
   six drives, and nobody tuned Nav2 for them. Each has a fault or two that a user of theirs may have fixed at home.
-- **It found faults of ours.** On their first drives SLAM Toolbox was more exact than we were in four of five.
+- **It found faults of ours.** On their first drives SLAM Toolbox was more exact than we were in three of five.
   See [what was wrong](datasets.md#the-other-side-of-a-wall).
 
 ## What it remembers from one drive to the next

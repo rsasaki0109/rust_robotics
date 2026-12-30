@@ -175,8 +175,8 @@ not answer when we wanted to measure again, so they may be different now.
 - A place that looks alike could be taken for one nearby, with a correction of 2.5 m after a few metres of way.
   Now a correction may not be larger than what `loop_drift_rate` allows for the way, and 0.3 m.
 
-On five recorded drives through simulated offices the corrected trajectory was off by 0.009 m instead of
-0.048 m on average. On every fifth scan of the real Intel log, from
+On five recorded drives through simulated offices the corrected trajectory was off by 0.008 m instead of
+0.050 m on average. On every fifth scan of the real Intel log, from
 [this repository](https://github.com/1988kramer/intel_dataset), the walls of the map cover 24 % fewer cells of
 5 cm (18 % with `deferred_optimization`), and corridors that were on it twice are there once. There is no
 reference for that one, so this says that the map is sharper, not how exact it is.

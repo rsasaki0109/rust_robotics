@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `explore_bench`: our explorer next to SLAM Toolbox, Nav2 and explore_lite in the same simulated offices.
 - `rust_robotics_planning::surface_map::SurfaceMap`: finds the ground that a wheeled
   robot can drive on in the points of a 3D map, storeys and bridges included, and
   plans over it.
