@@ -160,10 +160,14 @@ impl CollisionMonitor {
     /// Distance of the points that are inside the robot, `None` if there are
     /// not enough of them.
     pub(crate) fn depth(&self, points: &[Point2D]) -> Option<f64> {
+        self.depth_at(Pose2D::new(0.0, 0.0, 0.0), points)
+    }
+
+    fn depth_at(&self, pose: Pose2D, points: &[Point2D]) -> Option<f64> {
         let c = &self.config;
         let mut inside: Vec<f64> = points
             .iter()
-            .map(|&p| self.distance(p))
+            .map(|&p| self.distance_from(pose, p))
             .filter(|&d| d <= c.robot_radius)
             .collect();
         (inside.len() >= c.min_points).then(|| {
@@ -193,13 +197,24 @@ impl CollisionMonitor {
     /// Like [`limit`](Self::limit), but a robot that is touching something
     /// may go slowly as long as it comes no closer. For getting out of a
     /// tight place, not for normal driving.
+    ///
+    /// If it would come closer from the start, it stops. To slow down is not
+    /// enough: with every new scan it might come a little closer still.
     pub fn limit_escape(&self, linear: f64, angular: f64, points: &[Point2D]) -> (f64, f64) {
-        let cap = match self.depth(points) {
+        let depth = self.depth(points);
+        let cap = match depth {
             Some(_) => ESCAPE_SPEED / linear.abs().max(ESCAPE_SPEED),
             None => 1.0,
         };
         let (linear, angular) = (cap * linear, cap * angular);
         let time = self.time_to_deeper_collision(linear, angular, points);
+        if let (Some(now), Some(_)) = (depth, time) {
+            let step = self.config.simulation_time_step;
+            let next = unicycle_step(Pose2D::new(0.0, 0.0, 0.0), linear, angular, step);
+            if self.depth_at(next, points).is_some_and(|then| then < now) {
+                return (0.0, 0.0);
+            }
+        }
         self.scale(time, linear, angular)
     }
 
@@ -265,6 +280,25 @@ mod tests {
         assert_eq!(monitor.limit_escape(0.1, 0.0, &gap), (0.1, 0.0));
         assert_eq!(monitor.limit_escape(-0.1, 0.0, &gap), (-0.1, 0.0));
         assert!(monitor.limit_escape(0.1, 0.5, &gap).0 < 0.06);
+    }
+
+    #[test]
+    fn does_not_creep_into_what_it_touches() {
+        // Told for long to go on, with a new scan each time.
+        for (v, w) in [(0.1, 0.0), (0.15, 0.3), (0.4, 0.0)] {
+            let monitor = CollisionMonitor::new(CollisionMonitorConfig::default()).unwrap();
+            let mut x = 0.0;
+            for _ in 0..200 {
+                x += 0.05 * monitor.limit_escape(v, w, &wall(0.21 - x)).0;
+            }
+            assert!(x < 0.002, "{x}");
+        }
+        // First away from one thing and then towards another: slowly.
+        let monitor = CollisionMonitor::new(CollisionMonitorConfig::default()).unwrap();
+        let mut both = wall(0.21).to_vec();
+        both.extend(wall(-0.3));
+        let (v, _) = monitor.limit_escape(-0.15, 0.0, &both);
+        assert!((-0.14..-0.02).contains(&v), "{v}");
     }
 
     #[test]

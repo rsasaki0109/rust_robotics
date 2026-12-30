@@ -287,6 +287,29 @@ fn tries_to_recover_then_gives_up_and_accepts_another_goal() {
 }
 
 #[test]
+fn does_not_back_into_something_where_it_has_not_been() {
+    for behind in [0.3, 0.4, 0.5] {
+        // Beside its way, so that only its side would touch the corner.
+        let wall = [2.5 - behind - 0.6, 1.5, 2.5 - behind, 1.88];
+        let mut world = World::new(&[], &[wall], 0);
+        world.pose = Pose2D::new(2.5, 2.0, 0.0);
+        world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+        world.tick();
+        // To go back, with no trail to go back on.
+        let config = world.navigator.config.recovery_motion;
+        let motion = RecoveryMotion::retrace(config, 0.6, &[], world.pose).unwrap();
+        world.navigator.motion = Some((Movement::Retrace(0.6), motion));
+        let mut closest = f64::INFINITY;
+        for _ in 0..240 {
+            world.tick();
+            let (dx, dy) = (world.pose.x - wall[2], world.pose.y - wall[3]);
+            closest = closest.min(dx.max(0.0).hypot(dy) - RADIUS);
+        }
+        assert!(closest > -0.01, "{behind}: {closest}");
+    }
+}
+
+#[test]
 fn goes_back_and_takes_another_way_where_it_gets_stuck() {
     // Two gaps in a wall; the robot cannot get through the nearer one.
     let wall = [

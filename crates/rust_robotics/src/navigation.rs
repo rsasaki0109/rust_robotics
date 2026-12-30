@@ -1223,7 +1223,12 @@ impl Navigator {
             let map = self.local.costmap();
             let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
             let touching = self.monitor.is_touching(pose, fixed);
-            let retracing = matches!(movement, Movement::Retrace(_));
+            // Without a trail it is as any other drive back, unless it is in a tight
+            // place already.
+            let here = map.cost_at_world(pose.x, pose.y);
+            let tight = touching || here.is_some_and(|c| c >= INSCRIBED_INFLATED_OBSTACLE);
+            let retracing =
+                matches!(movement, Movement::Retrace(_)) && (motion.knows_the_way() || tight);
             let status = motion.update(pose, self.config.controller.model_dt, |p| {
                 if !retracing && !self.corners_fit(p) {
                     return false;
