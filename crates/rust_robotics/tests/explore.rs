@@ -7,7 +7,7 @@ mod floor;
 use floor::{Base, Block, Floor};
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus, LeftOut};
-use rust_robotics::navigation::MapFile;
+use rust_robotics::navigation::{MapFile, Scan};
 
 const START: Pose2D = Pose2D {
     x: 1.5,
