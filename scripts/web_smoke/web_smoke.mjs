@@ -24,6 +24,7 @@ import { checkBeliefLab } from './belief_lab.mjs';
 import { checkScanMatching } from './scan_matching.mjs';
 import { checkSafetyLab } from './safety_lab.mjs';
 import { checkDwaLab } from './dwa_lab.mjs';
+import { checkExplore } from './explore.mjs';
 import { checkExplorationLab } from './exploration_lab.mjs';
 import { checkMappingLab } from './mapping_lab.mjs';
 import { checkDriveReplay } from './drive_replay.mjs';
@@ -113,6 +114,8 @@ const cases = [
   { name: 'your-robot-phone', query: 'tab=nav2&nav2_sample=round', yourRobot: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'your-map', query: 'tab=map3d&map3d_sample=storeys', yourMap: true },
   { name: 'your-map-phone', query: 'tab=map3d&map3d_sample=storeys', yourMap: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
+  { name: 'explore', query: 'tab=explore&explore_seed=1&explore_rooms=1', explore: true },
+  { name: 'explore-phone', query: 'tab=explore&explore_seed=1&explore_rooms=1', explore: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true },
   { name: 'dwa-lab-phone', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab-compact', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 900, height: 700 } },
@@ -301,6 +304,14 @@ for (const test of cases.filter(({ name }) => only.test(name))) {
       const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
       problems.push(`${test.name}: ${error.stack ?? error.message}`);
       problems.push(`Map: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('map3d'))))}`);
+    }
+  }
+  if (test.explore) {
+    try { await checkExplore(page, shots, Boolean(test.touch)); }
+    catch (error) {
+      const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
+      problems.push(`${test.name}: ${error.stack ?? error.message}`);
+      problems.push(`Explore: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('finder'))))}`);
     }
   }
   if (test.explorationLab) {

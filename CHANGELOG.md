@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SurfaceMap::save` and `SurfaceMap::load`; `TerrainNavigator::on` drives on such a map.
 - `SurfaceMap::resolution_for`: the size of cells that suits a map.
 - `scripts/recorded_maps`: drives in maps that were recorded in a building and in streets.
+- `navigation::explore::Explorer`: drives through a place that there is no map of, with
+  odometry and laser scans, until everything was seen, and makes the map.
+  `MapFile::write` writes it as `map_server` reads it.
+- `navigation::memory::SpatialMemory`: remembers from one drive to the next where things
+  were and which ways were shut. With `Navigator::set_doubts` the robot takes another way
+  where that is expected to be quicker.
+- Playground: Explore. A robot maps a building, and finds the cup in it.
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
 

@@ -61,7 +61,10 @@ pub mod tiles {
 
 mod alignment;
 pub mod explain;
+#[cfg(feature = "slam")]
+pub mod explore;
 mod files;
+pub mod memory;
 pub mod nav2;
 pub mod record;
 mod shape;
@@ -130,6 +133,9 @@ const TURN_END: (f64, f64) = (0.25, 0.05);
 /// number.
 const TRAIL_SPACING: f64 = 0.1;
 const TRAIL_LENGTH: usize = 50;
+/// Doubtful places this close together are shut by the same thing \[m\], and finding
+/// that they are takes about as long as going this far \[m\].
+const DOUBT: (f64, f64) = (0.45, 3.0);
 /// Routes given up within this distance of each other were blocked at the
 /// same place \[m\]. The second time, the place is avoided from then on.
 const SAME_PLACE: f64 = 0.7;
@@ -425,6 +431,15 @@ pub struct NavigationUpdate {
     pub planned: bool,
 }
 
+/// A place where the way may be shut, though the map does not show it. A
+/// [`SpatialMemory`](memory::SpatialMemory) tells of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Doubt {
+    pub at: Point2D,
+    /// How likely it is shut, from 0 to 1.
+    pub chance: f64,
+}
+
 /// The last scan, in map coordinates.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -479,6 +494,9 @@ pub struct Navigator {
     given_up: Vec<Point2D>,
     /// Places the robot came through lately, oldest first, without loops.
     trail: VecDeque<Point2D>,
+    /// Places that may be shut, and whether the way to the present goal has been
+    /// chosen with them in mind.
+    doubts: (Vec<Doubt>, bool),
     replan: bool,
     last_plan: Option<f64>,
     /// When the way past what goes up and down was last timed, and whether
@@ -701,6 +719,7 @@ impl Navigator {
             motion: None,
             went_back: None,
             given_up: Vec::new(),
+            doubts: (Vec::new(), false),
             trail: VecDeque::new(),
             replan: false,
             last_plan: None,
@@ -776,6 +795,16 @@ impl Navigator {
         self.goals = goals;
         self.begin_goal();
         Ok(())
+    }
+
+    /// From the next goal on, take another way instead of one that may be shut, if that
+    /// is expected to be quicker: a sure way of 30 m rather than one of 20 m that is
+    /// shut half of the time and would have to be gone back. They replace those from
+    /// before.
+    pub fn set_doubts(&mut self, doubts: Vec<Doubt>) {
+        let sound = |d: &Doubt| d.at.x.is_finite() && d.at.y.is_finite() && d.chance > 0.0;
+        self.doubts.0 = doubts;
+        self.doubts.0.retain(sound);
     }
 
     /// Forget the goals; the next commands are zero.
@@ -997,6 +1026,7 @@ impl Navigator {
             shape.stuck = None;
         }
         self.given_up.clear();
+        self.doubts.1 = false;
         self.motion = None;
         self.went_back = None;
         self.turning_since = None;
@@ -1146,6 +1176,10 @@ impl Navigator {
         if self.replan && self.motion.is_none() {
             self.replan = false;
             *planned = true;
+            if !self.doubts.1 {
+                self.doubts.1 = true;
+                self.weigh_doubts(goal.position, pose);
+            }
             failed = !self.plan(goal.position, pose, time);
             if failed && self.forget_stuck_places() {
                 // The only way may be through one of them after all.
@@ -1656,6 +1690,74 @@ impl Navigator {
         true
     }
 
+    /// Keep out of places that may be shut if another way is expected to be quicker.
+    fn weigh_doubts(&mut self, goal: Point2D, pose: Pose2D) {
+        let here = Point2D::new(pose.x, pose.y);
+        // The robot stands there, or wants to.
+        let room = self.config.robot_radius + self.config.goal_tolerance;
+        let away = |d: &&Doubt| [here, goal].iter().all(|p| distance(*p, d.at) > room);
+        let mut left: Vec<Doubt> = self.doubts.0.iter().filter(away).copied().collect();
+        let Ok(mut planner) = CostmapPlanner::new(self.config.planner.clone()) else {
+            return;
+        };
+        if left.is_empty() {
+            return;
+        }
+        // It may still show what was shut on the way to the last goal.
+        self.global.update_map(pose);
+        let mut way = match planner.plan(self.global.costmap(), here, goal) {
+            Ok(way) => way.points,
+            _ => return,
+        };
+        let long = |way: &[Point2D]| -> f64 { way.windows(2).map(|w| distance(w[0], w[1])).sum() };
+        let near = self.config.robot_radius + self.global.costmap().resolution();
+        // The first doubtful place on a way, and how much longer that is likely to make
+        // it: if it is shut, the robot has to go there, find out, and come back.
+        let first = |way: &[Point2D], left: &[Doubt]| {
+            let is_near = |p: &Point2D| left.iter().any(|d| distance(d.at, *p) <= near);
+            let k = way.iter().position(is_near)?;
+            let mut place: Vec<Doubt> = Vec::new();
+            let mut rest = left.to_vec();
+            let (mut at, mut reach, mut done) = (way[k], near, 0);
+            loop {
+                let (more, others): (Vec<Doubt>, _) =
+                    rest.into_iter().partition(|d| distance(d.at, at) <= reach);
+                place.extend(more);
+                rest = others;
+                let Some(next) = place.get(done) else { break };
+                (at, reach) = (next.at, DOUBT.0);
+                done += 1;
+            }
+            let chance = place.iter().map(|d| d.chance).fold(0.0, f64::max);
+            let chance = chance.min(0.99);
+            let worth = 2.0 * (long(&way[..=k]) + DOUBT.1) * chance / (1.0 - chance);
+            Some((place, rest, worth))
+        };
+        while let Some((place, rest, worth)) = first(&way, &left) {
+            left = rest;
+            let before = self.stuck_places(|all| all.len());
+            self.stuck_places(|all| all.extend(place.iter().map(|d| d.at)));
+            self.global.update_map(pose);
+            let other = planner.plan(self.global.costmap(), here, goal);
+            let other = other.ok().filter(|other| {
+                let more = first(&other.points, &left).map_or(0.0, |f| f.2);
+                long(&other.points) + more < long(&way) + worth
+            });
+            if let Some(other) = other {
+                way = other.points;
+            } else {
+                self.stuck_places(|all| all.truncate(before));
+                self.global.update_map(pose);
+            }
+        }
+    }
+
+    fn stuck_places<T: Default>(&mut self, change: impl FnOnce(&mut Vec<Point2D>) -> T) -> T {
+        self.global.request_full_update();
+        let layer = self.global.layer_mut::<StuckPlaces>();
+        layer.map_or_else(T::default, |l| change(&mut l.places))
+    }
+
     /// Plan round this place from now on, unless the goal is there.
     fn avoid_place(&mut self, pose: Pose2D) {
         let near = |g: &Goal| {
@@ -1768,6 +1870,10 @@ fn passes_by(o: &MovingObstacle, p: Point2D, room: f64) -> bool {
         let (a, b) = (o.at(left), o.at(left + between));
         distance_to_segment(p, a, b) < o.radius + room
     })
+}
+
+fn distance(a: Point2D, b: Point2D) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y)
 }
 
 fn distance_to_segment(p: Point2D, a: Point2D, b: Point2D) -> f64 {

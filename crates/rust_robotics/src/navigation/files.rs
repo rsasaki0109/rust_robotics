@@ -95,6 +95,39 @@ impl MapFile {
         })
     }
 
+    /// Write a YAML file for `map_server`, and the image next to it as PGM. Cells
+    /// are written as occupied, free or unknown.
+    pub fn write(&self, yaml: impl AsRef<Path>) -> RoboticsResult<()> {
+        let yaml = yaml.as_ref();
+        let image = yaml.with_extension("pgm");
+        let name = image.file_name().unwrap_or_default().to_string_lossy();
+        let (text, data) = self.to_files(&name)?;
+        let failed = |path: &Path, e: &io::Error| invalid(&format!("{}: {e}", path.display()));
+        fs::write(&image, data).map_err(|e| failed(&image, &e))?;
+        fs::write(yaml, text).map_err(|e| failed(yaml, &e))
+    }
+
+    /// What [`write`](Self::write) puts into the YAML file and into the image, which
+    /// will be called `image`.
+    pub fn to_files(&self, image: &str) -> RoboticsResult<(String, Vec<u8>)> {
+        if self.width == 0 || self.cells.len() != self.width * self.height {
+            return Err(invalid("the map has another number of cells than its size"));
+        }
+        let mut data = format!("P5\n{} {}\n255\n", self.width, self.height).into_bytes();
+        for row in self.cells.chunks(self.width).rev() {
+            data.extend(row.iter().map(|c| match c {
+                65.. => 0,
+                0..=19 => 254,
+                _ => 205,
+            }));
+        }
+        let text = format!(
+            "image: {image}\nmode: trinary\nresolution: {}\norigin: [{}, {}, 0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n",
+            self.resolution, self.origin.x, self.origin.y
+        );
+        Ok((text, data))
+    }
+
     /// As [`Navigator::new`] and [`Zones`] take it.
     pub fn map(&self) -> OccupancyMap<'_> {
         OccupancyMap {

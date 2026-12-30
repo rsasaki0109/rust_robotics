@@ -119,6 +119,12 @@ impl<W: Write> Recorder<W> {
         Ok(())
     }
 
+    /// See [`Navigator::set_doubts`].
+    pub fn set_doubts(&mut self, doubts: Vec<Doubt>) {
+        self.write(&Event::Doubts(doubts.clone()));
+        self.navigator.set_doubts(doubts);
+    }
+
     /// See [`Navigator::observe_scan`].
     pub fn observe_scan(&mut self, scan: &Scan) {
         self.navigator.observe_scan(scan);
@@ -255,6 +261,7 @@ impl<R: Read> Replay<R> {
                 Event::Goals(goals) => self.navigator.set_goals(goals)?,
                 Event::Cancel => self.navigator.cancel(),
                 Event::Zones(zones) => self.navigator.set_zones(zones)?,
+                Event::Doubts(doubts) => self.navigator.set_doubts(doubts),
                 Event::Scan(scan) => self.navigator.observe_scan(&scan),
                 Event::Update(state, recorded) => {
                     let update = self.navigator.update(&state);
@@ -293,6 +300,7 @@ enum Event {
     Scan(Scan),
     Update(RobotState, Outcome),
     Zones(Zones),
+    Doubts(Vec<Doubt>),
 }
 
 #[derive(Clone, Copy)]
@@ -565,6 +573,17 @@ impl Code for RecoveryAction {
     }
 }
 
+impl Code for Doubt {
+    fn put(&self, to: &mut Vec<u8>) {
+        (self.at, self.chance).put(to);
+    }
+
+    fn get(from: &mut impl Read) -> io::Result<Self> {
+        let (at, chance) = Code::get(from)?;
+        Ok(Self { at, chance })
+    }
+}
+
 impl Code for Event {
     fn put(&self, to: &mut Vec<u8>) {
         match self {
@@ -586,6 +605,10 @@ impl Code for Event {
                 to.push(5);
                 zones.put(to);
             }
+            Self::Doubts(doubts) => {
+                to.push(6);
+                doubts.put(to);
+            }
         }
     }
 
@@ -596,6 +619,7 @@ impl Code for Event {
             3 => Self::Scan(Code::get(from)?),
             4 => Self::Update(Code::get(from)?, Code::get(from)?),
             5 => Self::Zones(Code::get(from)?),
+            6 => Self::Doubts(Code::get(from)?),
             _ => return Err(broken()),
         })
     }
