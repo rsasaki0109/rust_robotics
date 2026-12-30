@@ -181,6 +181,9 @@ On five recorded drives through simulated offices the corrected trajectory was o
 5 cm (18 % with `deferred_optimization`), and corridors that were on it twice are there once. There is no
 reference for that one, so this says that the map is sharper, not how exact it is.
 
+It is not better everywhere: on the loop of `headless_lidar_loop_closure`, whose walls have one side only, the
+nodes are off by 0.023 m; the gallery said 0.012 m before.
+
 The defaults (0.1–25 m usable range, a scan processed every 0.1 m / 0.05 rad)
 are starting points, not tuned values. `--occupancy map.pgm --scans
 scans.json` also writes a `map_server`-style map and the scans at their

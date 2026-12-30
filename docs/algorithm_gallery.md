@@ -199,8 +199,8 @@ error and 1 deg/m yaw drift:
 | estimator | position RMSE \[m\] | final yaw error \[deg\] |
 | --- | ---: | ---: |
 | raw odometry | 0.631 | 29.2 |
-| seeded scan-to-scan | 0.011 | 0.36 |
-| scan-to-map | 0.002 | 0.03 |
+| seeded scan-to-scan | 0.012 | 0.39 |
+| scan-to-map | 0.002 | 0.02 |
 
 - [src](../crates/rust_robotics_slam/src/scan_to_map.rs)
 - [design](scan_to_map_icp_design.md)
@@ -231,8 +231,8 @@ with itself, so no consistency check catches it. `LidarGraphSlam`'s
 
 | ambiguity check | loop closures | false closures | node RMSE \[m\] |
 | --- | ---: | ---: | ---: |
-| off | 16 | 12 | 1.812 (worse than scan-to-map alone, 0.292) |
-| on | 7 | 0 | 0.032 |
+| off | 11 | 11 | 7.302 (worse than scan-to-map alone, 0.291) |
+| on | 8 | 0 | 0.044 |
 
 ```
 cargo run -p rust_robotics --example headless_lidar_aliasing --no-default-features --features slam
@@ -258,9 +258,9 @@ deterministic 98 m corridor loop with a pillar-free 24 m corridor:
 
 | estimator | node RMSE \[m\] | final position error \[m\] |
 | --- | ---: | ---: |
-| raw odometry | 10.90 | 8.92 |
-| scan-to-map | 0.302 | 0.381 |
-| scan-to-map + loop closure | 0.012 | 0.020 |
+| raw odometry | 10.87 | 8.92 |
+| scan-to-map | 0.309 | 0.405 |
+| scan-to-map + loop closure | 0.023 | 0.023 |
 
 - [src](../crates/rust_robotics_slam/src/lidar_graph_slam.rs)
 
