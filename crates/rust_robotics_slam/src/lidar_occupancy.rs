@@ -12,8 +12,12 @@ use rust_robotics_core::Pose2D;
 
 use crate::scan_to_map::{beam_angle, transform_scan_to_world};
 
-const MISS: u8 = 1;
-const HIT: u8 = 2;
+/// Log-odds down to which a cell is taken for free by [`GAP`]s alone.
+const GAP_MOST: f32 = -0.8;
+/// Taken to be free because the beams to both sides are.
+const GAP: u8 = 1;
+const MISS: u8 = 2;
+const HIT: u8 = 3;
 
 /// The cells one scan observed; a hit overrides a miss.
 struct ScanUpdate {
@@ -256,7 +260,7 @@ impl OccupancyGrid {
             let Some(end) = self.cell_of(point) else {
                 continue;
             };
-            self.walk(&mut update, start, end);
+            self.walk(&mut update, start, end, MISS);
             update.mark(end, HIT);
         }
         self.apply_observed(update, observe);
@@ -268,22 +272,34 @@ impl OccupancyGrid {
     /// `max_range`, so open space becomes known free instead of unknown (NaN
     /// beams are skipped entirely, e.g. ones that hit a moving object), and
     /// free-only sub-rays fill the angular gaps between beams so far cells are
-    /// not left as unknown speckles (which would look like frontiers).
+    /// not left as unknown speckles (which would look like frontiers). Those do not
+    /// wipe out what a beam has hit there.
     pub fn insert_ranges(&mut self, pose: Pose2D, ranges: &[f64], max_range: f64) {
+        let count = ranges.len();
+        let beams = ranges.iter().enumerate();
+        let beams: Vec<(f64, f64)> = beams.map(|(k, r)| (beam_angle(k, count), *r)).collect();
+        self.insert_beams(pose, &beams, max_range);
+    }
+
+    /// The same for beams whose angles are not quite equally spaced: angle and range of
+    /// each, one for every sector of a full turn in the order of
+    /// [`insert_ranges`](Self::insert_ranges). The wall is put where the beam met it, not
+    /// in the middle of the sector: at 10 m and one degree that can be 9 cm to the side.
+    pub fn insert_beams(&mut self, pose: Pose2D, beams: &[(f64, f64)], max_range: f64) {
         let Some(start) = self.cell_of(Vector2::new(pose.x, pose.y)) else {
             return;
         };
         // No ray can usefully reach past the grid; this also bounds the
         // sub-ray count for an unlimited (infinite) `max_range`.
         let max_range = max_range.min(self.diagonal());
-        let count = ranges.len();
+        let count = beams.len();
         let spacing = std::f64::consts::TAU / count.max(1) as f64;
         // Half-cell ray spacing at max range: 8-connected lines one cell
         // apart can leave moiré gaps between them.
         let sub_rays =
             ((2.0 * max_range * spacing / self.config.resolution).ceil() as usize).max(1);
         let mut update = ScanUpdate::new(self.width, self.height);
-        for (beam, &range) in ranges.iter().enumerate() {
+        for (beam, &(own, range)) in beams.iter().enumerate() {
             if range.is_nan() {
                 continue;
             }
@@ -292,8 +308,12 @@ impl OccupancyGrid {
             let center = pose.yaw + beam_angle(beam, count);
             for sub in 0..sub_rays {
                 // Sub-rays span the half-open sector around the beam.
-                let angle = center + spacing * ((sub as f64 + 0.5) / sub_rays as f64 - 0.5);
                 let main = sub == sub_rays / 2;
+                let angle = if main {
+                    pose.yaw + own
+                } else {
+                    center + spacing * ((sub as f64 + 0.5) / sub_rays as f64 - 0.5)
+                };
                 // Off-center sub-rays stop a cell short of a wall they may
                 // not actually reach, and never mark it occupied.
                 let length = if hit && !main {
@@ -308,15 +328,10 @@ impl OccupancyGrid {
                     pose.x + length * angle.cos(),
                     pose.y + length * angle.sin(),
                 )) == Some(end);
-                self.walk(&mut update, start, end);
-                update.mark(
-                    end,
-                    if hit && main && ends_inside {
-                        HIT
-                    } else {
-                        MISS
-                    },
-                );
+                let passed = if main { MISS } else { GAP };
+                self.walk(&mut update, start, end, passed);
+                let is_wall = hit && main && ends_inside;
+                update.mark(end, if is_wall { HIT } else { passed });
             }
         }
         self.apply(update);
@@ -346,6 +361,12 @@ impl OccupancyGrid {
     fn apply_observed(&mut self, update: ScanUpdate, mut observe: impl FnMut(OccupancyCellUpdate)) {
         let clamp = self.config.clamp;
         for index in update.touched {
+            // Between two beams there is room for the leg of a chair. What was seen there
+            // is wiped out only by a beam that goes through it.
+            let known = self.log_odds[index];
+            if update.marks[index] == GAP && !(GAP_MOST..=0.0).contains(&known) {
+                continue;
+            }
             let delta = if update.marks[index] == HIT {
                 self.config.hit
             } else {
@@ -369,14 +390,14 @@ impl OccupancyGrid {
     }
 
     /// Marks every cell from `start` up to (not including) `end` as free.
-    fn walk(&self, update: &mut ScanUpdate, start: (usize, usize), end: (usize, usize)) {
+    fn walk(&self, update: &mut ScanUpdate, start: (usize, usize), end: (usize, usize), mark: u8) {
         let (mut x, mut y) = (start.0 as i64, start.1 as i64);
         let (x1, y1) = (end.0 as i64, end.1 as i64);
         let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
         let (sx, sy) = (if x < x1 { 1 } else { -1 }, if y < y1 { 1 } else { -1 });
         let mut error = dx + dy;
         while (x, y) != (x1, y1) {
-            update.mark((x as usize, y as usize), MISS);
+            update.mark((x as usize, y as usize), mark);
             let doubled = 2 * error;
             if doubled >= dy {
                 error += dy;
@@ -470,6 +491,48 @@ mod tests {
         let pose = Pose2D::new(0.0, 0.0, 0.3);
         let scan = ranges_to_points(&ray_cast_ranges(pose, &room(), 360, 10.0));
         OccupancyGrid::from_scans([(pose, scan.as_slice())], 0.5, OccupancyConfig::default())
+    }
+
+    fn grid_4m() -> OccupancyGrid {
+        let low = Vector2::new(-2.05, -2.05);
+        OccupancyGrid::new(low, -low, OccupancyConfig::default())
+    }
+
+    #[test]
+    fn the_leg_of_a_chair_stays_on_the_map() {
+        // Three times the leg is hit; then the beams go by on both sides of it.
+        let mut grid = grid_4m();
+        let (mut near, wide) = (vec![1.8; 36], vec![1.8; 36]);
+        near[18] = 1.0;
+        let leg = Vector2::new(1.0, 0.0);
+        let start = Pose2D::origin();
+        for _ in 0..3 {
+            grid.insert_ranges(start, &near, 1.9);
+        }
+        let turned = Pose2D::new(0.0, 0.0, 5.0_f64.to_radians());
+        for _ in 0..20 {
+            grid.insert_ranges(turned, &wide, 1.9);
+        }
+        let (x, y) = grid.cell_of(leg).unwrap();
+        assert_eq!(grid.state(x, y), CellState::Occupied);
+        // A beam through it does take it away.
+        for _ in 0..20 {
+            grid.insert_ranges(start, &wide, 1.9);
+        }
+        assert_eq!(grid.state(x, y), CellState::Free);
+    }
+
+    #[test]
+    fn a_wall_is_where_the_beam_met_it() {
+        let mut grid = grid_4m();
+        let mut beams: Vec<(f64, f64)> = (0..36).map(|k| (beam_angle(k, 36), f64::NAN)).collect();
+        // At the edge of its sector of ten degrees.
+        let angle = beams[18].0 + 4.9_f64.to_radians();
+        beams[18] = (angle, 1.5);
+        grid.insert_beams(Pose2D::origin(), &beams, 1.9);
+        let wall = Vector2::new(1.5 * angle.cos(), 1.5 * angle.sin());
+        let (x, y) = grid.cell_of(wall).unwrap();
+        assert_eq!(grid.state(x, y), CellState::Occupied);
     }
 
     #[test]
