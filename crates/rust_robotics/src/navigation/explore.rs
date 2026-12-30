@@ -90,7 +90,8 @@ pub struct ExplorerConfig {
     pub sensor: Pose2D,
     /// Side of the cells of the map \[m\].
     pub resolution: f64,
-    /// How far the sensor sees \[m\]. What it reports from further off is left out.
+    /// How far the sensor sees \[m\]. What it reports from further off is left out. It
+    /// is less if the scans say so, by beams that end closer without hitting anything.
     pub range: f64,
     /// It looks at nothing outside of this rectangle, as beyond a door that is left
     /// open: lower and upper corner, in coordinates of the odometry at the start.
@@ -331,6 +332,13 @@ impl Explorer {
         }
         if ![s.x, s.y, s.yaw, scan.time].iter().all(|v| v.is_finite()) {
             return;
+        }
+        // Nothing is known of what is beyond the end of a beam that hit nothing.
+        let ends = scan.misses.iter().map(|p| p.x.hypot(p.y));
+        let aside = self.config.sensor.x.hypot(self.config.sensor.y);
+        let reach = ends.fold(f64::INFINITY, f64::min) - aside;
+        if reach > 0.0 {
+            self.config.range = self.config.range.min(reach);
         }
         let body = compose_pose(s, relative_pose(self.config.sensor, Pose2D::origin()));
         self.scan = Some(scan.clone());
@@ -779,6 +787,7 @@ impl Explorer {
                         leg.until += PATIENCE.1 * self.config.revisit_after;
                     }
                     self.status = ExplorerStatus::Revisiting;
+                    self.back = None;
                     return true;
                 }
             }
@@ -790,6 +799,8 @@ impl Explorer {
                     leg.until += PATIENCE.1 * way;
                 }
                 self.status = ExplorerStatus::Exploring;
+                // Perhaps it was back already when the map showed something more.
+                self.back = None;
                 return true;
             }
             self.given_up.push((

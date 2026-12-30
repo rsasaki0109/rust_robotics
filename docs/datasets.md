@@ -140,11 +140,11 @@ Real logs, default configuration, translation error \[m\] / rotation error
 
 | log | scans | odometry | scan-to-map | graph SLAM | run time |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Freiburg 079 | 4934 | 6.51 / 30.3 | 0.49 / 2.6 | **0.049 / 0.85** | 11 s |
-| MIT CSAIL | 1988 | 1.68 / 5.1 | 0.30 / 1.2 | **0.036 / 0.91** | 5 s |
-| Intel Research Lab | 13631 | 7.37 / 39.2 | 0.34 / 1.9 | **0.024 / 0.48** | 17 s |
-| ACES | 7374 | 0.55 / 2.3 | 0.73 / 1.9 | **0.047 / 0.50** | 4 s |
-| MIT Killian Court | 17480 | 50.3 / 9.3 | 15.9 / 7.7 | 7.4 / 5.4 | 60 s |
+| Freiburg 079 | 4934 | 6.51 / 30.3 | 0.76 / 3.6 | **0.052 / 0.92** | 11 s |
+| MIT CSAIL | 1988 | 1.68 / 5.1 | 0.18 / 2.3 | **0.052 / 1.38** | 5 s |
+| Intel Research Lab | 13631 | 7.37 / 39.2 | 0.34 / 1.7 | **0.017 / 0.45** | 17 s |
+| ACES | 7374 | 0.55 / 2.3 | 0.23 / 1.0 | **0.040 / 0.50** | 4 s |
+| MIT Killian Court (not measured again) | 17480 | 50.3 / 9.3 | 15.9 / 7.7 | 7.4 / 5.4 | 60 s |
 
 - ACES used to fail (0.55 / 1.4): after a long round trip the estimate was
   15 to 25 m off, and loops were only looked for within 4 m. The wide search
@@ -166,23 +166,35 @@ Real logs, default configuration, translation error \[m\] / rotation error
 
 ### The other side of a wall
 
-The numbers above are from before two faults in the graph SLAM were mended. The server with the logs did
-not answer when we wanted to measure again, so they may be different now.
+Three faults in the graph SLAM were mended since the first measurements, all found while exploring simulated
+offices. The first four logs were measured again after that, Killian Court was not:
+
+| graph SLAM, error as above | before | now |
+| --- | ---: | ---: |
+| Freiburg 079 | **0.049** / **0.85** | 0.052 / 0.92 |
+| MIT CSAIL | **0.036** / **0.91** | 0.052 / 1.38 |
+| Intel Research Lab | 0.024 / 0.48 | **0.017** / **0.45** |
+| ACES | 0.047 / **0.50** | **0.040** / **0.50** |
 
 - Scans were laid on the nearest wall, whichever side of it had been seen. A room next to the corridor pulled
   the map by up to the thickness of the wall whenever a place was recognized. Now surfaces that face away from
   the scanner are left out.
 - A place that looks alike could be taken for one nearby, with a correction of 2.5 m after a few metres of way.
   Now a correction may not be larger than what `loop_drift_rate` allows for the way, and 0.3 m.
+- In a doorway, where a scanner that does not see far has little in view, a few bad points decided how far the
+  robot had come, wrong by up to 0.5 m. Now the odometry counts for more along the direction that the walls say
+  little about.
+
+MIT CSAIL is worse by chance rather than by one of these: with the odometry's weight in the last one between 0 and 1 its error
+jumps between 0.036 and 0.057 m, up and down. We left the weight as it came out best in the simulated flat with two rooms.
 
 On five recorded drives through simulated offices the corrected trajectory was off by 0.008 m instead of
 0.050 m on average. On every fifth scan of the real Intel log, from
 [this repository](https://github.com/1988kramer/intel_dataset), the walls of the map cover 24 % fewer cells of
-5 cm (18 % with `deferred_optimization`), and corridors that were on it twice are there once. There is no
-reference for that one, so this says that the map is sharper, not how exact it is.
+5 cm (18 % with `deferred_optimization`), and corridors that were on it twice are there once. (Measured before the third.)
 
 It is not better everywhere: on the loop of `headless_lidar_loop_closure`, whose walls have one side only, the
-nodes are off by 0.023 m; the gallery said 0.012 m before.
+nodes are off by 0.022 m; the gallery said 0.012 m before.
 
 The defaults (0.1–25 m usable range, a scan processed every 0.1 m / 0.05 rad)
 are starting points, not tuned values. `--occupancy map.pgm --scans

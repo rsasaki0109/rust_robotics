@@ -231,8 +231,8 @@ with itself, so no consistency check catches it. `LidarGraphSlam`'s
 
 | ambiguity check | loop closures | false closures | node RMSE \[m\] |
 | --- | ---: | ---: | ---: |
-| off | 11 | 11 | 7.302 (worse than scan-to-map alone, 0.291) |
-| on | 8 | 0 | 0.044 |
+| off | 11 | 11 | 7.241 (worse than scan-to-map alone, 0.252) |
+| on | 8 | 0 | 0.049 |
 
 ```
 cargo run -p rust_robotics --example headless_lidar_aliasing --no-default-features --features slam
@@ -258,9 +258,9 @@ deterministic 98 m corridor loop with a pillar-free 24 m corridor:
 
 | estimator | node RMSE \[m\] | final position error \[m\] |
 | --- | ---: | ---: |
-| raw odometry | 10.87 | 8.92 |
-| scan-to-map | 0.309 | 0.405 |
-| scan-to-map + loop closure | 0.023 | 0.023 |
+| raw odometry | 10.85 | 8.92 |
+| scan-to-map | 0.300 | 0.390 |
+| scan-to-map + loop closure | 0.022 | 0.025 |
 
 - [src](../crates/rust_robotics_slam/src/lidar_graph_slam.rs)
 

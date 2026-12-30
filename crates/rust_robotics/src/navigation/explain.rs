@@ -676,7 +676,8 @@ impl Navigator {
         // The best near by, as the navigator corrects small errors.
         let near = |pose: Pose2D, points: &[Point2D]| {
             let (at, share) = map.settle(pose, points);
-            let at = if share > map.share(pose, points) {
+            let small = map.may_correct(pose, at);
+            let at = if small && share > map.share(pose, points) {
                 at
             } else {
                 pose

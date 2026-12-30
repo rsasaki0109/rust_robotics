@@ -48,6 +48,7 @@ python3 scripts/parity/explore_bench.py nav2 ROOMS SEED OUT   # 同じ建物を 
 cargo run --release -p rust_robotics --example headless_spatial_memory --features "planning,control"  # 物の場所とふさがっていた道を日をまたいで覚える (`navigation::memory::SpatialMemory`、`Navigator::set_doubts`)。画面は playground の Explore タブ
 cargo run --release -p rust_robotics --example headless_terrain_explain --features "planning,control"  # 3D で道がない理由を場所と数字で言い、足りる上限も試して示す (`TerrainNavigator::explain`、`SurfaceMap::why_not`)。地図の荒れや点の抜けが原因なら、それも直し方つきで言う (`SurfaceMap::faults`)
 python scripts/recorded_maps/run.py fetch FOLDER   # 公開されている計測済みの 3D 地図 (街路・2 階建ての建物) で走行を試す。続けて drive / replay / kerbs。データはリポジトリに入れない (約 9 分・1 GB)
+NAVIGATOR_EXPLORE=map.yaml ros2_nodes/navigator_node/target/release/navigator_node   # ROS 2 で起動するだけで地図を作って戻る (続けて AMCL なしで目的地へ走れる)。次の日は NAVIGATOR_LOCALIZE=true、物と閉まった道の記憶は NAVIGATOR_MEMORY=FILE (docs/ros2_integration.md)。テストは `python3 ros2_nodes/launch/navigator_explore_test.py`
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)
 # 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map MAP.yaml --from 0,0 --to 5,2   # Nav2 の設定ファイルを引き継いで走る (`navigation::nav2::Nav2Params`、navigator_node では NAVIGATOR_NAV2_PARAMS)。引き継いだもの・挙動が変わるもの・使わないもの・つづり間違いを報告

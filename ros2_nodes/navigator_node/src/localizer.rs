@@ -69,6 +69,21 @@ impl Localizer {
         }
     }
 
+    /// The robot is at `pose` on the map where the odometry says `odometry`.
+    pub fn place(&mut self, pose: Pose2D, odometry: Pose2D) {
+        self.map_to_odom = Some(compose(pose, inverse(odometry)));
+    }
+
+    /// All poses on the map are to be corrected by this.
+    pub fn shift(&mut self, by: Pose2D) {
+        self.map_to_odom = self.map_to_odom.map(|m| compose(by, m));
+    }
+
+    /// The odometry frame's origin on the map, `None` until it is known.
+    pub fn map_to_odom(&self) -> Option<Pose2D> {
+        self.map_to_odom
+    }
+
     pub fn latest(&self) -> Option<&Odometry> {
         self.odometry.back()
     }
@@ -78,7 +93,8 @@ impl Localizer {
         Some(compose(self.map_to_odom?, self.odometry_at(time)?))
     }
 
-    fn odometry_at(&self, time: f64) -> Option<Pose2D> {
+    /// Pose by the odometry, `None` if there is none for that time.
+    pub fn odometry_at(&self, time: f64) -> Option<Pose2D> {
         let after = self.odometry.partition_point(|o| o.time <= time);
         let before = self.odometry.get(after.checked_sub(1)?)?;
         let (a, dt) = (before.pose, time - before.time);
@@ -165,6 +181,20 @@ mod tests {
         // Too long without odometry, or before it began.
         assert_eq!(l.pose_at(1.6), None);
         assert_eq!(l.pose_at(-0.1), None);
+    }
+
+    #[test]
+    fn is_shifted_and_placed() {
+        let mut l = Localizer::with_odometry_on_map();
+        l.add_odometry(odometry(1.0, 2.0, 0.0));
+        let up = std::f64::consts::FRAC_PI_2;
+        l.shift(Pose2D::new(0.0, 1.0, up));
+        near(l.pose_at(1.0).unwrap(), (0.0, 3.0, up));
+        l.shift(Pose2D::new(0.5, 0.0, 0.0));
+        near(l.pose_at(1.0).unwrap(), (0.5, 3.0, up));
+        l.place(Pose2D::new(4.0, 4.0, 0.0), Pose2D::new(2.0, 0.0, 0.0));
+        near(l.pose_at(1.0).unwrap(), (4.0, 4.0, 0.0));
+        near(l.map_to_odom().unwrap(), (2.0, 4.0, 0.0));
     }
 
     #[test]

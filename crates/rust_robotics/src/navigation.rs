@@ -797,6 +797,19 @@ impl Navigator {
         Ok(())
     }
 
+    /// For a robot without a localizer: by how much the odometry has gone wrong since
+    /// the last time, according to the scans. What was at `p` on the map is at `c` + `p`
+    /// turned by `c.yaw`, and the poses that are given from now on have to be corrected
+    /// so. Asked after each scan it follows the robot for any distance, while otherwise
+    /// a pose is corrected by half a metre at most.
+    ///
+    /// `None` if the last scan did not fit the map, or
+    /// [`align_to_map`](NavigatorConfig::align_to_map) is not set.
+    pub fn take_correction(&mut self) -> Option<Pose2D> {
+        let aligner = self.aligner.as_mut()?;
+        aligner.fits().then(|| aligner.take())
+    }
+
     /// From the next goal on, take another way instead of one that may be shut, if that
     /// is expected to be quicker: a sure way of 30 m rather than one of 20 m that is
     /// shut half of the time and would have to be gone back. They replace those from
@@ -1210,7 +1223,12 @@ impl Navigator {
             let map = self.local.costmap();
             let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
             let touching = self.monitor.is_touching(pose, fixed);
-            let retracing = matches!(movement, Movement::Retrace(_));
+            // Without a trail it is as any other drive back, unless it is in a tight
+            // place already.
+            let here = map.cost_at_world(pose.x, pose.y);
+            let tight = touching || here.is_some_and(|c| c >= INSCRIBED_INFLATED_OBSTACLE);
+            let retracing =
+                matches!(movement, Movement::Retrace(_)) && (motion.knows_the_way() || tight);
             let status = motion.update(pose, self.config.controller.model_dt, |p| {
                 if !retracing && !self.corners_fit(p) {
                     return false;

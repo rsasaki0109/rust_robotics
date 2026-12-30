@@ -99,7 +99,7 @@ impl Sample {
             Self::Clock => case.scan_shift = -4.2,
             Self::Long => {
                 // Wide enough for it, but not to turn from one into the other.
-                case.boxes = vec![[3.95, 1.4, 4.25, 1.8], [4.85, 1.0, 5.15, 3.2]];
+                case.boxes = vec![[3.95, 1.4, 4.25, 1.75], [4.85, 1.0, 5.15, 3.2]];
                 case.config.footprint = Footprint::rectangle(0.45, 0.45, 0.5).ok();
             }
         }

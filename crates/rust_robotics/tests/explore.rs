@@ -30,8 +30,20 @@ fn explore(
     most: f64,
 ) -> (Explorer, Base) {
     let range = config.range;
+    explore_seeing((range, 3), floor, start, config, people, most)
+}
+
+/// With a scanner that sees this far, whatever the parameters say, and this seed.
+fn explore_seeing(
+    (range, seed): (f64, u64),
+    floor: &Floor,
+    start: Pose2D,
+    config: ExplorerConfig,
+    people: &[[Point2D; 2]],
+    most: f64,
+) -> (Explorer, Base) {
     let mut explorer = Explorer::new(config).unwrap();
-    let mut base = Base::new(start, 3);
+    let mut base = Base::new(start, seed);
     let period = explorer.period();
     let mut steps = 0;
     while explorer.status() != ExplorerStatus::Finished {
@@ -98,6 +110,50 @@ fn sees_both_rooms_and_comes_back() {
     let read = MapFile::read(&path);
     std::fs::remove_dir_all(&folder).unwrap();
     assert_eq!(read.unwrap(), explorer.map());
+}
+
+#[test]
+fn a_scanner_that_sees_less_far_than_expected() {
+    let floor = two_rooms(1.0);
+    let config = ExplorerConfig::default();
+    let (explorer, _) = explore_seeing((3.5, 3), &floor, START, config, &[], 300.0);
+    let map = explorer.map();
+    let (seen, wrong) = compare(&map, &floor, START);
+    assert!(seen > 0.97 && wrong < 0.002, "{seen} {wrong}");
+    // Nothing is free behind the outer walls.
+    let outside = |(k, _): &(usize, &i8)| {
+        let at = |i: usize, origin: f64, start: f64| origin + start + (i as f64 + 0.5) * 0.05;
+        let x = at(k % map.width, map.origin.x, START.x);
+        let y = at(k / map.width, map.origin.y, START.y);
+        !(-0.1..8.1).contains(&x) || !(-0.1..5.1).contains(&y)
+    };
+    let cells = map.cells.iter().enumerate();
+    let free = cells.filter(|c| *c.1 == 0).filter(outside).count();
+    assert_eq!(free, 0);
+}
+
+#[test]
+fn comes_back_whatever_it_finds_on_the_way() {
+    // With 4 and 38, of the first 40, the map showed something more to see once it was back.
+    let drives: Vec<_> = [1, 2, 4, 5, 9, 12, 31, 38]
+        .into_iter()
+        .map(|seed| {
+            std::thread::spawn(move || {
+                let config = ExplorerConfig::default();
+                let range = if seed % 2 == 0 { 3.5 } else { 6.0 };
+                let seeing = (range, seed);
+                let (explorer, base) =
+                    explore_seeing(seeing, &two_rooms(1.0), START, config, &[], 300.0);
+                let away = (base.truth.x - START.x).hypot(base.truth.y - START.y);
+                (seed, explorer.report().back, away)
+            })
+        })
+        .collect();
+    let drives = drives.into_iter().map(|d| d.join().unwrap());
+    let wrong: Vec<_> = drives
+        .filter(|(_, back, away)| *back != Some(true) || *away > 0.4)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]

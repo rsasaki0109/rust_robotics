@@ -1,11 +1,14 @@
 """Lets SLAM Toolbox, Nav2 and explore_lite map the buildings of our explorer.
 
     python3 explore_bench.py nav2 ROOMS SEED OUT [--limit SECONDS] [--as-shipped]
+    python3 explore_bench.py node ROOMS SEED OUT [--limit SECONDS]
     python3 explore_bench.py ours ROOMS SEED OUT
 
 The robot, the building, the scanner and the wheels that slip are the same: the
-example `explore_bench` moves both. Needs ROS 2 Jazzy with nav2_bringup and
-slam_toolbox, and explore_lite built from source, sourced; see README.md.
+example `explore_bench` moves all. `nav2` needs ROS 2 Jazzy with nav2_bringup and
+slam_toolbox, and explore_lite built from source, sourced; see README.md. `node` is our
+navigator_node, by the same topics in real time; once the map is ready it is sent to
+six places without any other localizer. `ours` is the library without ROS.
 Prints one line of JSON.
 """
 
@@ -27,6 +30,9 @@ STEP = 0.02
 SCAN_RANGE = 8.0
 # Nothing of theirs has finished if the robot has stood still for so long [s].
 STANDS = 120.0
+NODE = os.path.join(REPO, "ros2_nodes", "navigator_node", "target", "release", "navigator_node")
+# Where our node goes on its map: to these shares of the way that it has driven.
+VISITS = (0.25, 0.6, 0.45, 0.8, 0.1, 0.7)
 
 
 def tool(*args):
@@ -45,6 +51,13 @@ def ours(rooms, seed, out):
                              **tool("ours", rooms, seed, out)})
 
 
+def errors(off):
+    if not off:
+        return {}
+    return {"pose_rms": round(math.sqrt(sum(d * d for d in off) / len(off)), 4),
+            "pose_max": round(max(off), 4)}
+
+
 def cpu_of(group):
     """Seconds of CPU that each living process of the group has used, by name."""
     tick = os.sysconf("SC_CLK_TCK")
@@ -61,19 +74,22 @@ def cpu_of(group):
     return used
 
 
-def nav2(rooms, seed, out, limit, as_shipped):
+def by_ros(who, rooms, seed, out, limit, as_shipped):
     import rclpy
-    from ament_index_python.packages import get_package_share_directory
-    from explore_lite_msgs.msg import ExploreStatus
-    from geometry_msgs.msg import TransformStamped, Twist
+    from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
     from nav_msgs.msg import Odometry
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
     from rclpy.time import Time
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import String
     from tf2_ros import (Buffer, StaticTransformBroadcaster, TransformBroadcaster,
                          TransformListener)
+
+    if who == "nav2":
+        from ament_index_python.packages import get_package_share_directory
+        from explore_lite_msgs.msg import ExploreStatus
 
     logs = open(out + ".ros.txt", "w")
 
@@ -100,7 +116,17 @@ def nav2(rooms, seed, out, limit, as_shipped):
         status[0] = m.status
         history.append(m.status)
 
-    node.create_subscription(ExploreStatus, "/explore/status", on_status, latched)
+    if who == "nav2":
+        node.create_subscription(ExploreStatus, "/explore/status", on_status, latched)
+
+    def on_text(m):
+        status[0] = m.data
+        history.append(m.data)
+
+    if who == "node":
+        # The latter only comes with goals, that is, afterwards.
+        node.create_subscription(String, "/exploration_status", on_text, latched)
+        node.create_subscription(String, "/navigation_status", on_text, latched)
     clock = node.create_publisher(Clock, "/clock", 10)
     scans = node.create_publisher(LaserScan, "/scan", qos_profile_sensor_data)
     odometry = node.create_publisher(Odometry, "/odom", 10)
@@ -123,6 +149,7 @@ def nav2(rooms, seed, out, limit, as_shipped):
     state = {"steps": 0, "late": 0.0, "touched": 0, "way": 0.0}
     waiting = []  # poses to look up once the transform is there
     off = []
+    track = []
 
     def stamp_of(t):
         return Time(nanoseconds=round((1000.0 + t) * 1e9)).to_msg()
@@ -155,6 +182,7 @@ def nav2(rooms, seed, out, limit, as_shipped):
             at, tx, ty = waiting.pop(0)
             try:
                 p = buffer.lookup_transform("map", "base_footprint", Time.from_msg(stamp_of(at)))
+                track.append((p.transform.translation.x, p.transform.translation.y))
                 off.append(math.hypot(p.transform.translation.x - tx, p.transform.translation.y - ty))
             except Exception:  # not yet a map
                 pass
@@ -175,6 +203,58 @@ def nav2(rooms, seed, out, limit, as_shipped):
 
     groups, used = [], {}
     result = {"who": "nav2", "rooms": rooms, "seed": seed}
+    if who == "node":
+        result["who"] = "node"
+        for old in (out + ".yaml", out + ".pgm"):
+            if os.path.exists(old):
+                os.remove(old)
+        try:
+            env = {**os.environ, "NAVIGATOR_EXPLORE": out + ".yaml", "NAVIGATOR_USE_SIM_TIME": "true"}
+            groups.append(subprocess.Popen([NODE], env=env, stdout=logs, stderr=logs, start_new_session=True))
+            if not drive_until(lambda: "Exploring" in history, 20.0):
+                raise RuntimeError("navigator_node did not begin, see " + out + ".ros.txt")
+            start, complete = state["time"], []
+
+            def finished():
+                if status[0] in ("Returning", "Finished") and not complete:
+                    complete.append(state["time"] - start)
+                return status[0] == "Finished" or groups[0].poll() is not None
+
+            result["finished"] = drive_until(finished, limit)
+            result["explored_after"] = round(complete[0], 1) if complete else None
+            result["time"] = round(state["time"] - start, 1)
+            result["way"] = round(state["way"], 1)
+            result["back"] = bool(track) and math.hypot(*track[-1]) < 0.5
+            used = cpu_of(groups[0].pid)
+            result["cpu"] = round(sum(used.values()), 1)
+            result["cpu_share"] = round(result["cpu"] / result["time"], 3)
+            result["late"] = round(state["late"], 3)
+            result.update(errors(off))
+            # Now with goals, and by nothing but its own map.
+            goals = node.create_publisher(PoseStamped, "/goal_pose", 10)
+            drive_until(lambda: goals.get_subscription_count() > 0, 10.0)
+            off.clear()
+            reached = 0
+            for share in VISITS:
+                g = PoseStamped()
+                g.header.frame_id = "map"
+                g.pose.position.x, g.pose.position.y = track[int(share * result["time"] * 5)]
+                g.pose.orientation.w = 0.0
+                history.clear()
+                goals.publish(g)
+                drive_until(lambda: "Reached" in history or "Failed" in history, 180.0)
+                reached += "Reached" in history
+            result["visits"] = f"{reached} of {len(VISITS)}"
+            result.update({"visits_" + k: v for k, v in errors(off).items()})
+            result["touched"] = int(state["touched"])
+        finally:
+            for g in groups:
+                if g.poll() is None:
+                    os.killpg(g.pid, signal.SIGINT)
+                    g.wait(timeout=10)
+            base.stdin.close()
+            base.wait(timeout=10)
+        return score(rooms, seed, out, result)
     try:
         groups.append(ros2("launch", "nav2_bringup", "bringup_launch.py", "slam:=True",
                              "use_sim_time:=True"))
@@ -221,9 +301,7 @@ def nav2(rooms, seed, out, limit, as_shipped):
         result["cpu_share"] = round(sum(used.values()) / lived, 3)
         result["cpu_of"] = {n.split(":")[0]: round(s, 1) for n, s in used.items() if s > 1}
         result["late"] = round(state["late"], 3)
-        if off:
-            result["pose_rms"] = round(math.sqrt(sum(d * d for d in off) / len(off)), 4)
-            result["pose_max"] = round(max(off), 4)
+        result.update(errors(off))
         saver = ros2("run", "nav2_map_server", "map_saver_cli", "-f", out,
                        "--ros-args", "-p", "map_subscribe_transient_local:=true", "-p",
                        "save_map_timeout:=20.0")
@@ -245,7 +323,7 @@ def nav2(rooms, seed, out, limit, as_shipped):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("who", choices=["nav2", "ours"])
+    a.add_argument("who", choices=["nav2", "node", "ours"])
     a.add_argument("rooms", type=int)
     a.add_argument("seed", type=int)
     a.add_argument("out")
@@ -257,7 +335,7 @@ def main():
     if a.who == "ours":
         ours(a.rooms, a.seed, a.out)
     else:
-        nav2(a.rooms, a.seed, a.out, a.limit, a.as_shipped)
+        by_ros(a.who, a.rooms, a.seed, a.out, a.limit, a.as_shipped)
 
 
 if __name__ == "__main__":

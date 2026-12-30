@@ -216,6 +216,12 @@ impl RecoveryMotion {
         Ok(motion)
     }
 
+    /// Whether it goes back the way that the robot came. Without a trail, a
+    /// [`Movement::Retrace`] is straight back, where it may never have been.
+    pub fn knows_the_way(&self) -> bool {
+        !self.way_back.is_empty()
+    }
+
     /// The next command, `dt` seconds after the last one. `is_free` tells
     /// whether the robot fits at a pose. The present pose is not checked: a
     /// robot that touches something may still drive away from it.
