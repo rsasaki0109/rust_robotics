@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compressed), PLY, LAS and text files.
 - `SurfaceConfig::scatter` and `SurfaceMap::scatter`: ground whose points scatter by some
   centimetres, as in maps made while driving, is smoothed instead of falling into steps.
+  That is measured and done where it is needed, or everywhere by as much as you say.
+- `SurfaceMap::resolution_for`: the size of cells that suits a map.
+- `scripts/recorded_maps`: drives in maps that were recorded in a building and in streets.
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
 

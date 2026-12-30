@@ -47,11 +47,14 @@ async function press(page, name, touch) {
   throw Error(`map control unreachable: ${name}`);
 }
 
-// Two rooms next to each other, with a gap in the ground of `gap` metres between.
-function rooms(gap) {
+// Two rooms next to each other, with a gap in the ground of `gap` metres between, whose
+// points scatter by `rough` metres.
+function rooms(gap, rough = 0) {
   const points = [];
+  let k = 1;
+  const up = () => { k = (k * 48271) % 2147483647; return 1 + rough * (k / 2147483647 - 0.5); };
   for (let x = 0; x < 9; x += 0.04) {
-    for (let y = 0; y < 4; y += 0.04) if (x < 4 || x > 4 + gap) points.push([x, y, 1]);
+    for (let y = 0; y < 4; y += 0.04) if (x < 4 || x > 4 + gap) points.push([x, y, up()]);
     for (let z = 1; z < 3; z += 0.05) points.push([x, 4, z]);
   }
   const head = `# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH ${points.length}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS ${points.length}\nDATA binary\n`;
@@ -107,6 +110,14 @@ export async function checkYourMap(page, shots, touch) {
     // Both ends are in one room, the larger one.
     assert(Number(d.map3dWay) > 3 && Number(d.map3dWay) < 6, d.map3dWay);
     await shot('file');
+
+    await open('rough.pcd', rooms(0.1, 0.12));
+    d = await settled(page, 'rough.pcd');
+    assert.equal(JSON.parse(d.map3dLimits)[5], -1);
+    await press(page, 'smooth', touch);
+    d = await until(page, 'map3dLimits', ',0\\.0\\d+\\]$');
+    assert(Number(d.map3dWay) > 6, d.map3dWay);
+    await shot('smooth');
 
     await open('broken.pcd', rooms(0.1).subarray(0, 5000));
     d = await until(page, 'map3dError', 'broken');

@@ -575,7 +575,7 @@ impl YourMapDemo {
             self.view.cut = (cut < high - 0.05).then_some(cut);
         }
         let dots = ui.checkbox(&mut self.view.dots, "Points that are no ground");
-        let (now, scatter) = (map.config().resolution, map.config().scatter);
+        let (now, scatter) = (map.config().resolution, map.scatter());
         let mut cell = None;
         let mut chips = Vec::new();
         ui.horizontal_wrapped(|ui| {
@@ -588,11 +588,18 @@ impl YourMapDemo {
                 chips.push((format!("cell-{:.0}", 100.0 * size), chip));
             }
         });
+        let mut smooth = map.config().scatter.is_some();
+        let mut all = None;
         if scatter > 0.0 {
+            all = Some(ui.checkbox(&mut smooth, "No kerbs here: smooth all the ground"));
+            let done = match smooth {
+                true => "All of it is smoothed, so kerbs of some centimetres more than the limit can be taken for ramps",
+                false => "It is smoothed there. If it still falls into parts and there are no kerbs, tick this",
+            };
             ui_kit::hint(
                 ui,
                 &format!(
-                    "The points of even ground scatter by about {:.0} cm here. It is smoothed, so steps lower than that are not seen.",
+                    "The points of the ground scatter by about {:.0} cm in places. {done}.",
                     100.0 * scatter
                 ),
             );
@@ -604,6 +611,13 @@ impl YourMapDemo {
         self.place("y-up", &up);
         for (name, chip) in chips {
             self.place(name, &chip);
+        }
+        if let Some(all) = all {
+            self.place("smooth", &all);
+            if all.changed() {
+                self.limits.scatter = smooth.then_some(scatter);
+                self.changed(false);
+            }
         }
         if y_up != self.y_up {
             self.y_up = y_up;
@@ -697,7 +711,7 @@ impl YourMapDemo {
                 l.max_slope.to_degrees(),
                 l.max_step,
                 l.resolution,
-                l.scatter
+                l.scatter.unwrap_or(-1.0)
             ),
         );
         let seen = |p: Option<Point3D>| p.and_then(|p| self.view.place(p));
