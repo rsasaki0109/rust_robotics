@@ -47,6 +47,8 @@ pub struct View {
     rect: Rect,
     /// When it moved last \[s\].
     moved: f64,
+    /// The last click was in here.
+    clicked: bool,
     pub dots: bool,
     /// Nothing above this height is shown \[m\].
     pub cut: Option<f64>,
@@ -59,6 +61,7 @@ impl Default for View {
             drawn: None,
             rect: Rect::NOTHING,
             moved: f64::NEG_INFINITY,
+            clicked: false,
             dots: true,
             cut: None,
         }
@@ -294,7 +297,11 @@ impl YourMapDemo {
             crate::ui_kit::overlay_text(ui, rect, text);
             return None;
         };
-        let turned = response.double_clicked();
+        // Not if the click before was on a button.
+        let turned = response.double_clicked() && self.view.clicked;
+        if ui.input(|i| i.pointer.any_click()) {
+            self.view.clicked = response.clicked();
+        }
         if turned {
             self.view.camera = None;
         }

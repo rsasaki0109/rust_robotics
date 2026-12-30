@@ -1166,17 +1166,54 @@ Slopes were right to 2.4 degrees, the room above to 2 cm, doorways to 16 cm (the
 others were up to 9 cm off. If there are several ways, only the one that misses the
 least is told. In the building above it takes 0.6 to 3 s, longest for a wide robot, so do not call it in the control loop.
 
-### On a recorded map
+### On recorded maps
 
 The ground was also looked for in the outdoor map that comes with
 [hdl_localization](https://github.com/koide3/hdl_localization) (2 million points, 197 m x
 256 m, made while moving). Its even ground is about 8 cm thick, which fell into steps: the
 largest area for a robot that takes steps of 4 cm was 9 m². `SurfaceMap::scatter` measures
-that thickness, and with it as `SurfaceConfig::scatter` the ground is smoothed: about
-840 m² around the start then, and 1770 m² for an off-road robot of 0.8 m. Steps lower than
-the thickness are not seen any more. In a browser on this server the file is open after 4 s.
-Whether the ground found there can really be driven on was not checked, and nothing was
-driven there, not even in simulation.
+that thickness, and with it as `SurfaceConfig::scatter` all of the ground is smoothed: about
+840 m² around the start then, and 1770 m² for an off-road robot of 0.8 m. Nothing was
+driven in this one.
+
+Others, whose authors tell what is really there, were driven in. The maps are recorded, but
+the robot and its lidar are simulated there: a disc of 0.66 m that takes steps of 6 cm and
+slopes of 15 degrees. No real robot was driven. How to repeat it:
+[scripts/recorded_maps](../scripts/recorded_maps/README.md).
+
+| Map | Drives | |
+|---|---|---|
+| Building with two storeys, 16 million points, mapped by a wheeled robot | 3 of 3 arrived, 200 m, 200 m and 255 m, from one storey to the other round the building | Only with `scatter: Some(0.04)`. Without, no way was found |
+| The same building, 0.35 million points | 1 of 2 arrived, 194 m | Up again it stopped 0.35 m before the goal, in cells of 0.3 m, and gave up |
+| Four streets, laser scans | 6 of 8 arrived, 37 to 107 m | Two passages in one street are as wide as the robot; it said so and did not start |
+| Garage with three storeys, which is itself a simulation | 2 of 2 arrived, 90 m, in cells of 0.2 m | None in cells of 0.1 m, the size that is chosen for it, or 0.15 m: few points are on the upper ramp |
+
+No drive touched anything. A step of the control loop took 1.0 to 1.6 ms on average on this
+server, and up to 0.2 s when the next part of a long way was laid out.
+
+The building also came with the way that the real robot drove, 315 m, and with the 2018 scans of its
+lidar. Shown 1836 of those one after the other, with `scatter: Some(0.04)`, the navigator never took
+another way; it waited or recovered in 6, and stood still for a moment in 130 more. Of 12197 looks at where the real robot was 1 to 3 s later, it held the ground for
+taken in 67, and the map was shut there in 882 (7 %), since the real robot came closer to things
+than a disc of 0.66 m can. For that reason it has no place at the last goal either, which is
+why the last 182 scans were not shown.
+
+In the streets people had marked what is a kerb. Of points on kerbs the ground was called free at
+0 % in two streets and 3.8 % in another (the fourth has none marked), and at 0 % of the
+risers of stairs. Those 3.8 % are up to 8 cm high, where the limit was 6 cm: the points scatter
+by 3 cm in places there. Smoothing all of the ground by that called 14 % free, up to 12 cm high, so
+it is only done where the points scatter unless you ask for it. **Do so only where there are no
+kerbs.** Of the road 70 to 83 % was free; the rest is at its edges and near cars and
+posts. The settings were chosen while looking at these maps, so others may do worse.
+
+What went wrong in them at first and was put right: ways over the 3D map cut corners that the
+planner on the flat part does not cut, or passed closer to a step, so that the robot stopped
+half way at a place that it had been promised; and ground that scatters was seen as an obstacle by
+the lidar.
+
+The maps: [streets](https://zenodo.org/records/23724440) by Balado Frias, Díaz Vilariño, Arias and
+González-Jorge, and [building and garage](https://zenodo.org/records/23434551) from the paper on
+NavMap by Martín Rico and others, both CC BY 4.0. They are not part of this repository.
 
 ## In Gazebo, against all of Nav2
 

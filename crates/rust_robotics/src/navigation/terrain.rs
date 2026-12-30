@@ -301,14 +301,16 @@ impl TerrainNavigator {
     }
 
     /// Take in the points of a 3D sensor. What stands on the ground, or hangs so
-    /// low above it that the robot does not fit below, is an obstacle.
+    /// low above it that the robot does not fit below, is an obstacle. What is
+    /// hardly higher than a step or than the ground [scatters](SurfaceMap::scatter)
+    /// is not told from the ground.
     pub fn observe_points(&mut self, scan: &PointScan) {
         let s = scan.sensor;
         if ![s.x, s.y, s.z, scan.time].iter().all(|v| v.is_finite()) {
             return;
         }
         if let Some(leg) = &mut self.leg {
-            leg.observe(scan, &self.config);
+            leg.observe(scan, &self.config, self.map.scatter());
         }
         self.scan = Some(scan.clone());
     }
@@ -545,7 +547,7 @@ impl TerrainNavigator {
             switch: last.saturating_sub(overlap),
         };
         if let Some(scan) = &self.scan {
-            leg.observe(scan, &self.config);
+            leg.observe(scan, &self.config, self.map.scatter());
         }
         self.leg = Some(leg);
         Ok(())
@@ -579,11 +581,12 @@ impl TerrainNavigator {
 
 impl Leg {
     /// Hand a 3D scan on as a flat one.
-    fn observe(&mut self, scan: &PointScan, config: &TerrainConfig) {
+    fn observe(&mut self, scan: &PointScan, config: &TerrainConfig, scatter: f64) {
         let s = scan.sensor;
         let ground = &config.ground;
-        // Lower things are taken for ground: the wheels get over them.
-        let low = ground.max_step + ground.max_slope.tan() * ground.resolution;
+        // Lower things are taken for ground: the wheels get over them, or it is only
+        // the ground itself that scatters.
+        let low = ground.max_step + ground.max_slope.tan() * ground.resolution + scatter;
         let own = 0.5 * config.navigator.robot_radius;
         // The nearest obstacle and the furthest ground each way.
         let mut hits = [(f64::INFINITY, Point2D::origin()); DIRECTIONS];

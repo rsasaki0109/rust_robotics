@@ -4,11 +4,8 @@ use rust_robotics::navigation::terrain::{NoWay, SurfaceConfig, SurfaceId, Surfac
 use rust_robotics_core::Point3D;
 use web_time::Instant;
 
-/// Most cells and least points in each that has any, for one size of cells to be
-/// chosen.
-const CELLS: (f64, f64) = (1.6e6, 4.0);
-/// Points of even ground that scatter less need no smoothing \[m\].
-const SMOOTH: f64 = 0.02;
+/// Most cells for one size of them to be chosen.
+const CELLS: f64 = 1.6e6;
 /// Ups and downs that are smaller do not count \[m\].
 const UNEVEN: f64 = 0.15;
 /// Points that are no ground, in the picture.
@@ -50,22 +47,14 @@ impl Cloud {
             }
         }
         // Finer than usual only on demand.
-        let fits = |size: f64| {
+        let few = |size: f64| {
             let n = [0, 1].map(|k| ((high[k] - low[k]) / size).floor() + 1.0);
-            if n[0] * n[1] > CELLS.0 {
-                return false;
-            }
-            let mut filled = vec![false; (n[0] * n[1]) as usize];
-            for p in &self.points {
-                let [x, y] = [(p.x - low[0]) / size, (p.y - low[1]) / size].map(f64::floor);
-                filled[(y * n[0] + x) as usize] = true;
-            }
-            let filled = filled.iter().filter(|f| **f).count();
-            self.points.len() as f64 / filled as f64 >= CELLS.1
+            n[0] * n[1] <= CELLS
         };
-        let mut usual = sizes.iter().copied().filter(|s| *s >= 0.1);
+        let usual = sizes.iter().copied().filter(|s| *s >= 0.1 && few(*s));
+        let usual: Vec<f64> = usual.collect();
         let last = sizes[sizes.len() - 1];
-        usual.find(|s| fits(*s)).unwrap_or(last)
+        SurfaceMap::resolution_for(&self.points, &usual).unwrap_or(last)
     }
 }
 
@@ -170,21 +159,14 @@ impl Map {
             resolution: cell,
             // The points of larger cells are further apart.
             fill_gaps: 2.5 * cell,
-            scatter: 0.0,
+            scatter: None,
             ..limits
         };
         let made = SurfaceMap::from_points(cloud.points.iter().copied(), config);
-        let mut surfaces = made.map_err(|e| e.to_string())?;
-        // Rounded, as it is no more than an estimate.
-        let scatter = (100.0 * surfaces.scatter()).ceil() / 100.0;
-        if scatter > SMOOTH {
-            let scatter = scatter.min(0.4 * config.robot_height);
-            let config = SurfaceConfig { scatter, ..config };
-            surfaces = surfaces.with_config(config).map_err(|e| e.to_string())?;
-        }
+        let surfaces = made.map_err(|e| e.to_string())?;
         let every = (cloud.points.len() / 1_000_000).max(1);
         let some = cloud.points.iter().step_by(every);
-        let near = 0.05 + surfaces.config().scatter + 0.3 * cell;
+        let near = 0.05 + surfaces.scatter() + 0.3 * cell;
         let mut dots: Vec<Point3D> = some
             .filter(|p| surfaces.surface_at(**p, near).is_none())
             .copied()
@@ -208,6 +190,11 @@ impl Map {
         };
         map.sort_out();
         Ok(map)
+    }
+
+    /// What the ground is smoothed by \[m\].
+    pub fn scatter(&self) -> f64 {
+        self.surfaces.scatter()
     }
 
     pub fn config(&self) -> &SurfaceConfig {
@@ -276,13 +263,15 @@ impl Map {
         let first = map.surfaces()[from].position;
         let mut all = vec![from];
         seen[from] = true;
+        let inside = |n: SurfaceId| {
+            let p = map.surfaces()[n].position;
+            map.is_free(n) || (p.x - first.x).hypot(p.y - first.y) < near
+        };
         let mut next = 0;
         while let Some(&id) = all.get(next) {
             next += 1;
-            for n in map.neighbours(id) {
-                let p = map.surfaces()[n].position;
-                let begins = (p.x - first.x).hypot(p.y - first.y) < near;
-                if !seen[n] && (map.is_free(n) || begins) {
+            for n in map.neighbours(id, inside) {
+                if !seen[n] {
                     seen[n] = true;
                     all.push(n);
                 }

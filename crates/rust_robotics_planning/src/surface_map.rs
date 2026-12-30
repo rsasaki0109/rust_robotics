@@ -60,13 +60,17 @@ const SAME: f64 = 0.01;
 const ROUGH: f64 = 0.04;
 /// Least height of a step that is told from a slope \[m\].
 const STEP: f64 = 0.015;
+/// Points that scatter less need no smoothing, and what is measured as more than
+/// the second is taken for something else, such as plants \[m\].
+const SCATTER: (f64, f64) = (0.02, 0.1);
 /// No cell, no surface.
 const NONE: u32 = u32::MAX;
 
 /// What the robot can drive over, and how the points are taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceConfig {
-    /// Side of a cell \[m\]. Most cells need a point on each surface.
+    /// Side of a cell \[m\]. Most cells need a point on each surface, see
+    /// [`SurfaceMap::resolution_for`].
     pub resolution: f64,
     /// Radius of the robot \[m\].
     pub robot_radius: f64,
@@ -80,10 +84,14 @@ pub struct SurfaceConfig {
     /// sides, no further apart than this \[m\]. A hole that is not wider is
     /// not seen, so keep it below what the wheels get over.
     pub fill_gaps: f64,
-    /// How far the points of even ground scatter in height \[m\], which
-    /// [`SurfaceMap::scatter`] estimates. The ground is smoothed by that much, so
-    /// steps that are lower are not seen, whatever `max_step` is.
-    pub scatter: f64,
+    /// How far the points of even ground scatter in height \[m\], or `None` to
+    /// have it measured, which [`SurfaceMap::scatter`] tells. The ground is smoothed
+    /// by that much. If it was measured, only where the points do scatter, and steps
+    /// higher than `max_step` and the scatter together still end the ground: on a map
+    /// that is rough all over it may fall into parts. If it is given, all of the map
+    /// is smoothed, which joins those, but kerbs of some centimetres more than
+    /// `max_step` can pass for ramps. So give it only where there are none.
+    pub scatter: Option<f64>,
 }
 
 impl Default for SurfaceConfig {
@@ -95,7 +103,7 @@ impl Default for SurfaceConfig {
             max_step: 0.04,
             max_slope: 15f64.to_radians(),
             fill_gaps: 0.25,
-            scatter: 0.0,
+            scatter: None,
         }
     }
 }
@@ -114,7 +122,7 @@ impl SurfaceConfig {
         for (name, value) in [
             ("max_step", self.max_step),
             ("fill_gaps", self.fill_gaps),
-            ("scatter", self.scatter),
+            ("scatter", self.scatter.unwrap_or(0.0)),
         ] {
             if !(value.is_finite() && value >= 0.0) {
                 return Err(invalid(format!("{name} must be finite and not negative")));
@@ -125,7 +133,7 @@ impl SurfaceConfig {
                 "max_slope must be above 0 and below 1.5 rad".into(),
             ));
         }
-        if self.scatter >= 0.5 * self.robot_height {
+        if self.scatter.unwrap_or(0.0) >= 0.5 * self.robot_height {
             return Err(invalid(
                 "scatter must be less than half of robot_height".into(),
             ));
@@ -156,6 +164,10 @@ pub type SurfaceId = usize;
 #[derive(Debug, Clone)]
 pub struct SurfaceMap {
     config: SurfaceConfig,
+    /// What the ground is smoothed by.
+    scatter: f64,
+    /// What was measured, if it was.
+    measured: Option<f64>,
     origin: Point2D,
     width: usize,
     height: usize,
@@ -180,13 +192,16 @@ impl SurfaceMap {
         config: SurfaceConfig,
     ) -> RoboticsResult<Self> {
         config.validate()?;
-        let mut points: Vec<[f64; 3]> = points
+        let points: Vec<[f64; 3]> = points
             .into_iter()
             .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
             .map(|p| [p.x, p.y, p.z])
             .collect();
         if points.is_empty() {
             return Err(invalid("there are no points".into()));
+        }
+        if points.len() >= NONE as usize {
+            return Err(invalid("there are too many points".into()));
         }
         let res = config.resolution;
         let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -212,28 +227,69 @@ impl SurfaceMap {
             let y = ((p[1] - origin[1]) / res) as usize;
             y.min(height - 1) * width + x.min(width - 1)
         };
-        points.sort_unstable_by(|a, b| cell(a).cmp(&cell(b)).then(a[2].total_cmp(&b[2])));
+        // Heights only, those of each cell together and upwards.
+        let mut ends = vec![0u32; width * height + 1];
+        for p in &points {
+            ends[cell(p) + 1] += 1;
+        }
+        for i in 0..width * height {
+            ends[i + 1] += ends[i];
+        }
+        let mut heights = vec![0.0; points.len()];
+        let mut free = ends.clone();
+        for p in &points {
+            let at = &mut free[cell(p)];
+            heights[*at as usize] = p[2];
+            *at += 1;
+        }
+        drop((points, free));
 
         let mut first_seen = vec![0; width * height + 1];
         let mut seen: Vec<(f32, u32)> = Vec::new();
-        for column in points.chunk_by(|a, b| cell(a) == cell(b)) {
-            let before = seen.len();
+        for (at, ends) in ends.windows(2).enumerate() {
+            let column = &mut heights[ends[0] as usize..ends[1] as usize];
+            column.sort_unstable_by(f64::total_cmp);
             let mut from = 0;
             for k in 1..=column.len() {
-                if k == column.len() || column[k][2] - column[from][2] > SAME {
-                    let sum: f64 = column[from..k].iter().map(|p| p[2]).sum();
+                if k == column.len() || column[k] - column[from] > SAME {
+                    let sum: f64 = column[from..k].iter().sum();
                     seen.push(((sum / (k - from) as f64) as f32, (k - from) as u32));
                     from = k;
                 }
             }
-            first_seen[cell(&column[0]) + 1] = (seen.len() - before) as u32;
+            first_seen[at + 1] = seen.len() as u32;
         }
-        for i in 0..width * height {
-            first_seen[i + 1] += first_seen[i];
-        }
-        drop(points);
+        drop((heights, ends));
+        let size = (width, height);
         let origin = Point2D::new(origin[0], origin[1]);
-        Self::build(config, origin, (width, height), first_seen, seen)
+        Self::smoothed(config, None, origin, size, first_seen, seen)
+    }
+
+    /// The first of these sizes of cells, fine ones first, that suits a map: most of
+    /// its cells need some points, or the ground falls into holes. The last one, if
+    /// none does. For [`SurfaceConfig::resolution`].
+    pub fn resolution_for(points: &[Point3D], sizes: &[f64]) -> Option<f64> {
+        /// Points for each cell that has any.
+        const EACH: f64 = 4.0;
+        let fits = |size: f64| {
+            let cell = |v: f64| (v / size).floor() as i64;
+            let mut filled = HashSet::new();
+            let mut last = None;
+            for p in points {
+                // Those of one scan often lie next to one another.
+                let at = Some((cell(p.x), cell(p.y)));
+                if at != last {
+                    filled.extend(at);
+                    last = at;
+                    if filled.len() as f64 * EACH > points.len() as f64 {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let found = sizes.iter().copied().find(|size| fits(*size));
+        found.or(sizes.last().copied())
     }
 
     /// The same points for other limits, or another robot. The resolution has to
@@ -244,11 +300,49 @@ impl SurfaceMap {
             return Err(invalid("the resolution cannot be changed".into()));
         }
         let (first, seen) = (self.first_seen.clone(), self.seen.clone());
-        Self::build(config, self.origin, (self.width, self.height), first, seen)
+        let size = (self.width, self.height);
+        Self::smoothed(config, self.measured, self.origin, size, first, seen)
     }
 
-    fn build(
+    fn smoothed(
         config: SurfaceConfig,
+        measured: Option<f64>,
+        origin: Point2D,
+        size: (usize, usize),
+        first_seen: Vec<u32>,
+        seen: Vec<(f32, u32)>,
+    ) -> RoboticsResult<Self> {
+        let most = 0.4 * config.robot_height;
+        let mut measured = measured;
+        let given = config.scatter.or(measured.map(|m| m.min(most)));
+        let start = given.unwrap_or(0.0);
+        let mut map = Self::spread_out(config, start, origin, size, first_seen, seen)?;
+        if given.is_none() {
+            // No more than an estimate, so in whole centimetres.
+            let found = (100.0 * map.measure_scatter()).ceil() / 100.0;
+            let found = if found > SCATTER.0 { found } else { 0.0 }.min(SCATTER.1);
+            measured = Some(found);
+            if found > 0.0 {
+                let (first, seen) = (map.first_seen, map.seen);
+                map = Self::spread_out(config, found.min(most), origin, size, first, seen)?;
+            }
+        }
+        map.measured = measured;
+        let rough: Vec<f64> = map.surfaces.iter().map(|s| s.position.z).collect();
+        let around = map.smooth();
+        map.join();
+        if config.scatter.is_none() {
+            map.part_at_steps(&rough, &around);
+        }
+        map.measure_slopes();
+        map.measure_edges();
+        Ok(map)
+    }
+
+    /// The ground in each cell, not joined yet.
+    fn spread_out(
+        config: SurfaceConfig,
+        scatter: f64,
         origin: Point2D,
         (width, height): (usize, usize),
         first_seen: Vec<u32>,
@@ -261,10 +355,10 @@ impl SurfaceMap {
             let column = &seen[ends[0] as usize..ends[1] as usize];
             if !column.is_empty() {
                 let z = column.iter().map(|p| f64::from(p.0)).collect();
-                columns.push((at, ground(column, &config), z));
+                columns.push((at, ground(column, &config, scatter), z));
             }
         }
-        fill_gaps(&mut columns, width, height, &config);
+        fill_gaps(&mut columns, width, height, &config, scatter);
 
         let mut first = vec![0; width * height + 1];
         let (mut cells, mut surfaces) = (Vec::new(), Vec::new());
@@ -289,8 +383,10 @@ impl SurfaceMap {
         for i in 0..width * height {
             first[i + 1] += first[i];
         }
-        let mut map = Self {
+        Ok(Self {
             config,
+            scatter,
+            measured: None,
             origin,
             width,
             height,
@@ -300,12 +396,7 @@ impl SurfaceMap {
             cells,
             next: vec![[NONE; 8]; surfaces.len()],
             surfaces,
-        };
-        map.smooth();
-        map.join();
-        map.measure_slopes();
-        map.measure_edges();
-        Ok(map)
+        })
     }
 
     /// What it was made with.
@@ -343,10 +434,18 @@ impl SurfaceMap {
         self.surfaces[id].to_edge >= self.config.robot_radius
     }
 
-    /// The surfaces joined to this one.
-    pub fn neighbours(&self, id: SurfaceId) -> impl Iterator<Item = SurfaceId> + '_ {
-        let all = self.next[id].iter().filter(|n| **n != NONE);
-        all.map(|n| *n as usize)
+    /// The surfaces joined to this one that the robot can go on to, if it can be on
+    /// those that are `inside`. It does not cut the corner between two of them.
+    pub fn neighbours(
+        &self,
+        id: SurfaceId,
+        inside: impl Fn(SurfaceId) -> bool,
+    ) -> impl Iterator<Item = SurfaceId> {
+        let next = self.next[id];
+        let open = next.map(|n| n != NONE && inside(n as usize));
+        (0..8)
+            .filter(move |k| open[*k] && (k % 2 == 0 || open[k - 1] && open[(k + 1) % 8]))
+            .map(move |k| next[k] as usize)
     }
 
     /// The way from one place on the ground to another. See
@@ -404,8 +503,8 @@ impl SurfaceMap {
                 continue;
             }
             let so_far = best[id].0;
-            for n in self.neighbours(id) {
-                if done[n] || !inside(n) {
+            for n in self.neighbours(id, &inside) {
+                if done[n] {
                     continue;
                 }
                 let s = &self.surfaces[n];
@@ -433,9 +532,10 @@ impl SurfaceMap {
     /// nothing else is in its cell.
     pub fn sheet(&self, way: &[SurfaceId], margin: f64, reach: f64) -> Sheet {
         let mut taken: HashMap<u32, usize> = HashMap::new();
+        let mut marks = Marks::new(self.surfaces.len());
         let mut steps = 0;
         'way: for &id in way {
-            let ball = self.spread(&[id], margin);
+            let ball = self.ball(id, margin, |_, _| false, Some(&mut marks));
             for (n, _) in &ball {
                 if taken.get(&self.cells[*n]).is_some_and(|other| other != n) {
                     break 'way;
@@ -542,19 +642,27 @@ impl SurfaceMap {
         (0..4).filter_map(move |k| Some([near(k)?, near(k + 4)?]))
     }
 
-    /// Take out what the points scatter. Steps that are higher stay sharp.
-    fn smooth(&mut self) {
+    /// Take out what the points scatter, and return how much that is around each
+    /// surface. Steps that are higher stay sharp.
+    fn smooth(&mut self) -> Vec<f64> {
         /// So often: the more, the wider.
         const TIMES: usize = 4;
-        if self.config.scatter == 0.0 {
-            return;
+        if self.scatter == 0.0 {
+            return vec![0.0; self.surfaces.len()];
         }
         let rise = self.config.max_slope.tan() * self.config.resolution;
+        let scatter = match self.config.scatter {
+            Some(_) => vec![self.scatter; self.surfaces.len()],
+            None => self.scatter_around(),
+        };
         for _ in 0..TIMES {
             let smooth: Vec<f64> = (0..self.surfaces.len())
                 .map(|id| {
                     // In pairs, or the edge of a slope would sink.
-                    let pairs = self.beside(id, self.config.scatter + rise);
+                    if scatter[id] == 0.0 {
+                        return self.surfaces[id].position.z;
+                    }
+                    let pairs = self.beside(id, scatter[id] + rise);
                     let (sum, n) = pairs.fold((0.0, 0.0), |(s, n), [a, b]| (s + a + b, n + 2.0));
                     (self.surfaces[id].position.z + sum) / (1.0 + n)
                 })
@@ -563,24 +671,121 @@ impl SurfaceMap {
                 surface.position.z = z;
             }
         }
+        scatter
     }
 
-    /// An estimate of how far the points of even ground scatter in height, for
-    /// [`SurfaceConfig::scatter`] \[m\]: nine out of ten cells are that close to
-    /// the mean of two at their sides. Ask a map that was made without any.
-    pub fn scatter(&self) -> f64 {
-        let mut off: Vec<f64> = (0..self.surfaces.len())
-            .flat_map(|id| {
-                let z = self.surfaces[id].position.z;
-                self.beside(id, 0.15)
-                    .map(move |[a, b]| (0.5 * (a + b) - z).abs())
-            })
-            .collect();
-        let at = off.len() * 9 / 10;
-        if off.is_empty() {
-            return 0.0;
+    /// Smoothing makes ramps of steps too. So those are looked for in the heights from
+    /// before: what one side is higher than the other, less what a slope would be.
+    fn part_at_steps(&mut self, rough: &[f64], scatter: &[f64]) {
+        /// Cells on each side of a step.
+        const SIDE: usize = 3;
+        if self.scatter == 0.0 {
+            return;
         }
-        *off.select_nth_unstable_by(at, f64::total_cmp).1
+        let go =
+            |id: usize, k: usize| Some(self.next[id][k] as usize).filter(|n| *n != NONE as usize);
+        let mut high = Vec::new();
+        for k in [0, 2] {
+            // Along the step nothing changes, so that all this scatters less.
+            let level: Vec<f64> = (0..self.surfaces.len())
+                .map(|id| {
+                    let beside = [k + 2, (k + 6) % 8].into_iter().filter_map(|k| go(id, k));
+                    let (sum, n) =
+                        beside.fold((rough[id], 1.0), |(s, n), id| (s + rough[id], n + 1.0));
+                    sum / n
+                })
+                .collect();
+            // Mean and slope of one side, away from here.
+            let side = |id: usize, k: usize| {
+                let (mut at, mut z) = (id, [0.0; SIDE]);
+                for z in &mut z {
+                    at = go(at, k)?;
+                    *z = level[at];
+                }
+                let slope = (z[SIDE - 1] - z[0]) / (SIDE - 1) as f64;
+                Some((z.iter().sum::<f64>() / SIDE as f64, slope))
+            };
+            for (id, scatter) in scatter.iter().enumerate().filter(|(_, s)| **s > 0.0) {
+                let (Some(a), Some(b)) = (side(id, k), side(id, k + 4)) else {
+                    continue;
+                };
+                let rise = a.0 - b.0 - (SIDE + 1) as f64 * 0.5 * (a.1 - b.1);
+                if rise.abs() > self.config.max_step + scatter {
+                    high.push((id, k));
+                }
+            }
+        }
+        for (id, k) in high {
+            for k in [k, k + 4] {
+                let n = std::mem::replace(&mut self.next[id][k], NONE);
+                if n != NONE {
+                    self.next[n as usize][(k + 4) % 8] = NONE;
+                }
+            }
+        }
+    }
+
+    /// How far the points of even ground scatter in height \[m\], as it was
+    /// [given](SurfaceConfig::scatter) or measured. The ground is smoothed by that.
+    pub fn scatter(&self) -> f64 {
+        self.scatter
+    }
+
+    /// Nine out of ten cells are that close to the mean of two at their sides.
+    fn measure_scatter(&self) -> f64 {
+        let mut off: Vec<f64> = (0..self.surfaces.len())
+            .filter_map(|id| self.unevenness(id))
+            .collect();
+        nine_of_ten(&mut off)
+    }
+
+    /// How far a cell is off the mean of two at its sides. The edge of a step is
+    /// straight, so along it cells are even: what counts is the least of all
+    /// directions, and that is so much less for points that scatter.
+    fn unevenness(&self, id: SurfaceId) -> Option<f64> {
+        const LEAST: f64 = 1.83;
+        let z = self.surfaces[id].position.z;
+        let (n, off) = self
+            .beside(id, 0.15)
+            .map(|[a, b]| (0.5 * (a + b) - z).abs())
+            .fold((0, f64::INFINITY), |(n, least), v| (n + 1, least.min(v)));
+        (n == 4).then_some(LEAST * off)
+    }
+
+    /// The same for the ground around each surface. Where it is even nothing has to
+    /// be smoothed, and kerbs stay what they are, however rough it is elsewhere.
+    fn scatter_around(&self) -> Vec<f64> {
+        /// Side of the blocks, of which one and those around it count \[m\].
+        const BLOCK: f64 = 0.8;
+        let block = |id: usize| {
+            let p = self.surfaces[id].position;
+            [p.x, p.y, p.z].map(|v| (v / BLOCK).floor() as i64)
+        };
+        let mut blocks: HashMap<[i64; 3], (Vec<f64>, f64)> = HashMap::new();
+        for id in 0..self.surfaces.len() {
+            let all = &mut blocks.entry(block(id)).or_default().0;
+            all.extend(self.unevenness(id));
+        }
+        let keys: Vec<_> = blocks.keys().copied().collect();
+        let mut near = Vec::new();
+        for [x, y, z] in keys {
+            near.clear();
+            for k in 0..27 {
+                let other = [x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1];
+                near.extend(blocks.get(&other).into_iter().flat_map(|b| &b.0));
+            }
+            let found = nine_of_ten(&mut near);
+            if let Some(block) = blocks.get_mut(&[x, y, z]) {
+                let least = SCATTER.0;
+                block.1 = if found > least {
+                    found.min(self.scatter)
+                } else {
+                    0.0
+                };
+            }
+        }
+        let all = 0..self.surfaces.len();
+        all.map(|id| blocks[&block(id)].1).collect()
     }
 
     /// Join each surface to those that the wheels get to from it.
@@ -723,6 +928,43 @@ impl SurfaceMap {
         }
     }
 
+    /// Numbers that are the same for surfaces that the ground joins.
+    fn parts(&self) -> Vec<u32> {
+        let mut parts = vec![NONE; self.surfaces.len()];
+        let mut open = Vec::new();
+        for first in 0..self.surfaces.len() {
+            if parts[first] != NONE {
+                continue;
+            }
+            parts[first] = first as u32;
+            open.push(first);
+            while let Some(id) = open.pop() {
+                for n in self.next[id].into_iter().filter(|n| *n != NONE) {
+                    if parts[n as usize] == NONE {
+                        parts[n as usize] = first as u32;
+                        open.push(n as usize);
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    /// Whether there is ground next to this that is only joined to it by a way
+    /// round. A [`Sheet`] closes both cells then, and there has to be a way on it too.
+    fn is_at_drop(&self, id: SurfaceId, parts: &[u32]) -> bool {
+        let z = self.surfaces[id].position.z;
+        (0..8).step_by(2).any(|k| {
+            let (dx, dy) = AROUND[k];
+            let other = (self.cells[id] as i64 + dy * self.width as i64 + dx) as usize;
+            self.next[id][k] == NONE
+                && self.stack(other).any(|n| {
+                    parts[n] == parts[id]
+                        && (self.surfaces[n].position.z - z).abs() < self.config.robot_height
+                })
+        })
+    }
+
     /// How far it is to where the ground ends.
     fn measure_edges(&mut self) {
         let res = self.config.resolution;
@@ -730,6 +972,7 @@ impl SurfaceMap {
         // Beyond the last cell of ground, that is where the next one would be.
         let mut open = BinaryHeap::new();
         let mut from: Vec<Option<Point2D>> = vec![None; self.surfaces.len()];
+        let parts = self.parts();
         for (id, from) in from.iter_mut().enumerate() {
             let p = self.surfaces[id].position;
             let steep = self.surfaces[id].slope > self.config.max_slope;
@@ -737,7 +980,8 @@ impl SurfaceMap {
                 let (dx, dy) = AROUND[k];
                 Point2D::new(p.x + dx as f64 * res, p.y + dy as f64 * res)
             });
-            for end in ends.chain(steep.then_some(Point2D::new(p.x, p.y))) {
+            let here = steep || self.is_at_drop(id, &parts);
+            for end in ends.chain(here.then_some(Point2D::new(p.x, p.y))) {
                 let away = (end.x - p.x).hypot(end.y - p.y);
                 if away < self.surfaces[id].to_edge {
                     self.surfaces[id].to_edge = away;
@@ -819,31 +1063,27 @@ impl SurfaceMap {
 
     /// The ground within `reach` of these, going over the ground, nearest first.
     fn spread(&self, from: &[SurfaceId], reach: f64) -> Vec<(SurfaceId, f64)> {
-        let mut best: HashMap<usize, f64> = from.iter().map(|id| (*id, 0.0)).collect();
+        let mut best = Best::new(from, self.surfaces.len());
         let mut open: BinaryHeap<_> = from
             .iter()
             .map(|id| (Reverse(OrderedFloat(0.0)), *id))
             .collect();
         let mut all = Vec::new();
         while let Some((Reverse(away), id)) = open.pop() {
-            if away.0 > best[&id] {
+            if away.0 > *best.at(id) {
                 continue;
             }
             all.push((id, away.0));
             for (k, n) in self.next[id].iter().enumerate() {
-                let further = away.0
-                    + self.config.resolution
-                        * if k % 2 == 0 {
-                            1.0
-                        } else {
-                            std::f64::consts::SQRT_2
-                        };
+                let further =
+                    away.0 + self.config.resolution * [1.0, std::f64::consts::SQRT_2][k % 2];
                 let n = *n as usize;
                 if n == NONE as usize || further > reach {
                     continue;
                 }
-                if best.get(&n).map_or(true, |b| further < *b) {
-                    best.insert(n, further);
+                let best = best.at(n);
+                if further < *best {
+                    *best = further;
                     open.push((Reverse(OrderedFloat(further)), n));
                 }
             }
@@ -884,6 +1124,34 @@ impl Marks {
     fn get(&self, id: SurfaceId) -> Option<usize> {
         let (list, at) = self.at[id];
         (list == self.list).then_some(at as usize)
+    }
+}
+
+/// The shortest distance to each surface so far.
+enum Best {
+    Few(HashMap<SurfaceId, f64>),
+    /// For all of the map: faster, if it is not for a few of them only.
+    All(Vec<f64>),
+}
+
+impl Best {
+    fn new(from: &[SurfaceId], surfaces: usize) -> Self {
+        let mut best = if from.len() > 256 {
+            Self::All(vec![f64::INFINITY; surfaces])
+        } else {
+            Self::Few(HashMap::new())
+        };
+        for id in from {
+            *best.at(*id) = 0.0;
+        }
+        best
+    }
+
+    fn at(&mut self, id: SurfaceId) -> &mut f64 {
+        match self {
+            Self::Few(best) => best.entry(id).or_insert(f64::INFINITY),
+            Self::All(best) => &mut best[id],
+        }
     }
 }
 
@@ -931,9 +1199,18 @@ impl Sheet {
     }
 }
 
+/// The value that nine out of ten are below, or 0 without any.
+fn nine_of_ten(all: &mut [f64]) -> f64 {
+    let at = all.len() * 9 / 10;
+    if all.is_empty() {
+        return 0.0;
+    }
+    *all.select_nth_unstable_by(at, f64::total_cmp).1
+}
+
 /// Heights in one cell, upwards, that have room for the robot above.
-fn ground(seen: &[(f32, u32)], config: &SurfaceConfig) -> Vec<f64> {
-    let same = config.max_step.min(ROUGH).max(config.scatter);
+fn ground(seen: &[(f32, u32)], config: &SurfaceConfig, scatter: f64) -> Vec<f64> {
+    let same = config.max_step.min(ROUGH).max(scatter);
     let mut found = Vec::new();
     for (i, (top, _)) in seen.iter().enumerate() {
         let top = f64::from(*top);
@@ -961,6 +1238,7 @@ fn fill_gaps(
     width: usize,
     height: usize,
     config: &SurfaceConfig,
+    scatter: f64,
 ) {
     let most = (config.fill_gaps / config.resolution).round() as i64;
     if most < 1 {
@@ -991,8 +1269,7 @@ fn fill_gaps(
         // Something is there already, on the ground or in the robot's way.
         let taken = |z: f64, new: &[f64]| {
             let near = |v: &f64| {
-                *v > z - 2.0 * config.max_step - config.scatter - rise
-                    && *v < z + config.robot_height
+                *v > z - 2.0 * config.max_step - scatter - rise && *v < z + config.robot_height
             };
             here.iter().any(near) || new.iter().any(near)
         };
@@ -1004,7 +1281,7 @@ fn fill_gaps(
                         for &zb in look(k + 4, b) {
                             let far = (a + b) as f64;
                             let z = (za * b as f64 + zb * a as f64) / far;
-                            if (za - zb).abs() <= config.max_step + config.scatter + rise * far
+                            if (za - zb).abs() <= config.max_step + scatter + rise * far
                                 && !taken(z, &new)
                             {
                                 new.push(z);
@@ -1202,6 +1479,72 @@ mod tests {
         assert!(most > 2.6, "{most}");
     }
 
+    /// What drives there is not let through either.
+    #[test]
+    fn cuts_no_corner() {
+        let small = SurfaceConfig {
+            robot_radius: 0.05,
+            fill_gaps: 0.0,
+            ..Default::default()
+        };
+        let way = |over: f64| {
+            let mut points = Vec::new();
+            plane(&mut points, (0.0, 1.0 + over), (0.0, 1.0), |_, _| 0.0);
+            plane(&mut points, (1.0, 2.0), (1.0, 2.0), |_, _| 0.0);
+            let map = SurfaceMap::from_points(points, small).unwrap();
+            map.plan(Point3D::new(0.5, 0.5, 0.0), Point3D::new(1.5, 1.5, 0.0))
+        };
+        assert!(way(0.0).is_err());
+        assert!(way(0.3).is_ok());
+    }
+
+    /// A sheet closes the cells on both sides of a step.
+    #[test]
+    fn finds_ways_that_are_open_on_the_sheet() {
+        let mut points = Vec::new();
+        // 0.1 m up, beside a ramp to there.
+        let ramp = |x: f64, y: f64| {
+            if y > 2.0 {
+                0.1
+            } else {
+                0.1 * (x / 2.0).min(1.0)
+            }
+        };
+        plane(&mut points, (0.0, 6.0), (0.0, 2.0), ramp);
+        plane(&mut points, (0.0, 6.0), (2.0, 4.0), ramp);
+        let map = SurfaceMap::from_points(points, SurfaceConfig::default()).unwrap();
+        let at = |x, y, z| map.surfaces()[map.surface_at(Point3D::new(x, y, z), 0.3).unwrap()];
+        assert_eq!(at(0.15, 1.95, 0.0).to_edge, 0.0);
+        assert_eq!(at(0.15, 2.05, 0.1).to_edge, 0.0);
+        let way = map
+            .plan_around(
+                Point3D::new(0.5, 1.0, 0.0),
+                Point3D::new(0.5, 3.0, 0.1),
+                &HashSet::new(),
+            )
+            .unwrap();
+        let sheet = map.sheet(&way, 1.0, 3.0);
+        for id in &way {
+            let p = map.surfaces()[*id].position;
+            let r = map.config().robot_radius;
+            for (dx, dy) in [(0.0, 0.0), (0.0, r), (0.0, -r), (r, 0.0), (-r, 0.0)] {
+                let cell = sheet.cell_at(p.x + dx, p.y + dy).unwrap();
+                assert!(!sheet.closed()[cell], "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn finds_the_size_of_cells() {
+        // 100 points for a square metre.
+        let grid = |k: i32| Point3D::new(f64::from(k % 50) * 0.1, f64::from(k / 50) * 0.1, 0.0);
+        let points: Vec<Point3D> = (0..2500).map(grid).collect();
+        let size = |sizes: &[f64]| SurfaceMap::resolution_for(&points, sizes);
+        assert_eq!(size(&[0.1, 0.15, 0.25, 0.4]), Some(0.25));
+        assert_eq!(size(&[0.05, 0.1]), Some(0.1));
+        assert_eq!(size(&[]), None);
+    }
+
     /// As in maps that were made while driving: even ground is some centimetres
     /// thick there.
     #[test]
@@ -1222,17 +1565,21 @@ mod tests {
         plane(&mut points, (0.0, 15.0), (0.0, 3.0), |x, _| {
             ground(x) + noise()
         });
-        let raw = SurfaceMap::from_points(points, SurfaceConfig::default()).unwrap();
-        let (from, on_top) = (Point3D::new(1.0, 1.5, 0.0), Point3D::new(10.0, 1.5, 0.7));
-        assert!(raw.plan(from, on_top).is_err());
-        let scatter = raw.scatter();
-        assert!((0.015..0.07).contains(&scatter), "{scatter}");
         let config = SurfaceConfig {
-            scatter,
+            scatter: Some(0.0),
             ..Default::default()
         };
-        let map = raw.with_config(config).unwrap();
-        assert!(map.scatter() < 0.5 * scatter, "{}", map.scatter());
+        let raw = SurfaceMap::from_points(points.clone(), config).unwrap();
+        let (from, on_top) = (Point3D::new(1.0, 1.5, 0.0), Point3D::new(10.0, 1.5, 0.7));
+        assert!(raw.plan(from, on_top).is_err());
+        // Without being told, also for another robot.
+        let map = SurfaceMap::from_points(points, SurfaceConfig::default()).unwrap();
+        let scatter = map.scatter();
+        assert!((0.03..0.07).contains(&scatter), "{scatter}");
+        assert!(map.measure_scatter() < 0.5 * scatter);
+        assert_eq!(map.with_config(config).unwrap().scatter(), 0.0);
+        let map = raw.with_config(SurfaceConfig::default()).unwrap();
+        assert_eq!(map.scatter(), scatter);
         let way = map.plan(from, on_top).unwrap();
         for p in &way {
             // Within what it was smoothed by; the points on top were taken.
@@ -1241,12 +1588,39 @@ mod tests {
         assert!(map.plan(from, Point3D::new(13.5, 1.5, 0.9)).is_err());
 
         // Ground that is even needs none.
-        assert!(bridge(0.2).scatter() < 0.005);
+        assert_eq!(bridge(0.2).scatter(), 0.0);
         let thick = SurfaceConfig {
-            scatter: 0.3,
+            scatter: Some(0.3),
             ..Default::default()
         };
         assert!(raw.with_config(thick).is_err());
+    }
+
+    /// Rough ground at one place must not make a ramp of a kerb at another.
+    #[test]
+    fn a_kerb_stays_one_if_it_is_rough_elsewhere() {
+        let mut state = 7u64;
+        let mut noise = |by: f64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            by * ((state >> 33) as f64 / (1u64 << 31) as f64 - 0.5)
+        };
+        // Up by 0.09 m on even ground, where the edge lies inside of a cell.
+        let mut points = Vec::new();
+        plane(&mut points, (0.0, 12.0), (0.0, 4.0), |x, _| {
+            let kerb = if x < 9.05 { 0.0 } else { 0.09 };
+            kerb + noise(if x < 7.0 { 0.16 } else { 0.01 })
+        });
+        let (from, to) = (Point3D::new(8.0, 2.0, 0.0), Point3D::new(11.0, 2.0, 0.09));
+        let map = SurfaceMap::from_points(
+            points,
+            SurfaceConfig {
+                max_step: 0.06,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(map.scatter() > 0.03);
+        assert!(map.plan(from, to).is_err());
     }
 
     #[test]
