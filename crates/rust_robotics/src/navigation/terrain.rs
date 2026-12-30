@@ -59,7 +59,7 @@ use std::fmt;
 use super::*;
 use rust_robotics_core::Point3D;
 pub use rust_robotics_planning::surface_map::{
-    Limit, NoWay, Sheet, Shortfall, Surface, SurfaceConfig, SurfaceId, SurfaceMap,
+    Limit, MapFault, NoWay, Sheet, Shortfall, Surface, SurfaceConfig, SurfaceId, SurfaceMap,
 };
 
 /// Ground this far around the way is surely on the sheet \[m\], and if it can be
@@ -217,6 +217,8 @@ pub struct TerrainExplanation {
     /// What is wrong with the way over the ground, if there is none. All of it
     /// has to be put right.
     pub ground: Vec<NoWay>,
+    /// What the map may have to do with that. Any one of these is enough instead.
+    pub map: Vec<MapFault>,
     /// What is wrong with driving there: sensors, pose, base, and what stands
     /// around on the present sheet. Its places are seen from above.
     pub driving: Option<explain::Explanation>,
@@ -226,6 +228,9 @@ impl fmt::Display for TerrainExplanation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (k, no_way) in self.ground.iter().enumerate() {
             write!(f, "{}{no_way}", if k == 0 { "" } else { "\n" })?;
+        }
+        for fault in &self.map {
+            write!(f, "\n{fault}")?;
         }
         match &self.driving {
             Some(driving) if self.ground.is_empty() => write!(f, "{driving}"),
@@ -411,9 +416,9 @@ impl TerrainNavigator {
         &self.map
     }
 
-    /// Take other limits for the ground, such as those of [`NoWay::Limits`], and
-    /// another radius with them. The robot has to be able to do that. The goal is
-    /// dropped.
+    /// Take other limits for the ground, such as those of [`NoWay::Limits`] or of a
+    /// [`MapFault`], and another radius with them. The robot has to be able to do that.
+    /// The goal is dropped.
     pub fn set_ground(&mut self, ground: SurfaceConfig) -> RoboticsResult<()> {
         let mut navigator = self.config.navigator.clone();
         if ground.robot_radius != self.config.ground.robot_radius {
@@ -440,9 +445,14 @@ impl TerrainNavigator {
         });
         // On ground that it cannot leave, the sheet has nothing to add.
         let seen = ground.iter().all(|w| matches!(w, NoWay::Taken { .. }));
+        let map = match ends {
+            Some((from, to)) if !seen => self.map.faults(from, to),
+            _ => vec![],
+        };
         let leg = self.leg.as_ref().filter(|_| seen);
         TerrainExplanation {
             ground,
+            map,
             driving: leg.map(|leg| leg.navigator.explain()),
         }
     }

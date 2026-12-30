@@ -10,7 +10,8 @@
 //!
 //! `MAP ground OUT.txt` writes the ground that is free for the robot. `CELL=0.2` before
 //! the command sets the size of the cells, which else suits the map, and `SCATTER=0.04`
-//! has all of the ground smoothed, for maps of places without kerbs.
+//! has all of the ground smoothed, for maps of places without kerbs. With `TRY=1` a drive
+//! without a way is made again with what is said to help against a rough or patchy map.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -157,7 +158,11 @@ fn main() -> Result<()> {
         navigator.map().scatter(),
     );
     match (what.as_str(), rest) {
-        ("drive", [from, to]) => drive(navigator, &Room::new(&points), place(from)?, place(to)?),
+        ("drive", [from, to]) => {
+            let (from, to, mut navigator) = (place(from)?, place(to)?, navigator);
+            let help = std::env::var_os("TRY").is_some();
+            drive(&mut navigator, &Room::new(&points), from, to, help)
+        }
         ("ground", [out]) => {
             let map = navigator.map();
             let all = map.surfaces().iter().enumerate();
@@ -184,8 +189,15 @@ fn place(text: &str) -> Result<Point3D> {
     Ok(Point3D::new(x, y, z))
 }
 
-/// In a simulation whose lidar sees the points of the map.
-fn drive(mut navigator: TerrainNavigator, room: &Room, from: Point3D, to: Point3D) -> Result<()> {
+/// In a simulation whose lidar sees the points of the map. If there is no way, it may
+/// `help` to take the map otherwise.
+fn drive(
+    navigator: &mut TerrainNavigator,
+    room: &Room,
+    from: Point3D,
+    to: Point3D,
+    help: bool,
+) -> Result<()> {
     if let Err(e) = navigator.set_goal(TerrainGoal::position(to.x, to.y, to.z)) {
         for why in navigator.map().why_not(from, to, &Default::default()) {
             println!("{why}");
@@ -255,7 +267,13 @@ fn drive(mut navigator: TerrainNavigator, room: &Room, from: Point3D, to: Point3
                 1e3 * longest
             );
             if update.status == NavigationStatus::Failed {
-                println!("{}", navigator.explain());
+                let why = navigator.explain();
+                println!("{why}");
+                for fault in why.map.iter().filter(|_| help) {
+                    println!("with that:");
+                    navigator.set_ground(*fault.config())?;
+                    drive(navigator, room, from, to, false)?;
+                }
             }
             break;
         }

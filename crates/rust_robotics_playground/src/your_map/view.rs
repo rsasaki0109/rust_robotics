@@ -3,7 +3,7 @@
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use nalgebra::Isometry3;
 use rust_robotics::manipulation::robot_model::Geometry;
-use rust_robotics::navigation::terrain::NoWay;
+use rust_robotics::navigation::terrain::{MapFault, NoWay};
 use rust_robotics_core::Point3D;
 
 use super::map::{Kind, Map};
@@ -73,7 +73,7 @@ fn point(p: Point3D) -> Point {
 }
 
 /// Worst places of what is in the way.
-fn marks(why: &[NoWay]) -> Vec<(Point3D, String)> {
+fn marks(why: &[NoWay], faults: &[MapFault]) -> Vec<(Point3D, String)> {
     let mut marks = Vec::new();
     for no_way in why {
         match no_way {
@@ -88,6 +88,12 @@ fn marks(why: &[NoWay]) -> Vec<(Point3D, String)> {
             NoWay::NoGroundAtStart { at, .. } => marks.push((*at, "no ground here".to_owned())),
             NoWay::Taken { at } => marks.push((*at, "taken".to_owned())),
         }
+    }
+    for fault in faults {
+        marks.push(match fault {
+            MapFault::Rough { at, .. } => (*at, "rough here?".to_owned()),
+            MapFault::Patchy { at, .. } => (*at, "points missing?".to_owned()),
+        });
     }
     marks
 }
@@ -328,7 +334,7 @@ impl YourMapDemo {
         let sharp = 2.0 * ui.ctx().pixels_per_point();
         let most = PIXELS[usize::from(!moves)];
         let scale = (most / rect.area()).sqrt().min(sharp);
-        let marks = marks(&self.why);
+        let marks = marks(&self.why, &self.faults);
         let wanted = Drawn {
             version: map.version,
             camera,
@@ -434,7 +440,7 @@ impl YourMapDemo {
                 cut: self.view.cut,
                 along: (self.along > 0.0).then_some(self.along),
                 ends: [self.start, self.goal],
-                marks: marks(&self.why).iter().map(|m| m.0).collect(),
+                marks: marks(&self.why, &self.faults).iter().map(|m| m.0).collect(),
             },
         )
     }

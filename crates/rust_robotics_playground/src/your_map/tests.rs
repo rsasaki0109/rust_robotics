@@ -136,6 +136,31 @@ fn opens_files_and_says_what_is_wrong_with_them() {
         demo.why
     );
 
+    // Rough ground: said, with what helps, and that can be taken.
+    let mut file = String::from("x y z\n");
+    for i in 0..160 {
+        for j in 0..40 {
+            let (x, y) = (0.05 * f64::from(i) + 0.02, 0.05 * f64::from(j) + 0.02);
+            let twice = (3.0..5.0).contains(&x) && ((x + y) / 0.1) as i64 % 2 == 0;
+            file += &format!("{x} {y} {}\n", if twice { 0.09 } else { 0.0 });
+        }
+    }
+    demo.open(Ok(("rough.xyz".into(), file.into_bytes())));
+    settled(&mut demo);
+    demo.start = Some(Point3D::new(1.0, 1.0, 0.0));
+    demo.goal = Some(Point3D::new(7.0, 1.0, 0.0));
+    demo.plan();
+    settled(&mut demo);
+    assert!(!demo.why.is_empty());
+    let Some(fault @ MapFault::Rough { .. }) = demo.faults.first().copied() else {
+        panic!("{:?}", demo.faults);
+    };
+    demo.limits = *fault.config();
+    demo.changed(false);
+    settled(&mut demo);
+    assert!(demo.why.is_empty() && demo.faults.is_empty());
+    assert!(demo.map.as_ref().unwrap().way().is_some());
+
     demo.open(Ok(("photo.ply".into(), vec![0x89, 0, 1, 2])));
     let error = demo.error.unwrap();
     assert!(error.starts_with("photo.ply: "), "{error}");

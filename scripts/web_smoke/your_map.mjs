@@ -48,13 +48,16 @@ async function press(page, name, touch) {
 }
 
 // Two rooms next to each other, with a gap in the ground of `gap` metres between, whose
-// points scatter by `rough` metres.
-function rooms(gap, rough = 0) {
+// points scatter by `rough` metres. With `twice` a part of the second one is at two heights.
+function rooms(gap, rough = 0, twice = false) {
   const points = [];
   let k = 1;
   const up = () => { k = (k * 48271) % 2147483647; return 1 + rough * (k / 2147483647 - 0.5); };
   for (let x = 0; x < 9; x += 0.04) {
-    for (let y = 0; y < 4; y += 0.04) if (x < 4 || x > 4 + gap) points.push([x, y, up()]);
+    for (let y = 0; y < 4; y += 0.04) if (x < 4 || x > 4 + gap) {
+      const other = twice && x > 4.4 && x < 6 && Math.floor((x + y) / 0.1) % 2 === 0;
+      points.push([x, y, up() + (other ? 0.09 : 0)]);
+    }
     for (let z = 1; z < 3; z += 0.05) points.push([x, 4, z]);
   }
   const head = `# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH ${points.length}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS ${points.length}\nDATA binary\n`;
@@ -123,6 +126,24 @@ export async function checkYourMap(page, shots, touch) {
     d = await until(page, 'map3dError', 'broken');
     assert.match(d.map3dError, /broken\.pcd: .*ends before its last point/);
     if (touch) return;
+
+    // The floor falls into parts where it was mapped twice. That is said, and what helps.
+    await open('twice.pcd', rooms(0.1, 0, true));
+    d = await settled(page, 'twice.pcd');
+    const marks = JSON.parse(d.map3dActions);
+    const [from, to] = [marks['start-mark'], marks['goal-mark']];
+    const [dx, dy] = [from[0] - to[0], from[1] - to[1]];
+    // In the other room, as seen from both marks.
+    await tap(page, [from[0] + 0.31 * dx - 0.43 * dy, from[1] + 0.31 * dy + 0.43 * dx]);
+    d = await until(page, 'map3dFaults', 'the map is rough');
+    assert(JSON.parse(d.map3dGoal)[0] > 6, d.map3dGoal);
+    assert.notEqual(d.map3dWhy, '');
+    await shot('twice');
+    await press(page, 'try-smooth', touch);
+    d = await until(page, 'map3dWay', '\\d');
+    assert.equal(d.map3dFaults, '');
+    assert.equal(d.map3dWhy, '');
+    await shot('twice-smooth');
 
     // Dropped on the page.
     const cdp = await page.context().newCDPSession(page);

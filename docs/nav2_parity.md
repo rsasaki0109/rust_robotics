@@ -1185,8 +1185,8 @@ slopes of 15 degrees. No real robot was driven. How to repeat it:
 |---|---|---|
 | Building with two storeys, 16 million points, mapped by a wheeled robot | 3 of 3 arrived, 200 m, 200 m and 255 m, from one storey to the other round the building | Only with `scatter: Some(0.04)`. Without, no way was found |
 | The same building, 0.35 million points | 1 of 2 arrived, 194 m | Up again it stopped 0.35 m before the goal, in cells of 0.3 m, and gave up |
-| Four streets, laser scans | 6 of 8 arrived, 37 to 107 m | Two passages in one street are as wide as the robot; it said so and did not start |
-| Garage with three storeys, which is itself a simulation | 2 of 2 arrived, 90 m, in cells of 0.2 m | None in cells of 0.1 m, the size that is chosen for it, or 0.15 m: few points are on the upper ramp |
+| Four streets, laser scans | 7 of 8 arrived, 37 to 107 m | For the last it found no way; see below |
+| Garage with three storeys, which is itself a simulation | 2 of 2 arrived, 90 m, in cells of 0.2 m | Without `scatter`, none in cells of 0.1 m, the size that is chosen for it, or 0.15 m: the points of the upper ramp lie in layers up to 10 cm apart |
 
 No drive touched anything. A step of the control loop took 1.0 to 1.6 ms on average on this
 server, and up to 0.2 s when the next part of a long way was laid out.
@@ -1199,12 +1199,29 @@ than a disc of 0.66 m can. For that reason it has no place at the last goal eith
 why the last 182 scans were not shown.
 
 In the streets people had marked what is a kerb. Of points on kerbs the ground was called free at
-0 % in two streets and 3.8 % in another (the fourth has none marked), and at 0 % of the
-risers of stairs. Those 3.8 % are up to 8 cm high, where the limit was 6 cm: the points scatter
+0 % in two streets and 4.2 % in another (the fourth has none marked), and at 0 % of the
+risers of stairs. Those 4.2 % are up to 8 cm high, where the limit was 6 cm: the points scatter
 by 3 cm in places there. Smoothing all of the ground by that called 14 % free, up to 12 cm high, so
 it is only done where the points scatter unless you ask for it. **Do so only where there are no
 kerbs.** Of the road 70 to 83 % was free; the rest is at its edges and near cars and
 posts. The settings were chosen while looking at these maps, so others may do worse.
+
+Where there is no way, the map itself may be the reason, and not the robot.
+`TerrainNavigator::explain` and `SurfaceMap::faults` try that: the ground smoothed, and larger
+cells. Each says where the way was shut and what opens it, with a warning, since it can
+hide a kerb or a hole. In the playground each is a button. In these maps, with the robot as it is:
+
+| No way in | It says | With that, in the simulation |
+|---|---|---|
+| Building, default settings | Rough ground: smooth it by 4 cm. Or missing points: cells of 0.2 m | Both arrived, 200 m and 199 m |
+| Garage, cells of 0.1 m | Rough ground: smooth it by 5 cm, if the 10 cm on the upper ramp are no kerb | Arrived, 89 m |
+| Street 1, second drive | Missing points at one place: cells of 0.2 m | Arrived, 39 m |
+
+It names the limits of the robot too, as before, and cannot tell which of the two is true: only
+somebody who knows the place can. Of 54 more pairs of places without a way in the streets,
+it called the ground rough for one, where the way does go over a kerb: so heed the warning. An
+explanation took about 80 s for the building with 16 million points and 5 to 14 s in the others,
+reading the map included.
 
 What went wrong in them at first and was put right: ways over the 3D map cut corners that the
 planner on the flat part does not cut, or passed closer to a step, so that the robot stopped

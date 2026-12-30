@@ -1,6 +1,6 @@
 //! The ground in the points, and what can be reached on it.
 
-use rust_robotics::navigation::terrain::{NoWay, SurfaceConfig, SurfaceId, SurfaceMap};
+use rust_robotics::navigation::terrain::{MapFault, NoWay, SurfaceConfig, SurfaceId, SurfaceMap};
 use rust_robotics_core::Point3D;
 use web_time::Instant;
 
@@ -254,6 +254,11 @@ impl Map {
 
     pub fn why(&self, start: Point3D, goal: Point3D) -> Vec<NoWay> {
         self.surfaces.why_not(start, goal, &Default::default())
+    }
+
+    /// Whether the map may be to blame for that.
+    pub fn faults(&self, start: Point3D, goal: Point3D) -> Vec<MapFault> {
+        self.surfaces.faults(start, goal)
     }
 
     /// Goes over all free ground that is joined to this, and any ground as `near` as

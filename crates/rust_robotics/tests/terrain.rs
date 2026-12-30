@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use building::{building, drive, survey, Solid, Step, EDGE, RAMPS, STOREY};
 use rust_robotics::core::Point3D;
 use rust_robotics::navigation::terrain::{
-    Limit, NoWay, TerrainConfig, TerrainGoal, TerrainNavigator,
+    Limit, MapFault, NoWay, TerrainConfig, TerrainGoal, TerrainNavigator, TerrainState,
 };
 use rust_robotics::navigation::NavigationStatus;
 
@@ -133,4 +133,38 @@ fn says_which_limit_keeps_it_down_and_that_one_is_enough() {
     navigator.set_goal(goal).unwrap();
     drive(&mut navigator, from, |_| Vec::new(), 100.0).unwrap();
     assert_eq!(navigator.status(), NavigationStatus::Reached);
+}
+
+/// A floor that was mapped twice in one part, at two heights. Take what it says
+/// about the map, and it sets off.
+#[test]
+fn says_that_the_map_is_rough_and_what_helps() {
+    let cells = (0..160).flat_map(|i| (0..40).map(move |j| (i, j)));
+    let points = cells.map(|(i, j)| {
+        let (x, y) = (0.05 * f64::from(i) + 0.02, 0.05 * f64::from(j) + 0.02);
+        let twice = (3.0..5.0).contains(&x) && ((x + y) / 0.1) as i64 % 2 == 0;
+        Point3D::new(x, y, if twice { 0.09 } else { 0.0 })
+    });
+    let mut navigator = TerrainNavigator::new(TerrainConfig::default(), points).unwrap();
+    let state = TerrainState {
+        position: Point3D::new(1.0, 1.0, 0.0),
+        yaw: 0.0,
+        linear: 0.0,
+        angular: 0.0,
+        time: 0.0,
+    };
+    let goal = TerrainGoal::position(7.0, 1.0, 0.0);
+    navigator.set_goal(goal).unwrap();
+    navigator.update(&state);
+    let why = navigator.explain();
+    assert!(!why.ground.is_empty(), "{why}");
+    let [fault @ MapFault::Rough { .. }, ..] = &why.map[..] else {
+        panic!("{why:?}");
+    };
+    assert!(why.to_string().contains("or the map is rough"), "{why}");
+    navigator.set_ground(*fault.config()).unwrap();
+    navigator.set_goal(goal).unwrap();
+    navigator.update(&state);
+    assert!(!navigator.way().is_empty());
+    assert!(navigator.explain().map.is_empty());
 }
