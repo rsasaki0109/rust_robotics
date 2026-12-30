@@ -77,6 +77,31 @@ fn gives_up_when_both_ramps_are_shut() {
     }
 }
 
+/// It cannot see all of the wall at once, but does not forget what it saw.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn gives_up_where_a_wall_shuts_the_whole_hall() {
+    let wall = |y: [f64; 2]| Solid::block([9.5, y[0], 0.0], [9.7, y[1], 2.0]);
+    for (walls, there) in [
+        (vec![wall([0.0, 12.0])], false),
+        (vec![wall([0.0, 9.8]), wall([10.9, 12.0])], true),
+    ] {
+        let mut navigator = navigator(0.5);
+        navigator
+            .set_goal(TerrainGoal::position(11.0, 6.0, 0.0))
+            .unwrap();
+        let from = Point3D::new(8.5, 6.0, 0.0);
+        drive(&mut navigator, from, |_| walls.clone(), 500.0).unwrap();
+        if there {
+            assert_eq!(navigator.status(), NavigationStatus::Reached);
+        } else {
+            assert_eq!(navigator.status(), NavigationStatus::Failed);
+            let why = navigator.explain().to_string();
+            assert!(why.contains("not on the map shuts the way at (9."), "{why}");
+        }
+    }
+}
+
 #[test]
 fn only_a_low_robot_goes_below_a_pipe() {
     // The pipe is 0.8 m up and goes from y = 3 to 9.
