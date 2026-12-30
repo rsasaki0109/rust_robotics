@@ -340,6 +340,81 @@ fn stops_without_sensors_and_goes_on_when_they_return() {
 }
 
 #[test]
+fn follows_odometry_that_goes_wrong() {
+    // Wheels that slip: 4 % too far, and 0.01 rad/m to the side.
+    let mut world = World::new(&[[2.5, 1.2, 3.5, 2.8]], &[], 0);
+    let config = world.navigator.config().clone();
+    let occupancy: Vec<i8> = world.cells.iter().map(|&o| 100 * i8::from(o)).collect();
+    let map = OccupancyMap {
+        width: W,
+        height: H,
+        resolution: RES,
+        origin: Point2D::new(0.0, 0.0),
+        cells: &occupancy,
+    };
+    let mut file = Vec::new();
+    let mut robot = record::Recorder::new(config, &map, &mut file).unwrap();
+    let corners = [(5.0, 0.7), (5.0, 3.3), (1.0, 3.3), (1.0, 0.7)];
+    let goals = corners.iter().cycle().take(16);
+    robot
+        .set_goals(goals.map(|&(x, y)| Goal {
+            position: Point2D::new(x, y),
+            yaw: None,
+        }))
+        .unwrap();
+    // The pose of the odometry, and what it takes to have it on the map.
+    let mut odometry = world.pose;
+    let mut on_map = Pose2D::origin();
+    let turned = |c: Pose2D, p: Pose2D| {
+        let (s, k) = c.yaw.sin_cos();
+        Pose2D::new(
+            c.x + k * p.x - s * p.y,
+            c.y + s * p.x + k * p.y,
+            c.yaw + p.yaw,
+        )
+    };
+    let (mut worst, mut status) = (0.0f64, NavigationStatus::Driving);
+    while status != NavigationStatus::Reached {
+        assert!(world.step < 8000 && status != NavigationStatus::Failed);
+        let pose = turned(on_map, odometry);
+        if world.step % 4 == 0 {
+            let scan = Scan {
+                sensor: pose,
+                ..world.scan()
+            };
+            robot.observe_scan(&scan);
+            if let Some(c) = robot.take_correction() {
+                on_map = turned(c, on_map);
+            }
+        }
+        let pose = turned(on_map, odometry);
+        worst = worst.max((pose.x - world.pose.x).hypot(pose.y - world.pose.y));
+        let update = robot.update(&RobotState {
+            pose,
+            linear: world.speed.0,
+            angular: world.speed.1,
+            time: world.step as f64 * 0.05,
+        });
+        status = update.status;
+        world.step += 1;
+        world.speed.0 += (update.linear - world.speed.0).clamp(-0.125, 0.125);
+        world.speed.1 += (update.angular - world.speed.1).clamp(-0.16, 0.16);
+        let (v, w) = world.speed;
+        world.pose = unicycle_step(world.pose, v, w, 0.05);
+        assert!(!world.occupied(world.pose.x, world.pose.y));
+        odometry = unicycle_step(odometry, 1.04 * v, w + 0.01 * v, 0.05);
+    }
+    let off = (odometry.x - world.pose.x).hypot(odometry.y - world.pose.y);
+    assert!(off > 0.6, "the odometry is off by {off:.2} m only");
+    assert!(worst < 0.1, "off by {worst:.2} m");
+    drop(robot);
+    let mut replay = record::Replay::new(&file[..]).unwrap();
+    while let Some(step) = replay.step().unwrap() {
+        assert!(step.same);
+    }
+}
+
+#[test]
 fn cancels_and_rejects_bad_input() {
     let mut world = World::new(&[], &[], 0);
     assert_eq!(world.tick().status, NavigationStatus::Idle);

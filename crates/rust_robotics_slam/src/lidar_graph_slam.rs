@@ -779,7 +779,7 @@ impl LidarGraphSlam {
                 max_iterations: front.max_iterations.max(30),
                 ..*front
             };
-            let result = register_seen(source, target, normals, pose, &config);
+            let result = register_seen(source, target, normals, pose, &config, 0.0);
             pose = result.pose;
             registration = Some(result);
         }

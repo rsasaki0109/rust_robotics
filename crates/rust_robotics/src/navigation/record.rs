@@ -125,6 +125,15 @@ impl<W: Write> Recorder<W> {
         self.navigator.set_doubts(doubts);
     }
 
+    /// See [`Navigator::take_correction`].
+    pub fn take_correction(&mut self) -> Option<Pose2D> {
+        let taken = self.navigator.take_correction();
+        if taken.is_some() {
+            self.write(&Event::Corrected);
+        }
+        taken
+    }
+
     /// See [`Navigator::observe_scan`].
     pub fn observe_scan(&mut self, scan: &Scan) {
         self.navigator.observe_scan(scan);
@@ -263,6 +272,7 @@ impl<R: Read> Replay<R> {
                 Event::Zones(zones) => self.navigator.set_zones(zones)?,
                 Event::Doubts(doubts) => self.navigator.set_doubts(doubts),
                 Event::Scan(scan) => self.navigator.observe_scan(&scan),
+                Event::Corrected => drop(self.navigator.take_correction()),
                 Event::Update(state, recorded) => {
                     let update = self.navigator.update(&state);
                     return Ok(Some(ReplayStep {
@@ -301,6 +311,7 @@ enum Event {
     Update(RobotState, Outcome),
     Zones(Zones),
     Doubts(Vec<Doubt>),
+    Corrected,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +620,7 @@ impl Code for Event {
                 to.push(6);
                 doubts.put(to);
             }
+            Self::Corrected => to.push(7),
         }
     }
 
@@ -620,6 +632,7 @@ impl Code for Event {
             4 => Self::Update(Code::get(from)?, Code::get(from)?),
             5 => Self::Zones(Code::get(from)?),
             6 => Self::Doubts(Code::get(from)?),
+            7 => Self::Corrected,
             _ => return Err(broken()),
         })
     }

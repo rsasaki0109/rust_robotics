@@ -64,6 +64,8 @@ cargo test --workspace --lib --tests
     `Recovering(...)`, `WaitingForSensors`, `Reached`, `Failed`
   - `/navigation_explanation` (`std_msgs/String`): why, when it has failed or
     waited 3 s for sensors, and what would help; also in the log
+  - `/tf` (`tf2_msgs/TFMessage`), `map -> odom`, only if it localizes by itself
+  - `/map`, `/exploration_status` and `/exploration_report` while [exploring](#exploring)
 - **Configuration** (environment variables):
   - `NAVIGATOR_NAV2_PARAMS`: the `nav2_params.yaml` of the robot. Shape, limits, tolerances, zones
     and the topics of scan and odometry [come from there](nav2_parity.md#with-the-parameters-of-nav2);
@@ -93,12 +95,14 @@ cargo test --workspace --lib --tests
     `cargo run --release -p rust_robotics --example tile_map -- MAP.yaml FOLDER`.
     They are read from disk as the robot goes, and `/map` is not used.
     `NAVIGATOR_MAP_FRAME` (`map`) is the frame of that map
+  - `NAVIGATOR_EXPLORE`, `NAVIGATOR_LOCALIZE`, `NAVIGATOR_MEMORY`: see
+    [exploring](#exploring) and [memory](#memory-of-things-and-shut-ways)
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
-- **Not there**: actions, lifecycle, parameters, TF, stamped velocity commands
+- **Not there**: actions, lifecycle, parameters, reading TF, stamped velocity commands
 
-It needs a map and a localizer, for example Nav2's. It corrects the localizer's
+It needs a map and a localizer, for example Nav2's, or [neither](#exploring). It corrects the localizer's
 pose by laying each scan over the map; the corrected pose is only in its log,
 not published:
 
@@ -112,6 +116,55 @@ with zones, a footprint and parameters of Nav2 on a made-up robot, in half a min
 [`scripts/parity/gazebo/drive.py`](../scripts/parity/gazebo/drive.py) does
 this with a simulated TurtleBot3 and scores the drives, or those of Nav2; see
 [its instructions](../scripts/parity/README.md#gazebo).
+
+#### Exploring
+
+A robot in a building that there is no map of needs only its odometry and its laser. Start the node, and it
+drives through the building, makes the map and comes back:
+
+```bash
+NAVIGATOR_EXPLORE=my_map.yaml ros2_nodes/navigator_node/target/release/navigator_node
+```
+
+- `/map` shows what is known so far, every 2 s. The file is written every 30 s, at the end, and when the node
+  is stopped. Nav2's `map_server` reads it, too.
+- `/exploration_status` (`std_msgs/String`) is `WaitingForSensors`, `Exploring`, `Revisiting`, `Returning` or
+  `Finished`. `/exploration_report` says at the end what was seen, what was left out and why.
+- After `Finished` it takes goals on `/goal_pose` on its own map at once, without AMCL. Those from before are
+  ignored, with a warning.
+- The map's origin is where the robot stood at the start. `map -> odom` is on `/tf`.
+- `NAVIGATOR_EXPLORE_AREA="x0,y0,x1,y1"`: do not leave this area, in metres from the start.
+  `NAVIGATOR_EXPLORE_RANGE` (8): how far to rely on the laser; less if it sees less far.
+- It does not start if the file is there already, or together with tiles or zones.
+
+On the next day it goes on with that map, and still without AMCL:
+
+```bash
+ros2 run nav2_map_server map_server --ros-args -p yaml_filename:=my_map.yaml   # and activate it
+NAVIGATOR_LOCALIZE=true ros2_nodes/navigator_node/target/release/navigator_node
+```
+
+It takes itself to be at the map's origin, where exploring began. If it stands elsewhere, tell it with
+`/initialpose` ("2D Pose Estimate" in RViz). It follows its odometry and lays each scan over the map. It cannot
+find itself anywhere in a building as AMCL can with its global localization, and once it is lost it stays lost
+until it is told.
+
+#### Memory of things and shut ways
+
+`NAVIGATOR_MEMORY=memory.txt` keeps from day to day [which ways were shut and where things
+were](nav2_parity.md#what-it-remembers-from-one-drive-to-the-next). The ways need nothing else. For things, give it
+what your camera's detector finds:
+
+- `/things_seen` (`visualization_msgs/MarkerArray`): a marker for each thing, its name in `text` or `ns`, in the
+  map's or the robot's frame. Send an empty array if nothing was seen: that counts, too.
+  `NAVIGATOR_CAMERA="1.2, 4.0"` is how wide \[rad\] and how far \[m\] the camera sees.
+- `/find_thing` (`std_msgs/String`): a name. The answer on `/thing_places` (`MarkerArray`) has the places in the
+  order in which to look, with the chance of each in `text` and `scale.x`. The robot does not go there by itself: send
+  one of them as goal.
+- `NAVIGATOR_BASE_FRAME`: the robot's frame, if it is not the one in the odometry.
+
+[`navigator_explore_test.py`](../ros2_nodes/launch/navigator_explore_test.py) goes through all this in a small
+made-up flat in two minutes; CI does so too. Not tried on a real robot.
 
 ### `path_planner_node`
 

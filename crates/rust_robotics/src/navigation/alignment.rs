@@ -5,11 +5,11 @@
 //! ones. Starting from its pose, a few steps of the iterative closest point
 //! method bring the scan onto the walls of the map.
 
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
 use rust_robotics_control::diff_drive_mppi::CostGrid;
 use rust_robotics_control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics_core::{normalize_angle, Point2D, Pose2D};
-use rust_robotics_planning::costmap::LETHAL_OBSTACLE;
+use rust_robotics_planning::costmap::{LETHAL_OBSTACLE, NO_INFORMATION};
 
 /// Points of a scan that are used, at most and at least.
 const POINTS: (usize, usize) = (180, 30);
@@ -18,9 +18,15 @@ const POINTS: (usize, usize) = (180, 30);
 const REACH: (f64, f64) = (0.5, 0.2);
 /// Steps with the long reach, and all together.
 const STEPS: (usize, usize) = (4, 12);
-/// Weight of staying where the search began, as a share of the points. It
-/// decides along a corridor, where the walls do not.
+/// Weight of staying where the search began, as a share of the points.
 const PRIOR: f64 = 0.02;
+/// The same along the direction that the walls say least about, as along a corridor,
+/// where a few points would decide otherwise. Not if the walls say this much for each
+/// point.
+const HOLD: (f64, f64) = (0.3, 0.1);
+/// Cells to each side that tell which way a wall runs, and how much shorter than long
+/// they have to spread for that.
+const LINE: (i64, f64) = (3, 0.1);
 /// The scan fits if this share of its points is this close to a wall \[m\].
 const FIT: (f64, f64) = (0.6, 0.1);
 /// Largest correction \[m\], \[rad\].
@@ -83,6 +89,8 @@ pub(super) fn moved_along(from: Pose2D, to: Pose2D, pose: Pose2D) -> Pose2D {
 pub(super) struct MapAligner {
     /// One bit for each cell with a wall, row by row.
     walls: Vec<u64>,
+    /// The same for cells that are not known to be free.
+    shut: Vec<u64>,
     width: usize,
     height: usize,
     resolution: f64,
@@ -101,6 +109,7 @@ impl MapAligner {
     pub(super) fn new(map: &CostGrid<'_>) -> Self {
         let mut aligner = Self {
             walls: Vec::new(),
+            shut: Vec::new(),
             width: 0,
             height: 0,
             resolution: map.resolution(),
@@ -126,15 +135,14 @@ impl MapAligner {
 
     /// Exchange the map for one that shows other surroundings.
     pub(super) fn set_map(&mut self, map: &CostGrid<'_>) {
-        self.walls.clear();
-        self.walls.resize(map.data().len().div_ceil(64), 0);
-        for (i, _) in map
-            .data()
-            .iter()
-            .enumerate()
-            .filter(|(_, &c)| c == LETHAL_OBSTACLE)
-        {
-            self.walls[i / 64] |= 1 << (i % 64);
+        for bits in [&mut self.walls, &mut self.shut] {
+            bits.clear();
+            bits.resize(map.data().len().div_ceil(64), 0);
+        }
+        for (i, &c) in map.data().iter().enumerate() {
+            self.walls[i / 64] |= u64::from(c == LETHAL_OBSTACLE) << (i % 64);
+            let shut = c == LETHAL_OBSTACLE || c == NO_INFORMATION;
+            self.shut[i / 64] |= u64::from(shut) << (i % 64);
         }
         (self.width, self.height) = (map.width(), map.data().len() / map.width().max(1));
         (self.resolution, self.origin) = (map.resolution(), map.origin());
@@ -169,7 +177,7 @@ impl MapAligner {
         let found = [self.correction, Shift::NONE]
             .into_iter()
             .map(|start| self.fit(start.apply(sensor), &points))
-            .find_map(|pose| pose.filter(|p| self.is_small(Shift::between(sensor, *p), sensor)));
+            .find_map(|pose| pose.filter(|p| self.may_correct(sensor, *p)));
         if let Some(pose) = found {
             self.correction = Shift::between(sensor, pose);
             self.misses = 0;
@@ -188,6 +196,11 @@ impl MapAligner {
         (to.x - at.x).hypot(to.y - at.y) <= LARGEST.0 && shift.yaw.abs() <= LARGEST.1
     }
 
+    /// Whether a correction from one pose to the other is one that may be made.
+    pub(super) fn may_correct(&self, from: Pose2D, to: Pose2D) -> bool {
+        self.is_small(Shift::between(from, to), from)
+    }
+
     /// Where the sensor must be for `points` to lie on walls; `None` if too
     /// few do.
     fn fit(&self, start: Pose2D, points: &[Point2D]) -> Option<Pose2D> {
@@ -202,6 +215,12 @@ impl MapAligner {
     /// Whether the last scan fitted.
     pub(super) fn fits(&self) -> bool {
         self.misses == 0
+    }
+
+    /// The correction, for whoever gives the poses to make it from now on.
+    pub(super) fn take(&mut self) -> Pose2D {
+        let Shift { x, y, yaw } = std::mem::replace(&mut self.correction, Shift::NONE);
+        Pose2D::new(x, y, yaw)
     }
 
     /// Share of `points` with a wall close by.
@@ -248,12 +267,32 @@ impl MapAligner {
                 start.y - pose.y,
                 normalize_angle(start.yaw - pose.yaw),
             ) * weight;
+            let mut say = Matrix2::<f64>::zeros();
             for (p, (ex, ey, _)) in self.walls_near(pose, points, reach) {
                 // It moves by (dx - ry * dyaw, dy + rx * dyaw).
                 let (rx, ry) = (p.x - pose.x, p.y - pose.y);
-                a += Matrix3::new(1.0, 0.0, -ry, 0.0, 1.0, rx, -ry, rx, rx * rx + ry * ry);
-                b += Vector3::new(ex, ey, rx * ey - ry * ex);
+                let wall = Point2D::new(p.x + ex, p.y + ey);
+                let Some((middle, n)) = self.line_at(wall, (rx, ry)) else {
+                    // An end or something small.
+                    a += Matrix3::new(1.0, 0.0, -ry, 0.0, 1.0, rx, -ry, rx, rx * rx + ry * ry);
+                    b += Vector3::new(ex, ey, rx * ey - ry * ex);
+                    say += Matrix2::identity();
+                    continue;
+                };
+                // Only across the wall: nothing is known along it.
+                let j = Vector3::new(n.x, n.y, rx * n.y - ry * n.x);
+                a += j * j.transpose();
+                b += j * (n.x * (middle.x - p.x) + n.y * (middle.y - p.y));
+                say += n * n.transpose();
             }
+            let count = points.len() as f64;
+            let eigen = say.symmetric_eigen();
+            let k = eigen.eigenvalues.imin();
+            let along = eigen.eigenvectors.column(k);
+            let hold = HOLD.0 * (count - eigen.eigenvalues[k] / HOLD.1).max(0.0);
+            let j = Vector3::new(along[0], along[1], 0.0);
+            a += hold * j * j.transpose();
+            b += hold * j * (along[0] * (start.x - pose.x) + along[1] * (start.y - pose.y));
             let d = a.cholesky()?.solve(&b);
             pose = Pose2D::new(pose.x + d.x, pose.y + d.y, normalize_angle(pose.yaw + d.z));
             let still = d.x.hypot(d.y) < 1e-3 && d.z.abs() < 1e-3;
@@ -262,6 +301,37 @@ impl MapAligner {
             }
         }
         Some(pose)
+    }
+
+    /// The middle of the wall around this place of it, as seen when looking `way`, and
+    /// the direction across it. `None` where it is not straight.
+    fn line_at(&self, wall: Point2D, way: (f64, f64)) -> Option<(Point2D, Vector2<f64>)> {
+        let x = ((wall.x - self.origin.x) / self.resolution).floor() as i64;
+        let y = ((wall.y - self.origin.y) / self.resolution).floor() as i64;
+        let near = (-LINE.0..=LINE.0).flat_map(|j| (-LINE.0..=LINE.0).map(move |i| (i, j)));
+        let cells =
+            near.filter(|(i, j)| self.is_wall(x + i, y + j) && self.is_open(x + i, y + j, way));
+        let (mut n, mut m, mut c) = (0.0, Vector2::zeros(), Matrix2::zeros());
+        for (i, j) in cells {
+            let v = Vector2::new(i as f64, j as f64);
+            n += 1.0;
+            m += v;
+            c += v * v.transpose();
+        }
+        if n < 3.0 {
+            return None;
+        }
+        m /= n;
+        let eigen = (c / n - m * m.transpose()).symmetric_eigen();
+        let k = eigen.eigenvalues.imin();
+        if eigen.eigenvalues[k] > LINE.1 * eigen.eigenvalues[1 - k] {
+            return None;
+        }
+        let middle = Point2D::new(
+            wall.x + m.x * self.resolution,
+            wall.y + m.y * self.resolution,
+        );
+        Some((middle, eigen.eigenvectors.column(k).into_owned()))
     }
 
     /// Those of `points` with a wall in `reach`, in map coordinates, and the
@@ -278,23 +348,34 @@ impl MapAligner {
             let x = (at.x - self.origin.x) / self.resolution;
             let y = (at.y - self.origin.y) / self.resolution;
             let (i, j) = (x.floor() as i64, y.floor() as i64);
-            let (dx, dy, away) = self
-                .around
-                .iter()
-                .take_while(|o| o.2 <= reach)
-                .find(|o| self.is_wall(i + i64::from(o.0), j + i64::from(o.1)))?;
+            let (dx, dy, away) = self.around.iter().take_while(|o| o.2 <= reach).find(|o| {
+                let (i, j) = (i + i64::from(o.0), j + i64::from(o.1));
+                self.is_wall(i, j) && self.is_open(i, j, (at.x - pose.x, at.y - pose.y))
+            })?;
             let ex = (i as f64 + f64::from(*dx) + 0.5 - x) * self.resolution;
             let ey = (j as f64 + f64::from(*dy) + 0.5 - y) * self.resolution;
             Some((at, (ex, ey, *away)))
         })
     }
 
+    /// Whether this wall can be seen when looking in the direction `way`, or only its
+    /// other side can. A scan laid on the wrong side is off by the wall's thickness.
+    fn is_open(&self, x: i64, y: i64, way: (f64, f64)) -> bool {
+        let shut = |x, y| self.has(&self.shut, x, y);
+        let step = |v: f64| if v < 0.0 { 1 } else { -1 };
+        !shut(x + step(way.0), y) || !shut(x, y + step(way.1))
+    }
+
     fn is_wall(&self, x: i64, y: i64) -> bool {
+        self.has(&self.walls, x, y)
+    }
+
+    fn has(&self, bits: &[u64], x: i64, y: i64) -> bool {
         if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             return false;
         }
         let i = y as usize * self.width + x as usize;
-        self.walls[i / 64] >> (i % 64) & 1 == 1
+        bits[i / 64] >> (i % 64) & 1 == 1
     }
 }
 
@@ -378,6 +459,31 @@ mod tests {
         assert!((found.y - at.y).abs() < 0.03, "{found:?}");
         assert!(found.yaw.abs() < 0.01, "{found:?}");
         assert!((found.x - told.x).abs() < 0.05, "{found:?}");
+    }
+
+    #[test]
+    fn a_wall_is_laid_on_the_side_it_was_seen_from() {
+        // A wall of 15 cm between two corridors, and one across the end.
+        let data = map(|x, y| y == 40 || (80..83).contains(&y) || y == 120 || x == 150);
+        let aligner = MapAligner::new(&grid(&data));
+        for (y, from) in [(3.0, 0.1), (3.0, -0.1), (5.1, 0.1), (5.1, -0.1)] {
+            let at = Pose2D::new(4.0, y, 0.0);
+            let told = Pose2D::new(4.0, y + from, 0.0);
+            let mut aligner = aligner.clone();
+            let found = [(); 3].map(|()| aligner.observe(told, &hits(&data, at)))[2];
+            assert!((found.y - at.y).abs() < 0.03, "{at:?} {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_few_wrong_points_do_not_move_it_along_a_corridor() {
+        // Doors stand open here that were shut on the map, 30 cm further on.
+        let data = map(|x, y| y == 40 || y == 80 || (x == 110 && !(45..76).contains(&y)));
+        let now = map(|x, y| y == 40 || y == 80 || (x == 116 && !(45..76).contains(&y)));
+        let at = Pose2D::new(3.0, 3.0, 0.0);
+        let mut aligner = MapAligner::new(&grid(&data));
+        let found = [(); 5].map(|()| aligner.observe(at, &hits(&now, at)))[4];
+        assert!((found.x - at.x).abs() < 0.05, "{found:?}");
     }
 
     #[test]

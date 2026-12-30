@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `navigation::memory::SpatialMemory`: remembers from one drive to the next where things
   were and which ways were shut. With `Navigator::set_doubts` the robot takes another way
   where that is expected to be quicker.
+- `navigator_node` explores without a map (`NAVIGATOR_EXPLORE`), drives on a map without another
+  localizer (`NAVIGATOR_LOCALIZE`) and remembers things and shut ways (`NAVIGATOR_MEMORY`).
+- `Navigator::take_correction` and `Recorder::take_correction`: how far the scans say that the
+  pose is off, for a robot that has only odometry.
 - Playground: Explore. A robot maps a building, and finds the cup in it.
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
@@ -44,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `LidarGraphSlam` and `ScanToMapMatcher` no longer match one side of a wall with the other, which bent
   maps by up to the thickness of the wall.
+- `Explorer`: with a scanner that sees less far than `ExplorerConfig::range`, ground behind the outer walls
+  was taken for free, and exploring might never end.
+- `ScanToMapMatcher`, and with it `LidarGraphSlam` and `Explorer`: in a doorway, where little is in view, a few bad
+  points could move the pose along the wall by up to 0.5 m.
+- `Navigator` with `align_to_map`: scans were drawn to the far side of thick walls, and along corridors by
+  whatever little was seen at their ends.
 - `LidarGraphSlam` rejects a nearby loop that corrects more than can have drifted over the way.
 
 ## [0.4.0] - 2026-12-29

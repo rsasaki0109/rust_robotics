@@ -121,7 +121,8 @@ source /opt/ros/jazzy/setup.bash   # with nav2_bringup and slam_toolbox
 # explore_lite has no package: build https://github.com/robo-friends/m-explore-ros2 (we took 28efc32) and source it
 cargo build --release -p rust_robotics --example explore_bench
 python3 scripts/parity/explore_bench.py nav2 1 1 /tmp/nav2_1_1   # ROOMS SEED OUT; about 15 minutes, in real time
-python3 scripts/parity/explore_bench.py ours 1 1 /tmp/ours_1_1   # half a minute
+python3 scripts/parity/explore_bench.py ours 1 1 /tmp/ours_1_1   # half a minute, the library without ROS
+python3 scripts/parity/explore_bench.py node 1 1 /tmp/node_1_1   # our navigator_node, over ROS 2 in real time as Nav2
 target/release/examples/explore_bench replay /tmp/nav2_1_1.log   # our SLAM on what the other robot saw
 ```
 

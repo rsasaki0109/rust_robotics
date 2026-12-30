@@ -29,10 +29,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
+use std::ops::AddAssign;
 
 use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
 use rust_robotics_core::normalize_angle;
 use rust_robotics_core::Pose2D;
+
+/// How much a scan is held where the odometry has it, see [`register_seen`], and what
+/// the walls say for each correspondence for it to be left alone.
+const HOLD: f64 = 0.3;
+const ENOUGH: f64 = 0.1;
 
 /// Tuning parameters for [`ScanToMapMatcher`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -249,6 +255,7 @@ impl ScanToMapMatcher {
                 &target_normals,
                 predicted_pose,
                 &self.config,
+                HOLD,
             );
             update.iterations = registration.iterations;
             update.correspondences = registration.correspondences;
@@ -393,21 +400,26 @@ pub fn register_point_to_line(
     seed: Pose2D,
     config: &ScanToMapConfig,
 ) -> ScanRegistration {
-    register(source, target, target_normals, seed, config, false)
+    register(source, target, target_normals, seed, config, (false, 0.0))
 }
 
 /// As [`register_point_to_line`], for normals that point to where the target was seen
 /// from, as those of [`scan_points_with_normals`] do. What faces away from the pose is
 /// left out: it is the other side of a wall, and to match it would pull the pose by the
 /// thickness of the wall.
+///
+/// `hold` is the weight of staying where the seed is, for each correspondence: where the
+/// walls say little, as in a doorway, a few bad ones among them would decide otherwise.
+/// 0 if the seed may be far off.
 pub(crate) fn register_seen(
     source: &[Vector2<f64>],
     target: &[Vector2<f64>],
     target_normals: &[Vector2<f64>],
     seed: Pose2D,
     config: &ScanToMapConfig,
+    hold: f64,
 ) -> ScanRegistration {
-    register(source, target, target_normals, seed, config, true)
+    register(source, target, target_normals, seed, config, (true, hold))
 }
 
 fn register(
@@ -416,7 +428,7 @@ fn register(
     target_normals: &[Vector2<f64>],
     seed: Pose2D,
     config: &ScanToMapConfig,
-    only_seen: bool,
+    (only_seen, hold): (bool, f64),
 ) -> ScanRegistration {
     let grid = NeighborGrid::new(target, config.max_correspondence_distance);
     let evaluate = |pose: Pose2D| {
@@ -444,14 +456,27 @@ fn register(
         if terms.correspondences < 3 {
             break;
         }
-        let hessian = terms.hessian;
+        let (mut hessian, mut gradient) = (terms.hessian, terms.gradient);
+        let weak = degenerate_direction(&hessian, config.degeneracy_ratio);
+        if hold > 0.0 {
+            // Only along the direction that the walls say least about.
+            let (least, along) = weakest(&terms.hessian);
+            let count = terms.correspondences as f64;
+            let hold = hold * (count - least / ENOUGH).max(0.0);
+            let away = along.dot(&Vector2::new(pose.x - seed.x, pose.y - seed.y));
+            hessian
+                .fixed_view_mut::<2, 2>(0, 0)
+                .add_assign(hold * along * along.transpose());
+            gradient.x += hold * away * along.x;
+            gradient.y += hold * away * along.y;
+        }
         // Light Levenberg damping keeps degenerate geometry (corridors) bounded.
         let damping = 1.0e-6 * hessian.trace().max(1.0e-9);
         let Some(inverse) = (hessian + Matrix3::identity() * damping).try_inverse() else {
             break;
         };
-        let mut step = -inverse * terms.gradient;
-        if let Some(weak) = degenerate_direction(&hessian, config.degeneracy_ratio) {
+        let mut step = -inverse * gradient;
+        if let Some(weak) = weak {
             let along = weak.dot(&step.xy());
             step.x -= along * weak.x;
             step.y -= along * weak.y;
@@ -542,17 +567,23 @@ pub fn degenerate_direction(hessian: &Matrix3<f64>, ratio_threshold: f64) -> Opt
 /// a registration Hessian. A ratio near 0 means translation along the
 /// direction is unobservable; an all-zero Hessian returns ratio 0.
 pub fn translational_observability(hessian: &Matrix3<f64>) -> (f64, Vector2<f64>) {
-    let (a, b, c) = (hessian[(0, 0)], hessian[(0, 1)], hessian[(1, 1)]);
-    let half_trace = 0.5 * (a + c);
-    let spread = (0.25 * (a - c) * (a - c) + b * b).sqrt();
-    let (large, small) = (half_trace + spread, half_trace - spread);
-    // Eigenvector of the larger eigenvalue has angle 0.5·atan2(2b, a − c).
-    let angle = 0.5 * (2.0 * b).atan2(a - c);
-    let weak = Vector2::new(-angle.sin(), angle.cos());
+    let trace = hessian[(0, 0)] + hessian[(1, 1)];
+    let (small, weak) = weakest(hessian);
+    let large = trace - small;
     if large <= 0.0 {
         return (0.0, weak);
     }
     ((small / large).max(0.0), weak)
+}
+
+/// The smaller eigenvalue of the translational block, and its unit direction.
+fn weakest(hessian: &Matrix3<f64>) -> (f64, Vector2<f64>) {
+    let (a, b, c) = (hessian[(0, 0)], hessian[(0, 1)], hessian[(1, 1)]);
+    let spread = (0.25 * (a - c) * (a - c) + b * b).sqrt();
+    // Eigenvector of the larger eigenvalue has angle 0.5·atan2(2b, a − c).
+    let angle = 0.5 * (2.0 * b).atan2(a - c);
+    let weak = Vector2::new(-angle.sin(), angle.cos());
+    (0.5 * (a + c) - spread, weak)
 }
 
 /// Dense uniform grid answering "nearest point within `radius`" queries.
@@ -1078,6 +1109,6 @@ mod tests {
             found.pose.x - right.x
         };
         assert!(by(register_point_to_line) < -0.1);
-        assert!(by(register_seen).abs() < 0.01);
+        assert!(by(|s, t, n, p, c| register_seen(s, t, n, p, c, 0.0)).abs() < 0.01);
     }
 }

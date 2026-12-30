@@ -15,9 +15,11 @@ use floor::{Base, Floor};
 use nalgebra::Vector2;
 use rust_robotics::core::{Point2D, Pose2D, RoboticsResult};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus};
-use rust_robotics::navigation::{MapFile, NavigationStatus, NavigationUpdate, Scan};
+use rust_robotics::navigation::{
+    Goal, MapFile, NavigationStatus, NavigationUpdate, Navigator, NavigatorConfig, RobotState, Scan,
+};
 use rust_robotics::slam::lidar_graph_slam::LidarGraphSlam;
-use rust_robotics::slam::scan_to_map::relative_pose;
+use rust_robotics::slam::scan_to_map::{compose_pose, relative_pose};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::time::Instant;
@@ -26,6 +28,8 @@ const RANGE: f64 = 8.0;
 /// It touches something if there is less room than this around its centre \[m\].
 const BODY: f64 = 0.2;
 const SECONDS: f64 = 3600.0;
+/// Where it is sent afterwards: as far along the way that it has driven.
+const VISITS: [f64; 6] = [0.25, 0.6, 0.45, 0.8, 0.1, 0.7];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -174,17 +178,75 @@ fn ours(rooms: usize, seed: u64, out: &str) -> Done {
             explored = base.time;
         }
     }
+    let ended = base.time;
     explorer.map().write(format!("{out}.yaml"))?;
     let report = explorer.report();
+    let visits = visit(&floor, start, &mut base, &explorer)?;
     println!(
-        "{{\"finished\": {}, \"back\": {}, \"left_out\": {}, \"explored_after\": {explored:.1}, \"time\": {:.1}, \"way\": {way:.1}, \"touched\": {touched}, \"cpu\": {busy:.2}, \"slowest\": {slowest:.3}, {}}}",
+        "{{\"finished\": {}, \"back\": {}, \"left_out\": {}, \"explored_after\": {explored:.1}, \"time\": {:.1}, \"way\": {way:.1}, \"touched\": {touched}, \"cpu\": {busy:.2}, \"slowest\": {slowest:.3}, {}, {visits}}}",
         explorer.status() == ExplorerStatus::Finished,
         report.back == Some(true),
         report.left_out.len(),
-        base.time,
+        ended,
         off.json()
     );
     Ok(())
+}
+
+/// Sends the robot to some places that it has been to, by nothing but its own map.
+fn visit(
+    floor: &Floor,
+    start: Pose2D,
+    base: &mut Base,
+    explorer: &Explorer,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let map = explorer.map();
+    let mut navigator = Navigator::new(NavigatorConfig::default(), &map.map())?;
+    let trail = explorer.trail();
+    let mut on_map = match explorer.pose() {
+        Some(p) => compose_pose(p, relative_pose(base.odometry, Pose2D::origin())),
+        None => return Err("no pose".into()),
+    };
+    let (mut off, mut reached, mut touched, mut steps) = (Off::new(), 0, 0, 0);
+    for share in VISITS {
+        let at = trail[(share * trail.len() as f64) as usize];
+        navigator.set_goal(Goal {
+            position: Point2D::new(at.x, at.y),
+            yaw: None,
+        })?;
+        for _ in 0..3600 {
+            let pose = |on_map: Pose2D, base: &Base| compose_pose(on_map, base.odometry);
+            if steps % 4 == 0 {
+                let ranges = base.ranges(floor, &[], RANGE);
+                navigator.observe_scan(&to_scan(pose(on_map, base), base.time, &ranges));
+                if let Some(c) = navigator.take_correction() {
+                    on_map = compose_pose(c, on_map);
+                }
+                let (p, t) = (pose(on_map, base), base.truth);
+                off.add((p.x - t.x + start.x).hypot(p.y - t.y + start.y));
+            }
+            steps += 1;
+            let update = navigator.update(&RobotState {
+                pose: pose(on_map, base),
+                ..base.state()
+            });
+            base.step(&update, 0.05);
+            let at = Point2D::new(base.truth.x, base.truth.y);
+            touched += i32::from(!floor.is_free(at, BODY));
+            if update.status == NavigationStatus::Reached {
+                reached += 1;
+                break;
+            }
+            if update.status == NavigationStatus::Failed {
+                break;
+            }
+        }
+    }
+    Ok(format!(
+        "\"visits\": \"{reached} of {}\", \"visits_touched\": {touched}, {}",
+        VISITS.len(),
+        off.json().replace("\"pose", "\"visits_pose")
+    ))
 }
 
 /// Off while driving, and once all is corrected.
