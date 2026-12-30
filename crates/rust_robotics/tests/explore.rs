@@ -7,7 +7,7 @@ mod floor;
 use floor::{Base, Block, Floor};
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus, LeftOut};
-use rust_robotics::navigation::MapFile;
+use rust_robotics::navigation::{MapFile, Scan};
 
 const START: Pose2D = Pose2D {
     x: 1.5,
@@ -227,6 +227,21 @@ fn waits_for_a_scan_and_refuses_nonsense() {
     assert_eq!((update.linear, update.angular), (0.0, 0.0));
     assert_eq!(explorer.status(), ExplorerStatus::WaitingForSensors);
     assert_eq!(explorer.pose(), None);
+    // Where the laser is may be told until the first scan.
+    let ahead = Pose2D::new(0.2, 0.0, 1.0);
+    assert!(explorer
+        .set_sensor(Pose2D::new(f64::NAN, 0.0, 0.0))
+        .is_err());
+    explorer.set_sensor(ahead).unwrap();
+    explorer.observe_scan(&Scan::from_ranges(
+        ahead,
+        0.0,
+        0.0,
+        0.1,
+        &[1.0; 60],
+        (0.1, 6.0),
+    ));
+    assert!(explorer.set_sensor(ahead).is_err());
     let bad = [
         ExplorerConfig {
             resolution: 0.0,

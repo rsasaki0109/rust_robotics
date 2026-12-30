@@ -12,7 +12,11 @@ One after the other, as on two days, in about two minutes:
   other localizer. Its camera sees a cup on the way
 - again: a new start with that map and that memory. It says where the cup was, is wrong
   about its pose until told, and drives there; the cup is gone, which it remembers
+- map: with `NAVIGATOR_MAP` it shows the map that it has made and takes goals on it
 - refuse: told to explore to a file that is there, it ends instead of writing over it
+
+The laser is upside down and turned, which only /tf_static says, and the base takes only
+stamped commands, as TurtleBots do.
 """
 
 import argparse
@@ -34,6 +38,8 @@ START, CUP = (1.0, 1.2, 0.0), (7.2, 4.2)
 # How wrong the odometry is: too far by this share, and turned by this much for each metre.
 SLIP, SKEW = 0.03, 0.02
 CAMERA = (1.2, 3.0)
+# The laser on the robot: x, y and yaw. It hangs upside down.
+LASER = (-0.04, 0.03, math.pi / 2)
 
 
 def flat():
@@ -49,7 +55,7 @@ def flat():
 
 class Robot:
     def __init__(self, node, cup):
-        from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+        from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped, TwistStamped
         from nav_msgs.msg import OccupancyGrid, Odometry
         from rclpy.qos import DurabilityPolicy, QoSProfile
         from sensor_msgs.msg import LaserScan
@@ -70,7 +76,16 @@ class Robot:
         self.poses = node.create_publisher(PoseWithCovarianceStamped, "/initialpose", 10)
         self.questions = node.create_publisher(String, "/find_thing", 10)
         self.maps = node.create_publisher(OccupancyGrid, "/map", latched) if cup is None else None
-        node.create_subscription(Twist, "/cmd_vel", self.on_twist, 10)
+        node.create_subscription(TwistStamped, "/cmd_vel", self.on_twist, 10)
+        self.fixed = node.create_publisher(TFMessage, "/tf_static", latched)
+        t = TransformStamped()
+        t.header.frame_id, t.child_frame_id = "base_link", "base_scan"
+        t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = LASER[0], LASER[1], 0.2
+        # Half a turn about x, then the yaw.
+        t.transform.rotation.x, t.transform.rotation.y = math.cos(LASER[2] / 2), math.sin(LASER[2] / 2)
+        t.transform.rotation.w = 0.0
+        self.mount = t
+        self.fixed.publish(TFMessage(transforms=[t]))
         for topic in ("exploration_status", "exploration_report", "navigation_status", "navigation_explanation"):
             node.create_subscription(String, "/" + topic, lambda m, t=topic: self.on_text(t, m.data), latched)
         node.create_subscription(TFMessage, "/tf", self.on_tf, 10)
@@ -80,7 +95,7 @@ class Robot:
         self.solid = (np.argwhere(self.walls)[:, ::-1] + 0.5) * RES
 
     def on_twist(self, m):
-        self.wanted = [m.linear.x, m.angular.z]
+        self.wanted = [m.twist.linear.x, m.twist.angular.z]
 
     def on_text(self, topic, text):
         self.heard[topic] = text
@@ -135,7 +150,9 @@ class Robot:
         self.odometry.publish(o)
         if self.steps % 4 == 0:
             angles = np.arange(BEAMS) * 2 * math.pi / BEAMS
-            way, reach = yaw + angles, np.arange(1, int(RANGE / 0.02)) * 0.02
+            way, reach = yaw + LASER[2] - angles, np.arange(1, int(RANGE / 0.02)) * 0.02
+            x += math.cos(yaw) * LASER[0] - math.sin(yaw) * LASER[1]
+            y += math.sin(yaw) * LASER[0] + math.cos(yaw) * LASER[1]
             i = np.clip(((x + np.outer(np.cos(way), reach)) / RES).astype(int), 0, WIDTH - 1)
             j = np.clip(((y + np.outer(np.sin(way), reach)) / RES).astype(int), 0, HEIGHT - 1)
             hit = self.walls[j, i]
@@ -146,6 +163,7 @@ class Robot:
             s.range_min, s.range_max, s.scan_time = 0.05, RANGE, 4 * DT
             s.ranges = np.where(hit.any(1), reach[hit.argmax(1)], math.inf).astype(np.float32).tolist()
             self.scans.publish(s)
+            x, y, yaw = self.true
         if self.steps % 10 == 0:
             # In the robot's frame, as a camera has it. Nothing is an answer, too.
             seen = MarkerArray()
@@ -187,7 +205,8 @@ def day(node_path, folder, number):
     env = {k: v for k, v in os.environ.items() if not k.startswith("NAVIGATOR_")}
     map_file, memory = os.path.join(folder, "flat.yaml"), os.path.join(folder, "flat.memory")
     env.update(NAVIGATOR_MEMORY=memory, NAVIGATOR_CAMERA=f"{CAMERA[0]}, {CAMERA[1]}")
-    env.update({"NAVIGATOR_EXPLORE": map_file} if number == 1 else {"NAVIGATOR_LOCALIZE": "true"})
+    env["NAVIGATOR_CMD_STAMPED"] = "true"
+    env.update({"NAVIGATOR_MAP": map_file} if number == 1 else {"NAVIGATOR_LOCALIZE": "true"})
     log = open(os.path.join(folder, f"log{number}"), "w+b")
     process = subprocess.Popen([node_path], env=env, stdout=log, stderr=subprocess.STDOUT)
     rclpy.init()
@@ -296,6 +315,36 @@ def publish_map(robot, map_file):
     robot.maps.publish(m)
 
 
+def shows_its_map(node_path, folder):
+    import rclpy
+    from nav_msgs.msg import OccupancyGrid
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+
+    map_file = os.path.join(folder, "flat.yaml")
+    env = {**os.environ, "NAVIGATOR_MAP": map_file}
+    process = subprocess.Popen([node_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rclpy.init()
+    node = rclpy.create_node("onlooker")
+    try:
+        maps = []
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(OccupancyGrid, "/map", maps.append, latched)
+        end = time.time() + 20
+        while not (maps and node.count_subscribers("/goal_pose")):
+            assert process.poll() is None and time.time() < end, "no map"
+            rclpy.spin_once(node, timeout_sec=0.05)
+        cells, origin, _ = read_map(map_file)
+        info = maps[0].info
+        assert (info.height, info.width) == cells.shape and maps[0].data.tolist() == cells.flatten().tolist()
+        assert math.dist((info.origin.position.x, info.origin.position.y), origin[:2]) < 1e-6
+        return f"{info.width} x {info.height} cells"
+    finally:
+        process.send_signal(signal.SIGINT)
+        process.wait(5)
+        node.destroy_node()
+        rclpy.shutdown()
+
+
 def refuse(node_path, folder):
     env = {**os.environ, "NAVIGATOR_EXPLORE": os.path.join(folder, "flat.yaml")}
     done = subprocess.run([node_path], env=env, capture_output=True, text=True, timeout=10)
@@ -313,6 +362,7 @@ def main():
         folder = args.keep or folder
         print("explore:", day(args.node, folder, 1), flush=True)
         print("again:", day(args.node, folder, 2), flush=True)
+        print("map:", shows_its_map(args.node, folder), flush=True)
         print("refuse:", refuse(args.node, folder), flush=True)
 
 

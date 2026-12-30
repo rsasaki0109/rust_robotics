@@ -137,6 +137,17 @@ jobs:
         source /opt/ros/jazzy/setup.bash
         ROS_DOMAIN_ID=66 timeout 6m python3 ros2_nodes/launch/navigator_explore_test.py
 
+    # Without ROS: made-up robots with a fault each.
+    - name: Let robot_check.py find what is wrong with robots
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        timeout 10m python3 ros2_nodes/launch/robot_check_test.py --robots 3
+
+    - name: Start navigator.launch.py for a robot in order and for one that is not
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        ROS_DOMAIN_ID=67 timeout 5m python3 ros2_nodes/launch/navigator_launch_test.py
+
     - name: Run headless navigation smoke test
       run: |
         source /opt/ros/jazzy/setup.bash

@@ -190,7 +190,7 @@ def main():
         world = World(big_map(args.side))
         ros2 = subprocess.check_output(["which", "ros2"], text=True).strip()
         if args.stack == "rust":
-            settings = {"NAVIGATOR_ROBOT_RADIUS": "0.25"}
+            settings = {"NAVIGATOR_ROBOT_RADIUS": "0.25", "NAVIGATOR_LASER_X": "0"}
             if args.tiles:
                 settings["NAVIGATOR_MAP_TILES"] = tiles(folder, world.cells)
             pro.start("navigator", [args.node], settings)

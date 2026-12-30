@@ -40,6 +40,56 @@ cargo test --workspace --lib --tests
 
 ## Node Descriptions and Topics
 
+### A robot of your own, in one command
+
+With a TurtleBot 3 or 4, or any robot with two driven wheels, a laser and odometry. Its own software has to run; then
+
+```bash
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
+ros2 launch ros2_nodes/launch/navigator.launch.py robot:=turtlebot3_burger map:=home.yaml check:=move
+```
+
+- First [`robot_check.py`](#is-the-robot-ready) looks whether the robot is ready. If not, it says what to put right, and
+  the robot stays where it is. `check:=move` lets it drive 0.3 m for that, once with a new robot; without it, it only listens.
+- If there is no `home.yaml`, the robot explores, makes it and comes back. After that, and on later days, it takes goals
+  on `/goal_pose` ("2D Goal Pose" in RViz), without AMCL. Start it where exploring began, or give its place on `/initialpose`.
+- `robot:=` is `turtlebot3_burger`, `turtlebot3_waffle`, `turtlebot3_waffle_pi`, `turtlebot4` or `other`. For another one add
+  `radius:=0.25 speed:=0.4`, and `scan:=`, `odom:=`, `cmd:=` if its topics have other names. `memory:=` and `record:=` are files.
+- Whether the base wants `Twist` or `TwistStamped`, and whether there is simulated time, the check finds out. Where the laser is
+  comes from `/tf_static`. Any `NAVIGATOR_*` variable that is set goes before all this.
+
+**No real robot has driven with this yet.** It was tried with the TurtleBot 3 Burger of Gazebo, where it mapped
+`turtlebot3_world` and was back after 81 s, then drove to three goals, and to two more after a new start. The
+values for the other robots are from their makers' files. A TurtleBot 4 with a namespace needs its `/tf_static` without one.
+
+#### Is the robot ready?
+
+[`robot_check.py`](../ros2_nodes/launch/robot_check.py) is of use with Nav2 as well. It is one file that needs only `rclpy` and numpy:
+
+```bash
+python3 ros2_nodes/launch/robot_check.py            # listens for a few seconds
+python3 ros2_nodes/launch/robot_check.py --move     # drives a little to and fro, too: stay next to the robot
+python3 ros2_nodes/launch/robot_check.py --watch 30 # looks on while you drive it by hand
+```
+
+```text
+✗ /tf_static: the laser is turned by 0° on the robot, but /tf_static says 90°.
+    Set the yaw of its transform to 0.00 rad (0°): in the URDF, or `--yaw` of static_transform_publisher.
+```
+
+- By listening: topics that are missing, silent, or have another name or type; clocks that do not agree; slow or halting messages;
+  frames with two parents; no transform for the laser; a laser that sees the robot's own posts; two that send commands.
+- By moving: a laser that is turned, upside down, or in another place than its transform says; odometry that counts too
+  much, too little or the wrong way round, with the factor for the wheels; time stamps that are off; a robot that does not
+  obey. For that it lays the scans on each other and compares their motion with the odometry.
+- It ends with 0 if nothing is in the way, 1 if something is, and 2 if it could not check.
+
+How good it is: [`robot_check_test.py`](../ros2_nodes/launch/robot_check_test.py) makes up robots with one fault each, in rooms
+and with lasers of their own. Of 480 robots with one of 24 faults it named the fault first in all 480, and it
+found fault with none of 100 that were in order. None of these robots was used while the check was written. These robots are our own idea of a robot, though. On the TurtleBot 3 of
+Gazebo it was right about each of four wrong transforms, and content with the right one. It did not meet two faults at once, wheels that slip much, or
+glass. Along a corridor it can check the turning only, and says so.
+
 ### `navigator_node`
 
 - **Role**: The whole of navigation in one node, in place of Nav2's planner,
@@ -52,12 +102,13 @@ cargo test --workspace --lib --tests
   - `/scan` (`sensor_msgs/LaserScan`)
   - `/amcl_pose` (`geometry_msgs/PoseWithCovarianceStamped`): combined with
     the odometry of the same time, which gives what AMCL publishes as the
-    `map -> odom` transform. The node does not read TF.
+    `map -> odom` transform. Of TF the node reads only `/tf_static`, for the laser.
   - `/goal_pose` (`geometry_msgs/PoseStamped`, in the map's frame). An
     all-zero orientation means any heading.
   - `/clock` with `NAVIGATOR_USE_SIM_TIME=true`
 - **Publications**:
-  - `/cmd_vel` (`geometry_msgs/Twist`) at 20 Hz while driving, zeros for a
+  - `/cmd_vel` (`geometry_msgs/Twist`, or `TwistStamped` with
+    `NAVIGATOR_CMD_STAMPED=true`, as TurtleBots want it on Jazzy) at 20 Hz while driving, zeros for a
     second after the end, then nothing
   - `/planned_path` (`nav_msgs/Path`)
   - `/navigation_status` (`std_msgs/String`): `Driving`, `Turning`,
@@ -71,7 +122,11 @@ cargo test --workspace --lib --tests
     and the topics of scan and odometry [come from there](nav2_parity.md#with-the-parameters-of-nav2);
     the log says what was taken and what works differently. Whatever is set below goes before it. The
     node ends if the file has zones that cannot be read. `use_sim_time` is not taken
-  - `NAVIGATOR_LASER_X`, `_LASER_Y`, `_LASER_YAW`: laser on the robot
+  - `NAVIGATOR_LASER_X`, `_LASER_Y`, `_LASER_YAW`, `_LASER_FLIPPED` (`true` if it is upside
+    down): laser on the robot. If none of them is set it is taken from `/tf_static`, and without a
+    transform there the robot stands still and says so
+  - `NAVIGATOR_MAP`: file of the map. If it is there, the node uses it, shows it on `/map` and localizes
+    by itself (`NAVIGATOR_LOCALIZE=false`: with AMCL). If not, it explores and makes it
   - `NAVIGATOR_ROBOT_RADIUS` (0.22), `NAVIGATOR_MAX_SPEED` (0.5),
     `NAVIGATOR_MAX_REVERSE_SPEED` (0.35), `NAVIGATOR_MAX_YAW_RATE` (1.9),
     `NAVIGATOR_MAX_ACCEL` (2.5), `NAVIGATOR_MAX_YAW_ACCEL` (3.2): set these to
@@ -100,7 +155,7 @@ cargo test --workspace --lib --tests
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
-- **Not there**: actions, lifecycle, parameters, reading TF, stamped velocity commands
+- **Not there**: actions, lifecycle, parameters, reading moving transforms
 
 It needs a map and a localizer, for example Nav2's, or [neither](#exploring). It corrects the localizer's
 pose by laying each scan over the map; the corrected pose is only in its log,
@@ -164,7 +219,7 @@ what your camera's detector finds:
 - `NAVIGATOR_BASE_FRAME`: the robot's frame, if it is not the one in the odometry.
 
 [`navigator_explore_test.py`](../ros2_nodes/launch/navigator_explore_test.py) goes through all this in a small
-made-up flat in two minutes; CI does so too. Not tried on a real robot.
+made-up flat in two minutes; CI does so too, and starts the [launch file](#a-robot-of-your-own-in-one-command) with it. Not tried on a real robot.
 
 ### `path_planner_node`
 

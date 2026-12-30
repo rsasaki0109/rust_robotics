@@ -209,7 +209,8 @@ def by_ros(who, rooms, seed, out, limit, as_shipped):
             if os.path.exists(old):
                 os.remove(old)
         try:
-            env = {**os.environ, "NAVIGATOR_EXPLORE": out + ".yaml", "NAVIGATOR_USE_SIM_TIME": "true"}
+            env = {**os.environ, "NAVIGATOR_EXPLORE": out + ".yaml", "NAVIGATOR_USE_SIM_TIME": "true",
+                   "NAVIGATOR_LASER_X": "0"}
             groups.append(subprocess.Popen([NODE], env=env, stdout=logs, stderr=logs, start_new_session=True))
             if not drive_until(lambda: "Exploring" in history, 20.0):
                 raise RuntimeError("navigator_node did not begin, see " + out + ".ros.txt")
