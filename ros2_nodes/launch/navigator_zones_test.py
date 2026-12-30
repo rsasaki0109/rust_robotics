@@ -125,7 +125,7 @@ def drive(case, node_path):
             text = write_mask(folder, "keepout", CLOSED, 0, 0)
         if case == "broken":
             os.remove(os.path.join(folder, "speed.pgm"))
-        env = dict(os.environ)
+        env = {**os.environ, "NAVIGATOR_LASER_X": "0"}
         env.pop("NAVIGATOR_ZONES", None)
         env.pop("NAVIGATOR_FOOTPRINT", None)
         env.pop("NAVIGATOR_NAV2_PARAMS", None)

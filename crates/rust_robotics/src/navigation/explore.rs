@@ -323,6 +323,22 @@ impl Explorer {
         })
     }
 
+    /// Where the sensor is on the robot, if that is known only after the start. Fails
+    /// after the first scan, or if the pose is not finite.
+    pub fn set_sensor(&mut self, sensor: Pose2D) -> RoboticsResult<()> {
+        if ![sensor.x, sensor.y, sensor.yaw]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(invalid("the pose of the sensor must be finite"));
+        }
+        if self.scan.is_some() {
+            return Err(invalid("the sensor has been in use already"));
+        }
+        self.config.sensor = sensor;
+        Ok(())
+    }
+
     /// Take in a scan. Its `sensor` is where the sensor was by the odometry. Once it
     /// has finished, scans are left out and the map stays as it is.
     pub fn observe_scan(&mut self, scan: &Scan) {

@@ -1,5 +1,6 @@
 //! `tf2_msgs/TFMessage`, which safe_drive does not have.
 
+use crate::mount::Frames;
 use rust_robotics::core::Pose2D;
 use safe_drive::{
     error::DynError,
@@ -29,6 +30,19 @@ impl TypeSupport for TFMessage {
 }
 
 impl TFMessage {
+    /// Take these into account.
+    pub fn read_into(&self, frames: &mut Frames) {
+        for t in self.transforms.iter() {
+            let (q, p) = (&t.transform.rotation, &t.transform.translation);
+            frames.add(
+                &t.header.frame_id.get_string(),
+                &t.child_frame_id.get_string(),
+                [q.x, q.y, q.z, q.w],
+                [p.x, p.y, p.z],
+            );
+        }
+    }
+
     pub fn of(frame: &str, child: &str, pose: Pose2D, stamp: UnsafeTime) -> Result<Self, DynError> {
         let mut transforms = TransformStampedSeq::new(1).ok_or("cannot allocate a transform")?;
         let t = &mut transforms.as_slice_mut()[0];

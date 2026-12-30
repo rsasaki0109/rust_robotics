@@ -3,6 +3,7 @@
 //! docs/ros2_integration.md for topics and settings.
 
 mod localizer;
+mod mount;
 mod recall;
 mod tf;
 
@@ -12,6 +13,7 @@ use std::{
 };
 
 use localizer::{compose, yaw_of, Localizer, Odometry};
+use mount::{Frames, Mount};
 use recall::Recall;
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
@@ -46,7 +48,8 @@ use safe_drive::{
 /// that others may use the base.
 const STOP_COMMANDS: usize = 20;
 
-/// Waiting for sensors for so long is worth an explanation \[s\].
+/// Waiting for sensors for so long is worth an explanation, and so is not to know
+/// where the laser is \[s\].
 const LONG_WAIT: f64 = 3.0;
 
 /// While exploring, the map is sent and written this often \[s\].
@@ -144,8 +147,13 @@ struct Exploring {
 struct Node {
     config: NavigatorConfig,
     zones: Zones,
-    /// Laser on the robot.
-    laser: Pose2D,
+    /// Laser on the robot, `None` until it is known.
+    laser: Option<Mount>,
+    /// What is fixed to what.
+    fixed: Frames,
+    /// When the first scan came of which it is not known from where, and whether that
+    /// was said.
+    lost: (Option<f64>, bool),
     localizer: Localizer,
     navigator: Option<Recorder<BufWriter<File>>>,
     exploring: Option<Exploring>,
@@ -167,7 +175,7 @@ struct Node {
     /// Time of the last scan that was used, and how many in a row were not.
     scans: (f64, usize),
     stops_left: usize,
-    commands: Publisher<geometry_msgs::msg::Twist>,
+    commands: Commands,
     paths: Publisher<nav_msgs::msg::Path>,
     statuses: Publisher<std_msgs::msg::String>,
     explanations: Publisher<std_msgs::msg::String>,
@@ -287,8 +295,59 @@ impl Node {
         }
     }
 
+    /// Where this scan comes from, if the fixed transforms say it by now.
+    fn find_laser(&mut self, msg: &sensor_msgs::msg::LaserScan) -> Option<Mount> {
+        let now = self.localizer.latest()?.time;
+        let from = msg.header.frame_id.get_string();
+        let robots: Vec<&str> = match self.frames.1.as_str() {
+            "" => vec!["base_footprint", "base_link"],
+            named => vec![named],
+        };
+        let found = robots.iter().find_map(|r| self.fixed.mount(r, &from));
+        if let Some(m) = found {
+            pr_info!(
+                self.logger,
+                "the laser '{}' is at ({:.3}, {:.3}) on the robot, turned by {:.1} degrees{}",
+                from,
+                m.pose.x,
+                m.pose.y,
+                m.pose.yaw.to_degrees(),
+                if m.flipped { ", upside down" } else { "" }
+            );
+            if m.tilted {
+                pr_warn!(self.logger, "the laser is not level, by its transform");
+            }
+            if let Some(Err(e)) = self
+                .exploring
+                .as_mut()
+                .map(|e| e.explorer.set_sensor(m.pose))
+            {
+                pr_warn!(self.logger, "{}", e);
+                return None;
+            }
+            self.laser = found;
+            return found;
+        }
+        let since = *self.lost.0.get_or_insert(now);
+        if now - since > LONG_WAIT && !self.lost.1 {
+            self.lost.1 = true;
+            let why = format!(
+                "It is not known where the laser is on the robot: no fixed transform connects '{from}' with '{}'. The robot stands still until one comes on /tf_static. If nothing sends it, set NAVIGATOR_LASER_X, _Y and _YAW; all 0 if the laser is in the middle and looks ahead.",
+                robots.join("' or '")
+            );
+            pr_warn!(self.logger, "{}", why);
+            if let Err(e) = send_text(&self.explanations, &why) {
+                pr_warn!(self.logger, "{}", e);
+            }
+        }
+        None
+    }
+
     fn on_scan(&mut self, msg: &sensor_msgs::msg::LaserScan) {
         let time = seconds(&msg.header.stamp);
+        let Some(laser) = self.laser.or_else(|| self.find_laser(msg)) else {
+            return;
+        };
         if self.navigator.is_none() && self.exploring.is_none() {
             return;
         }
@@ -325,11 +384,12 @@ impl Node {
             (None, None) => return,
         };
         let ranges: Vec<f64> = msg.ranges.iter().map(|&r| f64::from(r)).collect();
+        let way = if laser.flipped { -1.0 } else { 1.0 };
         let mut scan = Scan::from_ranges(
-            compose(robot, self.laser),
+            compose(robot, laser.pose),
             time,
-            f64::from(msg.angle_min),
-            f64::from(msg.angle_increment),
+            way * f64::from(msg.angle_min),
+            way * f64::from(msg.angle_increment),
             &ranges,
             (f64::from(msg.range_min), f64::from(msg.range_max)),
         );
@@ -346,7 +406,7 @@ impl Node {
         }
         if self.recall.is_some() {
             if let Some(robot) = self.localizer.pose_at(time) {
-                scan.sensor = compose(robot, self.laser);
+                scan.sensor = compose(robot, laser.pose);
                 self.scan = Some(scan);
             }
         }
@@ -462,7 +522,7 @@ impl Node {
             angular: speed.1,
             time,
         });
-        send_command(&self.commands, update.linear, update.angular)?;
+        self.commands.send(update.linear, update.angular, time)?;
         if let (Some(pose), Some(odometry)) = (explorer.pose(), odometry) {
             self.localizer.place(pose, odometry);
         }
@@ -523,7 +583,8 @@ impl Node {
 
     /// What there is to do before the end.
     fn close(&mut self) {
-        let _ = send_command(&self.commands, 0.0, 0.0);
+        let time = self.localizer.latest().map_or(0.0, |o| o.time);
+        let _ = self.commands.send(0.0, 0.0, time);
         if let Some(e) = self
             .exploring
             .take()
@@ -569,7 +630,7 @@ impl Node {
             false => STOP_COMMANDS + 1,
         };
         if self.stops_left > 0 {
-            send_command(&self.commands, update.linear, update.angular)?;
+            self.commands.send(update.linear, update.angular, time)?;
         }
         if update.planned {
             let path = navigator.path();
@@ -618,15 +679,29 @@ impl Node {
     }
 }
 
-fn send_command(
-    publisher: &Publisher<geometry_msgs::msg::Twist>,
-    linear: f64,
-    angular: f64,
-) -> Result<(), DynError> {
-    let mut msg = geometry_msgs::msg::Twist::new().ok_or("cannot allocate a Twist")?;
-    msg.linear.x = linear;
-    msg.angular.z = angular;
-    publisher.send(&msg)
+/// Bases take one or the other, and are deaf to what they do not take.
+enum Commands {
+    Plain(Publisher<geometry_msgs::msg::Twist>),
+    Stamped(Publisher<geometry_msgs::msg::TwistStamped>),
+}
+
+impl Commands {
+    fn send(&self, linear: f64, angular: f64, time: f64) -> Result<(), DynError> {
+        match self {
+            Self::Plain(to) => {
+                let mut msg = geometry_msgs::msg::Twist::new().ok_or("cannot allocate a Twist")?;
+                (msg.linear.x, msg.angular.z) = (linear, angular);
+                to.send(&msg)
+            }
+            Self::Stamped(to) => {
+                let mut msg = geometry_msgs::msg::TwistStamped::new()
+                    .ok_or("cannot allocate a TwistStamped")?;
+                msg.header.stamp = stamp(time);
+                (msg.twist.linear.x, msg.twist.angular.z) = (linear, angular);
+                to.send(&msg)
+            }
+        }
+    }
 }
 
 fn send_path(
@@ -672,19 +747,41 @@ fn main() -> Result<(), DynError> {
     let mut config = configuration(nav2.as_ref().map(|p| p.config.clone()).unwrap_or_default())?;
     let period = config.controller.model_dt;
     let use_sim_time = text("NAVIGATOR_USE_SIM_TIME", "false") == "true";
-    let explore = text("NAVIGATOR_EXPLORE", "");
+    let mut explore = text("NAVIGATOR_EXPLORE", "");
+    // One file for all days: it is made on the first and used from then on.
+    let mut own_map = None;
+    match text("NAVIGATOR_MAP", "") {
+        file if file.is_empty() => {}
+        _ if !explore.is_empty() => {
+            return Err("NAVIGATOR_MAP explores by itself if there is no such file yet, NAVIGATOR_EXPLORE is not needed".into());
+        }
+        file if Path::new(&file).exists() => own_map = Some((MapFile::read(&file)?, file)),
+        file => explore = file,
+    }
     // Whoever has made the map knows where the robot is on it.
-    let alone = !explore.is_empty() || text("NAVIGATOR_LOCALIZE", "false") == "true";
+    let localize = match own_map {
+        Some(_) => "true",
+        None => "false",
+    };
+    let alone = !explore.is_empty() || text("NAVIGATOR_LOCALIZE", localize) == "true";
     if alone {
         config.align_to_map = true;
     }
     let usual = if alone { "/initialpose" } else { "/amcl_pose" };
     let pose_topic = text("NAVIGATOR_POSE_TOPIC", usual);
-    let laser = Pose2D::new(
-        number("NAVIGATOR_LASER_X", 0.0)?,
-        number("NAVIGATOR_LASER_Y", 0.0)?,
-        number("NAVIGATOR_LASER_YAW", 0.0)?,
-    );
+    let names = ["X", "Y", "YAW", "FLIPPED"].map(|n| format!("NAVIGATOR_LASER_{n}"));
+    let laser = match names.iter().any(|n| env::var(n).is_ok()) {
+        // The transforms say it.
+        false => None,
+        true => {
+            let pose = Pose2D::new(
+                number(&names[0], 0.0)?,
+                number(&names[1], 0.0)?,
+                number(&names[2], 0.0)?,
+            );
+            Some(Mount::new(pose, text(&names[3], "false") == "true"))
+        }
+    };
 
     let zones = match text("NAVIGATOR_ZONES", "") {
         file if file.is_empty() => match &nav2 {
@@ -716,6 +813,9 @@ fn main() -> Result<(), DynError> {
     };
 
     let record = text("NAVIGATOR_RECORD", "");
+    if own_map.is_some() && !tiles.is_empty() {
+        return Err("NAVIGATOR_MAP and NAVIGATOR_MAP_TILES are both a map".into());
+    }
     if !(record.is_empty() || tiles.is_empty()) {
         return Err("a drive on a map of tiles cannot be recorded".into());
     }
@@ -741,7 +841,7 @@ fn main() -> Result<(), DynError> {
             Some(Exploring {
                 explorer: Explorer::new(ExplorerConfig {
                     navigator: config.clone(),
-                    sensor: laser,
+                    sensor: laser.map_or(Pose2D::origin(), |l| l.pose),
                     range: number("NAVIGATOR_EXPLORE_RANGE", d.range)?,
                     area: area.map(|[x, y, u, v]| [Point2D::new(x, y), Point2D::new(u, v)]),
                     ..d
@@ -775,6 +875,11 @@ fn main() -> Result<(), DynError> {
         reliability: ReliabilityPolicy::BestEffort,
         ..Default::default()
     };
+    // There may be several who send these.
+    let fixed = || Profile {
+        depth: 100,
+        ..latched()
+    };
     let logger = Logger::new("navigator_node");
     if let Some(p) = &nav2 {
         pr_info!(logger, "settings made for Nav2\n{}", p);
@@ -786,10 +891,13 @@ fn main() -> Result<(), DynError> {
         pr_info!(logger, "{} things are remembered in {}", r.len(), memory);
     }
     let map_topic = text("NAVIGATOR_MAP_TOPIC", "/map");
+    let cmd_topic = text("NAVIGATOR_CMD_TOPIC", "/cmd_vel");
     let state = Rc::new(RefCell::new(Node {
         config,
         zones,
         laser,
+        fixed: Frames::default(),
+        lost: (None, false),
         localizer: match pose_topic.is_empty() || alone {
             true => Localizer::with_odometry_on_map(),
             false => Localizer::default(),
@@ -807,11 +915,14 @@ fn main() -> Result<(), DynError> {
         since: (0.0, false),
         scans: (f64::NEG_INFINITY, 0),
         stops_left: 0,
-        commands: node.create_publisher(&text("NAVIGATOR_CMD_TOPIC", "/cmd_vel"), None)?,
+        commands: match text("NAVIGATOR_CMD_STAMPED", "false") == "true" {
+            true => Commands::Stamped(node.create_publisher(&cmd_topic, None)?),
+            false => Commands::Plain(node.create_publisher(&cmd_topic, None)?),
+        },
         paths: node.create_publisher("/planned_path", Some(latched()))?,
         statuses: node.create_publisher("/navigation_status", Some(latched()))?,
         explanations: node.create_publisher("/navigation_explanation", Some(latched()))?,
-        maps: match is_exploring {
+        maps: match is_exploring || own_map.is_some() {
             true => Some(node.create_publisher(&map_topic, Some(latched()))?),
             false => None,
         },
@@ -833,6 +944,18 @@ fn main() -> Result<(), DynError> {
         logger,
     }));
 
+    let has_map = own_map.is_some();
+    if let Some((map, file)) = own_map {
+        let mut node = state.borrow_mut();
+        pr_info!(node.logger, "the map is {}", file);
+        let frame = node.map_frame.clone();
+        node.begin(&map.map(), frame);
+        node.send_map(
+            &map,
+            time_of_day().map_or(0.0, |t| if use_sim_time { 0.0 } else { t }),
+        )?;
+    }
+
     let mut selector = ctx.create_selector()?;
     macro_rules! subscribe {
         ($type:ty, $topic:expr, $qos:expr, |$node:ident, $msg:ident| $body:expr) => {{
@@ -846,7 +969,11 @@ fn main() -> Result<(), DynError> {
             );
         }};
     }
-    if tiles.is_empty() && !is_exploring {
+    if laser.is_none() {
+        subscribe!(tf::TFMessage, "/tf_static", Some(fixed()), |node, msg| msg
+            .read_into(&mut node.fixed));
+    }
+    if tiles.is_empty() && !is_exploring && !has_map {
         subscribe!(
             nav_msgs::msg::OccupancyGrid,
             &map_topic,
