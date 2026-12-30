@@ -4,6 +4,7 @@
 //! ```text
 //! recorded_drive map LOG OUT.yaml RANGE             # poses go to standard output
 //! recorded_drive localize LOG MAP.yaml X Y YAW      # the pose at the first scan
+//! recorded_drive find LOG MAP.yaml EVERY            # begins anew every so many seconds
 //! ```
 //!
 //! The first line of a log is where the laser is on the robot: x, y, yaw. Then a line for
@@ -12,8 +13,9 @@
 
 use rust_robotics::core::{Pose2D, RoboticsResult};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig};
-use rust_robotics::navigation::{MapFile, Navigator, NavigatorConfig, RobotState, Scan};
-use rust_robotics::slam::scan_to_map::{compose_pose, relative_pose};
+use rust_robotics::navigation::locate::Locator;
+use rust_robotics::navigation::{MapFile, RobotState, Scan};
+use rust_robotics::slam::scan_to_map::compose_pose;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::time::Instant;
@@ -60,6 +62,7 @@ fn main() -> Done {
             let start = Pose2D::new(x.parse()?, y.parse()?, yaw.parse()?);
             localize(&read(log)?, map, start)
         }
+        ["find", log, map, every] => find(&read(log)?, map, every.parse()?),
         _ => Err("see the comment at the top of recorded_drive.rs".into()),
     }
 }
@@ -107,23 +110,56 @@ fn map(log: &Log, out: &str, range: f64) -> Done {
 
 fn localize(log: &Log, map: &str, start: Pose2D) -> Done {
     let map: RoboticsResult<MapFile> = MapFile::read(map);
-    let mut navigator = Navigator::new(NavigatorConfig::default(), &map?.map())?;
-    let first = log.scans.first().ok_or("no scans")?.1;
-    let mut on_map = compose_pose(start, relative_pose(first, Pose2D::origin()));
+    let mut locator = Locator::new(&map?.map())?;
+    locator.place(start, log.scans.first().ok_or("no scans")?.1);
     let mut busy = 0.0;
     for (time, odometry, scan) in &log.scans {
         let began = Instant::now();
-        let sensor = compose_pose(on_map, scan.sensor);
-        navigator.observe_scan(&Scan {
-            sensor,
-            ..scan.clone()
-        });
-        if let Some(c) = navigator.take_correction() {
-            on_map = compose_pose(c, on_map);
-        }
+        locator.observe(scan, *odometry);
         busy += began.elapsed().as_secs_f64();
-        print(*time, compose_pose(on_map, *odometry));
+        print(*time, locator.pose(*odometry).ok_or("it was placed")?);
     }
     eprintln!("busy for {busy:.2} s");
+    Ok(())
+}
+
+/// Begins at many places of a drive without knowing where it is. For each: when that was,
+/// how long it took \[s\], how far the robot went \[m\] and where it took itself to be. Not a
+/// number if it did not find out before the log or a minute was over.
+fn find(log: &Log, map: &str, every: f64) -> Done {
+    let map: RoboticsResult<MapFile> = MapFile::read(map);
+    let fresh = Locator::new(&map?.map())?;
+    let (mut next, mut slowest) = (f64::NEG_INFINITY, 0.0f64);
+    for (k, (start, first, _)) in log.scans.iter().enumerate() {
+        if *start < next {
+            continue;
+        }
+        next = start + every;
+        let mut locator = fresh.clone();
+        let (mut way, mut before) = (0.0, *first);
+        let mut line = format!("{start:.4} nan nan nan nan nan nan");
+        for (time, odometry, scan) in &log.scans[k..] {
+            if time - start > 60.0 {
+                break;
+            }
+            way += (odometry.x - before.x).hypot(odometry.y - before.y);
+            before = *odometry;
+            let began = Instant::now();
+            locator.observe(scan, *odometry);
+            slowest = slowest.max(began.elapsed().as_secs_f64());
+            if let Some(p) = locator.pose(*odometry) {
+                line = format!(
+                    "{start:.4} {:.2} {way:.2} {time:.4} {:.4} {:.4} {:.5}",
+                    time - start,
+                    p.x,
+                    p.y,
+                    p.yaw
+                );
+                break;
+            }
+        }
+        println!("{line}");
+    }
+    eprintln!("the slowest scan took {slowest:.3} s");
     Ok(())
 }
