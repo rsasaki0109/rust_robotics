@@ -164,6 +164,26 @@ Real logs, default configuration, translation error \[m\] / rotation error
   it was a dense linear solve in the pose-graph optimizer; the block-sparse
   Cholesky solver that replaced it gives the same errors.
 
+### The other side of a wall
+
+The numbers above are from before two faults in the graph SLAM were mended. The server with the logs did
+not answer when we wanted to measure again, so they may be different now.
+
+- Scans were laid on the nearest wall, whichever side of it had been seen. A room next to the corridor pulled
+  the map by up to the thickness of the wall whenever a place was recognized. Now surfaces that face away from
+  the scanner are left out.
+- A place that looks alike could be taken for one nearby, with a correction of 2.5 m after a few metres of way.
+  Now a correction may not be larger than what `loop_drift_rate` allows for the way, and 0.3 m.
+
+On five recorded drives through simulated offices the corrected trajectory was off by 0.008 m instead of
+0.050 m on average. On every fifth scan of the real Intel log, from
+[this repository](https://github.com/1988kramer/intel_dataset), the walls of the map cover 24 % fewer cells of
+5 cm (18 % with `deferred_optimization`), and corridors that were on it twice are there once. There is no
+reference for that one, so this says that the map is sharper, not how exact it is.
+
+It is not better everywhere: on the loop of `headless_lidar_loop_closure`, whose walls have one side only, the
+nodes are off by 0.023 m; the gallery said 0.012 m before.
+
 The defaults (0.1–25 m usable range, a scan processed every 0.1 m / 0.05 rad)
 are starting points, not tuned values. `--occupancy map.pgm --scans
 scans.json` also writes a `map_server`-style map and the scans at their

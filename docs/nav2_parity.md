@@ -1147,18 +1147,51 @@ wheels by which it would have been up to 12 m off at the end. Four buildings, on
 | | |
 |---|---|
 | Finished and came back, without touching anything | 4 of 4 |
-| Ground on the map | 96 to 97 % |
-| Map off by, each building's average (root mean square) | 0.03 to 0.09 m |
-| at most | 0.16 m |
-| Time | 25 to 34 minutes, 530 to 740 m |
+| Ground on the map | 97 to 98 % |
+| Position on the map off by, each building's average (root mean square) | 0.01 to 0.03 m |
+| at most | 0.08 m |
+| Time | 20 to 30 minutes, 420 to 640 m |
 
 - **Going back on purpose did not help.** `revisit_after` sends it to a known place when it has not
-  recognized any for long, the usual idea of active SLAM. In these four offices the map came out no
-  better (off by 0.07 instead of 0.06 m, at most 0.19 instead of 0.16 m), so it is off by default. The way through the
+  recognized any for long, the usual idea of active SLAM. When we tried, the map came out no
+  better (off by 0.07 instead of 0.06 m; our SLAM was less exact then), so it is off by default. The way through the
   rooms leads past known places often enough.
 - **Limits.** Simulation only, and only on such floors: straight walls, no glass, no long halls without
-  features. Drawing the map anew takes up to 0.4 s in one update of a building of this size when four such
-  robots share one computer. Not compared with SLAM Toolbox and an exploration package.
+  features. Drawing the map anew takes up to 0.2 s in one update of a building of this size when four such
+  robots share one computer.
+
+### Next to SLAM Toolbox, Nav2 and explore_lite
+
+The usual way to do this in ROS 2 is Nav2 with SLAM Toolbox and
+[explore_lite](https://github.com/robo-friends/m-explore-ros2). We let them map six of our buildings of 6 and
+10 rooms (150 and 240 m²), one drive each: the same simulated robot, wheels and scanner, Nav2 1.3.14 and
+SLAM Toolbox 2.8.5 of Jazzy with the parameters they come with, `ros2 launch nav2_bringup bringup_launch.py
+slam:=True`, in real time. [How to run it](../scripts/parity/README.md#exploring-without-a-map).
+
+| Average of 6 buildings | SLAM Toolbox + Nav2 + explore_lite | RustRobotics |
+|---|---|---|
+| All explored | 6 of 6 | 6 of 6 |
+| after | 16.7 minutes | **10.3 minutes** |
+| Came back to the start | 2 of 6 | **6 of 6** |
+| Touched something | 0 | 0 |
+| Ground on the map | 96.0 % | **97.6 %** |
+| Position while driving off by (root mean square) | 0.041 m | **0.025 m** |
+| at most | 0.15 m | **0.08 m** |
+| CPU time, all of it | 557 s | **32 s** |
+| Our SLAM on what *their* robot saw: off by, average of 6 | 0.041 m | **0.022 m** |
+| at most | 0.15 m | **0.08 m** |
+
+- **explore_lite as it comes** did worse, so the table has `blacklist_reached` set, which its README advises.
+  Without it, two of the six went to the same spot over and over and never finished, one never left the start, and
+  one map was off by up to 0.68 m.
+- **It did not come back** in four of six because explore_lite cancels all goals at the end, at times also the one
+  to go back that it has just sent.
+- **CPU time** is not only a matter of the algorithms. Theirs has ten servers and the messages between them, ours is
+  one process without ROS. SLAM Toolbox by itself took 30 s, our SLAM 9 s on the same scans.
+- **We have the home advantage**: the buildings, the scanner and the tuning of the explorer are ours, there were only
+  six drives, and nobody tuned Nav2 for them. Each has a fault or two that a user of theirs may have fixed at home.
+- **It found faults of ours.** On their first drives SLAM Toolbox was more exact than we were in three of five.
+  See [what was wrong](datasets.md#the-other-side-of-a-wall).
 
 ## What it remembers from one drive to the next
 

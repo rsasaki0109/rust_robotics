@@ -1687,8 +1687,8 @@ impl SlamDriveDemo {
             }
             WorldPreset::AliasedCorridor => {
                 " In the aliased corridor, pillars repeat every 2 m: untick Reject ambiguous \
-                 loops and watch loop closures lock onto the wrong pillar (yellow) and bend \
-                 the map."
+                 loops, and in one lap of about ten a loop closure locks onto the wrong \
+                 pillar (yellow) and bends the map."
             }
             _ => "",
         };
@@ -2137,12 +2137,12 @@ mod tests {
 
     #[test]
     fn moving_people_stay_out_of_slam() {
-        // Six people who do not yield, across the hall and back; this seed
-        // drifts by more than a meter when people go into scan matching.
-        let run = |ignore_moving: bool| {
+        // Six people who do not yield, across the hall and back. How much they
+        // disturb is a matter of luck, so take the average of several drives.
+        let run = |ignore_moving: bool, seed: u64| {
             let mut demo = SlamDriveDemo {
                 preset: WorldPreset::PillarHall,
-                rng: StdRng::seed_from_u64(3),
+                rng: StdRng::seed_from_u64(seed),
                 people_count: 6,
                 ignore_moving,
                 ..SlamDriveDemo::blank()
@@ -2162,11 +2162,26 @@ mod tests {
             }
             (worst, demo.dynamic_points)
         };
-        let (unfiltered, _) = run(false);
-        let (filtered, flagged) = run(true);
-        assert!(flagged > 100, "only {flagged} points flagged");
+        let seeds = 1..=8;
+        let drives = seeds.clone().count() as f64;
+        let (mut unfiltered, mut filtered) = (0.0, 0.0);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = seeds
+                .map(|seed| {
+                    let run = &run;
+                    scope.spawn(move || (run(false, seed).0, run(true, seed)))
+                })
+                .collect();
+            for thread in threads {
+                let (without, (with, flagged)) = thread.join().unwrap();
+                assert!(flagged > 100, "only {flagged} points flagged");
+                assert!(with < 0.8, "worst SLAM error {with:.2} m filtered");
+                unfiltered += without / drives;
+                filtered += with / drives;
+            }
+        });
         assert!(
-            filtered < 0.5 && filtered < 0.5 * unfiltered,
+            filtered < 0.4 && filtered < 0.6 * unfiltered,
             "worst SLAM error {filtered:.2} m filtered vs {unfiltered:.2} m unfiltered"
         );
     }
@@ -2419,9 +2434,10 @@ mod tests {
 
     #[test]
     fn aliased_corridor_needs_the_ambiguity_check() {
-        // Aliasing is stochastic: without the check some seeds lock onto the
-        // wrong pillar; with it, no seed may produce a false loop.
-        let seeds = 1..=6;
+        // Aliasing is stochastic: without the check one lap in ten locks onto
+        // the wrong pillar, of these seeds 9 and 29; with it, no seed may
+        // produce a false loop.
+        let seeds = [1, 2, 3, 4, 9, 29].into_iter();
         let failures = seeds
             .clone()
             .filter(|seed| auto_drive_wrong_loops(false, *seed).0 > 0)

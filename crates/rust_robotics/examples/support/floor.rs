@@ -227,12 +227,18 @@ impl Base {
         }
     }
 
-    /// A scan with a noise of 1 cm.
-    pub fn scan(&mut self, floor: &Floor, others: &[(Point2D, f64)], range: f64) -> Scan {
+    /// What the scanner measures in 360 directions from the back on, with a noise of 1 cm.
+    pub fn ranges(&mut self, floor: &Floor, others: &[(Point2D, f64)], range: f64) -> Vec<f64> {
         let mut ranges = floor.ranges(self.truth, others, range);
         for r in &mut ranges {
             *r += 0.01 * self.dice.bell();
         }
+        ranges
+    }
+
+    /// A scan with a noise of 1 cm.
+    pub fn scan(&mut self, floor: &Floor, others: &[(Point2D, f64)], range: f64) -> Scan {
+        let ranges = self.ranges(floor, others, range);
         let step = 1f64.to_radians();
         Scan::from_ranges(
             self.odometry,
