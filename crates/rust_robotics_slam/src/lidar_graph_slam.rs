@@ -37,6 +37,8 @@ use crate::pose_graph_optimization::{
 
 /// Levenberg-Marquardt damping a fresh optimization starts from.
 const INITIAL_DAMPING: f64 = 1.0e-3;
+/// A nearby loop may correct this much, however short the way \[m\].
+const DRIFT_MARGIN: f64 = 0.3;
 use crate::scan_to_map::{
     compose_pose, register_seen, relative_pose, scan_points_with_normals, transform_scan_to_world,
     translational_observability, ScanRegistration, ScanToMapConfig, ScanToMapMatcher,
@@ -101,7 +103,8 @@ pub struct LidarGraphSlamConfig {
     /// Largest expected drift per metre travelled \[m/m\]. Old nodes within
     /// this times the distance travelled since (loop edges count as short
     /// cuts) are compared by the wide search; 0 turns it off. It does not run
-    /// with `deferred_optimization`.
+    /// with `deferred_optimization`. Nearby loops whose correction is more than
+    /// this and a margin of 0.3 m are rejected, unless it is 0.
     pub loop_drift_rate: f64,
     /// Largest expected heading drift per metre travelled \[rad/m\].
     pub loop_yaw_drift_rate: f64,
@@ -867,7 +870,8 @@ impl LidarGraphSlam {
         let accepted = inlier_ratio >= self.config.loop_min_inlier_ratio
             && registration.mean_residual <= self.config.loop_max_mean_residual
             && correction.x.hypot(correction.y) <= self.config.loop_max_correction_translation
-            && correction.yaw.abs() <= self.config.loop_max_correction_yaw;
+            && correction.yaw.abs() <= self.config.loop_max_correction_yaw
+            && self.may_have_drifted(candidate, index, correction.x.hypot(correction.y));
         accepted.then_some(LoopCheck {
             candidate,
             index,
@@ -878,6 +882,15 @@ impl LidarGraphSlam {
             inlier_ratio,
             next_seed: 0,
         })
+    }
+
+    /// Whether the estimate can be so far off between two nodes, by the way driven
+    /// between them. Where it cannot, a match is of another place that looks alike.
+    fn may_have_drifted(&self, from: usize, to: usize, correction: f64) -> bool {
+        let rate = self.config.loop_drift_rate;
+        rate <= 0.0
+            || correction <= DRIFT_MARGIN
+            || correction <= DRIFT_MARGIN + rate * self.drift_distances(to)[from]
     }
 
     fn closure(&self, check: &LoopCheck) -> LoopClosure {
@@ -1093,6 +1106,24 @@ mod tests {
         assert!(nodes.len() >= 4, "nodes: {}", nodes.len());
         assert_eq!(slam.edges().len(), nodes.len() - 1);
         assert!(slam.loop_closures().is_empty());
+    }
+
+    #[test]
+    fn a_loop_may_not_correct_more_than_can_have_drifted() {
+        let mut slam = LidarGraphSlam::new(LidarGraphSlamConfig::default(), Pose2D::origin());
+        let step = Pose2D::new(0.1, 0.0, 0.0);
+        let mut truth = Pose2D::origin();
+        for _ in 0..=40 {
+            slam.update(step, &scan_at(truth));
+            truth = compose_pose(truth, step);
+        }
+        let last = slam.node_poses().len() - 1;
+        // 0.3 m, and a tenth of the way of about 4 m.
+        assert!(slam.may_have_drifted(0, last, 0.6));
+        assert!(!slam.may_have_drifted(0, last, 1.0));
+        assert!(!slam.may_have_drifted(last - 1, last, 0.5));
+        slam.config.loop_drift_rate = 0.0;
+        assert!(slam.may_have_drifted(last - 1, last, 2.5));
     }
 
     #[test]

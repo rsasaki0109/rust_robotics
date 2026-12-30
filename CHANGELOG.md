@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
 
+### Fixed
+- `LidarGraphSlam` and `ScanToMapMatcher` no longer match one side of a wall with the other, which bent
+  maps by up to the thickness of the wall.
+- `LidarGraphSlam` rejects a nearby loop that corrects more than can have drifted over the way.
+
 ## [0.4.0] - 2026-12-29
 
 Navigation and arm planning that take over the jobs of Nav2 and MoveIt 2, compared

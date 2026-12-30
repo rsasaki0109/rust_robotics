@@ -111,6 +111,24 @@ target/nav2_harness/nav2_harness target/replay replay --ros-args --params-file s
 cargo run --release -p rust_robotics --example parity_benchmark -- replay target/replay
 ```
 
+## Exploring without a map
+
+SLAM Toolbox, Nav2 and explore_lite in the buildings of `headless_explore`, next to our `Explorer`. The
+robot, its wheels that slip and its scanner are `examples/explore_bench.rs` for both.
+
+```bash
+source /opt/ros/jazzy/setup.bash   # with nav2_bringup and slam_toolbox
+# explore_lite has no package: build https://github.com/robo-friends/m-explore-ros2 (we took 28efc32) and source it
+cargo build --release -p rust_robotics --example explore_bench
+python3 scripts/parity/explore_bench.py nav2 1 1 /tmp/nav2_1_1   # ROOMS SEED OUT; about 15 minutes, in real time
+python3 scripts/parity/explore_bench.py ours 1 1 /tmp/ours_1_1   # half a minute
+target/release/examples/explore_bench replay /tmp/nav2_1_1.log   # our SLAM on what the other robot saw
+```
+
+Our numbers are for ROOMS 1 and 2 with the seeds 1, 2 and 3. `--as-shipped` leaves out `blacklist_reached`. Give
+drives at the same time different `ROS_DOMAIN_ID`s, and not more of them than the computer has room for: `late`
+in the result is by how much the simulation fell behind the clock at most \[s\]. (It counts starting up, too.)
+
 ## Gazebo
 
 `gazebo/drive.py` starts a headless simulation of Nav2's TurtleBot3 sandbox,
