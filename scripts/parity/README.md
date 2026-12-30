@@ -124,6 +124,7 @@ python3 scripts/parity/explore_bench.py nav2 1 1 /tmp/nav2_1_1   # ROOMS SEED OU
 python3 scripts/parity/explore_bench.py ours 1 1 /tmp/ours_1_1   # half a minute, the library without ROS
 python3 scripts/parity/explore_bench.py node 1 1 /tmp/node_1_1   # our navigator_node, over ROS 2 in real time as Nav2
 target/release/examples/explore_bench replay /tmp/nav2_1_1.log   # our SLAM on what the other robot saw
+target/release/examples/explore_bench localize /tmp/ours_1_1.log /tmp/ours_1_1.yaml   # its drive again, laid on its map
 ```
 
 Our numbers are for ROOMS 1 and 2 with the seeds 1, 2 and 3. `--as-shipped` leaves out `blacklist_reached`. Give

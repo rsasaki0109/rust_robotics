@@ -24,9 +24,10 @@ const PRIOR: f64 = 0.02;
 /// where a few points would decide otherwise. Not if the walls say this much for each
 /// point.
 const HOLD: (f64, f64) = (0.3, 0.1);
-/// Cells to each side that tell which way a wall runs, and how much shorter than long
-/// they have to spread for that.
-const LINE: (i64, f64) = (3, 0.1);
+/// Cells to each side that tell which way a wall runs, and how much less they have to
+/// spread across it than along it for that. Walls on maps are up to three cells thick:
+/// with fewer cells they are taken for corners, and hold the robot back along corridors.
+const LINE: (i64, f64) = (5, 0.2);
 /// The scan fits if this share of its points is this close to a wall \[m\].
 const FIT: (f64, f64) = (0.6, 0.1);
 /// Largest correction \[m\], \[rad\].
@@ -472,6 +473,24 @@ mod tests {
             let mut aligner = aligner.clone();
             let found = [(); 3].map(|()| aligner.observe(told, &hits(&data, at)))[2];
             assert!((found.y - at.y).abs() < 0.03, "{at:?} {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_blurred_corridor_does_not_hold_it_back() {
+        // Walls as they come out of mapping: up to three cells thick, with gaps.
+        let blurred = |y: usize, x: usize| (x * 7 + y * 5 + x / 4) % 3 > 0;
+        let data = map(|x, y| {
+            (y == 39 || y == 81)
+                || ((38..41).contains(&y) || (80..83).contains(&y)) && blurred(y, x)
+        });
+        let real = map(|_, y| y == 39 || y == 81);
+        let mut aligner = MapAligner::new(&grid(&data));
+        let mut told = Pose2D::new(1.5, 3.0, 0.0);
+        for _ in 0..50 {
+            let found = aligner.observe(told, &hits(&real, told));
+            assert!((found.x - told.x).abs() < 0.1, "{found:?} {told:?}");
+            told.x += 0.09;
         }
     }
 

@@ -8,7 +8,7 @@ The robot, the building, the scanner and the wheels that slip are the same: the
 example `explore_bench` moves all. `nav2` needs ROS 2 Jazzy with nav2_bringup and
 slam_toolbox, and explore_lite built from source, sourced; see README.md. `node` is our
 navigator_node, by the same topics in real time; once the map is ready it is sent to
-three places without any other localizer. `ours` is the library without ROS.
+six places without any other localizer. `ours` is the library without ROS.
 Prints one line of JSON.
 """
 
@@ -32,7 +32,7 @@ SCAN_RANGE = 8.0
 STANDS = 120.0
 NODE = os.path.join(REPO, "ros2_nodes", "navigator_node", "target", "release", "navigator_node")
 # Where our node goes on its map: to these shares of the way that it has driven.
-VISITS = (0.25, 0.6, 0.45)
+VISITS = (0.25, 0.6, 0.45, 0.8, 0.1, 0.7)
 
 
 def tool(*args):

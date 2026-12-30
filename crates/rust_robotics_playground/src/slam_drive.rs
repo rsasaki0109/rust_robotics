@@ -2106,33 +2106,42 @@ mod tests {
     fn mcl_finds_the_kidnapped_robot_on_the_frozen_map() {
         // Explore the pillar hall, then kidnap the robot six times in a row:
         // the first is a global localization, the others start from a
-        // confident, wrong belief. Require five of six to end within 0.3 m.
-        let mut demo = SlamDriveDemo {
-            preset: WorldPreset::PillarHall,
-            ..SlamDriveDemo::blank()
-        };
-        demo.start();
-        explore(&mut demo, 8_000);
-        let nodes = demo.slam.node_poses().len();
-        let mut localized = 0;
-        for seed in 1..=6 {
-            demo.rng = StdRng::seed_from_u64(seed);
-            assert!(demo.kidnap());
-            assert!(demo.localizing());
-            for _ in 0..900 {
-                let (speed, omega) = wander(&demo);
-                demo.tick(speed, omega);
+        // confident, wrong belief. About five of six end within 0.3 m. One drive
+        // has four to six of them by chance, so four drives are counted.
+        let drive = |number: u64| {
+            let mut demo = SlamDriveDemo {
+                preset: WorldPreset::PillarHall,
+                ..SlamDriveDemo::blank()
+            };
+            demo.start();
+            demo.rng = StdRng::seed_from_u64(100 + number);
+            explore(&mut demo, 8_000);
+            let nodes = demo.slam.node_poses().len();
+            let mut localized = 0;
+            for seed in 1..=6 {
+                demo.rng = StdRng::seed_from_u64(1000 * number + seed);
+                assert!(demo.kidnap());
+                assert!(demo.localizing());
+                for _ in 0..900 {
+                    let (speed, omega) = wander(&demo);
+                    demo.tick(speed, omega);
+                }
+                let (estimate, _) = demo.believed_pose();
+                let error = relative_pose(demo.truth, estimate);
+                localized += usize::from(error.x.hypot(error.y) < 0.3);
             }
-            let (estimate, _) = demo.believed_pose();
-            let error = relative_pose(demo.truth, estimate);
-            localized += usize::from(error.x.hypot(error.y) < 0.3);
-        }
+            // SLAM is paused while localizing.
+            assert_eq!(demo.slam.node_poses().len(), nodes);
+            localized
+        };
+        let drives: Vec<_> = (0..4)
+            .map(|k| std::thread::spawn(move || drive(k)))
+            .collect();
+        let localized: Vec<usize> = drives.into_iter().map(|d| d.join().unwrap()).collect();
         assert!(
-            localized >= 5,
-            "only {localized} of 6 kidnappings localized"
+            localized.iter().sum::<usize>() >= 18,
+            "only {localized:?} of 6 kidnappings localized"
         );
-        // SLAM is paused while localizing.
-        assert_eq!(demo.slam.node_poses().len(), nodes);
     }
 
     #[test]

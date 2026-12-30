@@ -5,6 +5,7 @@
 //! explore_bench serve ROOMS SEED LOG   # a robot: "v w" on stdin, where it is on stdout
 //! explore_bench ours ROOMS SEED OUT    # our Explorer; writes OUT.yaml and OUT.log
 //! explore_bench replay LOG             # our SLAM on what another robot saw
+//! explore_bench localize LOG MAP.yaml  # its drive on a map, by odometry and scans
 //! explore_bench score ROOMS SEED MAP.yaml
 //! ```
 
@@ -38,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ["serve", rooms, seed, log] => serve(rooms.parse()?, seed.parse()?, log),
         ["ours", rooms, seed, out] => ours(rooms.parse()?, seed.parse()?, out),
         ["replay", log] => replay(log),
+        ["localize", log, map] => localize(log, map),
         ["score", rooms, seed, map] => score(rooms.parse()?, seed.parse()?, map),
         _ => Err("see the comment at the top of explore_bench.rs".into()),
     }
@@ -293,6 +295,32 @@ fn replay(log: &str) -> Done {
         off.json(),
         corrected.json()
     );
+    Ok(())
+}
+
+/// Off while following the odometry of a log on a map, by nothing but its scans.
+fn localize(log: &str, map: &str) -> Done {
+    let map: RoboticsResult<MapFile> = MapFile::read(map);
+    let mut navigator = Navigator::new(NavigatorConfig::default(), &map?.map())?;
+    let (mut off, mut lost) = (Off::new(), 0);
+    let mut on_map = Pose2D::origin();
+    for line in BufReader::new(File::open(log)?).lines() {
+        let numbers: Result<Vec<f64>, _> = line?.split(' ').map(str::parse).collect();
+        let numbers = numbers?;
+        let [time, ox, oy, oyaw, x, y, _, ranges @ ..] = &numbers[..] else {
+            return Err("a line is too short".into());
+        };
+        let odometry = Pose2D::new(*ox, *oy, *oyaw);
+        navigator.observe_scan(&to_scan(compose_pose(on_map, odometry), *time, ranges));
+        if let Some(c) = navigator.take_correction() {
+            on_map = compose_pose(c, on_map);
+        }
+        let p = compose_pose(on_map, odometry);
+        let away = (p.x - x).hypot(p.y - y);
+        off.add(away);
+        lost += i32::from(away > 0.5);
+    }
+    println!("{{{}, \"scans_lost\": {lost}}}", off.json());
     Ok(())
 }
 
