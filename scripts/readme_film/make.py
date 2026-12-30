@@ -59,12 +59,12 @@ def write(picture, lines, share):
     return Image.alpha_composite(picture, layer)
 
 
-def shade(picture, share):
-    """Darker towards the bottom, for the captions."""
+def shade(picture, top):
+    """Darker towards the bottom, or the top, for the captions."""
     w, h = picture.size
     column = Image.new("L", (1, h))
     for y in range(h):
-        column.putpixel((0, y), round(205 * share * ease((y / h - 0.62) / 0.36)))
+        column.putpixel((0, y), round(205 * ease(((1 - y / h if top else y / h) - 0.62) / 0.36)))
     dark = Image.new("RGBA", (w, h), (6, 9, 14, 255))
     dark.putalpha(column.resize((w, h)))
     return Image.alpha_composite(picture, dark)
@@ -80,14 +80,14 @@ def captions(folder, out, motion):
             (f"{room:.2f} m of room. The robot needs {needs:.2f} m.", big, red, 436),
             ("A sign hangs there that is not on its map.", small, soft, 484),
         ],
-        [("So it goes round by the other ramp, by itself.", big, white, 462)],
+        [("So it goes round by the other ramp, by itself.", big, white, 34)],
         [("And is there.", big, white, 462)],
     ]
     out.mkdir(exist_ok=True)
     k = 0
     for shot, ((pictures, faster), lines) in enumerate(zip(json.loads((folder / "shots.json").read_text()), says)):
         for n in range(pictures):
-            picture = shade(Image.open(folder / f"{k:04d}.png").convert("RGBA"), 1)
+            picture = shade(Image.open(folder / f"{k:04d}.png").convert("RGBA"), top=lines[0][3] < 270)
             # What is in the way is only known once the robot has seen it.
             late = 0.5 if shot == 1 else 0.1
             picture = write(picture, lines, ease((n / FPS - late) / 0.35))

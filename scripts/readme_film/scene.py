@@ -101,8 +101,8 @@ def rod(a, b, r, m, n=16):
     a, b = Vector(a), Vector(b); d = b - a
     bpy.ops.mesh.primitive_cylinder_add(radius=r, depth=d.length, vertices=n, location=(a+b)/2)
     o = bpy.context.object; o.rotation_mode = 'QUATERNION'; o.rotation_quaternion = d.to_track_quat('Z', 'Y')
-    o.data.materials.append(m); o.data.polygons.foreach_set('use_smooth', [True]*len(o.data.polygons)); 
-    e = o.modifiers.new('s','EDGE_SPLIT'); return o
+    o.data.materials.append(m); o.data.polygons.foreach_set('use_smooth', [True]*len(o.data.polygons))
+    o.modifiers.new('s','EDGE_SPLIT'); return o
 def ramp_z(x): return STOREY*(1-(x-EDGE)/RAMP)
 
 # The shell, with skylights in the roof.

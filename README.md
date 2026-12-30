@@ -12,7 +12,7 @@ No ROS needed, but works with it. Plus localization, SLAM, control and many more
 to try in your browser.
 
 <p align="center">
-  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2"><img src="docs/assets/intro.webp" width="900" alt="A robot told to keep to 0.3 m/s drives at 0.45, because of one letter too many in vx_maxx. rr-nav corrects the line and it keeps to 0.3, drives round boxes and past a person; arms move round pillars."></a>
+  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=map3d"><img src="docs/assets/intro.webp" width="900" alt="A simulated warehouse of two storeys. A robot drives up a ramp and stops at a sign that is not on its map: 0.42 m of room, it needs 0.50 m. It turns back, goes round by the other ramp and arrives upstairs."></a>
 </p>
 
 <p align="center">
