@@ -119,7 +119,8 @@ def run(what, who, rooms, seed, out):
 
     base = subprocess.Popen([TOOL, "serve", str(rooms), str(seed), out + ".log"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-    stamp_of = lambda t: Time(nanoseconds=round((1000.0 + t) * 1e9)).to_msg()
+    # From near zero: a node that hears the clock late takes the jump for time that it has waited.
+    stamp_of = lambda t: Time(nanoseconds=round((1.0 + t) * 1e9)).to_msg()
     fixed.sendTransform([transform("base_footprint", "base_link", stamp_of(0.0)),
                          transform("base_link", "base_scan", stamp_of(0.0))])
     state = {"steps": 0, "late": 0.0, "touched": 0, "way": 0.0, "time": 0.0}
@@ -190,15 +191,17 @@ def run(what, who, rooms, seed, out):
             args.append("map:=" + out + ".true.yaml")
         groups.append(ros2("launch", "nav2_bringup", "bringup_launch.py", *args))
         if what == "place":
-            go_on(lambda: said.get_subscription_count() > 0, 60.0)
-            go_on(lambda: False, 5.0)
-            m = PoseWithCovarianceStamped()
-            m.header.frame_id = "map"
-            m.header.stamp = stamp_of(state["time"])
-            m.pose.pose.orientation.w = 1.0
-            m.pose.covariance[0] = m.pose.covariance[7] = 0.25
-            m.pose.covariance[35] = 0.07
-            said.publish(m)
+            # Until it is taken: Nav2 does not wait for ever, and AMCL does not listen at once.
+            for _ in range(60):
+                m = PoseWithCovarianceStamped()
+                m.header.frame_id = "map"
+                m.header.stamp = stamp_of(state["time"])
+                m.pose.pose.orientation.w = 1.0
+                m.pose.covariance[0] = m.pose.covariance[7] = 0.25
+                m.pose.covariance[35] = 0.07
+                said.publish(m)
+                if go_on(lambda: buffer.can_transform("map", "base_footprint", Time()), 1.0):
+                    break
         up = go_on(lambda: buffer.can_transform("map", "base_footprint", Time())
                    and client.server_is_ready() and active(), 90.0)
         go_on(lambda: False, 5.0)

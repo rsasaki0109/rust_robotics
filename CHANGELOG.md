@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
 
+### Changed
+- Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
+
 ### Fixed
 - `Explorer` put walls in the middle of the sector of a beam, up to 9 cm beside their place at 10 m, and wiped
   out thin things such as legs of chairs that lay between two beams. Seen on records of real robots.

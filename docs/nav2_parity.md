@@ -1215,22 +1215,22 @@ Off by, mean and most:
 
 | Record | Compared | Odometry | SLAM Toolbox | RustRobotics |
 |---|---|---|---|---|
-| Magazino, corridor of 80 m and back, front laser | 81 | 46 m | 50 cm, 59 cm | **2.4 cm, 6.8 cm** |
-| the same drive, rear laser | 91 | 39 m | 31 cm, 43 cm | **0.9 cm, 4.9 cm** |
-| PR2, 170 m | 2 | 80 cm | 27 cm, 40 cm | **1.7 cm, 3.0 cm** |
-| PR2, 113 m | 3 | 2.3 cm | 2.2 cm, **2.8 cm** | 2.1 cm, 3.7 cm |
-| PR2, 75 m | 31 | 2.8 cm | 3.1 cm, 21 cm | **1.2 cm, 8.9 cm** |
-| PR2, 110 m | 78 | 2.2 cm | 2.3 cm, 6.1 cm | **0.9 cm, 3.1 cm** |
+| Magazino, corridor of 80 m and back, front laser | 83 | 47 m | 50 cm, 58 cm | **2.5 cm, 5.5 cm** |
+| the same drive, rear laser | 85 | 41 m | 32 cm, 42 cm | **1.3 cm, 2.1 cm** |
+| PR2, 170 m | 1 | 64 cm | 12 cm | **5.3 cm** |
+| PR2, 113 m | 2 | 2.4 cm | 2.3 cm, **2.8 cm** | 2.1 cm, 3.7 cm |
+| PR2, 75 m | 30 | 2.9 cm | 3.3 cm, 21 cm | **1.5 cm, 5.0 cm** |
+| PR2, 110 m | 85 | 2.1 cm | 2.1 cm, 4.9 cm | **1.1 cm, 2.5 cm** |
 
 Motion capture watched the Pioneer. Off by, mean, with the two faults that
 [the check of the robot](ros2_integration.md#is-the-robot-ready) finds in these records put right, and as recorded:
 
 | Drive | Odometry | SLAM Toolbox | RustRobotics | As recorded: SLAM Toolbox | RustRobotics |
 |---|---|---|---|---|---|
-| 1 | 12.7 cm | 4.4 cm | **3.0 cm** | **7.1 cm** | 8.0 cm |
-| 2 | 19.0 cm | 2.2 cm | 2.0 cm | 15.6 cm | 15.9 cm |
-| 3 | 35.9 cm | 4.2 cm | 4.1 cm | 14.5 cm | 14.9 cm |
-| 4 | **1.9 cm** | 6.8 cm | 2.6 cm | 14.9 cm | **10.1 cm** |
+| 1 | 12.7 cm | 4.4 cm | **3.0 cm** | **7.1 cm** | 7.8 cm |
+| 2 | 19.0 cm | 2.2 cm | 2.0 cm | 15.6 cm | 15.8 cm |
+| 3 | 35.9 cm | 4.2 cm | 4.3 cm | 14.5 cm | 14.7 cm |
+| 4 | **1.9 cm** | 6.8 cm | 2.6 cm | 14.9 cm | **10.0 cm** |
 
 So a clock that is 0.26 s late does more harm than the choice between the two.
 
@@ -1239,19 +1239,18 @@ Then the robot's place on a finished map, that of drive 2, with
 
 | Drive | Map made by | AMCL | RustRobotics |
 |---|---|---|---|
-| 1 | ours | 6.2 cm, 12.8 cm | **3.6 cm, 6.2 cm** |
+| 1 | ours | 6.3 cm, 12.8 cm | **3.6 cm, 6.3 cm** |
 | 1 | SLAM Toolbox | 6.8 cm, 13.5 cm | **3.9 cm, 7.1 cm** |
-| 3 | ours | 8.0 cm, 17.2 cm | **3.8 cm, 7.3 cm** |
+| 3 | ours | 8.0 cm, 17.1 cm | **3.8 cm, 7.1 cm** |
 | 3 | SLAM Toolbox | 8.4 cm, 17.6 cm | **3.8 cm, 6.3 cm** |
-| 4 | ours | 5.6 cm, 18.6 cm | 5.8 cm, **8.3 cm** |
+| 4 | ours | 5.7 cm, 18.7 cm | 5.7 cm, **8.5 cm** |
 | 4 | SLAM Toolbox | 5.3 cm, 16.6 cm | **4.7 cm, 7.6 cm** |
 
 - **These are replays.** Nothing was driven by our commands.
 - **All have the settings they come with**, and nobody tuned SLAM Toolbox or AMCL for these robots. SLAM Toolbox takes
   a scan every half second by default, ours takes each. A pose is what was known before the next scan came.
-- **CPU time** for a record of the PR2 or Magazino is 4 to 16 s with ours, 5 to 15 s with SLAM Toolbox. On the
-  longest drives ours needs as much or up to a quarter more, on the short ones of the Pioneer 0.1 to 0.4 s against
-  2 to 3 s.
+- **CPU time** for a record of the PR2 or Magazino is 3 to 13 s with ours, 5 to 15 s with SLAM Toolbox: as much on the
+  80 m corridor and back, less on all others. On the short ones of the Pioneer it is 0.1 to 0.3 s against 2 to 3 s.
 - **It found faults of ours**, and we mended them on the records of the Pioneer, so the numbers there flatter us. Our
   maps put a far wall up to 9 cm beside its place, and the gaps between the beams wiped out legs of chairs.
   On such a map our own localization was worse than AMCL in two of three drives.
@@ -1261,6 +1260,41 @@ Then the robot's place on a finished map, that of drive 2, with
 - On two of the records, one of each larger robot, no place was seen again, so nothing can be said about them.
 
 To make a map while somebody else drives, call `Explorer::look_on` in place of `update`.
+
+Where is the robot, if nobody says so? `Locator` was started at 507 moments of these records and of drives through
+eight simulated offices, each on a map from another drive or, for the offices, on its own. It found the right place
+467 times, mostly at once or within a metre of driving, in the offices after 2.5 m (median) and at most 16 m. It
+never took a wrong place for the right one. 40 times it had not found out within a minute, 26 of them in a hall
+that had been rearranged since the map was made. On maps of *other* buildings, where any answer is wrong, it
+gave one in 6 of 153 tries.
+
+### Under Nav2, in place of AMCL and SLAM Toolbox
+
+[`locator_node`](ros2_integration.md#locator_node) is for those who keep Nav2 and want only this part. Nav2 1.3.14 of
+Jazzy drove in three simulated offices of six rooms, in real time and with the parameters it comes with, and knew where it
+was from the one or the other ([how](../scripts/parity/README.md#nav2-without-amcl-and-slam-toolbox)).
+The numbers are how far off that pose was at each moment. Averages of the three, the worst of all for "at most":
+
+| While the map is made, 19 goals each | SLAM Toolbox | `locator_node` |
+|---|---|---|
+| Goals reached | 57 of 57 | 57 of 57 |
+| Position off by (root mean square), at most | 8.0 cm, 13.8 cm | **3.7 cm, 6.7 cm** |
+| Heading off by, mean | 0.6° | **0.1°** |
+| Walls on the map are off by, mean | 4.0 cm | **2.1 cm** |
+| CPU time for 3.5 minutes | 6.0 s | **4.2 s** |
+
+| On the true map, 4 goals each | AMCL | `locator_node` |
+|---|---|---|
+| Goals reached | 12 of 12 | 12 of 12 |
+| Position off by (root mean square), at most | 13.7 cm, 41.4 cm | **0.9 cm, 2.6 cm** |
+| Heading off by, mean | 1.1° | **0.1°** |
+| CPU time for 4 minutes | 11.1 s | **4.4 s** |
+
+- **It is a simulation of ours**, with wheels that slip and noise on the ranges, but nothing moves and the map is true to
+  the walls. On records of real robots (above) the difference is smaller: 4 to 6 cm against 5 to 8 cm.
+- **Nav2 drives no faster with it.** Both needed the same time on average within a few per cent, but for one drive in
+  which Nav2 stood 33 cm beside its goal for 40 s, with the right pose; driven again, it did not.
+- Nothing was touched in any drive. No real robot has driven with it.
 
 ## What it remembers from one drive to the next
 
