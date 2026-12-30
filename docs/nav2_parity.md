@@ -483,13 +483,37 @@ inflation) and compare every tenth result cell by cell.
 | | Freiburg 079 | MIT CSAIL |
 |---|---|---|
 | Scans | 4934 | 1988 |
-| Obstacle cells in both, of those in either | 98.1 % | 99.1 % |
-| Costs that differ by more than 10 | 3.0 % | 1.9 % |
+| Obstacle cells in both, of those in either | 96.3 % | 98.1 % |
+| Costs that differ by more than 10 | 3.2 % | 2.3 % |
 | Update, median, ours / Nav2 | 0.14 / 0.20 ms | 0.15 / 0.19 ms |
 
 This found a bug: at first only 43 % of the obstacle cells agreed. When the
 window moved by, say, 5.999999 cells, the obstacle layer moved by 5 and sat
 5 cm off the map. The earlier tests used rounder numbers and passed.
+
+Before the change of the next section, 98.1 % and 99.1 % of the obstacle cells agreed.
+
+### Walls that are forgotten
+
+A robot marks what is within 2.5 m. In front of a longer wall that the map does not show, it has to
+remember the part that it saw before. But rays that come in along a wall pass through the cells
+beside it, and in Nav2's obstacle layer each ray clears all cells up to its end. So the robot wiped out
+one end of the wall while it looked at the other, always saw a way past it, and could go to and fro for
+ever, with nothing to say when asked why. Now a ray that comes in along a surface stops clearing
+shortly before it. Simulated drives, with walls that are not on the map:
+
+| | Before | Now |
+|---|---|---|
+| Shut from wall to wall, cells of 0.1 m: gave up | 28 of 40 in 10 min | 40 of 40, after 211 s on average |
+| The same, cells of 0.05 m | 20 of 20, after 195 s | 20 of 20, after 191 s |
+| The same in 3D, cells of 0.1 m | 0 of 12 in 500 s | 12 of 12, after 148 to 392 s |
+| With a way past, on flat maps: arrived | 238 of 240, in 64 s on average | 238 of 240, in 61 s |
+| With a gap, in 3D: arrived | 12 of 12 | 12 of 12 |
+
+In the two that did not arrive, one place with both sizes of cells, the gap was next to a wall of the
+map and too narrow. It takes minutes to give up since the robot clears its costmaps and looks at the
+whole wall again before it believes it. An update takes 0.104 ms instead of 0.097 ms (Freiburg).
+What we changed was not tried in Nav2 itself.
 
 `MovingObstacleTracker` following the costmap reports something moving in 23 %
 (Freiburg) and 16 % (MIT) of the updates. The logs have no labels, so how many of these are
@@ -1119,9 +1143,8 @@ board across one ramp:
 
 | | Drives |
 |---|---|
-| Arrived | 292 |
-| Gave up rightly: the goal was inside the board, a box stood in the only doorway | 2 |
-| Touched by or touched the person, while moving | 6 |
+| Arrived | 297 |
+| Touched by or touched the person, while moving | 3 |
 | Touched the building, a box or the board | 0 |
 | Fell off an edge | 0 |
 
@@ -1132,8 +1155,7 @@ building in 15 ms.
 robot. Wheels only: no stairs. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
-such a person is still met in some of the drives. If a wall that is not on the map shuts the
-whole hall, the robot can go to and fro in front of it without giving up: seen in one drive, not solved.
+such a person is still met in some of the drives.
 
 ### Why there is no way
 

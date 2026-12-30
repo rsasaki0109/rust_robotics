@@ -499,6 +499,61 @@ impl Default for ObstacleLayerConfig {
     }
 }
 
+/// Points of a scan are of one surface if they follow each other within this
+/// distance \[m\], and its direction is told from points this far apart \[m\].
+const SURFACE: (f64, f64) = (0.5, 0.3);
+/// A ray grazes a surface if the sine of the angle between them is below the first,
+/// and is not to clear anything within the second of it \[cells\].
+const GRAZING: (f64, f64) = (0.4, 1.5);
+/// Beyond the range that is cleared, surfaces are looked for this much further \[m\].
+const LONGEST_GRAZE: f64 = 1.5;
+
+/// How long before its end each ray gets close to the surface that its point is on,
+/// if it comes in along it. Not told for rays that are longer than `longest`.
+fn grazing(origin: Point2D, points: &[Point2D], resolution: f64, longest: f64) -> Vec<f64> {
+    let away = |a: &Point2D, b: &Point2D| (a.x - b.x).powi(2) + (a.y - b.y).powi(2);
+    let (gap, far) = (SURFACE.0 * SURFACE.0, SURFACE.1 * SURFACE.1);
+    // The surface that `k` is on goes from the first to the last of these.
+    let (mut first, mut last) = (0, 0);
+    // Points on both sides that its direction is told from.
+    let (mut a, mut b) = (0, 0);
+    let one = |(k, p): (usize, &Point2D)| {
+        if k >= last {
+            first = k;
+            last = k + 1;
+            while last < points.len() && away(&points[last], &points[last - 1]) <= gap {
+                last += 1;
+            }
+            a = k;
+        }
+        while a + 1 < k && away(&points[a + 1], p) >= far {
+            a += 1;
+        }
+        a = a.max(first);
+        b = b.max(k);
+        while b + 1 < last && away(&points[b], p) < far {
+            b += 1;
+        }
+        let range = away(&origin, p);
+        if range == 0.0 || range > longest * longest {
+            return 0.0;
+        }
+        let (a, b) = (&points[a], &points[b]);
+        let length = away(a, b);
+        if length < far {
+            return 0.0;
+        }
+        let cross = (b.x - a.x) * (p.y - origin.y) - (b.y - a.y) * (p.x - origin.x);
+        let sine = cross * cross / (length * range);
+        if sine < GRAZING.0 * GRAZING.0 {
+            GRAZING.1 * resolution / sine.sqrt().max(1e-6)
+        } else {
+            0.0
+        }
+    };
+    points.iter().enumerate().map(one).collect()
+}
+
 #[derive(Debug, Clone)]
 struct PendingScan {
     origin: Point2D,
@@ -508,6 +563,9 @@ struct PendingScan {
 }
 
 /// Sensor layer: marks scan endpoints and clears free space along rays.
+///
+/// Unlike in Nav2, a ray that comes in along a wall does not clear the cells
+/// beside that wall: it would wipe out what was marked there from nearer.
 ///
 /// Cells start as [`NO_INFORMATION`], so this layer only changes the master
 /// where it has observed something.
@@ -617,15 +675,18 @@ impl ObstacleLayer {
         let (width, height) = (grid.width() as i64, grid.height() as i64);
         let touched = &mut self.touched;
 
-        let mut clear_ray = |grid: &mut Costmap2D, target: Point2D| {
+        let mut clear_ray = |grid: &mut Costmap2D, target: Point2D, spare: f64| {
             let dx = target.x - scan.origin.x;
             let dy = target.y - scan.origin.y;
             let length = dx.hypot(dy);
             if length <= config.raytrace_min_range || length == 0.0 {
                 return;
             }
-            let end = length.min(config.raytrace_max_range);
+            let end = (length - spare).min(config.raytrace_max_range);
             let begin = config.raytrace_min_range;
+            if spare > 0.0 && end <= begin {
+                return;
+            }
             let (ux, uy) = (dx / length, dy / length);
             let start_cell = if begin > 0.0 {
                 grid.world_to_map_unbounded(scan.origin.x + ux * begin, scan.origin.y + uy * begin)
@@ -648,8 +709,13 @@ impl ObstacleLayer {
         };
 
         if config.clearing {
-            for &p in scan.points.iter().chain(scan.misses.iter()) {
-                clear_ray(grid, p);
+            let longest = config.raytrace_max_range + LONGEST_GRAZE;
+            let spare = grazing(scan.origin, &scan.points, grid.resolution(), longest);
+            for (&p, spare) in scan.points.iter().zip(spare) {
+                clear_ray(grid, p, spare);
+            }
+            for &p in &scan.misses {
+                clear_ray(grid, p, 0.0);
             }
         }
         if config.marking {
@@ -805,6 +871,50 @@ mod tests {
         assert_eq!(map.cost(8, 0), LETHAL_OBSTACLE);
         assert_eq!(map.cost(3, 0), FREE_SPACE);
         assert_eq!(map.cost(7, 0), NO_INFORMATION, "beyond raytrace_max_range");
+    }
+
+    /// Seen from one end and then from the other, a wall stays whole.
+    #[test]
+    fn a_wall_is_not_wiped_out_by_rays_along_it() {
+        for resolution in [0.05, 0.1] {
+            let cells = |m: f64| (m / resolution).round() as usize;
+            let map = Costmap2D::new(cells(3.0), cells(9.0), resolution, 0.0, 0.0, FREE_SPACE);
+            let mut costmap = LayeredCostmap::new(map.unwrap());
+            costmap
+                .add_layer(ObstacleLayer::new(ObstacleLayerConfig::default()))
+                .unwrap();
+            let look = |costmap: &mut LayeredCostmap, y: f64, wall: bool| {
+                let ray = |k: i32| {
+                    let (sin, cos) = f64::from(k).to_radians().sin_cos();
+                    // The wall is uneven by 2 cm.
+                    let x = 2.02 + 0.01 * f64::from(k % 3);
+                    let r = if wall { (x - 1.2) / cos } else { 12.0 };
+                    Point2D::new(1.2 + r * cos, y + r * sin)
+                };
+                let ends: Vec<Point2D> = (-85..=85).map(ray).collect();
+                let (hits, misses) = if wall { (ends, vec![]) } else { (vec![], ends) };
+                let layer = costmap.layer_mut::<ObstacleLayer>().unwrap();
+                layer.add_scan_with_misses(Point2D::new(1.2, y), &hits, &misses);
+                costmap.update_map(Pose2D::new(1.2, y, 0.0));
+            };
+            let marked = |costmap: &LayeredCostmap| {
+                let is = |x: f64, y: f64| costmap.costmap().cost_at_world(x, y);
+                let row = |k: &usize| {
+                    let y = (*k as f64 + 0.5) * resolution;
+                    (0..5).any(|n| is(1.9 + 0.05 * f64::from(n), y) == Some(LETHAL_OBSTACLE))
+                };
+                (cells(2.0)..cells(7.0)).filter(row).count()
+            };
+            for k in 0..=100 {
+                look(&mut costmap, 2.0 + 0.05 * f64::from(k), true);
+            }
+            assert_eq!(marked(&costmap), cells(5.0), "{resolution}");
+            // It is gone when seen to be.
+            for k in 0..=10 {
+                look(&mut costmap, 2.0 + 0.5 * f64::from(k), false);
+            }
+            assert_eq!(marked(&costmap), 0, "{resolution}");
+        }
     }
 
     #[test]

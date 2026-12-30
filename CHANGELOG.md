@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SurfaceMap::faults`, and in `TerrainNavigator::explain`: whether a rough or patchy map is
   the reason that there is no way, and what helps, tried. `SurfaceMap::with_config` also
   makes larger cells.
+- `ObstacleLayer`: rays that come in along a wall no longer wipe it out. In front of a long wall
+  that the map does not show, the robot could go to and fro for ever; now it gives up and says why.
 - `navigation::terrain::record`: `TerrainRecorder` writes a drive in 3D down, and
   `TerrainReplay` does the same again, bit for bit. `replay_drive` and Your 3D Map show it.
 - `SurfaceMap::save` and `SurfaceMap::load`; `TerrainNavigator::on` drives on such a map.
