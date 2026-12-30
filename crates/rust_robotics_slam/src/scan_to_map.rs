@@ -243,7 +243,7 @@ impl ScanToMapMatcher {
         };
 
         if target_points.len() >= self.config.min_correspondences {
-            let registration = register_point_to_line(
+            let registration = register_seen(
                 &source,
                 &target_points,
                 &target_normals,
@@ -393,9 +393,42 @@ pub fn register_point_to_line(
     seed: Pose2D,
     config: &ScanToMapConfig,
 ) -> ScanRegistration {
+    register(source, target, target_normals, seed, config, false)
+}
+
+/// As [`register_point_to_line`], for normals that point to where the target was seen
+/// from, as those of [`scan_points_with_normals`] do. What faces away from the pose is
+/// left out: it is the other side of a wall, and to match it would pull the pose by the
+/// thickness of the wall.
+pub(crate) fn register_seen(
+    source: &[Vector2<f64>],
+    target: &[Vector2<f64>],
+    target_normals: &[Vector2<f64>],
+    seed: Pose2D,
+    config: &ScanToMapConfig,
+) -> ScanRegistration {
+    register(source, target, target_normals, seed, config, true)
+}
+
+fn register(
+    source: &[Vector2<f64>],
+    target: &[Vector2<f64>],
+    target_normals: &[Vector2<f64>],
+    seed: Pose2D,
+    config: &ScanToMapConfig,
+    only_seen: bool,
+) -> ScanRegistration {
     let grid = NeighborGrid::new(target, config.max_correspondence_distance);
     let evaluate = |pose: Pose2D| {
-        PointToLineTerms::evaluate(source, target, target_normals, &grid, pose, config)
+        PointToLineTerms::evaluate(
+            source,
+            target,
+            target_normals,
+            &grid,
+            pose,
+            config,
+            only_seen,
+        )
     };
 
     let mut pose = seed;
@@ -470,15 +503,19 @@ impl PointToLineTerms {
         grid: &NeighborGrid,
         pose: Pose2D,
         config: &ScanToMapConfig,
+        only_seen: bool,
     ) -> Self {
         let (sin, cos) = pose.yaw.sin_cos();
         let rot = Matrix2::new(cos, -sin, sin, cos);
         let rot_derivative = Matrix2::new(-sin, -cos, cos, -sin);
         let translation = Vector2::new(pose.x, pose.y);
         let mut terms = Self::default();
+        let may_match = |index: usize| {
+            !only_seen || target_normals[index].dot(&(translation - target[index])) > 0.0
+        };
         for point in source {
             let world = rot * point + translation;
-            let Some(index) = grid.nearest_within(&world) else {
+            let Some(index) = grid.nearest_within(&world, may_match) else {
                 continue;
             };
             let normal = target_normals[index];
@@ -580,7 +617,11 @@ impl<'a> NeighborGrid<'a> {
         }
     }
 
-    fn nearest_within(&self, query: &Vector2<f64>) -> Option<usize> {
+    fn nearest_within(
+        &self,
+        query: &Vector2<f64>,
+        may_match: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let (qx, qy) = (query.x, query.y);
         let column = ((qx - self.min_x) / self.radius).floor() as i64;
         let row = ((qy - self.min_y) / self.radius).floor() as i64;
@@ -593,7 +634,7 @@ impl<'a> NeighborGrid<'a> {
                     let point = &self.points[index];
                     let (dx, dy) = (point.x - qx, point.y - qy);
                     let distance_sq = dx * dx + dy * dy;
-                    if distance_sq <= best_distance_sq {
+                    if distance_sq <= best_distance_sq && may_match(index) {
                         best_distance_sq = distance_sq;
                         best = Some(index);
                     }
@@ -616,7 +657,8 @@ fn huber_weight(residual: f64, delta: f64) -> f64 {
 /// Estimates unit normals for a beam-ordered scan by local PCA.
 ///
 /// A point gets `None` when fewer than two neighbors within `max_distance`
-/// exist in its ±2 beam window, or when the neighborhood is not line-like.
+/// exist in its ±2 beam window, or when the neighborhood is not line-like. The normals
+/// point to the side of the origin, from where the points were seen.
 pub fn estimate_scan_normals(
     points: &[Vector2<f64>],
     max_distance: f64,
@@ -654,7 +696,12 @@ pub fn estimate_scan_normals(
             }
             // Principal (line) direction angle; the normal is perpendicular.
             let angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-            Some(Vector2::new(-angle.sin(), angle.cos()))
+            let normal = Vector2::new(-angle.sin(), angle.cos());
+            Some(if normal.dot(&points[i]) > 0.0 {
+                -normal
+            } else {
+                normal
+            })
         })
         .collect()
 }
@@ -861,6 +908,7 @@ mod tests {
             &grid,
             result.pose,
             &config,
+            false,
         );
         assert_eq!(result.correspondences, at_result.correspondences);
         let mean = at_result.residual_sum / at_result.correspondences as f64;
@@ -991,5 +1039,45 @@ mod tests {
             matcher.update(delta, &scan_at(truth));
         }
         assert_eq!(matcher.keyframe_count(), 3);
+    }
+
+    /// A wall of 15 cm was seen from one room and is now seen from the next one.
+    #[test]
+    fn does_not_take_one_side_of_a_wall_for_the_other() {
+        let lines = |x: f64, far: f64| {
+            let corner = |x, y| Vector2::new(x, y);
+            vec![
+                LineSegment::new(corner(x, -2.0), corner(x, 2.0)),
+                LineSegment::new(corner(far, -2.0), corner(far, 2.0)),
+                LineSegment::new(corner(x, -2.0), corner(far, -2.0)),
+                LineSegment::new(corner(x, 2.0), corner(far, 2.0)),
+            ]
+        };
+        let seen = |pose: Pose2D, walls: &[LineSegment]| {
+            ranges_to_points(&ray_cast_ranges(pose, walls, 360, 10.0))
+        };
+        let (left, right) = (Pose2D::new(-2.0, 0.0, 0.0), Pose2D::new(2.0, 0.0, 0.0));
+        let (left_scan, right_scan) = (
+            seen(left, &lines(-0.075, -4.0)),
+            seen(right, &lines(0.075, 4.0)),
+        );
+        // The wall from the left, all of the right room but this wall.
+        let (mut points, mut normals) = scan_points_with_normals(&left_scan, left, 0.3, 0.0);
+        let (p, n) = scan_points_with_normals(&right_scan, right, 0.3, 0.0);
+        for (p, n) in p.into_iter().zip(n).filter(|(p, _)| p.y.abs() > 1.9) {
+            points.push(p);
+            normals.push(n);
+        }
+        let config = ScanToMapConfig {
+            max_correspondence_distance: 0.2,
+            degeneracy_ratio: 0.0,
+            ..ScanToMapConfig::default()
+        };
+        let by = |register: fn(&[_], &[_], &[_], _, &_) -> ScanRegistration| {
+            let found = register(&right_scan, &points, &normals, right, &config);
+            found.pose.x - right.x
+        };
+        assert!(by(register_point_to_line) < -0.1);
+        assert!(by(register_seen).abs() < 0.01);
     }
 }

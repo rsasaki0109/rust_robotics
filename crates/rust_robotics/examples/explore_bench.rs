@@ -4,7 +4,7 @@
 //! ```bash
 //! explore_bench serve ROOMS SEED LOG   # a robot: "v w" on stdin, where it is on stdout
 //! explore_bench ours ROOMS SEED OUT    # our Explorer; writes OUT.yaml and OUT.log
-//! explore_bench replay LOG OUT         # our SLAM on what another robot saw
+//! explore_bench replay LOG             # our SLAM on what another robot saw
 //! explore_bench score ROOMS SEED MAP.yaml
 //! ```
 
@@ -12,9 +12,12 @@
 mod floor;
 
 use floor::{Base, Floor};
+use nalgebra::Vector2;
 use rust_robotics::core::{Point2D, Pose2D, RoboticsResult};
 use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus};
-use rust_robotics::navigation::{MapFile, NavigationStatus, NavigationUpdate, RobotState, Scan};
+use rust_robotics::navigation::{MapFile, NavigationStatus, NavigationUpdate, Scan};
+use rust_robotics::slam::lidar_graph_slam::LidarGraphSlam;
+use rust_robotics::slam::scan_to_map::relative_pose;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::time::Instant;
@@ -30,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args[..] {
         ["serve", rooms, seed, log] => serve(rooms.parse()?, seed.parse()?, log),
         ["ours", rooms, seed, out] => ours(rooms.parse()?, seed.parse()?, out),
-        ["replay", log, out] => replay(log, out),
+        ["replay", log] => replay(log),
         ["score", rooms, seed, map] => score(rooms.parse()?, seed.parse()?, map),
         _ => Err("see the comment at the top of explore_bench.rs".into()),
     }
@@ -138,6 +141,7 @@ fn ours(rooms: usize, seed: u64, out: &str) -> Done {
     })?;
     let mut log = BufWriter::new(File::create(format!("{out}.log"))?);
     let (mut off, mut busy, mut slowest) = (Off::new(), 0.0, 0.0f64);
+    let mut explored = 0.0;
     let (mut steps, mut way, mut touched) = (0, 0.0, 0);
     while explorer.status() != ExplorerStatus::Finished && base.time < SECONDS {
         let scan = (steps % 4 == 0).then(|| {
@@ -163,11 +167,17 @@ fn ours(rooms: usize, seed: u64, out: &str) -> Done {
         let at = Point2D::new(base.truth.x, base.truth.y);
         touched += i32::from(!floor.is_free(at, BODY));
         steps += 1;
+        if !matches!(
+            explorer.status(),
+            ExplorerStatus::Returning | ExplorerStatus::Finished
+        ) {
+            explored = base.time;
+        }
     }
     explorer.map().write(format!("{out}.yaml"))?;
     let report = explorer.report();
     println!(
-        "{{\"finished\": {}, \"back\": {}, \"left_out\": {}, \"time\": {:.1}, \"way\": {way:.1}, \"touched\": {touched}, \"cpu\": {busy:.2}, \"slowest\": {slowest:.3}, {}}}",
+        "{{\"finished\": {}, \"back\": {}, \"left_out\": {}, \"explored_after\": {explored:.1}, \"time\": {:.1}, \"way\": {way:.1}, \"touched\": {touched}, \"cpu\": {busy:.2}, \"slowest\": {slowest:.3}, {}}}",
         explorer.status() == ExplorerStatus::Finished,
         report.back == Some(true),
         report.left_out.len(),
@@ -177,35 +187,49 @@ fn ours(rooms: usize, seed: u64, out: &str) -> Done {
     Ok(())
 }
 
-fn replay(log: &str, out: &str) -> Done {
-    let mut explorer = Explorer::new(ExplorerConfig::default())?;
+/// Off while driving, and once all is corrected.
+fn replay(log: &str) -> Done {
+    let config = ExplorerConfig::default().slam;
+    let mut slam = LidarGraphSlam::new(config, Pose2D::origin());
     let (mut off, mut busy) = (Off::new(), 0.0);
+    let (mut before, mut truth) = (None::<Pose2D>, Vec::new());
     for line in BufReader::new(File::open(log)?).lines() {
         let numbers: Result<Vec<f64>, _> = line?.split(' ').map(str::parse).collect();
         let numbers = numbers?;
-        let [time, ox, oy, oyaw, x, y, _, ranges @ ..] = &numbers[..] else {
+        let [_, ox, oy, oyaw, x, y, _, ranges @ ..] = &numbers[..] else {
             return Err("a line is too short".into());
         };
+        let odometry = Pose2D::new(*ox, *oy, *oyaw);
+        let moved = before.map_or(Pose2D::origin(), |b| relative_pose(b, odometry));
         let began = Instant::now();
-        explorer.observe_scan(&to_scan(Pose2D::new(*ox, *oy, *oyaw), *time, ranges));
-        busy += began.elapsed().as_secs_f64();
-        // What it would do is not done, but this draws the map.
-        explorer.update(&RobotState {
-            pose: Pose2D::new(*ox, *oy, *oyaw),
-            linear: 0.0,
-            angular: 0.0,
-            time: *time,
-        });
-        if let Some(p) = explorer.pose() {
+        slam.background_step(3);
+        // As the explorer: not while it stands.
+        if before.is_none() || moved.x.hypot(moved.y) > 0.01 || moved.yaw.abs() > 0.01 {
+            before = Some(odometry);
+            let hits = ranges.iter().enumerate().filter(|(_, r)| r.is_finite());
+            let hits: Vec<Vector2<f64>> = hits
+                .map(|(k, r)| {
+                    let (sin, cos) = (k as f64 - 180.0).to_radians().sin_cos();
+                    Vector2::new(r * cos, r * sin)
+                })
+                .collect();
+            if slam.update(moved, &hits).new_node.is_some() {
+                truth.push(Point2D::new(*x, *y));
+            }
+            let p = slam.pose();
             off.add((p.x - x).hypot(p.y - y));
         }
+        busy += began.elapsed().as_secs_f64();
     }
-    explorer.map().write(format!("{out}.yaml"))?;
+    while slam.background_step(3) {}
+    let mut corrected = Off::new();
+    for (p, t) in slam.node_poses().iter().zip(&truth) {
+        corrected.add((p.x - t.x).hypot(p.y - t.y));
+    }
     println!(
-        "{{\"scans\": {}, \"finished\": {}, \"cpu\": {busy:.2}, {}}}",
-        off.count,
-        explorer.status() == ExplorerStatus::Finished,
-        off.json()
+        "{{\"cpu\": {busy:.2}, {}, \"corrected\": {{{}}}}}",
+        off.json(),
+        corrected.json()
     );
     Ok(())
 }

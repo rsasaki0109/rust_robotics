@@ -1,6 +1,6 @@
 """Lets SLAM Toolbox, Nav2 and explore_lite map the buildings of our explorer.
 
-    python3 explore_bench.py nav2 ROOMS SEED OUT [--limit SECONDS]
+    python3 explore_bench.py nav2 ROOMS SEED OUT [--limit SECONDS] [--as-shipped]
     python3 explore_bench.py ours ROOMS SEED OUT
 
 The robot, the building, the scanner and the wheels that slip are the same: the
@@ -61,8 +61,9 @@ def cpu_of(group):
     return used
 
 
-def nav2(rooms, seed, out, limit):
+def nav2(rooms, seed, out, limit, as_shipped):
     import rclpy
+    from ament_index_python.packages import get_package_share_directory
     from explore_lite_msgs.msg import ExploreStatus
     from geometry_msgs.msg import TransformStamped, Twist
     from nav_msgs.msg import Odometry
@@ -188,7 +189,10 @@ def nav2(rooms, seed, out, limit):
         cpu = {}
         for g in groups:
             cpu.update(cpu_of(g.pid))
-        groups.append(ros2("launch", "explore_lite", "explore.launch.py"))
+        groups.append(ros2(
+            "run", "explore_lite", "explore", "--ros-args", "--params-file",
+            os.path.join(get_package_share_directory("explore_lite"), "config", "params.yaml"),
+            "-p", "use_sim_time:=true", "-p", f"blacklist_reached:={str(not as_shipped).lower()}"))
         S = ExploreStatus
         still = {"way": way, "since": start}
         complete = []
@@ -246,11 +250,14 @@ def main():
     a.add_argument("seed", type=int)
     a.add_argument("out")
     a.add_argument("--limit", type=float, default=3600.0)
+    a.add_argument("--as-shipped", action="store_true",
+                   help="without blacklist_reached, which explore_lite's README advises "
+                        "against exploring for ever")
     a = a.parse_args()
     if a.who == "ours":
         ours(a.rooms, a.seed, a.out)
     else:
-        nav2(a.rooms, a.seed, a.out, a.limit)
+        nav2(a.rooms, a.seed, a.out, a.limit, a.as_shipped)
 
 
 if __name__ == "__main__":

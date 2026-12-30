@@ -38,9 +38,9 @@ use crate::pose_graph_optimization::{
 /// Levenberg-Marquardt damping a fresh optimization starts from.
 const INITIAL_DAMPING: f64 = 1.0e-3;
 use crate::scan_to_map::{
-    compose_pose, register_point_to_line, relative_pose, scan_points_with_normals,
-    transform_scan_to_world, translational_observability, ScanRegistration, ScanToMapConfig,
-    ScanToMapMatcher, ScanToMapUpdate,
+    compose_pose, register_seen, relative_pose, scan_points_with_normals, transform_scan_to_world,
+    translational_observability, ScanRegistration, ScanToMapConfig, ScanToMapMatcher,
+    ScanToMapUpdate,
 };
 use crate::wide_loop::CoarseMap;
 
@@ -776,7 +776,7 @@ impl LidarGraphSlam {
                 max_iterations: front.max_iterations.max(30),
                 ..*front
             };
-            let result = register_point_to_line(source, target, normals, pose, &config);
+            let result = register_seen(source, target, normals, pose, &config);
             pose = result.pose;
             registration = Some(result);
         }
