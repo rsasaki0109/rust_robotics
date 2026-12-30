@@ -70,6 +70,7 @@ values for the other robots are from their makers' files. A TurtleBot 4 with a n
 python3 ros2_nodes/launch/robot_check.py            # listens for a few seconds
 python3 ros2_nodes/launch/robot_check.py --move     # drives a little to and fro, too: stay next to the robot
 python3 ros2_nodes/launch/robot_check.py --watch 30 # looks on while you drive it by hand
+python3 ros2_nodes/launch/robot_check.py --bag PATH # looks over a record of `ros2 bag record` instead
 ```
 
 ```text
@@ -84,7 +85,27 @@ python3 ros2_nodes/launch/robot_check.py --watch 30 # looks on while you drive i
   obey. For that it lays the scans on each other and compares their motion with the odometry.
 - It ends with 0 if nothing is in the way, 1 if something is, and 2 if it could not check.
 
-How good it is: [`robot_check_test.py`](../ros2_nodes/launch/robot_check_test.py) makes up robots with one fault each, in rooms
+"It drove badly yesterday" can be looked into with the record of it, away from the robot:
+`ros2 bag record /scan /odom /cmd_vel /tf /tf_static`, then `--bag`. Folders and single `.mcap` or `.db3` files will do.
+Up to eight stretches of 20 s in which the robot turns and drives are looked at, and what most of them say counts. If the
+record has no `/odom`, the transform from `odom` to the robot is taken.
+
+**With real robots:** [`scripts/recorded_robots`](../scripts/recorded_robots/README.md) runs it on 11 public records of three
+robots: a warehouse robot of Magazino with two lasers, both upside down and turned by -45° and 135°, the PR2, and a Pioneer.
+
+| | Seven records that the check was improved with | Four that it had not seen |
+|---|---|---|
+| As recorded, false alarms | 0 | 0 |
+| With one fault put in, named first | 111 of 117 | 46 of 52 |
+| Said that it could not check it there | 6 | 6 |
+| Missed, or called something else | 0 | 0 |
+
+The records of the Pioneer do have faults, and it found them: its scans are stamped 0.26 s late, a frame has two parents,
+and the laser is given 10 cm too far ahead. Motion capture that is in the same records agrees: the odometry is on time to 0.02 s, and
+the camera, which the transforms put above the laser, is at 0.00 m and not at 0.10 m. The faults put in
+are changed numbers, not broken hardware.
+
+How good it is with made-up robots: [`robot_check_test.py`](../ros2_nodes/launch/robot_check_test.py) makes up robots with one fault each, in rooms
 and with lasers of their own. Of 480 robots with one of 24 faults it named the fault first in all 480, and it
 found fault with none of 100 that were in order. None of these robots was used while the check was written. These robots are our own idea of a robot, though. On the TurtleBot 3 of
 Gazebo it was right about each of four wrong transforms, and content with the right one. It did not meet two faults at once, wheels that slip much, or
