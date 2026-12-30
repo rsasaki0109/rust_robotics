@@ -787,6 +787,7 @@ impl Explorer {
                         leg.until += PATIENCE.1 * self.config.revisit_after;
                     }
                     self.status = ExplorerStatus::Revisiting;
+                    self.back = None;
                     return true;
                 }
             }
@@ -798,6 +799,8 @@ impl Explorer {
                     leg.until += PATIENCE.1 * way;
                 }
                 self.status = ExplorerStatus::Exploring;
+                // Perhaps it was back already when the map showed something more.
+                self.back = None;
                 return true;
             }
             self.given_up.push((

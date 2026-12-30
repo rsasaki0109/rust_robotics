@@ -30,12 +30,12 @@ fn explore(
     most: f64,
 ) -> (Explorer, Base) {
     let range = config.range;
-    explore_seeing(range, floor, start, config, people, most)
+    explore_seeing((range, 3), floor, start, config, people, most)
 }
 
-/// With a scanner that sees this far, whatever the parameters say.
+/// With a scanner that sees this far, whatever the parameters say, and this seed.
 fn explore_seeing(
-    range: f64,
+    (range, seed): (f64, u64),
     floor: &Floor,
     start: Pose2D,
     config: ExplorerConfig,
@@ -43,7 +43,7 @@ fn explore_seeing(
     most: f64,
 ) -> (Explorer, Base) {
     let mut explorer = Explorer::new(config).unwrap();
-    let mut base = Base::new(start, 3);
+    let mut base = Base::new(start, seed);
     let period = explorer.period();
     let mut steps = 0;
     while explorer.status() != ExplorerStatus::Finished {
@@ -116,7 +116,7 @@ fn sees_both_rooms_and_comes_back() {
 fn a_scanner_that_sees_less_far_than_expected() {
     let floor = two_rooms(1.0);
     let config = ExplorerConfig::default();
-    let (explorer, _) = explore_seeing(3.5, &floor, START, config, &[], 300.0);
+    let (explorer, _) = explore_seeing((3.5, 3), &floor, START, config, &[], 300.0);
     let map = explorer.map();
     let (seen, wrong) = compare(&map, &floor, START);
     assert!(seen > 0.97 && wrong < 0.002, "{seen} {wrong}");
@@ -130,6 +130,29 @@ fn a_scanner_that_sees_less_far_than_expected() {
     let cells = map.cells.iter().enumerate();
     let free = cells.filter(|c| *c.1 == 0).filter(outside).count();
     assert_eq!(free, 0);
+}
+
+#[test]
+fn comes_back_whatever_it_finds_on_the_way() {
+    // With some seeds the map shows something more to see once it is back.
+    let drives: Vec<_> = (0..40)
+        .map(|seed| {
+            std::thread::spawn(move || {
+                let config = ExplorerConfig::default();
+                let range = if seed % 2 == 0 { 3.5 } else { 6.0 };
+                let seeing = (range, seed);
+                let (explorer, base) =
+                    explore_seeing(seeing, &two_rooms(1.0), START, config, &[], 300.0);
+                let away = (base.truth.x - START.x).hypot(base.truth.y - START.y);
+                (seed, explorer.report().back, away)
+            })
+        })
+        .collect();
+    let drives = drives.into_iter().map(|d| d.join().unwrap());
+    let wrong: Vec<_> = drives
+        .filter(|(_, back, away)| *back != Some(true) || *away > 0.4)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]

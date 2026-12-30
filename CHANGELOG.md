@@ -48,8 +48,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `LidarGraphSlam` and `ScanToMapMatcher` no longer match one side of a wall with the other, which bent
   maps by up to the thickness of the wall.
-- `Explorer`: with a scanner that sees less far than `ExplorerConfig::range`, ground behind the outer walls
-  was taken for free, and exploring might never end.
 - `ScanToMapMatcher`, and with it `LidarGraphSlam` and `Explorer`: in a doorway, where little is in view, a few bad
   points could move the pose along the wall by up to 0.5 m.
 - `Navigator` with `align_to_map`: scans were drawn to the far side of thick walls, and along corridors by
