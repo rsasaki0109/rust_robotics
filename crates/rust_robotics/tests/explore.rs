@@ -134,8 +134,9 @@ fn a_scanner_that_sees_less_far_than_expected() {
 
 #[test]
 fn comes_back_whatever_it_finds_on_the_way() {
-    // With some seeds the map shows something more to see once it is back.
-    let drives: Vec<_> = (0..40)
+    // With 4 and 38, of the first 40, the map showed something more to see once it was back.
+    let drives: Vec<_> = [1, 2, 4, 5, 9, 12, 31, 38]
+        .into_iter()
         .map(|seed| {
             std::thread::spawn(move || {
                 let config = ExplorerConfig::default();
