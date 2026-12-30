@@ -5,6 +5,7 @@
     python3 robot_check.py            # only listens, a few seconds
     python3 robot_check.py --move     # drives a little to and fro as well, 13 seconds
     python3 robot_check.py --watch 30 # looks on while you drive it by hand
+    python3 robot_check.py --bag PATH # looks over a record of `ros2 bag record` instead
 
 Nothing has to be built, and it is of use with Nav2 as well as with navigator_node: this
 one file, rclpy and numpy are all it takes.
@@ -15,6 +16,9 @@ in another place than /tf_static says, that the odometry counts too much or the 
 way round, and that times are off, shows only in motion: scans are laid on each other
 and compared with the odometry.
 
+A record needs the scans, the odometry, /tf and /tf_static; with /cmd_vel it says more. The
+parts of it that show the most are looked at, and what most of them say counts.
+
 --move turns the robot by about 60 degrees and back, then goes 0.2 to 0.3 m ahead and back,
 as there is room. It does not begin without 0.32 m free all round and stops if something comes
 near, but a laser does not see everything: stay next to it. Exit code: 0 if nothing is in the
@@ -23,9 +27,11 @@ way of navigating, 1 if something is, 2 if it could not check.
 
 import argparse
 import math
+import os
+import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -49,6 +55,7 @@ class Finding:
     about: str
     what: str
     fix: str = ""
+    check: str = ""  # of those in motion
 
 
 @dataclass
@@ -58,7 +65,7 @@ class Odometry:
     frame: str
     child: str
     pose: tuple  # x, y, yaw; None if the orientation is none
-    twist: tuple  # forward, yaw rate
+    twist: tuple  # forward, yaw rate; None if it is not told
 
 
 @dataclass
@@ -82,10 +89,16 @@ class Seen:
     scans: list = field(default_factory=list)
     fixed: dict = field(default_factory=dict)  # child: {parent: (rotation, translation)}
     moving: dict = field(default_factory=dict)  # child: parents
+    resting: dict = field(default_factory=dict)  # like `fixed`: what comes over /tf but never changes
+    loose: set = field(default_factory=set)  # children on /tf that do change
     commands: list = field(default_factory=list)  # (time, forward, yaw rate)
     seconds: float = 5.0
     simulated: bool = False
     stopped: str = ""  # why a drive was ended early
+
+    def frames(self):
+        """The transforms that stay as they are."""
+        return {**self.resting, **self.fixed}
 
 
 @dataclass
@@ -180,7 +193,7 @@ def times(seen, messages, topic, least, found):
         found.append(Finding(ERROR, topic, f"comes only {rate:.1f} times a second",
                              f"At least {least[1]:.0f} are needed. A slow network does this too: compare "
                              "with `ros2 topic hz` on the robot itself."))
-    elif rate < least[1]:
+    elif rate < 0.9 * least[1]:
         found.append(Finding(WARNING, topic, f"comes only {rate:.1f} times a second",
                              f"{least[1]:.0f} or more are better."))
     elif gap > 0.5:
@@ -218,6 +231,14 @@ def standing(seen, asked):
     if has_scan:
         late[1] = times(seen, seen.scans, asked.scan, (1.0, 4.0), found)
         laser(seen, asked, found)
+    agree(seen, asked, late, found)
+    if has_odometry and has_scan:
+        frames(seen, asked, found)
+    return found
+
+
+def agree(seen, asked, late, found):
+    """Whether the two clocks do."""
     if None not in late and abs(late[0] - late[1]) > 0.25 and max(map(abs, late)) < 1e6 \
             and not any("carries a time" in f.what for f in found):
         found.append(Finding(WARNING, asked.scan, f"its time stamps are {abs(late[0] - late[1]):.1f} s off those of "
@@ -227,9 +248,6 @@ def standing(seen, asked):
         clocks[0].about = f"{asked.odom} and {asked.scan}"
         clocks[0].what = clocks[0].what.replace("carries", "carry").replace("it arrives", "they arrive")
         found.remove(clocks[1])
-    if has_odometry and has_scan:
-        frames(seen, asked, found)
-    return found
 
 
 def commands(seen, asked, found):
@@ -327,7 +345,7 @@ def frames(seen, asked, found):
         parent = sorted(seen.moving[odom])[0]
         found.append(Finding(NOTE, "/tf", f"a localizer or SLAM is running already ('{parent}' -> '{odom}')",
                              "Stop it if navigator_node is to make the map or to localize by itself."))
-    m = mount_of(seen.fixed, base, frame)
+    m = mount_of(seen.frames(), base, frame)
     if m is None:
         found.append(Finding(ERROR, "/tf_static", f"nothing says where the laser '{frame}' is on '{base}'",
                              "Start robot_state_publisher with the robot's URDF, or measure it: `ros2 run tf2_ros "
@@ -341,6 +359,9 @@ def frames(seen, asked, found):
         return
     found.append(Finding(GOOD, "/tf_static", f"the laser is at ({x:.2f}, {y:.2f}) m, turned by {degrees(yaw)}"
                          + (", upside down" if flipped else "") + ". Whether that is so shows with --move"))
+    if mount_of(seen.fixed, base, frame) is None:
+        found.append(Finding(NOTE, "/tf", "the place of the laser comes over /tf and not over /tf_static, where it belongs",
+                             "Nav2 can do with that. For navigator_node set NAVIGATOR_LASER_X, _Y and _YAW."))
     own = []
     for s in seen.scans:
         p, ok = points(s, flipped)
@@ -389,12 +410,13 @@ def lay(p, ref, guess):
     """Pose at which the points `p` lie on `ref`: x, y, yaw, share that does, and how well the
     walls hold it in the worst direction."""
     q, n = ref
+    square = (q ** 2).sum(1)
     x, y, yaw = guess
     share = hold = 0.0
     for limit in (0.4, 0.25, 0.15, 0.12, 0.12, 0.12):
         c, s = math.cos(yaw), math.sin(yaw)
         at = p @ np.array([[c, s], [-s, c]]) + (x, y)
-        near = ((at[:, None] - q[None]) ** 2).sum(2)
+        near = np.maximum((at ** 2).sum(1)[:, None] + square - 2 * at @ q.T, 0)
         j = near.argmin(1)
         off = ((at - q[j]) * n[j]).sum(1)
         use = (near[np.arange(len(p)), j] < limit ** 2 + (0.03 * np.hypot(*p.T)) ** 2)
@@ -465,14 +487,14 @@ def moving(seen, asked):
     t = np.array([o.stamp for o in odo])
     order = np.argsort(t, kind="stable")
     t, pose = t[order], np.array([o.pose for o in odo])[order]
-    twist = np.array([o.twist for o in odo])[order]
+    twist = None if odo[0].twist is None else np.array([o.twist for o in odo])[order]
     yaw = np.unwrap(pose[:, 2])
     ahead = np.cos(yaw[0]) * (pose[:, 0] - pose[0, 0]) + np.sin(yaw[0]) * (pose[:, 1] - pose[0, 1])
     told = np.array(seen.commands).reshape(-1, 3)
     # Commands and stamps by the same clock.
     shift = float(np.median([o.received - o.stamp for o in odo]))
     base = seen.odometry[-1].child or "base_link"
-    m = mount_of(seen.fixed, base, seen.scans[-1].frame)
+    m = mount_of(seen.frames(), base, seen.scans[-1].frame)
     x, y, mounted, flipped, _ = m or (0.0, 0.0, 0.0, False, 0.0)
     way, hold = follow(seen.scans, flipped)
     wanted_turn = float(np.ptp(np.cumsum(told[1:, 2] * np.diff(told[:, 0])))) if len(told) > 2 else 0.0
@@ -492,7 +514,7 @@ def moving(seen, asked):
             found.append(Finding(NOTE, "drive", "it did not move, so only half of it was checked", ""))
         return found
     told_so = []
-    steady(seen, asked, t, yaw, ahead, twist, told, shift, wanted_turn, wanted_way, told_so)
+    steady(seen, asked, t, pose, yaw, ahead, twist, told, shift, wanted_turn, wanted_way, told_so)
     if way is not None:
         against_scans(seen, asked, t, yaw, pose, told, shift, turn, seen_turn, way, hold,
                       (x, y, mounted, flipped, m is not None), found)
@@ -514,38 +536,39 @@ def against_scans(seen, asked, t, yaw, pose, told, shift, turn, seen_turn, way, 
     if seen_turn > 0.35 and turn < 0.25 * seen_turn:
         found.append(Finding(ERROR, asked.odom, f"does not notice turning: {degrees(turn)} where the scans show "
                              f"{degrees(seen_turn)}", "Does the driver work out the yaw? Is the encoder of a wheel, or the "
-                             "gyro, connected?"))
+                             "gyro, connected?", check="turn"))
         return
     if turn > 0.35 and seen_turn < 0.25 * turn:
         found.append(Finding(ERROR, asked.odom, f"counts {degrees(turn)} of turning, but the scans hardly turn",
-                             "Do the wheels spin in the air or slip, or is the laser's driver sending old scans?"))
+                             "Do the wheels spin in the air or slip, or is the laser's driver sending old scans?", check="turn"))
         return
     if turn > 0.35 and seen_turn > 0.35:
         slope, lag, rest = compare(ts, way[:, 2], t, yaw)
         mirrored = slope < 0
         if mirrored:
             what = which_is_mirrored(asked, told, t + shift, yaw, flipped)
+            what.check = "turn"
             found.append(what)
             if what.about == asked.odom:
                 return  # its x and y go wrong with that, too
         elif rest > 0.12:
             found.append(Finding(WARNING, asked.odom, f"turns unlike the scans, by {degrees(rest)} on average",
-                                 "Do the wheels slip?"))
+                                 "Do the wheels slip?", check="turn"))
         off = abs(slope) - 1
         # The slope is what the scans turned for each radian of odometry.
         if abs(off) > 0.08:
             level = ERROR if abs(off) > 0.25 else WARNING
             found.append(Finding(level, asked.odom, f"counts {degrees(1 / abs(slope) * math.tau)} for each full turn of 360°",
-                                 f"Multiply the wheel separation in the base's driver by {1 / abs(slope):.2f}."))
+                                 f"Multiply the wheel separation in the base's driver by {1 / abs(slope):.2f}.", check="turn"))
         # A scan may carry the time of its beginning or of its end.
         usual = 0.15 + 0.5 * float(np.median(np.diff(ts)))
         if abs(lag) > usual:
             level = ERROR if abs(lag) > 0.3 else WARNING
             found.append(Finding(level, asked.scan, f"its time stamps are {abs(lag):.2f} s too "
                                  f"{'early' if lag > 0 else 'late'} compared with {asked.odom}",
-                                 "Walls turn with the robot then. Look at the time settings of both drivers."))
+                                 "Walls turn with the robot then. Look at the time settings of both drivers.", check="turn"))
         if not mirrored and abs(off) <= 0.08 and abs(lag) <= usual and rest <= 0.12:
-            found.append(Finding(GOOD, asked.odom, f"turns as the scans do ({degrees(seen_turn)})"))
+            found.append(Finding(GOOD, asked.odom, f"turns as the scans do ({degrees(seen_turn)})", check="turn"))
         if mirrored:
             way = way * (1, -1, -1)
             flipped = not flipped
@@ -583,27 +606,31 @@ def which_is_mirrored(asked, told, t, yaw, flipped):
     return laser
 
 
-def steady(seen, asked, t, yaw, ahead, twist, told, shift, wanted_turn, wanted_way, found):
+def steady(seen, asked, t, pose, yaw, ahead, twist, told, shift, wanted_turn, wanted_way, found):
     """Odometry against commands and against itself."""
     n = len(found)
-    dt = np.diff(t)
-    by_twist = np.array([np.sum(np.abs(twist[1:, i]) * dt) for i in (0, 1)])
-    path = np.array([walked(seen), np.abs(np.diff(yaw)).sum()])
-    names = ("forward speed", "yaw rate")
-    for i, least in enumerate((0.15, 0.5)):
-        if path[i] < least:
-            continue
-        ratio = by_twist[i] / path[i]
-        signed = np.sum(twist[1:, i] * dt * np.sign(np.diff(yaw) if i else np.gradient(ahead)[1:])) / path[i]
-        if ratio < 0.3:
-            found.append(Finding(ERROR, asked.odom, f"its {names[i]} stays near 0 while its pose changes",
-                                 "The driver has to fill in twist.twist, in the frame of the robot."))
-        elif signed < -0.3:
-            found.append(Finding(ERROR, asked.odom, f"its {names[i]} has the wrong sign: its pose changes the other way",
-                                 "Correct the sign in the driver of the base."))
-        elif not 0.6 < ratio < 1.6:
-            found.append(Finding(WARNING, asked.odom, f"its {names[i]} is {ratio:.1f} times as much as its pose changes",
-                                 "Are the units m/s and rad/s?"))
+    if twist is not None and t[-1] - t[0] > 1.0:
+        # By quarters of a second, so that the trembling of the numbers does not count.
+        grid = np.arange(t[0], t[-1], 0.25)
+        xy = np.stack([np.interp(grid, t, pose[:, k]) for k in (0, 1)], 1)
+        heading = np.interp(grid, t, yaw)
+        middle, step = (heading[1:] + heading[:-1]) / 2, np.diff(xy, axis=0)
+        went = np.stack([np.cos(middle) * step[:, 0] + np.sin(middle) * step[:, 1], np.diff(heading)], 1)
+        summed = np.cumsum(twist * np.diff(t, prepend=t[0])[:, None], 0)
+        said = np.diff(np.stack([np.interp(grid, t, summed[:, k]) for k in (0, 1)], 1), axis=0)
+        for i, (name, least) in enumerate((("forward speed", 0.15), ("yaw rate", 0.5))):
+            if np.abs(went[:, i]).sum() < least:
+                continue
+            ratio = (said[:, i] @ went[:, i]) / (went[:, i] @ went[:, i])
+            if abs(ratio) < 0.3:
+                found.append(Finding(ERROR, asked.odom, f"its {name} stays near 0 while its pose changes",
+                                     "The driver has to fill in twist.twist, in the frame of the robot."))
+            elif ratio < 0:
+                found.append(Finding(ERROR, asked.odom, f"its {name} has the wrong sign: its pose changes the other way",
+                                     "Correct the sign in the driver of the base."))
+            elif not 0.6 < ratio < 1.6:
+                found.append(Finding(WARNING, asked.odom, f"its {name} is {ratio:.1f} times as much as its pose changes",
+                                     "Are the units m/s and rad/s?"))
     if len(told) < 3:
         return
     # The robot against what it was told.
@@ -639,13 +666,6 @@ def steady(seen, asked, t, yaw, ahead, twist, told, shift, wanted_turn, wanted_w
         found.append(Finding(GOOD, asked.cmd, "the robot does what it is told, by its odometry"))
 
 
-def walked(seen):
-    p = np.array([o.pose[:2] for o in seen.odometry if o.pose is not None])
-    # Not the trembling of a robot at rest.
-    p = p[:: max(1, len(p) // 60)]
-    return float(np.hypot(*np.diff(p, axis=0).T).sum())
-
-
 def relative(p, heading, i, j):
     """Motion from i to j as seen from i."""
     d, c, s = p[j] - p[i], np.cos(heading[i]), np.sin(heading[i])
@@ -677,11 +697,11 @@ def place(seen, asked, ts, way, t, pose, yaw, lag, mount, mirrored, hold, found)
         return
     if far_a < 0.25 * far_b:
         found.append(Finding(ERROR, asked.odom, f"does not notice driving: {far_a:.2f} m where the scans show {far_b:.2f} m",
-                             "Does the driver work out x and y?"))
+                             "Does the driver work out x and y?", check="place"))
         return
     if far_b < 0.25 * far_a:
         found.append(Finding(ERROR, asked.odom, f"counts {far_a:.2f} m, but the scans show {far_b:.2f} m",
-                             "Do the wheels slip, or does something hold the robot?"))
+                             "Do the wheels slip, or does something hold the robot?", check="place"))
         return
     # Motions over two seconds or so, so that what the scans drift over the whole does not count.
     span = max(2, int(round(2.2 / max(np.median(np.diff(ts)), 1e-3))))
@@ -710,12 +730,12 @@ def place(seen, asked, ts, way, t, pose, yaw, lag, mount, mirrored, hold, found)
             extra = " If the laser is not the wrong way round, it is the robot that drives backwards when told to go ahead."
         found.append(Finding(level, "/tf_static", f"the laser is turned by {degrees(real)} on the robot, but {says}",
                              f"Set the yaw of its transform to {real:.2f} rad ({degrees(real)}): in the URDF, or `--yaw` of "
-                             f"static_transform_publisher.{extra}"))
+                             f"static_transform_publisher.{extra}", check="place"))
     if abs(k - 1) > 0.08:
         good = False
         level = ERROR if abs(k - 1) > 0.25 else WARNING
         found.append(Finding(level, asked.odom, f"counts {k:.2f} m for each metre",
-                             f"Divide the wheel radius in the base's driver by {k:.2f}."))
+                             f"Divide the wheel radius in the base's driver by {k:.2f}.", check="place"))
     even = abs(np.ptp(heading) / max(np.ptp(angle), 1e-6) - 1) < 0.08
     if turns and even and mirrored is not None:
         px, py = px / k, py / k
@@ -725,10 +745,10 @@ def place(seen, asked, ts, way, t, pose, yaw, lag, mount, mirrored, hold, found)
             says = f"/tf_static says ({x:.2f}, {y:.2f})" if known else "nothing says so"
             found.append(Finding(ERROR if apart > 0.2 else WARNING, "/tf_static",
                                  f"the laser is at about ({px:.2f}, {py:.2f}) m on the robot, but {says}",
-                                 "Measure from the middle between the wheels, forward and left are positive."))
+                                 "Measure from the middle between the wheels, forward and left are positive.", check="place"))
     if good:
         found.append(Finding(GOOD, "/tf_static", "the laser is where and as its transform says, and the odometry counts "
-                             f"right (to {abs(k - 1):.0%})"))
+                             f"right (to {abs(k - 1):.0%})", check="place"))
 
 
 def settings(seen, asked):
@@ -766,26 +786,11 @@ def report(found, color=False):
 # ---------------------------------------------------------------- ROS
 
 
-class Listener:
-    def __init__(self, node, asked):
-        from nav_msgs.msg import Odometry as OdometryMsg
-        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from rosgraph_msgs.msg import Clock
-        from sensor_msgs.msg import LaserScan
-        from tf2_msgs.msg import TFMessage
+class Ears:
+    """Takes in messages, whether they come over the network or out of a record."""
 
-        self.node, self.asked, self.seen, self.clock = node, asked, Seen(), None
-        loose = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT)
-        latched = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        types = dict(node.get_topic_names_and_types())
-        # Another type on the same topic cannot be listened to.
-        if types.get(asked.odom, [ODOMETRY]) == [ODOMETRY]:
-            node.create_subscription(OdometryMsg, asked.odom, self.on_odometry, loose)
-        if types.get(asked.scan, [SCAN]) == [SCAN]:
-            node.create_subscription(LaserScan, asked.scan, self.on_scan, loose)
-        node.create_subscription(TFMessage, "/tf", self.on_tf, loose)
-        node.create_subscription(TFMessage, "/tf_static", self.on_fixed, latched)
-        node.create_subscription(Clock, "/clock", self.on_clock, loose)
+    def __init__(self, asked):
+        self.asked, self.seen, self.clock = asked, Seen(), None
 
     def now(self):
         return self.clock if self.clock is not None else time.time()
@@ -796,6 +801,13 @@ class Listener:
     @staticmethod
     def stamp(m):
         return m.header.stamp.sec + 1e-9 * m.header.stamp.nanosec
+
+    @staticmethod
+    def transform(t):
+        q, p = t.transform.rotation, t.transform.translation
+        r = rotation(q.x, q.y, q.z, q.w)
+        return t.child_frame_id.lstrip("/"), t.header.frame_id.lstrip("/"), \
+            None if r is None else (r, np.array([p.x, p.y, p.z]))
 
     def on_odometry(self, m):
         q, p, v = m.pose.pose.orientation, m.pose.pose.position, m.twist.twist
@@ -812,15 +824,247 @@ class Listener:
 
     def on_tf(self, m):
         for t in m.transforms:
-            self.seen.moving.setdefault(t.child_frame_id.lstrip("/"), set()).add(t.header.frame_id.lstrip("/"))
+            child, parent, at = self.transform(t)
+            self.seen.moving.setdefault(child, set()).add(parent)
+            if at is None or child in self.seen.loose:
+                continue
+            first = self.seen.resting.setdefault(child, {}).setdefault(parent, at)
+            if max(np.abs(first[0] - at[0]).max(), np.abs(first[1] - at[1]).max()) > 1e-4:
+                self.seen.loose.add(child)
+                del self.seen.resting[child]
 
     def on_fixed(self, m):
         for t in m.transforms:
-            q, p = t.transform.rotation, t.transform.translation
-            r = rotation(q.x, q.y, q.z, q.w)
-            if r is not None:
-                self.seen.fixed.setdefault(t.child_frame_id.lstrip("/"), {})[t.header.frame_id.lstrip("/")] = \
-                    (r, np.array([p.x, p.y, p.z]))
+            child, parent, at = self.transform(t)
+            if at is not None:
+                self.seen.fixed.setdefault(child, {})[parent] = at
+
+
+# ---------------------------------------------------------------- a record
+
+
+class Record(Ears):
+    """A ROS 2 bag instead of a robot."""
+
+    def __init__(self, path, asked):
+        super().__init__(asked)
+        self.path = path
+        self.reader = self.open()
+        self.types = {t.name: t.type for t in self.reader.get_all_topics_and_types()}
+        self.seen.topics = {t: [k] for t, k in self.types.items()}
+        self.notes, self.chains = [], {}
+
+    def open(self):
+        import rosbag2_py as bag
+
+        path, kind = self.path, ""
+        if os.path.isfile(path):
+            kind = {".mcap": "mcap", ".db3": "sqlite3"}.get(os.path.splitext(path)[1], "")
+            if not kind:
+                raise ValueError("a ROS 1 bag: turn it into one of ROS 2 with `rosbags-convert` of the Python package "
+                                 "rosbags" if path.endswith(".bag") else "neither a folder of `ros2 bag record` nor an "
+                                 ".mcap or .db3 file")
+        elif not os.path.isdir(path):
+            raise ValueError("it is not there")
+        elif not os.path.isfile(os.path.join(path, "metadata.yaml")):
+            raise ValueError("it has no metadata.yaml, as when the recording was cut off: `ros2 bag reindex` makes one")
+        packed = not kind and bag.Info().read_metadata(path, "").compression_mode.upper() not in ("", "NONE")
+        reader = (bag.SequentialCompressionReader if packed else bag.SequentialReader)()
+        reader.open(bag.StorageOptions(uri=path, storage_id=kind), bag.ConverterOptions("", ""))
+        return reader
+
+    def choose(self):
+        """The topics, where there is no doubt which."""
+        a = self.asked
+        for name, kinds in (("scan", (SCAN,)), ("odom", (ODOMETRY,)), ("cmd", (TWIST, STAMPED))):
+            topic = getattr(a, name)
+            there = sorted(t for t, k in self.types.items() if k in kinds)
+            if topic not in there and len(there) == 1:
+                setattr(a, name, there[0])
+                self.notes.append(Finding(NOTE, there[0], f"taken, as the record has no {topic}"))
+
+    def read(self):
+        import rosbag2_py as bag
+        from rclpy.serialization import deserialize_message
+        from rosidl_runtime_py.utilities import get_message
+
+        self.choose()
+        a, seen = self.asked, self.seen
+        to = {"/clock": self.on_clock, "/tf": self.on_tf, "/tf_static": self.on_fixed}
+        for topic, kinds, ear in ((a.scan, (SCAN,), self.on_scan), (a.odom, (ODOMETRY,), self.on_odometry),
+                                  (a.cmd, (TWIST, STAMPED), self.on_command)):
+            if self.types.get(topic) in kinds:
+                to[topic] = ear
+        kinds = {t: get_message(self.types[t]) for t in to if t in self.types}
+        self.reader.set_filter(bag.StorageFilter(topics=list(kinds)))
+        self.follow_tf = a.odom not in to
+        frames = 0
+        while self.reader.has_next():
+            topic, raw, self.at = self.reader.read_next()
+            if topic == "/tf" and not self.follow_tf:
+                frames += 1
+                if frames > 1000 and frames % 20:
+                    continue  # only which frames there are is of interest
+            to[topic](deserialize_message(raw, kinds[topic]))
+        if self.follow_tf and seen.scans:
+            self.odometry_of_tf()
+        times = [m.received for m in seen.scans + seen.odometry]
+        seen.seconds = max(times) - min(times) if times else 0.0
+        return seen
+
+    def now(self):
+        return self.clock if self.clock is not None else self.at * 1e-9
+
+    def on_command(self, m):
+        m = getattr(m, "twist", m)
+        told = self.seen.commands
+        now = self.now()
+        # Nobody goes on sending: the robot stops by itself.
+        if told and now - told[-1][0] > 0.6:
+            told += [(told[-1][0] + 0.5, 0.0, 0.0), (now - 0.01, 0.0, 0.0)]
+        told.append((now, m.linear.x, m.angular.z))
+
+    def on_tf(self, m):
+        super().on_tf(m)
+        if not self.follow_tf:
+            return
+        for t in m.transforms:
+            child, parent, at = self.transform(t)
+            if at is not None and child in self.seen.loose:
+                self.chains.setdefault((parent, child), []).append((self.now(), self.stamp(t), at))
+
+    def odometry_of_tf(self):
+        """The transform from a frame that stands still to the robot is its odometry, too."""
+        base = root(self.seen.frames(), self.seen.scans[-1].frame)[0]
+        for (parent, child), moves in self.chains.items():
+            if child != base:
+                continue
+            for received, stamp, (r, p) in moves:
+                self.seen.odometry.append(Odometry(received, stamp, parent, child,
+                                                   (p[0], p[1], math.atan2(r[1, 0], r[0, 0])), None))
+            self.asked.odom = "/tf"
+            self.notes.append(Finding(NOTE, "/tf", f"'{parent}' -> '{child}' is taken as the odometry, as the record has "
+                                      "no topic with it"))
+            return
+
+
+def stretches(seen, seconds=20.0, most=8):
+    """The parts of a record that show the most: some turning and some driving."""
+    messages = [o for o in seen.odometry if o.pose is not None]
+    t = np.array([o.stamp for o in messages])
+    if not len(t) or not seen.scans:
+        return []
+    order = np.argsort(t, kind="stable")
+    messages, t = [messages[i] for i in order], t[order]
+    yaw = np.unwrap([o.pose[2] for o in messages])
+    xy = np.array([o.pose[:2] for o in messages])
+    ts = np.array([s.stamp for s in seen.scans])
+    rated = []
+    for start in np.arange(t[0], max(t[-1] - seconds, t[0]) + 0.1, seconds / 4):
+        i, j = np.searchsorted(t, (start, start + seconds))
+        a, b = np.searchsorted(ts, (start, start + seconds))
+        if j - i < 10 or b - a < 10:
+            continue
+        some = xy[i:j:max(1, (j - i) // 60)]
+        turn, way = np.ptp(yaw[i:j]), np.hypot(*np.diff(some, axis=0).T).sum()
+        # An odometry that counts nothing is found by what the laser sees.
+        first, last = seen.scans[a].ranges, seen.scans[(a + b) // 2].ranges
+        change = 0.0
+        if len(first) == len(last):
+            with np.errstate(invalid="ignore"):
+                change = np.mean(np.abs(first - last) > 0.1)
+        rated.append((min(turn, 1.5) + min(way, 1.5) + change, start))
+    chosen = []
+    for score, start in sorted(rated, reverse=True):
+        if score > 0.3 and len(chosen) < most and all(abs(start - c) >= seconds for c in chosen):
+            chosen.append(start)
+    return [(c, c + seconds) for c in sorted(chosen)]
+
+
+def part(seen, start, end):
+    """What was seen from `start` to `end`, with ten scans a second at most."""
+    scans = [s for s in seen.scans if start <= s.stamp <= end]
+    thin = max(1, int(len(scans) / (10 * (end - start)) + 0.5))
+    shift = np.median([o.received - o.stamp for o in seen.odometry])
+    return replace(seen, scans=scans[::thin], odometry=[o for o in seen.odometry if start <= o.stamp <= end],
+                   commands=[c for c in seen.commands if start <= c[0] - shift <= end])
+
+
+def looked_over(record):
+    """A whole record: what holds of most of its parts."""
+    seen, asked = record.seen, record.asked
+    found = list(record.notes)
+    for topic, kinds, option, messages in ((asked.odom, (ODOMETRY,), "--odom", seen.odometry),
+                                           (asked.scan, (SCAN,), "--scan", seen.scans)):
+        if not messages:
+            near = others(seen, kinds, topic)
+            what = "is empty" if topic in seen.topics and seen.topics[topic][0] in kinds else "is not in the record"
+            found.append(Finding(ERROR, topic, what, f"This is there: {', '.join(near)}. Use {option} {near[0]}." if near
+                                 else f"Nor is any other {kinds[0]}. Record it as well."))
+    if not (seen.scans and seen.odometry):
+        return found
+    late = [times(seen, seen.odometry, asked.odom, (2.5, 10.0), found), times(seen, seen.scans, asked.scan, (1.0, 4.0), found)]
+    agree(seen, asked, late, found)
+    odometry(seen, asked, found)
+    few = replace(seen, scans=seen.scans[:: max(1, len(seen.scans) // 200)])
+    laser(few, asked, found)
+    frames(few, asked, found)
+    for f in found:
+        f.what = f.what.replace(". Whether that is so shows with --move", " by its transform")
+        f.fix = f.fix.replace(" --move finds out how it is turned.", "")
+    parts = [moving(part(seen, *p), asked) for p in stretches(seen)]
+    return found + most(parts)
+
+
+def most(parts):
+    """What the parts of a record agree on."""
+    # Where the laser is and whether it is upside down shows only in a turn, so parts that go
+    # straight ahead have no say in it if there are others.
+    if any(f.check == "turn" for p in parts for f in p):
+        parts = [p if any(f.check == "turn" for f in p) else [f for f in p if f.check != "place"] for p in parts]
+    same = {}
+    for found in parts:
+        for f in found:
+            same.setdefault((f.about, re.sub(r"[-\d.]+", "#", f.what)), []).append(f)
+    said = [f for p in parts for f in p]
+    good = {c: sum(f.level == GOOD and f.check == c for f in said) for c in ("turn", "place")}
+    checked = {c: any(f.check == c for f in said) for c in good}
+    out = []
+    for fs in same.values():
+        f = fs[len(fs) // 2]
+        if not f.check and f.level != GOOD and all(checked.values()) and len(fs) <= len(parts) / 2:
+            continue  # another part of the record showed what this one could not
+        if f.level in (ERROR, WARNING):
+            against = good.get(f.check, len(parts) - len(fs))
+            if len(fs) <= against:
+                f = replace(f, level=NOTE, what=f"in {len(fs)} of {len(parts)} stretches {f.what}", fix="")
+            elif len(parts) > 1:
+                f = replace(f, what=f"{f.what} (in {len(fs)} of {len(parts)} stretches)")
+        out.append(f)
+    return out
+
+
+class Listener(Ears):
+    def __init__(self, node, asked):
+        from nav_msgs.msg import Odometry as OdometryMsg
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from rosgraph_msgs.msg import Clock
+        from sensor_msgs.msg import LaserScan
+        from tf2_msgs.msg import TFMessage
+
+        super().__init__(asked)
+        self.node = node
+        loose = QoSProfile(depth=50, reliability=ReliabilityPolicy.BEST_EFFORT)
+        latched = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        types = dict(node.get_topic_names_and_types())
+        # Another type on the same topic cannot be listened to.
+        if types.get(asked.odom, [ODOMETRY]) == [ODOMETRY]:
+            node.create_subscription(OdometryMsg, asked.odom, self.on_odometry, loose)
+        if types.get(asked.scan, [SCAN]) == [SCAN]:
+            node.create_subscription(LaserScan, asked.scan, self.on_scan, loose)
+        node.create_subscription(TFMessage, "/tf", self.on_tf, loose)
+        node.create_subscription(TFMessage, "/tf_static", self.on_fixed, latched)
+        node.create_subscription(Clock, "/clock", self.on_clock, loose)
 
     def spin(self, seconds, until=lambda: False):
         import rclpy
@@ -854,7 +1098,7 @@ class Listener:
         seen, asked = self.seen, self.asked
         stamped = {k for _, k in seen.subscribers.get(asked.cmd, [])} == {STAMPED}
         to = self.node.create_publisher(TwistStamped if stamped else Twist, asked.cmd, 10)
-        m = mount_of(seen.fixed, seen.odometry[-1].child or "base_link", seen.scans[-1].frame)
+        m = mount_of(seen.frames(), seen.odometry[-1].child or "base_link", seen.scans[-1].frame)
         # The laser may be anywhere on the robot if nothing says where.
         around = asked.radius + (math.hypot(m[0], m[1]) if m else 0.5 * asked.radius)
 
@@ -899,6 +1143,18 @@ class Listener:
                     self.spin(0.05)
 
 
+def of_record(path, asked):
+    try:
+        record = Record(path, asked)
+        record.read()
+    except (ValueError, RuntimeError) as e:
+        print(f"{path} cannot be read: {e}", file=sys.stderr)
+        return 2
+    found = looked_over(record)
+    print(report(found, sys.stdout.isatty()))
+    return 1 if any(f.level == ERROR for f in found) else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--scan", default="/scan")
@@ -908,6 +1164,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=5.0, help="how long to listen")
     parser.add_argument("--move", action="store_true", help="drive a little to and fro: stay next to the robot")
     parser.add_argument("--watch", type=float, metavar="S", help="look on for so long while you drive it by hand")
+    parser.add_argument("--bag", metavar="PATH", help="look over a ROS 2 bag instead of a robot")
     parser.add_argument("--env", metavar="FILE", help="write the settings for navigator_node there")
     args = parser.parse_args()
     try:
@@ -917,6 +1174,8 @@ def main():
         return 2
     name = lambda t: t if t.startswith("/") else "/" + t
     asked = Asked(name(args.scan), name(args.odom), name(args.cmd), args.radius)
+    if args.bag:
+        return of_record(args.bag, asked)
     rclpy.init()
     node = rclpy.create_node("robot_check")
     try:

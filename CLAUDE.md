@@ -51,6 +51,7 @@ python scripts/recorded_maps/run.py fetch FOLDER   # 公開されている計測
 NAVIGATOR_EXPLORE=map.yaml ros2_nodes/navigator_node/target/release/navigator_node   # ROS 2 で起動するだけで地図を作って戻る (続けて AMCL なしで目的地へ走れる)。次の日は NAVIGATOR_LOCALIZE=true、物と閉まった道の記憶は NAVIGATOR_MEMORY=FILE (docs/ros2_integration.md)。テストは `python3 ros2_nodes/launch/navigator_explore_test.py`
 ros2 launch ros2_nodes/launch/navigator.launch.py robot:=turtlebot3_burger map:=home.yaml check:=move   # 実機向け: 点検 → 地図がなければ作って戻る → 目的地へ (docs/ros2_integration.md)。テストは `python3 ros2_nodes/launch/navigator_launch_test.py`
 python3 ros2_nodes/launch/robot_check.py --move   # 走る前の点検 (Nav2 を使い続ける人にも。ビルド不要)。通信・時刻・座標・センサーの取り付け・オドメトリの間違いと直し方を言う。テストは `python3 ros2_nodes/launch/robot_check_test.py` (ROS 不要。わざと間違えた仮想ロボット)
+python3 ros2_nodes/launch/robot_check.py --bag PATH   # 同じ点検を `ros2 bag record` の記録に。テストは `python3 ros2_nodes/launch/robot_check_bag_test.py` (ROS が要る)。本物のロボットの公開記録での確認は `scripts/recorded_robots` (fetch.py → judge.py → truth.py。データはリポジトリに入れない)
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)
 # 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map MAP.yaml --from 0,0 --to 5,2   # Nav2 の設定ファイルを引き継いで走る (`navigation::nav2::Nav2Params`、navigator_node では NAVIGATOR_NAV2_PARAMS)。引き継いだもの・挙動が変わるもの・使わないもの・つづり間違いを報告

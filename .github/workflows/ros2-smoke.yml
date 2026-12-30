@@ -143,6 +143,11 @@ jobs:
         source /opt/ros/jazzy/setup.bash
         timeout 10m python3 ros2_nodes/launch/robot_check_test.py --robots 3
 
+    - name: Let robot_check.py look over records of robots
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        timeout 5m python3 ros2_nodes/launch/robot_check_bag_test.py
+
     - name: Start navigator.launch.py for a robot in order and for one that is not
       run: |
         source /opt/ros/jazzy/setup.bash
