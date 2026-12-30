@@ -263,6 +263,14 @@ path = "examples/headless_terrain_explain.rs"
 required-features = ["planning", "control"]
 
 [[example]]
+name = "headless_explore"
+required-features = ["planning", "control", "slam"]
+
+[[example]]
+name = "headless_spatial_memory"
+required-features = ["planning", "control"]
+
+[[example]]
 name = "headless_terrain_navigator"
 path = "examples/headless_terrain_navigator.rs"
 required-features = ["planning", "control"]

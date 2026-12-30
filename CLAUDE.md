@@ -43,6 +43,8 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"  # 3D の点群地図で坂・橋・2 階をまたいで走る (`navigation::terrain::TerrainNavigator`、面の抽出は `planning::surface_map`)。テストは `cargo test --release -p rust_robotics --test terrain` (遅い 2 件は release だけ)
+cargo run --release -p rust_robotics --example headless_explore --features "planning,control,slam" -- MAP.yaml  # 地図のない建物を自分で回って地図を作る (アクティブ SLAM、`navigation::explore::Explorer`)。テストは `cargo test --release -p rust_robotics --test explore` (遅い 2 件は release だけ)
+cargo run --release -p rust_robotics --example headless_spatial_memory --features "planning,control"  # 物の場所とふさがっていた道を日をまたいで覚える (`navigation::memory::SpatialMemory`、`Navigator::set_doubts`)。画面は playground の Explore タブ
 cargo run --release -p rust_robotics --example headless_terrain_explain --features "planning,control"  # 3D で道がない理由を場所と数字で言い、足りる上限も試して示す (`TerrainNavigator::explain`、`SurfaceMap::why_not`)。地図の荒れや点の抜けが原因なら、それも直し方つきで言う (`SurfaceMap::faults`)
 python scripts/recorded_maps/run.py fetch FOLDER   # 公開されている計測済みの 3D 地図 (街路・2 階建ての建物) で走行を試す。続けて drive / replay / kerbs。データはリポジトリに入れない (約 9 分・1 GB)
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)

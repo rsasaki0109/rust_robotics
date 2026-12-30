@@ -404,6 +404,16 @@ impl MovingObstacleTracker {
         self.origin = static_map.origin();
     }
 
+    /// Whether the static map has an obstacle there, or within the margin.
+    pub fn is_on_map(&self, p: Point2D) -> bool {
+        let x = ((p.x - self.origin.x) / self.resolution).floor();
+        let y = ((p.y - self.origin.y) / self.resolution).floor();
+        x >= 0.0
+            && y >= 0.0
+            && x < self.width as f64
+            && self.known.get(y as usize * self.width + x as usize) == Some(&true)
+    }
+
     /// Say where the robot is, so that what stops in front of it is not taken
     /// for irregular.
     pub fn set_robot(&mut self, position: Point2D, radius: f64) {

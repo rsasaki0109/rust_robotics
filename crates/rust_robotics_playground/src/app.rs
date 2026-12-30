@@ -6,6 +6,7 @@ use crate::controller_arena::ControllerArenaDemo;
 use crate::drive_replay::DriveReplayDemo;
 use crate::drone_race::DroneRaceDemo;
 use crate::engagement::Experiment;
+use crate::explore::ExploreDemo;
 use crate::grid_planners::GridPlannerDemo;
 use crate::localization::LocalizationDemo;
 use crate::mppi::MppiDemo;
@@ -36,6 +37,7 @@ enum PlaygroundTab {
     YourArm,
     YourRobot,
     YourMap,
+    Explore,
 }
 
 pub struct PlaygroundApp {
@@ -56,6 +58,7 @@ pub struct PlaygroundApp {
     your_arm_demo: YourArmDemo,
     your_robot_demo: YourRobotDemo,
     your_map_demo: YourMapDemo,
+    explore_demo: ExploreDemo,
     share_status: Option<&'static str>,
     onboarding_step: Option<u8>,
     recent_experiments: Vec<Experiment>,
@@ -105,6 +108,8 @@ impl PlaygroundApp {
         your_robot_demo.apply_share_query(&query);
         let mut your_map_demo = YourMapDemo::default();
         your_map_demo.apply_share_query(&query);
+        let mut explore_demo = ExploreDemo::default();
+        explore_demo.apply_share_query(&query);
         #[cfg(target_arch = "wasm32")]
         crate::files::listen(&cc.egui_ctx);
         crate::engagement::track("playground_loaded");
@@ -130,6 +135,7 @@ impl PlaygroundApp {
             your_arm_demo,
             your_robot_demo,
             your_map_demo,
+            explore_demo,
             share_status: None,
             onboarding_step: (!crate::engagement::onboarding_complete() && query.is_empty())
                 .then_some(0),
@@ -251,6 +257,7 @@ impl PlaygroundApp {
             PlaygroundTab::YourArm => "Your Arm",
             PlaygroundTab::YourRobot => "Your Robot",
             PlaygroundTab::YourMap => "Your 3D Map",
+            PlaygroundTab::Explore => "Explore",
         }
     }
 
@@ -272,6 +279,7 @@ impl PlaygroundApp {
             PlaygroundTab::YourArm => self.your_arm_demo.share_query(),
             PlaygroundTab::YourRobot => self.your_robot_demo.share_query(),
             PlaygroundTab::YourMap => self.your_map_demo.share_query(),
+            PlaygroundTab::Explore => self.explore_demo.share_query(),
         }
     }
 
@@ -301,6 +309,7 @@ impl PlaygroundApp {
         self.your_arm_demo.apply_share_query(query);
         self.your_robot_demo.apply_share_query(query);
         self.your_map_demo.apply_share_query(query);
+        self.explore_demo.apply_share_query(query);
         self.share_status = None;
     }
 
@@ -429,6 +438,9 @@ impl PlaygroundApp {
             PlaygroundTab::YourMap => {
                 "Drop a 3D map of your site: see where your robot can drive, over ramps and between storeys, and what is in its way where it cannot."
             }
+            PlaygroundTab::Explore => {
+                "A robot in a building that it has no map of. It makes one, remembers what it sees, and finds the cup."
+            }
         }
     }
 }
@@ -452,12 +464,13 @@ impl PlaygroundTab {
             "urdf" => Some(Self::YourArm),
             "nav2" => Some(Self::YourRobot),
             "map3d" => Some(Self::YourMap),
+            "explore" => Some(Self::Explore),
             _ => None,
         }
     }
 }
 
-const TABS: [PlaygroundTab; 16] = [
+const TABS: [PlaygroundTab; 17] = [
     PlaygroundTab::GridPlanners,
     PlaygroundTab::Sampling,
     PlaygroundTab::Parking,
@@ -474,13 +487,14 @@ const TABS: [PlaygroundTab; 16] = [
     PlaygroundTab::YourArm,
     PlaygroundTab::YourRobot,
     PlaygroundTab::YourMap,
+    PlaygroundTab::Explore,
 ];
 
 /// Below this width \[points\] the controls move below the scene (phones).
 const NARROW_WIDTH: f32 = 700.0;
 /// Below this width \[points\] the tab row no longer fits the header and
 /// becomes a drop-down.
-const TAB_ROW_WIDTH: f32 = 1950.0;
+const TAB_ROW_WIDTH: f32 = 2040.0;
 
 impl PlaygroundApp {
     fn controls_ui(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -501,6 +515,7 @@ impl PlaygroundApp {
             PlaygroundTab::YourArm => self.your_arm_demo.controls(ctx, ui),
             PlaygroundTab::YourRobot => self.your_robot_demo.controls(ctx, ui),
             PlaygroundTab::YourMap => self.your_map_demo.controls(ctx, ui),
+            PlaygroundTab::Explore => self.explore_demo.controls(ctx, ui),
         }
     }
 
@@ -522,6 +537,7 @@ impl PlaygroundApp {
             PlaygroundTab::YourArm => self.your_arm_demo.scene_ui(ctx, ui),
             PlaygroundTab::YourRobot => self.your_robot_demo.scene(ctx, ui),
             PlaygroundTab::YourMap => self.your_map_demo.scene(ctx, ui),
+            PlaygroundTab::Explore => self.explore_demo.scene(ctx, ui),
         }
     }
 

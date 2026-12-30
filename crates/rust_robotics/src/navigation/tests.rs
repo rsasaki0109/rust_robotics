@@ -1053,6 +1053,99 @@ fn leaves_a_zone_next_to_a_wall_without_touching_it() {
     }
 }
 
+/// Two ways from left to right, of which the upper one is shorter.
+const TWO_WAYS: [Block; 3] = [
+    [2.5, 0.0, 2.7, 0.5],
+    [2.5, 1.3, 2.7, 2.5],
+    [2.5, 3.3, 2.7, 4.0],
+];
+
+/// Whether the robot goes by the lower way, with these chances that the upper one is
+/// shut.
+fn goes_below(doubts: &[Doubt]) -> bool {
+    let mut world = World::new(&TWO_WAYS, &[], 0);
+    world.pose.y = 2.4;
+    world.navigator.set_doubts(doubts.to_vec());
+    world.navigator.set_goal(Goal::position(4.5, 2.4)).unwrap();
+    let mut below = false;
+    for _ in 0..800 {
+        if world.tick().status == NavigationStatus::Reached {
+            return below;
+        }
+        below |= (world.pose.x - 2.6).abs() < 0.1 && world.pose.y < 2.0;
+    }
+    panic!("did not arrive");
+}
+
+#[test]
+fn takes_the_other_way_if_one_is_likely_to_be_shut() {
+    let across = |y: f64, chance: f64| -> Vec<Doubt> {
+        let at = |k: i32| Point2D::new(2.6, y + 0.2 * f64::from(k));
+        (0..5).map(|k| Doubt { at: at(k), chance }).collect()
+    };
+    assert!(!goes_below(&[]));
+    assert!(goes_below(&across(2.5, 0.8)));
+    assert!(!goes_below(&across(2.5, 0.02)));
+    // If both are, it goes and looks.
+    let both = [across(2.5, 0.9), across(0.5, 0.9)].concat();
+    assert!(!goes_below(&both));
+}
+
+#[test]
+fn a_memory_tells_where_a_way_was_shut() {
+    use super::memory::{MemoryConfig, SpatialMemory};
+
+    let shut = [2.45, 2.4, 2.75, 3.4];
+    let mut memory = SpatialMemory::new(MemoryConfig::default()).unwrap();
+    let mut world = World::new(&TWO_WAYS, &[shut], 0);
+    world.pose.y = 2.8;
+    let goal = Goal::position(4.5, 2.4);
+    world.navigator.set_goal(goal).unwrap();
+    while world.tick().status != NavigationStatus::Reached {
+        assert!(world.step < 1200, "did not arrive");
+        let time = world.step as f64 * 0.05;
+        memory.observe(&world.navigator, time);
+    }
+    let doubts = memory.doubts(86_400.0);
+    // Nothing that is on the map or was only noise.
+    let near = |d: &Doubt| d.at.x > 2.2 && d.at.x < 3.0 && d.at.y > 2.1 && d.at.y < 3.6;
+    assert!(doubts.len() > 3 && doubts.iter().all(near), "{doubts:?}");
+    assert!(goes_below(&doubts));
+
+    // A recording has them, too.
+    let map = cells(&TWO_WAYS)
+        .iter()
+        .map(|&o| 100 * i8::from(o))
+        .collect::<Vec<i8>>();
+    let map = OccupancyMap {
+        width: W,
+        height: H,
+        resolution: RES,
+        origin: Point2D::new(0.0, 0.0),
+        cells: &map,
+    };
+    let config = world.navigator.config().clone();
+    let mut file = Vec::new();
+    let mut recorder = record::Recorder::new(config, &map, &mut file).unwrap();
+    recorder.set_doubts(doubts);
+    recorder.set_goal(goal).unwrap();
+    let mut world = World::new(&TWO_WAYS, &[], 0);
+    world.pose.y = 2.4;
+    recorder.observe_scan(&world.scan());
+    recorder.update(&RobotState {
+        pose: world.pose,
+        linear: 0.0,
+        angular: 0.0,
+        time: 0.0,
+    });
+    let path = recorder.path().to_vec();
+    drop(recorder);
+    let mut replay = record::Replay::new(file.as_slice()).unwrap();
+    assert!(replay.step().unwrap().unwrap().same);
+    assert_eq!(replay.navigator().path(), path);
+    assert!(path.iter().any(|p| p.y < 1.4));
+}
+
 #[test]
 fn goes_slowly_where_it_has_to_and_brakes_in_time() {
     for (limit, delay) in [(0.2, 0), (0.2, 4), (0.05, 0)] {

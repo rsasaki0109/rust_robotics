@@ -759,7 +759,7 @@ impl Navigator {
     }
 
     /// Go on from where another one left off.
-    fn carry_on(&mut self, before: Navigator) {
+    pub(super) fn carry_on(&mut self, before: Navigator) {
         self.delay = before.delay;
         self.pending = before.pending;
         self.last = before.last;

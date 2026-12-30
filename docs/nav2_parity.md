@@ -57,6 +57,8 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
 | — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
+| — (SLAM Toolbox, and exploration packages) | `navigation::explore::Explorer` | makes the map by itself, see [Without a map](#without-a-map) |
+| — | `navigation::memory::SpatialMemory`, `Navigator::set_doubts` | shut ways and things from one drive to the next, see [below](#what-it-remembers-from-one-drive-to-the-next); no direct Nav2 counterpart |
 | Error codes, logs | `Navigator::explain`: what is wrong, where, and what helps | see [below](#when-a-drive-fails) |
 | `ros2 bag` | `navigation::record`: the same drive again, bit for bit, without ROS | records what the navigator gets, nothing else |
 | Replanning without switching back and forth between routes | `RouteKeeper` | ours; no direct Nav2 counterpart |
@@ -1108,6 +1110,99 @@ used to choose anything). The robots drive at 0.5 m/s at most, so not every cont
   had 167 of 240, and told all that they will do, 175. Better sensing and prediction alone would therefore not bring it
   near 240 either: they walk faster than the robot can get away, and in the corridor there is often no room to pass.
 - Nav2 did not come up in one drive of each set, which was repeated.
+
+## Without a map
+
+Before a robot can navigate, somebody drives it through the whole building with a joystick
+and saves the map. With Nav2 that is SLAM Toolbox, or it takes a package for exploring from
+somewhere else. `navigation::explore::Explorer` does it with nothing but odometry and laser scans:
+
+```rust
+let mut explorer = Explorer::new(ExplorerConfig::default())?;
+while explorer.status() != ExplorerStatus::Finished {
+    explorer.observe_scan(&scan); // where the sensor is by odometry
+    let command = explorer.update(&state);
+}
+explorer.map().write("map.yaml")?; // for map_server, too
+println!("{}", explorer.report());
+```
+
+```bash
+cargo run --release -p rust_robotics --example headless_explore --features "planning,control,slam" -- map.yaml
+```
+
+Or [watch it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=explore).
+
+- **Where next.** To where it will see the most unknown ground for the way there. If that has
+  been seen on the way, or turns out to be shut, it chooses anew at once.
+- **The map** is a pose graph that is corrected when a place is recognized. The robot goes on
+  driving while the new map is drawn, and does not jump on it.
+- **People** who walk about are left out of the map.
+- **At the end** it comes back, and says which openings it could not look into and why. With
+  `area` it does not go out by an open door.
+
+Simulated offices of 22 to 30 rooms on 560 to 760 m², a laser with 8 m range and 1 cm noise, and
+wheels by which it would have been up to 12 m off at the end. Four buildings, one drive in each:
+
+| | |
+|---|---|
+| Finished and came back, without touching anything | 4 of 4 |
+| Ground on the map | 96 to 97 % |
+| Map off by, each building's average (root mean square) | 0.03 to 0.09 m |
+| at most | 0.16 m |
+| Time | 25 to 34 minutes, 530 to 740 m |
+
+- **Going back on purpose did not help.** `revisit_after` sends it to a known place when it has not
+  recognized any for long, the usual idea of active SLAM. In these four offices the map came out no
+  better (off by 0.07 instead of 0.06 m, at most 0.19 instead of 0.16 m), so it is off by default. The way through the
+  rooms leads past known places often enough.
+- **Limits.** Simulation only, and only on such floors: straight walls, no glass, no long halls without
+  features. Drawing the map anew takes up to 0.4 s in one update of a building of this size when four such
+  robots share one computer. Not compared with SLAM Toolbox and an exploration package.
+
+## What it remembers from one drive to the next
+
+A map shows the walls. That the short way is blocked by a trolley on most days, or where
+the cup was, is not on it, and Nav2's costmaps start empty each time.
+`navigation::memory::SpatialMemory` keeps it, and in a file from day to day:
+
+```rust
+let mut memory = SpatialMemory::load(MemoryConfig::default(), "memory.txt")?;
+navigator.set_doubts(memory.doubts(now)); // before a goal
+memory.observe(&navigator, now); // after each scan
+memory.look(&camera_view, &recognized, now); // what the camera tells
+
+let places = memory.find("cup", now); // each with how likely it is there
+let order = memory.search(&places, here, way); // the shortest search to be expected
+memory.save("memory.txt")?;
+```
+
+```bash
+cargo run --release -p rust_robotics --example headless_spatial_memory --features "planning,control"
+```
+
+- **How likely.** What was seen a minute ago is still there. With time that fades to how often it
+  usually is there. A place that was looked at without finding it counts, but not one behind a cupboard.
+- **Shut ways.** The robot takes the longer way if going to look, and back, is expected to
+  take longer. After three days it tries again, later if it was shut often.
+- **Things** also have room for the numbers that a network gives to pictures and words, so that
+  `find_like` answers to "something to drink from". The network itself is not part of this.
+
+Measured in simulation, with a door on the shorter way that is shut on most of the first eight
+of twelve days, and seen only from close by. Four such times, there and back each day:
+
+| | without | with memory |
+|---|---|---|
+| All 48 days | 125 minutes | **116 minutes** |
+| Way | 3,210 m | **3,019 m** |
+| A day on which it was shut and the robot knew (14 days) | 193 s | **138 s** |
+| Shut, and it went to try again (2 days) | 193 s | 191 s |
+| Open, though it was shut the last time (15 days) | **121 s** | 135 s |
+
+- For the cup at four places it went 12.9 m on average until it had it, and 17.9 m looking at the nearest
+  place first (made-up habits of whoever carries it, 2,000 days).
+- **Limits.** Recognizing things is up to you. How fast memories fade is set by hand, not learned. On
+  [maps in tiles](#memory), ways are weighed only within the part that is loaded.
 
 ## In 3D: ramps, bridges and storeys
 
