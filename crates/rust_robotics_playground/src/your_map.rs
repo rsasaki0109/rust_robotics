@@ -9,7 +9,7 @@ mod view;
 mod building;
 
 use egui::Color32;
-use rust_robotics::navigation::terrain::{Limit, NoWay, Shortfall, SurfaceConfig};
+use rust_robotics::navigation::terrain::{Limit, MapFault, NoWay, Shortfall, SurfaceConfig};
 use rust_robotics_core::Point3D;
 
 use crate::drive_replay::view::{BETTER, WRONG};
@@ -107,6 +107,8 @@ pub struct YourMapDemo {
     /// The next click is for the start.
     for_start: bool,
     why: Vec<NoWay>,
+    /// What the map may have to do with it.
+    faults: Vec<MapFault>,
     /// It is looked for once all is still.
     asks_why: bool,
     work: Option<Work>,
@@ -137,6 +139,7 @@ impl Default for YourMapDemo {
             goal: None,
             for_start: false,
             why: vec![],
+            faults: vec![],
             asks_why: false,
             // Only once somebody looks.
             work: Some(Work::Sample(Sample::Storeys)),
@@ -240,6 +243,7 @@ impl YourMapDemo {
 
     fn begin(&mut self, work: Work) {
         self.why.clear();
+        self.faults.clear();
         self.work = Some(work);
         self.said = false;
     }
@@ -278,6 +282,7 @@ impl YourMapDemo {
             Work::Why => {
                 if let (Some(map), Some(a), Some(b)) = (&self.map, self.start, self.goal) {
                     self.why = map.why(a, b);
+                    self.faults = map.faults(a, b);
                 }
             }
         }
@@ -311,6 +316,7 @@ impl YourMapDemo {
 
     fn plan(&mut self) {
         self.why.clear();
+        self.faults.clear();
         (self.along, self.playing) = (0.0, false);
         let (Some(map), Some(start)) = (&mut self.map, self.start) else {
             return;
@@ -456,6 +462,21 @@ impl YourMapDemo {
                 };
                 self.places.push((name, button.rect.center()));
             }
+        }
+        for fault in &self.faults {
+            ui.label(sentence(&fault.to_string()));
+            let (name, label) = match fault {
+                MapFault::Rough { .. } => {
+                    ("try-smooth", "No kerbs there: smooth the ground".into())
+                }
+                MapFault::Patchy { config, .. } => {
+                    let cell = 100.0 * config.resolution;
+                    ("try-cells", format!("Try cells of {cell:.0} cm"))
+                }
+            };
+            let button = ui.button(label);
+            take = button.clicked().then_some(*fault.config()).or(take);
+            self.places.push((name.to_owned(), button.rect.center()));
         }
         if let Some(limits) = take {
             self.limits = limits;
@@ -687,6 +708,8 @@ impl YourMapDemo {
         set("error", self.error.clone().unwrap_or_default());
         let why: Vec<String> = self.why.iter().map(ToString::to_string).collect();
         set("why", why.join("\n"));
+        let faults: Vec<String> = self.faults.iter().map(ToString::to_string).collect();
+        set("faults", faults.join("\n"));
         let map = self.map.as_ref();
         let way = map.and_then(Map::way);
         set(

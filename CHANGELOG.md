@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SurfaceConfig::scatter` and `SurfaceMap::scatter`: ground whose points scatter by some
   centimetres, as in maps made while driving, is smoothed instead of falling into steps.
   That is measured and done where it is needed, or everywhere by as much as you say.
+- `SurfaceMap::faults`, and in `TerrainNavigator::explain`: whether a rough or patchy map is
+  the reason that there is no way, and what helps, tried. `SurfaceMap::with_config` also
+  makes larger cells.
 - `SurfaceMap::resolution_for`: the size of cells that suits a map.
 - `scripts/recorded_maps`: drives in maps that were recorded in a building and in streets.
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way

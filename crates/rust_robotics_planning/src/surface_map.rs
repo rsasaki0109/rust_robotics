@@ -34,7 +34,7 @@ use ordered_float::OrderedFloat;
 use rust_robotics_core::{Point2D, Point3D, RoboticsError, RoboticsResult};
 
 mod why;
-pub use why::{Limit, NoWay, Shortfall};
+pub use why::{Limit, MapFault, NoWay, Shortfall};
 
 /// Most cells of the grid seen from above.
 const MOST_CELLS: f64 = 1e8;
@@ -293,15 +293,49 @@ impl SurfaceMap {
     }
 
     /// The same points for other limits, or another robot. The resolution has to
-    /// stay as it is.
+    /// stay as it is, or become a whole multiple of that.
     pub fn with_config(&self, config: SurfaceConfig) -> RoboticsResult<Self> {
         config.validate()?;
         if config.resolution != self.config.resolution {
-            return Err(invalid("the resolution cannot be changed".into()));
+            let times = config.resolution / self.config.resolution;
+            if times.round() < 2.0 || (times - times.round()).abs() > 1e-6 {
+                let now = self.config.resolution;
+                return Err(invalid(format!(
+                    "the resolution can only be changed to a whole multiple of {now} m"
+                )));
+            }
+            return self.coarser(config, times.round() as usize);
         }
         let (first, seen) = (self.first_seen.clone(), self.seen.clone());
         let size = (self.width, self.height);
         Self::smoothed(config, self.measured, self.origin, size, first, seen)
+    }
+
+    /// With so many cells made one, along x and y.
+    fn coarser(&self, config: SurfaceConfig, times: usize) -> RoboticsResult<Self> {
+        // The outermost cells are empty and stay so.
+        let to = |at: usize| at.div_ceil(times);
+        let [width, height] = [self.width, self.height].map(|n| to(n - 2) + 2);
+        let mut first_seen = vec![0; width * height + 1];
+        let mut seen = Vec::with_capacity(self.seen.len());
+        for y in 0..height {
+            for x in 0..width {
+                let from = seen.len();
+                let old = |at: usize| (at * times + 1).saturating_sub(times)..at * times + 1;
+                for y in old(y).filter(|y| *y < self.height) {
+                    for x in old(x).filter(|x| *x < self.width) {
+                        let cell = y * self.width + x;
+                        let ends = [self.first_seen[cell], self.first_seen[cell + 1]];
+                        seen.extend_from_slice(&self.seen[ends[0] as usize..ends[1] as usize]);
+                    }
+                }
+                seen[from..].sort_unstable_by(|a: &(f32, u32), b| a.0.total_cmp(&b.0));
+                first_seen[y * width + x + 1] = seen.len() as u32;
+            }
+        }
+        let shift = (times - 1) as f64 * self.config.resolution;
+        let origin = Point2D::new(self.origin.x - shift, self.origin.y - shift);
+        Self::smoothed(config, None, origin, (width, height), first_seen, seen)
     }
 
     fn smoothed(
@@ -677,40 +711,13 @@ impl SurfaceMap {
     /// Smoothing makes ramps of steps too. So those are looked for in the heights from
     /// before: what one side is higher than the other, less what a slope would be.
     fn part_at_steps(&mut self, rough: &[f64], scatter: &[f64]) {
-        /// Cells on each side of a step.
-        const SIDE: usize = 3;
         if self.scatter == 0.0 {
             return;
         }
-        let go =
-            |id: usize, k: usize| Some(self.next[id][k] as usize).filter(|n| *n != NONE as usize);
         let mut high = Vec::new();
         for k in [0, 2] {
-            // Along the step nothing changes, so that all this scatters less.
-            let level: Vec<f64> = (0..self.surfaces.len())
-                .map(|id| {
-                    let beside = [k + 2, (k + 6) % 8].into_iter().filter_map(|k| go(id, k));
-                    let (sum, n) =
-                        beside.fold((rough[id], 1.0), |(s, n), id| (s + rough[id], n + 1.0));
-                    sum / n
-                })
-                .collect();
-            // Mean and slope of one side, away from here.
-            let side = |id: usize, k: usize| {
-                let (mut at, mut z) = (id, [0.0; SIDE]);
-                for z in &mut z {
-                    at = go(at, k)?;
-                    *z = level[at];
-                }
-                let slope = (z[SIDE - 1] - z[0]) / (SIDE - 1) as f64;
-                Some((z.iter().sum::<f64>() / SIDE as f64, slope))
-            };
-            for (id, scatter) in scatter.iter().enumerate().filter(|(_, s)| **s > 0.0) {
-                let (Some(a), Some(b)) = (side(id, k), side(id, k + 4)) else {
-                    continue;
-                };
-                let rise = a.0 - b.0 - (SIDE + 1) as f64 * 0.5 * (a.1 - b.1);
-                if rise.abs() > self.config.max_step + scatter {
+            for (id, rise) in self.rises(k, rough, |id| scatter[id] > 0.0) {
+                if rise.abs() > self.config.max_step + scatter[id] {
                     high.push((id, k));
                 }
             }
@@ -723,6 +730,46 @@ impl SurfaceMap {
                 }
             }
         }
+    }
+
+    /// Height of a step at each of these surfaces, along x or y as `k` is 0 or 2, and
+    /// below zero if it goes down there.
+    fn rises(
+        &self,
+        k: usize,
+        rough: &[f64],
+        of: impl Fn(SurfaceId) -> bool,
+    ) -> Vec<(SurfaceId, f64)> {
+        /// Cells on each side of a step.
+        const SIDE: usize = 3;
+        let go =
+            |id: usize, k: usize| Some(self.next[id][k] as usize).filter(|n| *n != NONE as usize);
+        // Along the step nothing changes, so that all this scatters less.
+        let level = |id: usize| {
+            let beside = [k + 2, (k + 6) % 8].into_iter().filter_map(|k| go(id, k));
+            let (sum, n) = beside.fold((rough[id], 1.0), |(s, n), id| (s + rough[id], n + 1.0));
+            sum / n
+        };
+        // Mean and slope of one side, away from here, lowest and highest.
+        let side = |id: usize, k: usize| {
+            let (mut at, mut z) = (id, [0.0; SIDE]);
+            for z in &mut z {
+                at = go(at, k)?;
+                *z = level(at);
+            }
+            let slope = (z[SIDE - 1] - z[0]) / (SIDE - 1) as f64;
+            let ends = z.iter().fold((z[0], z[0]), |e, v| (v.min(e.0), v.max(e.1)));
+            Some((z.iter().sum::<f64>() / SIDE as f64, slope, ends))
+        };
+        (0..self.surfaces.len())
+            .filter(|id| of(*id))
+            .filter_map(|id| {
+                let (a, b) = (side(id, k)?, side(id, k + 4)?);
+                let rise = a.0 - b.0 - (SIDE + 1) as f64 * 0.5 * (a.1 - b.1);
+                let most = (a.2 .1 - b.2 .0).max(b.2 .1 - a.2 .0);
+                Some((id, rise.clamp(-most, most)))
+            })
+            .collect()
     }
 
     /// How far the points of even ground scatter in height \[m\], as it was
