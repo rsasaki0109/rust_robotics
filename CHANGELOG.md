@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `robot_check.py`: looks over a robot with ROS 2 before it navigates, with Nav2 too, and says what is wrong and
+  what to do: topics, types, clocks, frames, and after a little drive the mounting of the laser and the odometry.
+- `navigator.launch.py`: a robot without a map in one command, with values for TurtleBot 3 and 4.
+- `navigator_node`: `NAVIGATOR_MAP`, one file that is made on the first day and used from then on;
+  `NAVIGATOR_CMD_STAMPED` for bases that take `TwistStamped`; the place of the laser from `/tf_static`. **Without
+  a transform and without `NAVIGATOR_LASER_*` it now stands still**, instead of taking the laser to be in the middle.
+- `Explorer::set_sensor`.
 - `explore_bench`: our explorer next to SLAM Toolbox, Nav2 and explore_lite in the same simulated offices.
 - `rust_robotics_planning::surface_map::SurfaceMap`: finds the ground that a wheeled
   robot can drive on in the points of a 3D map, storeys and bridges included, and

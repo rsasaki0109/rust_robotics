@@ -84,6 +84,7 @@ class Robot:
         # Half a turn about x, then the yaw.
         t.transform.rotation.x, t.transform.rotation.y = math.cos(LASER[2] / 2), math.sin(LASER[2] / 2)
         t.transform.rotation.w = 0.0
+        self.mount = t
         self.fixed.publish(TFMessage(transforms=[t]))
         for topic in ("exploration_status", "exploration_report", "navigation_status", "navigation_explanation"):
             node.create_subscription(String, "/" + topic, lambda m, t=topic: self.on_text(t, m.data), latched)

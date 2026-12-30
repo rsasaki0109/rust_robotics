@@ -1043,7 +1043,11 @@ fn main() -> Result<(), DynError> {
         if let Err(e) = selector.wait_timeout(wait) {
             // Shutting down: do not leave the base driving.
             state.borrow_mut().close();
-            return Err(e);
+            // Ctrl-C is how it is meant to end. safe_drive keeps the type of this to itself.
+            return match e.to_string() == "Signaled" {
+                true => Ok(()),
+                false => Err(e),
+            };
         }
         let mut node = state.borrow_mut();
         let now = match use_sim_time {
