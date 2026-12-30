@@ -17,7 +17,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 from explore_bench import REPO, SCAN_RANGE, STEP, TOOL, cpu_of, errors, tool
@@ -27,15 +26,17 @@ NODE = os.path.join(REPO, "ros2_nodes", "navigator_node", "target", "release", "
 VISITS = (0.25, 0.6, 0.45, 0.8)
 # To make the map it follows the beginning of that way, as Nav2 takes no goal off the map: so far each
 # time, and all together [m].
-STRIDE, WAY = 3.0, 90.0
-MOST = 240.0
+STRIDE, WAY = 3.0, 60.0
+MOST = 120.0
+TRIES = 4
 
 
-def places(what, rooms, seed):
-    with tempfile.TemporaryDirectory() as folder:
-        tool("ours", rooms, seed, os.path.join(folder, "way"))
-        with open(os.path.join(folder, "way.log")) as f:
-            way = [tuple(map(float, line.split(" ", 7)[4:6])) for line in f]
+def places(what, rooms, seed, folder):
+    way = f"{folder}/way_{rooms}_{seed}"
+    if not os.path.exists(way + ".log"):
+        tool("ours", rooms, seed, way)
+    with open(way + ".log") as f:
+        way = [tuple(map(float, line.split(" ", 7)[4:6])) for line in f]
     if what == "map":
         goals, gone, since = [], 0.0, 0.0
         for a, b in zip(way, way[1:]):
@@ -51,9 +52,11 @@ def run(what, who, rooms, seed, out):
     import rclpy
     from action_msgs.msg import GoalStatus
     from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
+    from lifecycle_msgs.srv import GetState
     from nav2_msgs.action import NavigateToPose
     from nav_msgs.msg import Odometry
     from rclpy.action import ActionClient
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.time import Time
@@ -61,7 +64,7 @@ def run(what, who, rooms, seed, out):
     from sensor_msgs.msg import LaserScan
     from tf2_ros import Buffer, StaticTransformBroadcaster, TransformBroadcaster, TransformListener
 
-    goals = places(what, rooms, seed)
+    goals = places(what, rooms, seed, os.path.dirname(out))
     logs = open(out + ".ros.txt", "w")
     for old in (out + ".yaml", out + ".pgm"):
         if os.path.exists(old):
@@ -76,6 +79,9 @@ def run(what, who, rooms, seed, out):
 
     rclpy.init()
     node = Node("locate_bench")
+    # `rclpy.spin_once(node)` begins anew each time, and the answers to services never have their turn.
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     told = [0.0, 0.0]
 
     def on_twist(m):
@@ -91,6 +97,18 @@ def run(what, who, rooms, seed, out):
     buffer = Buffer()
     TransformListener(buffer, node)
     client = ActionClient(node, NavigateToPose, "/navigate_to_pose")
+    # It turns goals down until it is active.
+    state_of = node.create_client(GetState, "/bt_navigator/get_state")
+    asked = []
+
+    def active():
+        if asked and asked[-1].done():
+            if asked[-1].result().current_state.label == "active":
+                return True
+            asked.clear()
+        if not asked and state_of.service_is_ready():
+            asked.append(state_of.call_async(GetState.Request()))
+        return False
 
     def transform(parent, child, stamp, x=0.0, y=0.0, yaw=0.0):
         t = TransformStamped()
@@ -152,8 +170,8 @@ def run(what, who, rooms, seed, out):
             step()
             ahead = began + state["steps"] * STEP
             while (left := ahead - time.monotonic()) > 0:
-                rclpy.spin_once(node, timeout_sec=left)
-            rclpy.spin_once(node, timeout_sec=0)
+                executor.spin_once(timeout_sec=left)
+            executor.spin_once(timeout_sec=0)
             state["late"] = max(state["late"], -left)
         return done()
 
@@ -182,8 +200,8 @@ def run(what, who, rooms, seed, out):
             m.pose.covariance[35] = 0.07
             said.publish(m)
         up = go_on(lambda: buffer.can_transform("map", "base_footprint", Time())
-                   and node.count_publishers("/global_costmap/costmap") > 0 and client.server_is_ready(), 90.0)
-        go_on(lambda: False, 10.0)
+                   and client.server_is_ready() and active(), 90.0)
+        go_on(lambda: False, 5.0)
         if not up:
             raise RuntimeError("Nav2 did not come up, see " + out + ".ros.txt")
         off.clear()
@@ -192,21 +210,27 @@ def run(what, who, rooms, seed, out):
         for g in groups:
             used.update(cpu_of(g.pid))
         start, way = state["time"], state["way"]
-        reached = 0
+        reached = again = 0
         for x, y in goals:
             goal = NavigateToPose.Goal()
             goal.pose.header.frame_id = "map"
             goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
             goal.pose.pose.orientation.w = 1.0
-            sent = client.send_goal_async(goal)
-            if not go_on(sent.done, 10.0) or not sent.result().accepted:
-                continue
-            ended = sent.result().get_result_async()
-            if go_on(ended.done, MOST):
-                reached += ended.result().status == GoalStatus.STATUS_SUCCEEDED
-            else:
-                sent.result().cancel_goal_async()
-                go_on(ended.done, 10.0)
+            # On a busy computer Nav2 gives up when one of its servers is 20 ms late. One would send it again.
+            for attempt in range(TRIES):
+                again += attempt > 0
+                sent = client.send_goal_async(goal)
+                if not go_on(sent.done, 10.0) or not sent.result().accepted:
+                    continue
+                ended = sent.result().get_result_async()
+                if not go_on(ended.done, MOST):
+                    sent.result().cancel_goal_async()
+                    go_on(ended.done, 10.0)
+                    break
+                if ended.result().status == GoalStatus.STATUS_SUCCEEDED:
+                    reached += 1
+                    break
+        result["again"] = again
         result.update({"reached": f"{reached} of {len(goals)}", "touched": int(state["touched"]),
                        "time": round(state["time"] - start, 1), "way": round(state["way"] - way, 1)})
         result.update(errors(off))

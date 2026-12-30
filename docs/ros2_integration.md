@@ -221,9 +221,9 @@ NAVIGATOR_LOCALIZE=true ros2_nodes/navigator_node/target/release/navigator_node
 ```
 
 It takes itself to be at the map's origin, where exploring began. If it stands elsewhere, tell it with
-`/initialpose` ("2D Pose Estimate" in RViz). It follows its odometry and lays each scan over the map. It cannot
-find itself anywhere in a building as AMCL can with its global localization, and once it is lost it stays lost
-until it is told.
+`/initialpose` ("2D Pose Estimate" in RViz). It follows its odometry and lays each scan over the map. It does not
+find itself anywhere in a building, and once it is lost it stays lost until it is told;
+[`locator_node`](#locator_node) does find itself.
 
 #### Memory of things and shut ways
 
@@ -241,6 +241,46 @@ what your camera's detector finds:
 
 [`navigator_explore_test.py`](../ros2_nodes/launch/navigator_explore_test.py) goes through all this in a small
 made-up flat in two minutes; CI does so too, and starts the [launch file](#a-robot-of-your-own-in-one-command) with it. Not tried on a real robot.
+
+### `locator_node`
+
+For those who keep Nav2: it takes only the places of AMCL and of SLAM Toolbox. It makes the map while the robot is
+driven, with a joystick or by Nav2, and tells Nav2 where the robot is. It sends no commands and takes no goals.
+
+```bash
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
+ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml                       # next to a Nav2 that runs
+ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml nav2:=nav2_params.yaml  # starts Nav2 as well
+```
+
+Nav2 keeps its parameter file as it is. Only its own localization must not run:
+`ros2 launch nav2_bringup bringup_launch.py use_localization:=False ...`; with `nav2:=` that is taken care of.
+
+- **There is no `home.yaml` yet**: it is made. `/map` shows it as it grows, and Nav2 can drive on it at once. The file
+  is written every 30 s and, complete, when this is stopped with Ctrl-C.
+- **There is one**: the robot is found on it, wherever it stands. "2D Pose Estimate" in RViz is not needed; while
+  several places look alike it waits until the robot has moved on and one is left. Until then Nav2 has no
+  `map -> odom` and stands still, so drive it a little by hand, or give the pose on `/initialpose`.
+- **Without `map:=`** the map comes from `/map`, that is, from your map server.
+- When the robot was carried away, or its scans have not fitted the map for 5 s, it says so and searches again.
+
+| | Topics |
+|---|---|
+| Reads | `/tf` (`odom` to the robot, whoever sends it: the base or `robot_localization`), `/tf_static` (where the laser is), `/scan`, `/initialpose`, `/map` if it has no file, `/clock` |
+| Sends | `/tf` (`map` to `odom`, 20 times a second), `/amcl_pose`, `/map` if it has a file or makes one, `/localization_status` (`WaitingForMap`, `Mapping`, `Searching`, `Found`, `Unsure`, or what it lacks) |
+
+Arguments: `scan:=`, `odom_frame:=`, `base_frame:=`, `use_sim_time:=true`. The node alone takes the same from
+`NAVIGATOR_MAP`, `NAVIGATOR_SCAN_TOPIC`, `NAVIGATOR_ODOM_FRAME`, `NAVIGATOR_BASE_FRAME`, `NAVIGATOR_USE_SIM_TIME`,
+and also `NAVIGATOR_MAP_FRAME`, `NAVIGATOR_MAP_TOPIC`, `NAVIGATOR_EXPLORE_RANGE` and `NAVIGATOR_LASER_X`, `_Y`, `_YAW`,
+`_FLIPPED`.
+
+What it does not do: go on with a map that was begun earlier, or change a finished one. Its covariance on `/amcl_pose` is
+a fixed one. It is no lifecycle node, so `nav2_simple_commander` waits for AMCL in vain unless told
+`waitUntilNav2Active(localizer="robot_localization")`.
+
+How well it does next to AMCL and SLAM Toolbox is [measured here](nav2_parity.md#under-nav2-in-place-of-amcl-and-slam-toolbox).
+[`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room and carries
+the robot off, in a minute and a half; CI does so too. **Not tried on a real robot**, only on records of three.
 
 ### `path_planner_node`
 

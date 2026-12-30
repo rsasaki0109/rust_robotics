@@ -56,6 +56,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
+| AMCL, SLAM Toolbox | `navigation::locate::Locator`, `navigation::explore::Explorer::look_on` | under Nav2 as `locator_node`, see [below](#under-nav2-in-place-of-amcl-and-slam-toolbox) |
 | — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
 | — (SLAM Toolbox, and exploration packages) | `navigation::explore::Explorer` | makes the map by itself, see [Without a map](#without-a-map) |
 | — | `navigation::memory::SpatialMemory`, `Navigator::set_doubts` | shut ways and things from one drive to the next, see [below](#what-it-remembers-from-one-drive-to-the-next); no direct Nav2 counterpart |
@@ -1233,8 +1234,8 @@ Motion capture watched the Pioneer. Off by, mean, with the two faults that
 
 So a clock that is 0.26 s late does more harm than the choice between the two.
 
-Then the robot's place on a finished map, that of drive 2, with `Navigator` next to
-AMCL (`nav2_amcl`). Off by, mean and 95 % below:
+Then the robot's place on a finished map, that of drive 2, with
+`navigation::locate::Locator` next to AMCL (`nav2_amcl`), both told where they begin. Off by, mean and 95 % below:
 
 | Drive | Map made by | AMCL | RustRobotics |
 |---|---|---|---|
@@ -1254,10 +1255,9 @@ AMCL (`nav2_amcl`). Off by, mean and 95 % below:
 - **It found faults of ours**, and we mended them on the records of the Pioneer, so the numbers there flatter us. Our
   maps put a far wall up to 9 cm beside its place, and the gaps between the beams wiped out legs of chairs.
   On such a map our own localization was worse than AMCL in two of three drives.
-- **In simulation the change helps the worst case and costs a little on average**: eight offices before and after were
-  all explored without a touch. The position while exploring was off by 3.2 instead of 2.8 cm (root mean square) and
-  at most 11 instead of 15 cm, on the finished map by 4.5 instead of 3.9 cm and at most 8 instead of 16 cm. The table
-  of the section above was measured before the change.
+- **In simulation the change made no difference to the SLAM**: given the same drives through offices, the versions before
+  and after are off by the same to a tenth of a millimetre, 2.5 to 3.0 cm (root mean square). The table of the
+  section above was measured before the change.
 - On two of the records, one of each larger robot, no place was seen again, so nothing can be said about them.
 
 To make a map while somebody else drives, call `Explorer::look_on` in place of `update`.

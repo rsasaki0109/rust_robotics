@@ -131,6 +131,23 @@ Our numbers are for ROOMS 1 and 2 with the seeds 1, 2 and 3. `--as-shipped` leav
 drives at the same time different `ROS_DOMAIN_ID`s, and not more of them than the computer has room for: `late`
 in the result is by how much the simulation fell behind the clock at most \[s\]. (It counts starting up, too.)
 
+## Nav2 without AMCL and SLAM Toolbox
+
+Nav2 drives in an office of the section above, in real time, and knows where it is from its own SLAM Toolbox or AMCL,
+or from our `locator_node`. `map` goes from place to place while the map is made; `place` drives to four places on
+the true map. The result has how far off the pose was that Nav2 had at each moment, and the CPU time.
+
+```bash
+source /opt/ros/jazzy/setup.bash   # with nav2_bringup and slam_toolbox
+cargo build --release -p rust_robotics --example explore_bench
+cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
+python3 scripts/parity/locate_bench.py map toolbox 6 1 /tmp/map_toolbox   # or ours; ROOMS SEED OUT
+python3 scripts/parity/locate_bench.py place amcl 6 1 /tmp/place_amcl     # or ours
+```
+
+One takes about five minutes. Run one at a time: Nav2 gives up a goal when one of its servers is 20 ms late. The script
+sends such a goal again, up to three times; `again` counts that.
+
 ## Gazebo
 
 `gazebo/drive.py` starts a headless simulation of Nav2's TurtleBot3 sandbox,

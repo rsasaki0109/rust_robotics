@@ -3,6 +3,7 @@
 
 pub mod bundle_adjustment;
 pub mod carmen;
+mod cells;
 pub mod correlative_scan_matching;
 pub mod dataset;
 pub mod dynamic_filter;
