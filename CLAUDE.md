@@ -86,7 +86,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ./scripts/generate_gallery_gifs.sh   # media/gallery/*.gif を全再生成
 ```
 
-README 冒頭の動画 `docs/assets/intro.webp` は `node scripts/readme_film/make.mjs THREE PACKAGES FOLDER` で作り直す (引数は `make.mjs` の先頭を参照。動きは `scripts/readme_film/motion` がこのライブラリで計算し、`film.html` が three.js で描く)
+README 冒頭の動画 `docs/assets/intro.webp` は `python scripts/readme_film/make.py FOLDER` で作り直す (要る物は `make.py` の先頭を参照。GPU なしだと約 1 時間半)。動きは `scripts/readme_film/motion` がこのライブラリで計算し、`scene.py` が Blender (Cycles) で描く。棚や看板の場所は両方に書いてあるので、変えるときは揃える
 
 ## no_std (組み込み)
 
