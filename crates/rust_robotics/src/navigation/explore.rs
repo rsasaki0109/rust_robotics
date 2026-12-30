@@ -277,7 +277,7 @@ impl Explorer {
                 return Err(invalid(&format!("{name} must be positive and finite")));
             }
         }
-        if !(config.revisit_after > 0.0) {
+        if config.revisit_after.is_nan() || config.revisit_after <= 0.0 {
             return Err(invalid("revisit_after must be positive"));
         }
         if ![config.sensor.x, config.sensor.y, config.sensor.yaw]
@@ -842,7 +842,7 @@ impl Explorer {
             }
             for cell in known.views(&border) {
                 let worth = 0.5f64.powf(known.way[cell] / self.config.halving);
-                if best.map_or(false, |b| most * worth <= b.0) {
+                if best.is_some_and(|b| most * worth <= b.0) {
                     continue;
                 }
                 let Some(gain) = self.gain(known, cell) else {
