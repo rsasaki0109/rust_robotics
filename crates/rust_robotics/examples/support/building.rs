@@ -228,9 +228,22 @@ pub fn drive(
     things: impl Fn(f64) -> Vec<Solid>,
     longest: f64,
 ) -> Result<Vec<Step>, String> {
+    drive_in(&building(), navigator, from, things, longest, |_, _| ())
+}
+
+/// The same in a building with other things in it. `watch` is told of each step
+/// and what the lidar saw last.
+pub fn drive_in(
+    known: &[Solid],
+    navigator: &mut TerrainNavigator,
+    from: Point3D,
+    things: impl Fn(f64) -> Vec<Solid>,
+    longest: f64,
+    mut watch: impl FnMut(&TerrainNavigator, &[Point3D]),
+) -> Result<Vec<Step>, String> {
     let dt = navigator.period();
     let limits = (3.0 * dt, 3.5 * dt);
-    let known = building();
+    let mut seen = Vec::new();
     let mut noise = Noise(7);
     let (mut pose, mut z) = (Pose2D::new(from.x, from.y, 0.0), from.z);
     let (mut v, mut w) = (0.0f64, 0.0f64);
@@ -254,6 +267,7 @@ pub fn drive(
                 240,
                 &mut noise,
             );
+            seen.clone_from(&points);
             navigator.observe_points(&PointScan {
                 sensor,
                 time,
@@ -268,6 +282,7 @@ pub fn drive(
             angular: w,
             time,
         });
+        watch(navigator, &seen);
         steps.push(Step {
             time,
             position,
