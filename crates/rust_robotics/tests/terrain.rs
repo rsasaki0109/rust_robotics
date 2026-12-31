@@ -6,7 +6,9 @@ mod building;
 
 use std::sync::OnceLock;
 
-use building::{building, drive, survey, Solid, Step, EDGE, RAMPS, STOREY};
+use building::{
+    building, building_with_stairs, drive, survey, Solid, Step, Trip, EDGE, RAMP, RAMPS, STOREY,
+};
 use rust_robotics::core::Point3D;
 use rust_robotics::navigation::record::Replay;
 use rust_robotics::navigation::terrain::record::{is_terrain, TerrainRecorder, TerrainReplay};
@@ -14,6 +16,7 @@ use rust_robotics::navigation::terrain::{
     Limit, MapFault, NoWay, TerrainConfig, TerrainGoal, TerrainNavigator, TerrainState,
 };
 use rust_robotics::navigation::NavigationStatus;
+use rust_robotics::planning::walker::LegsConfig;
 
 static POINTS: OnceLock<Vec<Point3D>> = OnceLock::new();
 
@@ -324,4 +327,57 @@ fn drives_on_when_nothing_can_be_written() {
     let steps = drive(&mut live, from, |_| vec![], 5.0).unwrap();
     assert!(live.error().is_some());
     assert!(steps[steps.len() - 1].position.distance(&from) > 0.3);
+}
+
+/// The ramp is shut by a low sign. Of all legs, the trunk keeps clear and the feet find
+/// ground, or `step` fails.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn walks_up_the_stairs_where_wheels_give_up() {
+    let known = building_with_stairs();
+    let points = survey(&known, 720);
+    let x = EDGE + 6.5;
+    let low = STOREY * (1.0 - (x - EDGE) / RAMP) + 0.42;
+    let [y0, y1] = RAMPS[0];
+    let sign = Solid::block([x, y0, low], [x + 0.05, y1, low + 0.42]);
+    let mut config = TerrainConfig::default();
+    config.navigator.robot_radius = 0.3;
+    config.ground.resolution = 0.05;
+    let (from, to) = (
+        Point3D::new(23.3, 2.7, 0.0),
+        TerrainGoal::position(6.9, 6.6, STOREY),
+    );
+
+    let mut navigator = TerrainNavigator::new(config.clone(), points.iter().copied()).unwrap();
+    navigator.set_goal(to).unwrap();
+    let mut trip = Trip::from(from);
+    while trip
+        .step(&known, &mut navigator, |_| vec![sign.clone()])
+        .unwrap()
+        .is_some()
+    {}
+    assert_eq!(navigator.status(), NavigationStatus::Failed);
+    for legs in [
+        LegsConfig::quadruped(),
+        LegsConfig::biped(),
+        LegsConfig::hexapod(),
+    ] {
+        config.ground.max_step = 0.18;
+        let mut navigator = TerrainNavigator::new(config.clone(), points.iter().copied()).unwrap();
+        navigator.set_goal(to).unwrap();
+        let mut trip = Trip::on_legs(from, legs, navigator.map()).unwrap();
+        let mut on_stairs = 0;
+        while let Some(s) = trip
+            .step(&known, &mut navigator, |_| vec![sign.clone()])
+            .unwrap()
+        {
+            let p = s.position;
+            if p.y > RAMPS[1][0] && p.x > EDGE && p.z > 0.1 {
+                on_stairs += 1;
+                assert!(s.speed < 0.5, "{} m/s on the stairs", s.speed);
+            }
+        }
+        assert_eq!(navigator.status(), NavigationStatus::Reached);
+        assert!(on_stairs > 100);
+    }
 }

@@ -3,8 +3,9 @@
 use rust_robotics::control::regulated_pure_pursuit::unicycle_step;
 use rust_robotics::core::{Point3D, Pose2D};
 use rust_robotics::navigation::terrain::record::TerrainRecorder;
-use rust_robotics::navigation::terrain::{PointScan, TerrainNavigator, TerrainState};
+use rust_robotics::navigation::terrain::{PointScan, SurfaceMap, TerrainNavigator, TerrainState};
 use rust_robotics::navigation::{NavigationStatus, NavigationUpdate};
+use rust_robotics::planning::walker::{LegsConfig, Stance, Walker};
 
 /// Height of the upper storey, and length of the ramps to it \[m\]: 10 degrees.
 pub const STOREY: f64 = 2.5;
@@ -13,6 +14,9 @@ pub const RAMP: f64 = 14.2;
 pub const EDGE: f64 = 8.0;
 pub const SIZE: [f64; 2] = [25.0, 12.0];
 pub const RAMPS: [[f64; 2]; 2] = [[1.0, 3.0], [9.0, 11.0]];
+/// Stairs in place of the second ramp: how many steps, and how deep each is \[m\].
+pub const STEPS: usize = 15;
+pub const TREAD: f64 = 0.29;
 const SENSOR: f64 = 0.45;
 const RANGE: f64 = 12.0;
 
@@ -91,6 +95,12 @@ impl Solid {
         })
     }
 
+    fn holds(&self, p: [f64; 3]) -> bool {
+        let inside =
+            |(n, limit): &([f64; 3], f64)| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] < *limit;
+        self.0.iter().all(inside)
+    }
+
     /// Distance along a ray from `p`.
     fn hit(&self, p: [f64; 3], d: [f64; 3]) -> f64 {
         let (mut enter, mut leave) = (0.0f64, f64::INFINITY);
@@ -136,6 +146,35 @@ pub fn building() -> Vec<Solid> {
     ];
     all.extend(RAMPS.map(Solid::ramp));
     all
+}
+
+/// The same with stairs where the second ramp was: 16.7 cm high and 29 cm deep.
+#[allow(dead_code)]
+pub fn building_with_stairs() -> Vec<Solid> {
+    let mut all = building();
+    all.pop();
+    let [y0, y1] = RAMPS[1];
+    all.extend((1..STEPS).map(|k| {
+        let front = EDGE + TREAD * (STEPS - k) as f64;
+        let top = STOREY * k as f64 / STEPS as f64;
+        Solid::block([front - TREAD, y0, 0.0], [front, y1, top])
+    }));
+    all
+}
+
+/// Height of the ground below a place somewhat above it, whatever that is. 0 if there
+/// is none.
+#[allow(dead_code)]
+pub fn below(solids: &[Solid], p: Point3D) -> f64 {
+    let down = solids
+        .iter()
+        .map(|s| s.hit([p.x, p.y, p.z], [0.0, 0.0, -1.0]));
+    let away = down.fold(f64::INFINITY, f64::min);
+    if away.is_finite() {
+        p.z - away
+    } else {
+        0.0
+    }
 }
 
 /// Height of the ground at the storey that `z` belongs to.
@@ -260,6 +299,7 @@ pub struct Step {
 
 /// Drive until it arrives or gives up. `things` are those that the map does not
 /// show, at a time. Fails if the robot drives off an edge or into something.
+#[allow(dead_code)]
 pub fn drive(
     navigator: &mut impl Drives,
     from: Point3D,
@@ -271,6 +311,7 @@ pub fn drive(
 
 /// The same in a building with other things in it. `watch` is told of each step
 /// and what the lidar saw last.
+#[allow(dead_code)]
 pub fn drive_in(
     known: &[Solid],
     navigator: &mut impl Drives,
@@ -302,6 +343,8 @@ pub struct Trip {
     seen: Vec<Point3D>,
     noise: Noise,
     over: bool,
+    /// If it walks.
+    walker: Option<Walker>,
 }
 
 impl Trip {
@@ -315,7 +358,68 @@ impl Trip {
             seen: Vec::new(),
             noise: Noise(7),
             over: false,
+            walker: None,
         }
+    }
+
+    /// The same on legs, on this map.
+    #[allow(dead_code)]
+    pub fn on_legs(from: Point3D, legs: LegsConfig, map: &SurfaceMap) -> Result<Self, String> {
+        let mut trip = Self::from(from);
+        let stance = trip.stance();
+        trip.walker = Some(Walker::new(legs, map, stance).map_err(|e| e.to_string())?);
+        Ok(trip)
+    }
+
+    #[allow(dead_code)]
+    pub fn walker(&self) -> Option<&Walker> {
+        self.walker.as_ref()
+    }
+
+    /// What the lidar saw at last.
+    #[allow(dead_code)]
+    pub fn seen(&self) -> &[Point3D] {
+        &self.seen
+    }
+
+    fn stance(&self) -> Stance {
+        Stance {
+            position: Point3D::new(self.pose.x, self.pose.y, self.z),
+            yaw: self.pose.yaw,
+        }
+    }
+
+    /// Where the lidar is, and how much it looks up.
+    fn sensor(&self) -> (Point3D, f64) {
+        let (p, yaw) = (self.pose, self.pose.yaw);
+        if let Some(walker) = &self.walker {
+            let trunk = walker.trunk();
+            let z = trunk.ground + SENSOR;
+            return (Point3D::new(p.x, p.y, z), trunk.ahead.atan());
+        }
+        let ahead = ground(p.x + 0.1 * yaw.cos(), p.y + 0.1 * yaw.sin(), self.z);
+        let pitch = ((ahead - self.z) / 0.1).atan();
+        (Point3D::new(p.x, p.y, self.z + SENSOR), pitch)
+    }
+
+    /// Whether the trunk of a walking robot, 0.2 m to 0.5 m above the ground, is in there.
+    fn trunk_touches(&self, walker: &Walker, solid: &Solid) -> bool {
+        let (trunk, stance) = (walker.trunk(), self.stance());
+        let (sin, cos) = stance.yaw.sin_cos();
+        let legs = walker.config().legs.iter();
+        let long = legs.map(|leg| leg.below[0].abs()).fold(0.0, f64::max);
+        (0..7 * 5 * 4).any(|k| {
+            let x = (long + 0.1) * (f64::from(k % 7) / 3.0 - 1.0);
+            let y = 0.12 * (f64::from(k / 7 % 5) / 2.0 - 1.0);
+            let up = 0.2 + 0.1 * f64::from(k / 35);
+            let z = trunk.ground + trunk.ahead * x + trunk.left * y + up;
+            let p = [
+                stance.position.x + x * cos - y * sin,
+                stance.position.y + x * sin + y * cos,
+                z,
+            ];
+            solid.holds(p)
+        })
     }
 
     /// `None` once it has arrived or given up. Fails if it falls or hits something.
@@ -332,15 +436,9 @@ impl Trip {
         let limits = (3.0 * dt, 3.5 * dt);
         let (pose, z, v, w) = (self.pose, self.z, self.v, self.w);
         let time = self.k as f64 * dt;
-        let ahead = ground(
-            pose.x + 0.1 * pose.yaw.cos(),
-            pose.y + 0.1 * pose.yaw.sin(),
-            z,
-        );
-        let pitch = ((ahead - z) / 0.1).atan();
+        let (sensor, pitch) = self.sensor();
         if self.k % 4 == 0 {
             let solids: Vec<Solid> = known.iter().cloned().chain(things(time)).collect();
-            let sensor = Point3D::new(pose.x, pose.y, z + SENSOR);
             let points = lidar(
                 &solids,
                 sensor,
@@ -358,13 +456,18 @@ impl Trip {
         }
         self.k += 1;
         let position = Point3D::new(pose.x, pose.y, z);
-        let update = navigator.go(&TerrainState {
+        let mut update = navigator.go(&TerrainState {
             position,
             yaw: pose.yaw,
             linear: v,
             angular: w,
             time,
         });
+        if let Some(walker) = &self.walker {
+            let map = navigator.navigator().map();
+            let slower = walker.slow_down(map, (update.linear, update.angular));
+            (update.linear, update.angular) = slower;
+        }
         let step = Step {
             time,
             position,
@@ -383,14 +486,27 @@ impl Trip {
         let v = v + (update.linear - v).clamp(-limits.0, limits.0);
         let w = w + (update.angular - w).clamp(-limits.1, limits.1);
         let pose = unicycle_step(pose, v * pitch.cos(), w, dt);
-        let below = ground(pose.x, pose.y, z);
-        if z - below > 0.1 {
+        let (below, most) = if self.walker.is_some() {
+            (below(known, Point3D::new(pose.x, pose.y, z + 0.3)), 0.2)
+        } else {
+            (ground(pose.x, pose.y, z), 0.1)
+        };
+        if z - below > most {
             return Err(format!("it fell at ({:.2}, {:.2}, {z:.2})", pose.x, pose.y));
         }
         (self.pose, self.z, self.v, self.w) = (pose, below, v, w);
         let now = Point3D::new(pose.x, pose.y, below);
         let near = known.iter().cloned().chain(things(time + dt));
-        let touched = near.enumerate().find(|(_, s)| s.touches(now, 0.2, 0.5));
+        if let Some(mut walker) = self.walker.take() {
+            let map = navigator.navigator().map();
+            let walks = walker.update(map, self.stance(), (v, w), dt);
+            walks.map_err(|e| format!("{e}, after {time:.1} s"))?;
+            self.walker = Some(walker);
+        }
+        let touched = near.enumerate().find(|(_, s)| match &self.walker {
+            Some(walker) => self.trunk_touches(walker, s),
+            None => s.touches(now, 0.2, 0.5),
+        });
         // Whoever walks into a robot that stands is to blame.
         if let Some((k, _)) = touched.filter(|_| v.abs() > 0.05) {
             return Err(format!(

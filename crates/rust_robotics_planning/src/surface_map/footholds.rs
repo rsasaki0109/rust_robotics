@@ -26,8 +26,6 @@ impl SurfaceMap {
         // Over a grid it is further than straight.
         let ball = self.ball(body, 1.1 * (far + reach) + 2.0 * res, |_, _| false, None);
         let near: HashMap<u32, SurfaceId> = ball.iter().map(|b| (self.cells[b.0], b.0)).collect();
-        // The edge can lie anywhere in its cell.
-        let whole = foot + res;
         let stands = |p: Point2D, radius: f64| -> Option<f64> {
             let middle = *near.get(&(self.cell_at(p.x, p.y)? as u32))?;
             let z = self.surfaces[middle].position.z;
@@ -69,24 +67,24 @@ impl SurfaceMap {
             .filter(|(away, _)| *away <= reach)
             .collect();
         places.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let roomy = whole + 0.5 * res;
-        let mut best: Option<(f64, Point3D)> = None;
-        for (away, p) in places {
-            if best.as_ref().is_some_and(|b| b.0 <= away) {
-                break;
+        // The edge can lie anywhere in its cell, so with one to spare. If there is no such
+        // place, with less.
+        [1.0, 0.3].into_iter().find_map(|spare| {
+            let whole = foot + spare * res;
+            let mut best: Option<(f64, Point3D)> = None;
+            for (away, p) in &places {
+                if best.as_ref().is_some_and(|b| b.0 <= *away) {
+                    break;
+                }
+                let Some(z) = stands(*p, whole) else { continue };
+                let roomy = stands(*p, whole + 0.5 * res).is_some();
+                let cost = away + if roomy { 0.0 } else { EDGE * res };
+                if best.as_ref().map_or(true, |b| cost < b.0) {
+                    best = Some((cost, Point3D::new(p.x, p.y, z)));
+                }
             }
-            let Some(z) = stands(p, whole) else { continue };
-            let cost = away
-                + if stands(p, roomy).is_some() {
-                    0.0
-                } else {
-                    EDGE * res
-                };
-            if best.as_ref().map_or(true, |b| cost < b.0) {
-                best = Some((cost, Point3D::new(p.x, p.y, z)));
-            }
-        }
-        best.map(|b| b.1)
+            best.map(|b| b.1)
+        })
     }
 
     /// The highest ground straight between two places \[m\].

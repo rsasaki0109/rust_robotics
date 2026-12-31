@@ -1,4 +1,4 @@
-//! Where a wheeled robot can drive in a 3D point cloud: floors, ramps and
+//! Where a robot can drive or walk in a 3D point cloud: floors, ramps, stairs and
 //! bridges, also above one another, and the way over them.
 //!
 //! A grid seen from above holds one height for each cell, so a bridge shuts the
@@ -65,6 +65,8 @@ const STEP: f64 = 0.015;
 /// Points that scatter less need no smoothing, and what is measured as more than
 /// the second is taken for something else, such as plants \[m\].
 const SCATTER: (f64, f64) = (0.02, 0.1);
+/// Whatever takes steps from this height on has legs, and steps are told otherwise \[m\].
+const WALKS: f64 = 0.06;
 /// No cell, no surface.
 const NONE: u32 = u32::MAX;
 
@@ -78,7 +80,8 @@ pub struct SurfaceConfig {
     pub robot_radius: f64,
     /// Height that has to be free above the ground \[m\].
     pub robot_height: f64,
-    /// Highest step that the wheels take \[m\].
+    /// Highest step that the wheels take, or the legs \[m\]. Stairs need cells of 5 cm, and
+    /// a [`Walker`](crate::walker::Walker) that finds places for the feet on them.
     pub max_step: f64,
     /// Steepest slope that it drives on, up, down or across \[rad\].
     pub max_slope: f64,
@@ -366,6 +369,7 @@ impl SurfaceMap {
         map.measured = measured;
         let rough: Vec<f64> = map.surfaces.iter().map(|s| s.position.z).collect();
         let around = map.smooth();
+        map.sharpen();
         map.join();
         if config.scatter.is_none() {
             map.part_at_steps(&rough, &around);
@@ -727,6 +731,55 @@ impl SurfaceMap {
         scatter
     }
 
+    /// The edge of a step lies inside of a cell, and the points on its front give that one
+    /// any height between. Take those cells to the side that is nearer, or a walking robot
+    /// finds slopes there. Not for wheels: what they get over is not that high.
+    fn sharpen(&mut self) {
+        /// Height of such a step, and how even it is on both sides \[m\].
+        const HIGH: f64 = 0.09;
+        const EVEN: f64 = 0.03;
+        if self.config.max_step < WALKS {
+            return;
+        }
+        let most = self.config.max_step + self.scatter + 0.02;
+        let near = |id: SurfaceId, k: usize| {
+            let (dx, dy) = AROUND[k];
+            let other = self.cells[id] as i64 + dy * self.width as i64 + dx;
+            let other = usize::try_from(other)
+                .ok()
+                .filter(|o| *o + 1 < self.first.len())?;
+            let away =
+                |n: &usize| (self.surfaces[*n].position.z - self.surfaces[id].position.z).abs();
+            let near = self.stack(other).min_by(|a, b| away(a).total_cmp(&away(b)));
+            near.filter(|n| away(n) <= most)
+        };
+        let z = |id: SurfaceId| self.surfaces[id].position.z;
+        let sharp: Vec<(SurfaceId, f64)> = (0..self.surfaces.len())
+            .filter_map(|id| {
+                [0, 2].into_iter().find_map(|k| {
+                    let sides = [k, k + 4].map(|k| {
+                        let one = near(id, k)?;
+                        let two = near(one, k)?;
+                        ((z(two) - z(one)).abs() < EVEN).then(|| z(one))
+                    });
+                    let [Some(a), Some(b)] = sides else {
+                        return None;
+                    };
+                    let between = (z(id) - a) * (z(id) - b) < 0.0;
+                    let nearer = if (z(id) - a).abs() < (z(id) - b).abs() {
+                        a
+                    } else {
+                        b
+                    };
+                    (between && (a - b).abs() > HIGH).then_some((id, nearer))
+                })
+            })
+            .collect();
+        for (id, z) in sharp {
+            self.surfaces[id].position.z = z;
+        }
+    }
+
     /// Smoothing makes ramps of steps too. So those are looked for in the heights from
     /// before: what one side is higher than the other, less what a slope would be.
     fn part_at_steps(&mut self, rough: &[f64], scatter: &[f64]) {
@@ -949,16 +1002,23 @@ impl SurfaceMap {
 
     /// Whether the ground ends at a step there, and a new piece begins.
     fn is_step(&self, id: SurfaceId, k: usize) -> bool {
-        /// Rises this much higher than any slope are no matter of how it goes on
-        /// \[m\]. Those that wheels take are lower, and so told by `step`.
-        const PLAIN: f64 = 0.06;
-        let n = self.next[id][k];
-        if n == NONE {
-            return false;
-        }
+        /// Rises this much higher than any slope are no matter of how it goes on, over
+        /// one cell and over two, as the edge can lie inside of one \[m\]. Those that
+        /// wheels take are lower, and so told by `step`.
+        const PLAIN: [f64; 2] = [0.06, 0.09];
+        let go =
+            |id: usize, k: usize| Some(self.next[id][k] as usize).filter(|n| *n != NONE as usize);
+        let Some(n) = go(id, k) else { return false };
         let far = [1.0, std::f64::consts::SQRT_2][k % 2] * self.config.resolution;
-        let own = (self.surfaces[n as usize].position.z - self.surfaces[id].position.z).abs();
-        own > self.config.max_slope.tan() * far + PLAIN || self.step(id, k) > 0.0
+        let slope = self.config.max_slope.tan() * far;
+        let z = |id: usize| self.surfaces[id].position.z;
+        let two = [(go(id, (k + 4) % 8), Some(n)), (Some(id), go(n, k))];
+        (z(n) - z(id)).abs() > slope + PLAIN[0]
+            || two.iter().any(|(a, b)| {
+                a.zip(*b)
+                    .is_some_and(|(a, b)| (z(b) - z(a)).abs() > 2.0 * slope + PLAIN[1])
+            })
+            || self.step(id, k) > 0.0
     }
 
     /// Of a plane through the ground that the robot stands on, as far as the next
@@ -986,6 +1046,11 @@ impl SurfaceMap {
             yz += y * z;
         }
         let det = xx * yy - xy * xy;
+        // Between two steps, one cell wide: that is their edges, and no slope.
+        let narrow = 0.2 * n * self.config.resolution.powi(2);
+        if self.config.max_step >= WALKS && det < narrow * (xx + yy) {
+            return (0.0, 0.0);
+        }
         if det > 1e-9 {
             ((yy * xz - xy * yz) / det, (xx * yz - xy * xz) / det)
         } else if xx + yy > 1e-9 {
