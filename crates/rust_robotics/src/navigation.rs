@@ -64,6 +64,7 @@ pub mod explain;
 #[cfg(feature = "slam")]
 pub mod explore;
 mod files;
+pub mod locate;
 pub mod memory;
 pub mod nav2;
 pub mod record;

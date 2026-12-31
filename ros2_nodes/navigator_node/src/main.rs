@@ -5,16 +5,20 @@
 mod localizer;
 mod mount;
 mod recall;
+mod ros;
 mod tf;
 
 use std::{
     cell::RefCell, env, fs::File, io::BufWriter, path::Path, rc::Rc, sync::Arc, time::Duration,
-    time::SystemTime,
 };
 
-use localizer::{compose, yaw_of, Localizer, Odometry};
+use localizer::{compose, Localizer, Odometry};
 use mount::{Frames, Mount};
 use recall::Recall;
+use ros::{
+    latched, map_message, number, numbers, planar, seconds, send_text, sensor, stamp, text,
+    time_of_day, TF_AHEAD,
+};
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
@@ -31,16 +35,11 @@ use safe_drive::{
     error::DynError,
     logger::Logger,
     msg::{
-        builtin_interfaces::UnsafeTime,
         common_interfaces::{geometry_msgs, nav_msgs, sensor_msgs, std_msgs, visualization_msgs},
         interfaces::rosgraph_msgs,
-        I8Seq,
     },
     pr_info, pr_warn,
-    qos::{
-        policy::{DurabilityPolicy, ReliabilityPolicy},
-        Profile,
-    },
+    qos::Profile,
     topic::publisher::Publisher,
 };
 
@@ -55,36 +54,6 @@ const LONG_WAIT: f64 = 3.0;
 /// While exploring, the map is sent and written this often \[s\].
 const SEND_MAP: f64 = 2.0;
 const WRITE_MAP: f64 = 30.0;
-
-/// `map -> odom` is good for this long, as from AMCL \[s\].
-const TF_AHEAD: f64 = 0.1;
-
-fn text(name: &str, default: &str) -> String {
-    env::var(name).unwrap_or_else(|_| default.to_string())
-}
-
-fn number(name: &str, default: f64) -> Result<f64, DynError> {
-    match env::var(name) {
-        Ok(raw) => raw
-            .trim()
-            .parse()
-            .map_err(|_| format!("{name} is not a number: '{raw}'").into()),
-        Err(_) => Ok(default),
-    }
-}
-
-/// Numbers with commas between them, `None` if it is not set.
-fn numbers<const N: usize>(name: &str) -> Result<Option<[f64; N]>, DynError> {
-    let raw = text(name, "");
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    let all: Result<Vec<f64>, _> = raw.split(',').map(|v| v.trim().parse()).collect();
-    match all.ok().and_then(|v| v.try_into().ok()) {
-        Some(v) => Ok(Some(v)),
-        None => Err(format!("{name} is not {N} numbers with commas between: '{raw}'").into()),
-    }
-}
 
 /// What is set in the environment, over what is in `d`.
 fn configuration(d: NavigatorConfig) -> Result<NavigatorConfig, DynError> {
@@ -114,23 +83,6 @@ fn configuration(d: NavigatorConfig) -> Result<NavigatorConfig, DynError> {
         },
         ..d
     })
-}
-
-fn seconds(t: &UnsafeTime) -> f64 {
-    f64::from(t.sec) + 1e-9 * f64::from(t.nanosec)
-}
-
-fn stamp(t: f64) -> UnsafeTime {
-    UnsafeTime {
-        sec: t.floor() as i32,
-        nanosec: ((t - t.floor()) * 1e9) as u32,
-    }
-}
-
-fn planar(pose: &geometry_msgs::msg::Pose) -> Option<Pose2D> {
-    let (p, q) = (&pose.position, &pose.orientation);
-    let yaw = yaw_of(q.x, q.y, q.z, q.w)?;
-    (p.x.is_finite() && p.y.is_finite()).then(|| Pose2D::new(p.x, p.y, yaw))
 }
 
 /// Makes a map of its own.
@@ -491,20 +443,10 @@ impl Node {
     }
 
     fn send_map(&self, map: &MapFile, time: f64) -> Result<(), DynError> {
-        let Some(maps) = &self.maps else {
-            return Ok(());
-        };
-        let mut msg = nav_msgs::msg::OccupancyGrid::new().ok_or("cannot allocate a map")?;
-        msg.header.stamp = stamp(time);
-        msg.header.frame_id.assign(&self.map_frame);
-        msg.info.map_load_time = stamp(time);
-        msg.info.resolution = map.resolution as f32;
-        (msg.info.width, msg.info.height) = (map.width as u32, map.height as u32);
-        (msg.info.origin.position.x, msg.info.origin.position.y) = (map.origin.x, map.origin.y);
-        msg.info.origin.orientation.w = 1.0;
-        msg.data = I8Seq::<0>::new(map.cells.len()).ok_or("cannot allocate the cells")?;
-        msg.data.as_slice_mut().copy_from_slice(&map.cells);
-        maps.send(&msg)
+        match &self.maps {
+            Some(maps) => maps.send(&map_message(map, &self.map_frame, time)?),
+            None => Ok(()),
+        }
     }
 
     /// One control period without a map. With the last one the map is ready, and the
@@ -721,17 +663,6 @@ fn send_path(
     publisher.send(&msg)
 }
 
-fn send_text(publisher: &Publisher<std_msgs::msg::String>, text: &str) -> Result<(), DynError> {
-    let mut msg = std_msgs::msg::String::new().ok_or("cannot allocate a String")?;
-    msg.data.assign(text);
-    publisher.send(&msg)
-}
-
-fn time_of_day() -> Result<f64, DynError> {
-    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-    Ok(since.as_secs_f64())
-}
-
 fn main() -> Result<(), DynError> {
     // What the robot had for Nav2 comes first, the environment after it.
     let nav2 = match text("NAVIGATOR_NAV2_PARAMS", "") {
@@ -865,16 +796,6 @@ fn main() -> Result<(), DynError> {
 
     let ctx = Context::new()?;
     let node = ctx.create_node("navigator_node", None, Default::default())?;
-    let latched = || Profile {
-        durability: DurabilityPolicy::TransientLocal,
-        reliability: ReliabilityPolicy::Reliable,
-        depth: 1,
-        ..Default::default()
-    };
-    let sensor = || Profile {
-        reliability: ReliabilityPolicy::BestEffort,
-        ..Default::default()
-    };
     // There may be several who send these.
     let fixed = || Profile {
         depth: 100,

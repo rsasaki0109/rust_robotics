@@ -7,6 +7,7 @@
 //! explore_bench replay LOG             # our SLAM on what another robot saw
 //! explore_bench localize LOG MAP.yaml  # its drive on a map, by odometry and scans
 //! explore_bench score ROOMS SEED MAP.yaml
+//! explore_bench floor ROOMS SEED OUT.yaml  # the map as it really is, from the start
 //! ```
 
 #[path = "support/floor.rs"]
@@ -39,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ["serve", rooms, seed, log] => serve(rooms.parse()?, seed.parse()?, log),
         ["ours", rooms, seed, out] => ours(rooms.parse()?, seed.parse()?, out),
         ["replay", log] => replay(log),
+        ["floor", rooms, seed, out] => true_map(rooms.parse()?, seed.parse()?, out),
         ["localize", log, map] => localize(log, map),
         ["score", rooms, seed, map] => score(rooms.parse()?, seed.parse()?, map),
         _ => Err("see the comment at the top of explore_bench.rs".into()),
@@ -108,6 +110,20 @@ fn serve(rooms: usize, seed: u64, log: &str) -> Done {
 fn to_scan(sensor: Pose2D, time: f64, ranges: &[f64]) -> Scan {
     let (from, step) = (-std::f64::consts::PI, 1f64.to_radians());
     Scan::from_ranges(sensor, time, from, step, ranges, (0.02, RANGE))
+}
+
+fn true_map(rooms: usize, seed: u64, out: &str) -> Done {
+    let (floor, start) = Floor::office(seed, rooms);
+    let (cells, width, height) = floor.map();
+    let map = MapFile {
+        width,
+        height,
+        resolution: 0.05,
+        origin: Point2D::new(-start.x, -start.y),
+        cells,
+    };
+    map.write(out)?;
+    Ok(())
 }
 
 struct Off {

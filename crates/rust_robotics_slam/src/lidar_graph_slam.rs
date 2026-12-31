@@ -1045,10 +1045,10 @@ impl LidarGraphSlam {
 
 /// One point per square cell of side `cell`.
 fn thin_out(points: &[Vector2<f64>], cell: f64) -> Vec<Vector2<f64>> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::cells::Cells::default();
     points
         .iter()
-        .filter(|p| seen.insert(((p.x / cell).floor() as i64, (p.y / cell).floor() as i64)))
+        .filter(|p| seen.is_first(p, cell))
         .copied()
         .collect()
 }

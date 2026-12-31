@@ -206,7 +206,8 @@ fn people_do_not_get_into_the_map() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow without --release")]
 fn maps_an_office() {
-    let (floor, start) = Floor::office(1, 1);
+    // Not in every office is there a place that it has to go back to.
+    let (floor, start) = Floor::office(2, 1);
     let config = ExplorerConfig {
         revisit_after: 12.0,
         ..Default::default()

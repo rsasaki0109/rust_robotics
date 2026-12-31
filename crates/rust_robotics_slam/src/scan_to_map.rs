@@ -27,7 +27,8 @@
 //!
 //! Design notes: `docs/scan_to_map_icp_design.md`.
 
-use std::collections::{HashMap, VecDeque};
+use crate::cells::Cells;
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::ops::AddAssign;
 
@@ -319,17 +320,14 @@ impl ScanToMapMatcher {
         let radius_sq = self.config.max_radius * self.config.max_radius;
         let mut points = Vec::new();
         let mut normals = Vec::new();
-        let mut occupied = HashMap::new();
+        let mut occupied = Cells::default();
         // Newest keyframes first so overlapping voxels keep the freshest point.
         for keyframe in self.keyframes.iter().rev() {
             for (point, normal) in keyframe.points.iter().zip(&keyframe.normals) {
                 if (point - center).norm_squared() > radius_sq {
                     continue;
                 }
-                if self.config.voxel_size > 0.0
-                    && occupied
-                        .insert(voxel_key(point, self.config.voxel_size), ())
-                        .is_some()
+                if self.config.voxel_size > 0.0 && !occupied.is_first(point, self.config.voxel_size)
                 {
                     continue;
                 }
@@ -373,13 +371,13 @@ pub fn scan_points_with_normals(
     let translation = Vector2::new(pose.x, pose.y);
     let mut points = Vec::new();
     let mut world_normals = Vec::new();
-    let mut occupied = HashMap::new();
+    let mut occupied = Cells::default();
     for (point, normal) in scan_body.iter().zip(normals) {
         let Some(normal) = normal else {
             continue;
         };
         let world = rotation * point + translation;
-        if voxel_size > 0.0 && occupied.insert(voxel_key(&world, voxel_size), ()).is_some() {
+        if voxel_size > 0.0 && !occupied.is_first(&world, voxel_size) {
             continue;
         }
         points.push(world);
@@ -853,19 +851,12 @@ fn voxel_downsample(points: &[Vector2<f64>], voxel_size: f64) -> Vec<Vector2<f64
     if voxel_size <= 0.0 {
         return points.to_vec();
     }
-    let mut occupied = HashMap::new();
+    let mut occupied = Cells::default();
     points
         .iter()
-        .filter(|point| occupied.insert(voxel_key(point, voxel_size), ()).is_none())
+        .filter(|point| occupied.is_first(point, voxel_size))
         .copied()
         .collect()
-}
-
-fn voxel_key(point: &Vector2<f64>, voxel_size: f64) -> (i64, i64) {
-    (
-        (point.x / voxel_size).floor() as i64,
-        (point.y / voxel_size).floor() as i64,
-    )
 }
 
 fn rotation(yaw: f64) -> Matrix2<f64> {

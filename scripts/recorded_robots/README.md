@@ -29,6 +29,12 @@ python3 scripts/recorded_robots/slam.py map FOLDER OUT           # 20 minutes; -
 python3 scripts/recorded_robots/slam.py localize FOLDER OUT      # on the maps of tum2 made before
 ```
 
+Where is the robot, if nobody says so? From every 20th second of a drive on, on a map of the same building:
+
+```bash
+target/release/examples/recorded_drive find "OUT/toru1 front.log" MAP.yaml 20
+```
+
 - The records of the Pioneer are used twice: as they are, and with the clock and the place of the laser put right. The
   values come from the same records (`truth.py`).
 - The scanner of the Pioneer sends 181 and 180 ranges in turn. SLAM Toolbox refuses a scan with another number than

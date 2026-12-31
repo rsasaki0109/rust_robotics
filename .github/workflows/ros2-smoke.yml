@@ -137,6 +137,11 @@ jobs:
         source /opt/ros/jazzy/setup.bash
         ROS_DOMAIN_ID=66 timeout 6m python3 ros2_nodes/launch/navigator_explore_test.py
 
+    - name: Let locator_node make a map and find a robot on it
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        ROS_DOMAIN_ID=68 timeout 6m python3 ros2_nodes/launch/locator_test.py
+
     # Without ROS: made-up robots with a fault each.
     - name: Let robot_check.py find what is wrong with robots
       run: |

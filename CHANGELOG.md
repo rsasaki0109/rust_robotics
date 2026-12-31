@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `navigator_node`: `NAVIGATOR_MAP`, one file that is made on the first day and used from then on;
   `NAVIGATOR_CMD_STAMPED` for bases that take `TwistStamped`; the place of the laser from `/tf_static`. **Without
   a transform and without `NAVIGATOR_LASER_*` it now stands still**, instead of taking the laser to be in the middle.
+- `locator_node` and `locator.launch.py`: in place of AMCL and SLAM Toolbox under Nav2. Makes the map while the robot is
+  driven, and finds the robot on it without being told where it is.
+- `rust_robotics::navigation::locate::Locator`: finds a robot on a map from its scans, follows it, and notices when it
+  was carried away.
+- `scripts/parity/locate_bench.py`: Nav2 with AMCL or SLAM Toolbox, or with `locator_node`, in the same buildings.
 - `Explorer::set_sensor`.
 - `Explorer::look_on`: makes a map while someone else drives.
 - `scripts/recorded_robots/slam.py`: maps and positions from public records of three real robots, next to SLAM Toolbox
@@ -57,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Playground: Explore. A robot maps a building, and finds the cup in it.
 - Playground: Your 3D Map. Drop a file with points: where a robot can drive in it, the way
   between two places, and what is in it where there is none.
+
+### Changed
+- Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
 - `Explorer` put walls in the middle of the sector of a beam, up to 9 cm beside their place at 10 m, and wiped

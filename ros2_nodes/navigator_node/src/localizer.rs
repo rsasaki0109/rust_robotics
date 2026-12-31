@@ -1,6 +1,9 @@
 //! Where the robot is on the map at a given time: odometry, corrected by a
 //! localizer such as AMCL that reports now and then.
 
+// Each node uses a part of it.
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 
 use rust_robotics::core::{normalize_angle, Pose2D};
