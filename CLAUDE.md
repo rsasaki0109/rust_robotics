@@ -43,6 +43,8 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"  # 3D の点群地図で坂・橋・2 階をまたいで走る (`navigation::terrain::TerrainNavigator`、面の抽出は `planning::surface_map`)。テストは `cargo test --release -p rust_robotics --test terrain` (遅い 2 件は release だけ)
+cargo run --release -p rust_robotics --example headless_stairs --features "planning,control"  # 脚 (2・4・6 本) で階段を上る。足を置く場所は `planning::walker::Walker`、階段の面は `SurfaceMap` (max_step 0.06 以上・5 cm のマス)。関節と釣り合いはロボット側の歩行制御に任せる
+cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"  # 腕つきの四脚がエレベーターを呼んで上がり、ドアを開け、箱を取り、階段で運び下ろす (`examples/support/errand.rs`、README 冒頭の動画と同じ動き)。体と腕をまとめて計画するのは `manipulation::mobile` (`on_moving_base`、ドアや引き出しは `open`)、階段かエレベーターかは `planning::storeys::route`。テストは `cargo test --release -p rust_robotics --test errand` (release だけ)
 cargo run --release -p rust_robotics --example headless_explore --features "planning,control,slam" -- MAP.yaml  # 地図のない建物を自分で回って地図を作る (アクティブ SLAM、`navigation::explore::Explorer`)。テストは `cargo test --release -p rust_robotics --test explore` (遅い 2 件は release だけ)
 python3 scripts/parity/explore_bench.py nav2 ROOMS SEED OUT   # 同じ建物を SLAM Toolbox + Nav2 + explore_lite に回らせて比べる (`ours` で自分たち。ROS 2 Jazzy が要る。手順は scripts/parity/README.md)。記録した走行への自分たちの SLAM は `--example explore_bench -- replay LOG`
 cargo run --release -p rust_robotics --example headless_spatial_memory --features "planning,control"  # 物の場所とふさがっていた道を日をまたいで覚える (`navigation::memory::SpatialMemory`、`Navigator::set_doubts`)。画面は playground の Explore タブ
@@ -95,7 +97,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ./scripts/generate_gallery_gifs.sh   # media/gallery/*.gif を全再生成
 ```
 
-README 冒頭の動画 `docs/assets/intro.webp` は `python scripts/readme_film/make.py FOLDER` で作り直す (要る物は `make.py` の先頭を参照。GPU なしだと約 1 時間半)。動きは `scripts/readme_film/motion` がこのライブラリで計算し、`scene.py` が Blender (Cycles) で描く。棚や看板の場所は両方に書いてあるので、変えるときは揃える
+README 冒頭の動画 `docs/assets/intro.webp` は `python scripts/readme_film/make.py FOLDER` で作り直す (要る物は `make.py` の先頭を参照。GPU なしだと約 2 時間)。動きと建物は `scripts/readme_film/motion` がこのライブラリで計算し (`headless_dog_errand` と同じ)、`scene.py` が Blender (Cycles) で描く
 
 ## no_std (組み込み)
 

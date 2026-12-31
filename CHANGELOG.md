@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a transform and without `NAVIGATOR_LASER_*` it now stands still**, instead of taking the laser to be in the middle.
 - `locator_node` and `locator.launch.py`: in place of AMCL and SLAM Toolbox under Nav2. Makes the map while the robot is
   driven, and finds the robot on it without being told where it is.
+- `rust_robotics_manipulation::mobile`: an arm on a base that moves, planned together (`RobotModel::on_moving_base`),
+  and `open`, which opens doors, flaps and drawers.
+- `rust_robotics_planning::walker::Walker`: where a robot on two, four, six or any other number of legs puts its feet,
+  on stairs too.
+- `rust_robotics_planning::storeys::route`: between storeys on foot or by lift, whichever is sooner.
+- `SurfaceMap` finds the steps of stairs, for a `max_step` of 6 cm and more, and `SurfaceMap::foothold` a place for a foot.
+- `headless_stairs`, and `headless_dog_errand`: a robot on legs with an arm rides a lift, opens a door, takes a box and
+  brings it down the stairs.
 - `Explorer::going_on`: goes on with an earlier map, whoever made it. Finds the robot on it, adds what was not seen yet,
   takes away what is gone and draws what is new, in the same coordinates. `locator_node` does it with
   `NAVIGATOR_NEW_MAP` (`new_map:=` in the launch file) and leaves the earlier file as it is.

@@ -387,6 +387,8 @@ fn invalid(message: String) -> RoboticsError {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
     use super::*;
     use crate::collision::{Shape, WorldObject};
     use crate::sample_robots::DOG_WITH_ARM_URDF;
@@ -424,9 +426,9 @@ mod tests {
     fn door(angle: f64) -> Opening {
         // The hand level, its fingers left and right of the bar, from several sides.
         let grips = [0.0, 0.5, -0.5, 0.9, -0.9].map(|yaw: f64| {
-            let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), 1.570_796);
+            let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), FRAC_PI_2);
             let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw);
-            let twist = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 1.570_796);
+            let twist = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), FRAC_PI_2);
             Isometry3::from_parts(Translation3::new(-0.07, 0.79, 0.9), turn * ahead * twist)
         });
         Opening {
@@ -504,7 +506,7 @@ mod tests {
         scene.add_object(block("drawer", [-2.6, 1.5, 0.5], [-2.2, 2.0, 0.65]));
         scene.add_object(block("knob", [-2.16, 1.6, 0.57], [-2.14, 1.9, 0.59]));
         // The bar lies, so the fingers are above and below.
-        let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -1.570_796);
+        let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -FRAC_PI_2);
         let grip = Isometry3::from_parts(Translation3::new(-2.15, 1.75, 0.58), ahead);
         let opening = Opening {
             parts: vec!["drawer".into(), "knob".into()],
@@ -520,5 +522,78 @@ mod tests {
             .find(|o| o.name == "drawer")
             .unwrap();
         assert!((drawer.pose.translation.x - -2.1).abs() < 1e-3);
+    }
+
+    /// Doors of 0.75 m to 1.1 m, hinged left or right, that are pulled or pushed, with the
+    /// handle at different heights, in a wall that ends in a corner on one side.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimization")]
+    fn opens_doors_of_many_kinds() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let model = RobotModel::from_urdf_str(DOG_WITH_ARM_URDF).unwrap();
+        let base = MovingBase::within([-3.0, -3.0], [3.0, 3.0]);
+        let model = model.on_moving_base(&base).unwrap();
+        let chain = model.chain_with(MAP, "tool0", &[("finger", 0.03)]).unwrap();
+        let mut rng = StdRng::seed_from_u64(5);
+        let (mut opened, mut times) = ([0, 0], vec![]);
+        for k in 0..100 {
+            let pull = k % 2 == 0;
+            let side: f64 = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
+            let wide = rng.random_range(0.75..1.1);
+            let height = rng.random_range(0.75..1.1);
+            // From the handle to the corner of the room.
+            let corner = wide + rng.random_range(0.1..0.8);
+            let from = |name: &str, x: [f64; 2], y: [f64; 2], z: [f64; 2]| {
+                let (a, b) = (side * y[0], side * y[1]);
+                block(name, [x[0], a.min(b), z[0]], [x[1], a.max(b), z[1]])
+            };
+            let bar = [wide - 0.12, wide - 0.1];
+            let mut scene = PlanningScene::new(chain.clone());
+            for object in [
+                from("door", [-0.02, 0.02], [0.01, wide - 0.01], [0.01, 2.0]),
+                from("bar", [-0.08, -0.06], bar, [height - 0.15, height + 0.15]),
+                from("near", [-0.05, 0.05], [-3.0, -0.03], [0.0, 2.5]),
+                from("far", [-0.05, 0.05], [wide + 0.03, 3.0], [0.0, 2.5]),
+                from("corner", [-3.0, -0.05], [corner, corner + 0.1], [0.0, 2.5]),
+            ] {
+                scene.add_object(object);
+            }
+            scene.generate_collision_matrix(2000, 0.95, 1);
+            let grips = [0.0, 0.5, -0.5, 0.9, -0.9].map(|yaw: f64| {
+                let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), FRAC_PI_2);
+                let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw);
+                let twist = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), FRAC_PI_2);
+                let at = Translation3::new(-0.07, side * (wide - 0.11), height);
+                Isometry3::from_parts(at, turn * ahead * twist)
+            });
+            let opening = Opening {
+                parts: vec!["door".into(), "bar".into()],
+                way: Way::Turns {
+                    hinge: Point3::origin(),
+                    axis: Vector3::z_axis(),
+                    angle: side * if pull { 1.4 } else { -1.4 },
+                },
+                grips: grips.to_vec(),
+            };
+            let start = loop {
+                let y = side * rng.random_range(-2.0..corner);
+                let place = [rng.random_range(-2.4..-0.8), y, rng.random_range(-3.0..3.0)];
+                let q: Vec<f64> = place.into_iter().chain(HOME).collect();
+                if scene.is_state_valid(&q) {
+                    break q;
+                }
+            };
+            let t = std::time::Instant::now();
+            let plan = open(&scene, &HAND, &start, &opening, &OpenConfig::default());
+            times.push(t.elapsed().as_secs_f64());
+            match plan {
+                Ok(_) => opened[k % 2] += 1,
+                Err(e) => println!("pull {pull}, {wide:.2} m, corner {corner:.2}: {e}"),
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{opened:?}, {:.3} s, at most {:.2} s", times[50], times[99]);
+        assert!(opened[0] >= 45 && opened[1] >= 45, "{opened:?}");
     }
 }

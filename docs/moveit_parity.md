@@ -937,6 +937,35 @@ such limit and was not told. What it feels is worked out from the positions sent
   much is not modelled, so leave it room and limit the jerk. There is one load per arm, taken
   for a point, and its weight does not count.
 
+## An arm on a base that moves
+
+`RobotModel::on_moving_base` puts a robot on joints along x and y and about z, so that IK, RRT-Connect, straight motions,
+collision checks and timing are for the base and the arm at once: where to stand comes out of the plan. That is
+right for legs and for wheels that go any way; one that can only drive ahead and turn is not modelled.
+
+`mobile::open` opens doors, flaps and drawers. You say what moves (the panel and its handle), about which hinge or along
+which way, and where the hand can hold the handle. It finds a place to stand, and the robot steps out of the way while
+the door comes round.
+
+```rust
+let model = model.on_moving_base(&MovingBase::within([-3.0, -3.0], [3.0, 3.0]))?;
+let scene = PlanningScene::new(model.chain_with("map", "tool0", &[("finger", 0.03)])?);
+// ... with "door", "bar" and the walls in it
+let door = Opening {
+    parts: vec!["door".into(), "bar".into()],
+    way: Way::Turns { hinge, axis: Vector3::z_axis(), angle: 1.4 },
+    grips,
+};
+let plan = open(&scene, &["hand", "left_finger", "right_finger"], &start, &door, &OpenConfig::default())?;
+```
+
+100 random doors, 50 pulled and 50 pushed, 0.75 m to 1.1 m wide, hinged left or right, some with a corner of the room
+10 cm beside the handle: all were opened by 80 degrees, planned in 9 ms (median) and 50 ms at most (test
+`opens_doors_of_many_kinds`). When a door cannot be opened, the message says how far it goes and what stops it there.
+
+- **Limits:** no latch or knob that has to be turned first, and no closer that pushes back: forces are not
+  looked at. The base is taken to be upright on even ground. Not compared with MoveIt, and not tried on a real robot.
+
 ## When a plan fails
 
 `explain::explain` looks for everything that keeps a path from being found and says

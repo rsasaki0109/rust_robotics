@@ -86,6 +86,9 @@ pub struct Route {
     pub time: f64,
 }
 
+/// How long a way takes, and the way.
+type OnFoot = (f64, Vec<Point3D>);
+
 /// The soonest way from one place to another. Fails if there is none, by any lift.
 pub fn route(
     map: &SurfaceMap,
@@ -104,7 +107,7 @@ pub fn route(
             "times must be finite, and the pace above 0".into(),
         ));
     }
-    let on_foot = |from: Point3D, to: Point3D| -> Option<(f64, Vec<Point3D>)> {
+    let on_foot = |from: Point3D, to: Point3D| -> Option<OnFoot> {
         let way = map.plan(from, to).ok()?;
         let time = way.windows(2).map(|w| {
             let flat = (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
@@ -134,7 +137,7 @@ pub fn route(
     };
     // Between landings of different lifts on foot, only if there are some.
     let n = stops.len();
-    let mut between: Vec<Vec<Option<(f64, Vec<Point3D>)>>> = vec![vec![None; n]; n];
+    let mut between: Vec<Vec<Option<OnFoot>>> = vec![vec![None; n]; n];
     for a in 0..n {
         for b in 0..n {
             if stops[a].0 != stops[b].0 {
@@ -158,10 +161,10 @@ pub fn route(
                 .chain(changed)
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             let Some((soon, came)) = before else { continue };
-            for b in 0..n {
+            for (b, best) in at.iter_mut().enumerate() {
                 let there = ride(a, b).map_or(f64::INFINITY, |r| soon + r);
-                if there < at[b].0 - 1e-9 {
-                    at[b] = (there, a, came);
+                if there < best.0 - 1e-9 {
+                    *best = (there, a, came);
                     same = false;
                 }
             }

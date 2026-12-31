@@ -1416,10 +1416,33 @@ It gave up its way and looked for another in 20 of them. The ground was found in
 building in 15 ms.
 
 **Limits.** Not compared with Nav2 or any other 3D navigation, and not tried on a real
-robot. Wheels only: no stairs. The pose has to come from elsewhere,
+robot. Stairs are for [legs](#on-legs-stairs-lifts-and-doors) only. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
 such a person is still met in some of the drives.
+
+### On legs: stairs, lifts and doors
+
+With a `max_step` of 6 cm or more, `SurfaceMap` takes steps for ground to walk on (give it cells of 5 cm or less).
+`planning::walker::Walker` then says where each foot goes, for two, four, six or any other number of legs: on the tread,
+off its edge, and still while it carries the robot. It gives the feet and the body; **to move the joints and to keep
+the balance is left to the walking controller of the robot.** `planning::storeys::route` compares the way on foot with
+the one by lift, also over several lifts, and takes what is sooner.
+
+```bash
+cargo run --release -p rust_robotics --example headless_stairs --features "planning,control"
+cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"
+```
+
+The second is the film at the top of the README: a robot on four legs with an arm on its back goes to a lift, presses the
+button, rides up, opens a door, takes a box off a table and brings it down 15 steps to a bench. By its own estimate the
+lift was sooner on the way up, and the stairs on the way down. Arm and body are planned together, see
+[An arm on a base that moves](moveit_parity.md#an-arm-on-a-base-that-moves). A test goes through the 150 s once more
+and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs.
+
+**Limits.** One made-up building in simulation, without physics: nothing slips, tips or is heavy. The pose was exact, and
+where lift, button, door and box are was known, not seen. The robot decides by times that you give it for the lift, and
+does not see people in it. Not tried on a real robot.
 
 ### Why there is no way
 
