@@ -12,6 +12,9 @@
 //! simulated offices the robot comes past known places often enough as it is, and the
 //! maps did not get better by it.
 //!
+//! With [`going_on`](Explorer::going_on) it begins with an earlier map: it finds out where
+//! on that the robot is, adds what was not seen yet, and mends what has changed.
+//!
 //! ```no_run
 //! use rust_robotics::navigation::explore::{Explorer, ExplorerConfig, ExplorerStatus};
 //! # use rust_robotics::navigation::{RobotState, Scan};
@@ -43,6 +46,9 @@ use rust_robotics_slam::lidar_occupancy::{CellState, OccupancyConfig, OccupancyG
 use rust_robotics_slam::scan_to_map::{compose_pose, relative_pose};
 
 use super::*;
+use earlier::{Drawn, Earlier};
+
+mod earlier;
 
 /// Where to go is decided on cells of about this size \[m\].
 const COARSE: f64 = 0.1;
@@ -74,6 +80,9 @@ const MOVES: (f32, f64) = (-1.5, 0.3);
 const APART: (f64, f64) = (0.4, 0.4);
 /// The map is made anew if a scan in it is off by more than this \[m\], \[rad\].
 const OFF: (f64, f64) = (0.05, 0.01);
+/// Going on with an earlier map, what was drawn into it becomes the earlier map after so
+/// many nodes of the graph, so that neither memory nor work grow with the way.
+const LONG: usize = 600;
 /// Time to get somewhere: at least so much \[s\], and so much for each metre
 /// \[s/m\].
 const PATIENCE: (f64, f64) = (40.0, 8.0);
@@ -266,6 +275,13 @@ pub struct Explorer {
     revisited: f64,
     revisits: usize,
     back: Option<bool>,
+    earlier: Option<Earlier>,
+    /// The robot's place on it is known, and the map in use is laid on it.
+    joined: bool,
+    /// By how much the graph was moved to lie on it, until the map is made anew.
+    moved: Option<Pose2D>,
+    /// Places recognized in graphs that are over.
+    recognized: usize,
 }
 
 impl Explorer {
@@ -302,7 +318,7 @@ impl Explorer {
         };
         Navigator::new(config.navigator.clone(), &blank)?;
         Ok(Self {
-            grid: blank_grid(&config, Vector2::zeros(), Vector2::zeros()),
+            grid: blank_grid(&config, None, Vector2::zeros(), Vector2::zeros()),
             config,
             slam: None,
             status: ExplorerStatus::WaitingForSensors,
@@ -323,7 +339,114 @@ impl Explorer {
             revisited: 0.0,
             revisits: 0,
             back: None,
+            earlier: None,
+            joined: false,
+            moved: None,
+            recognized: 0,
         })
+    }
+
+    /// Goes on with an earlier map of the place, whoever made it. The new one has the
+    /// same coordinates and size of cells, so that places on it stay what they were.
+    ///
+    /// The robot may be anywhere on it, or [`place`](Self::place) says where. As long as
+    /// that is not known ([`is_on_map`](Self::is_on_map)), [`map`](Self::map) is the
+    /// earlier one and [`pose`](Self::pose) is `None`. From then on what was seen, also
+    /// before, is drawn over the earlier map: what was not seen yet is added, what is no
+    /// longer there is taken away once beams go through it, and what is new is drawn once
+    /// some scans have hit it. Somebody who walks by leaves nothing.
+    /// [`update`](Self::update) drives only to what is on neither map;
+    /// [`look_on`](Self::look_on) mends the map wherever the robot is driven.
+    ///
+    /// `area` in the configuration is in coordinates of the earlier map.
+    ///
+    /// Fails if a parameter is out of range or the map is empty.
+    pub fn going_on(mut config: ExplorerConfig, map: &OccupancyMap<'_>) -> RoboticsResult<Self> {
+        config.resolution = map.resolution;
+        let earlier = Earlier::new(map)?;
+        Ok(Self {
+            earlier: Some(earlier),
+            ..Self::new(config)?
+        })
+    }
+
+    /// Whether [`map`](Self::map) and [`pose`](Self::pose) are what this has found out:
+    /// always, unless it [goes on](Self::going_on) with a map on which the robot has not
+    /// been found yet.
+    pub fn is_on_map(&self) -> bool {
+        self.earlier.is_none() || self.joined
+    }
+
+    /// Somebody knows where the robot is on the earlier map, to half a metre or so, where
+    /// its odometry says `odometry`. Without an earlier map, before the first scan, or if
+    /// something is not finite, nothing happens.
+    pub fn place(&mut self, pose: Pose2D, odometry: Pose2D) {
+        let sound = |p: Pose2D| [p.x, p.y, p.yaw].iter().all(|v| v.is_finite());
+        let (Some(earlier), Some((before, _, front))) = (&mut self.earlier, &self.matched) else {
+            return;
+        };
+        if !(sound(pose) && sound(odometry)) {
+            return;
+        }
+        let front = *front;
+        let there = compose_pose(front, relative_pose(*before, odometry));
+        earlier.place(pose, there);
+        if let Some(scan) = self.scan.clone() {
+            let body = compose_pose(
+                scan.sensor,
+                relative_pose(self.config.sensor, Pose2D::origin()),
+            );
+            let at = compose_pose(front, relative_pose(*before, body));
+            self.lay_on_earlier(&scan, at, 0.0, false);
+        }
+    }
+
+    /// Where a scan is on the earlier map that was taken at `front`.
+    fn lay_on_earlier(&mut self, scan: &Scan, front: Pose2D, way: f64, is_node: bool) {
+        let (Some(earlier), Some(slam)) = (&mut self.earlier, &mut self.slam) else {
+            return;
+        };
+        let scan = Scan {
+            sensor: compose_pose(front, self.config.sensor),
+            ..scan.clone()
+        };
+        if let Some(by) = earlier.observe(&scan, front, way, slam, is_node) {
+            let before = self.moved.unwrap_or(Pose2D::origin());
+            self.moved = Some(compose_pose(by, before));
+            self.making = None;
+            self.stale = true;
+        }
+    }
+
+    /// What was drawn becomes the earlier map, and the graph begins anew.
+    fn begin_anew(&mut self) {
+        let Some((body, beams, front)) = self.matched.take() else {
+            return;
+        };
+        let pose = compose_pose(self.anchor.0, relative_pose(self.anchor.1, front));
+        let map = self.map();
+        let (Ok(mut earlier), Some(old)) = (Earlier::new(&map.map()), &self.slam) else {
+            self.matched = Some((body, beams, front));
+            return;
+        };
+        self.recognized += old.loop_closures().len();
+        earlier.go_on_at(pose);
+        self.earlier = Some(earlier);
+        self.shots.clear();
+        self.anchor = (pose, pose);
+        self.placed = vec![pose];
+        let here = Vector2::new(pose.x, pose.y);
+        self.grid = blank_grid(&self.config, self.earlier.as_ref(), here, here);
+        let mut slam = LidarGraphSlam::new(self.config.slam, pose);
+        slam.update(Pose2D::origin(), &points(&beams));
+        self.slam = Some(slam);
+        self.matched = Some((body, beams, pose));
+        self.keep_shot();
+    }
+
+    /// The map in use.
+    fn drawn(&self) -> Drawn<'_> {
+        Drawn::new(&self.grid, self.earlier.as_ref().filter(|_| self.joined))
     }
 
     /// Where the sensor is on the robot, if that is known only after the start. Fails
@@ -381,11 +504,7 @@ impl Explorer {
         }
         let mut beams = beams(scan, &self.config);
         self.leave_out_what_moves(&mut beams, body);
-        let points: Vec<Vector2<f64>> = beams
-            .iter()
-            .filter(|(_, r)| r.is_finite())
-            .map(|(angle, r)| Vector2::new(r * angle.cos(), r * angle.sin()))
-            .collect();
+        let points = points(&beams);
         let first = self.slam.is_none();
         let config = self.config.slam;
         let slam = self
@@ -397,7 +516,7 @@ impl Explorer {
             self.anchor = (body, body);
             self.start = Point2D::new(body.x, body.y);
             let here = Vector2::new(body.x, body.y);
-            self.grid = blank_grid(&self.config, here, here);
+            self.grid = blank_grid(&self.config, None, here, here);
         }
         self.matched = Some((body, beams, front));
         if is_node {
@@ -416,6 +535,7 @@ impl Explorer {
         if is_node || far != Some(false) {
             self.keep_shot();
         }
+        self.lay_on_earlier(scan, front, delta.x.hypot(delta.y), is_node);
     }
 
     /// In place of [`update`](Self::update) while someone else drives, by hand or in a
@@ -489,8 +609,14 @@ impl Explorer {
         self.config.navigator.controller.model_dt
     }
 
-    /// Where the robot is on the map, once there is a scan.
+    /// Where the robot is on the map, once there is a scan and, if there is an earlier
+    /// map, its place on that is known.
     pub fn pose(&self) -> Option<Pose2D> {
+        self.here().filter(|_| self.is_on_map())
+    }
+
+    /// Where it is on the map in use.
+    fn here(&self) -> Option<Pose2D> {
         self.matched.as_ref()?;
         let state = self.state?;
         Some(on_map(&self.anchor, &self.matched, state.pose))
@@ -508,27 +634,18 @@ impl Explorer {
 
     /// The map so far, as large as what is known.
     pub fn map(&self) -> MapFile {
-        let (low, high) = known_part_of(&self.grid);
-        let r = self.grid.resolution();
-        let cells = (low.1..high.1).flat_map(|y| (low.0..high.0).map(move |x| (x, y)));
-        let cells = cells.map(|(x, y)| match self.grid.state(x, y) {
-            CellState::Unknown => -1,
-            CellState::Free => 0,
-            CellState::Occupied => 100,
-        });
-        MapFile {
-            width: high.0 - low.0,
-            height: high.1 - low.1,
-            resolution: r,
-            origin: Point2D::new(
-                self.grid.origin().x + low.0 as f64 * r,
-                self.grid.origin().y + low.1 as f64 * r,
-            ),
-            cells: cells.collect(),
+        match self.earlier.as_ref().filter(|_| !self.joined) {
+            Some(earlier) => {
+                let [low, high] = earlier.corners();
+                let grid = blank_grid(&self.config, Some(earlier), low, high);
+                map_of(&Drawn::new(&grid, Some(earlier)))
+            }
+            None => map_of(&self.drawn()),
         }
     }
 
-    /// The poses from which the scans in the map were taken, corrected.
+    /// The poses from which the scans in the map were taken, corrected. When going on
+    /// with an earlier map, those of the last few hundred metres.
     pub fn trail(&self) -> Vec<Pose2D> {
         self.slam.as_ref().map_or(Vec::new(), |s| s.node_poses())
     }
@@ -541,8 +658,9 @@ impl Explorer {
 
     /// What came of it so far.
     pub fn report(&self) -> ExplorerReport {
+        let drawn = self.drawn();
         let (width, height) = self.grid.size();
-        let free = |k: &usize| self.grid.state(k % width, k / width) == CellState::Free;
+        let free = |k: &usize| drawn.state(k % width, k / width) == CellState::Free;
         let cells = (0..width * height).filter(free).count();
         let mut left_out: Vec<Opening> = Vec::new();
         for (at, why) in &self.given_up {
@@ -554,9 +672,9 @@ impl Explorer {
                 }),
             });
         }
-        if let Some(pose) = self.pose() {
+        if let Some(pose) = self.here() {
             let here = Point2D::new(pose.x, pose.y);
-            let known = Known::new(&self.grid, &self.config, here);
+            let known = Known::new(&self.drawn(), &self.config, here);
             for border in known.borders() {
                 let at = known.middle(border[border.len() / 2]);
                 let range = self.config.range;
@@ -581,7 +699,7 @@ impl Explorer {
         ExplorerReport {
             seen: cells as f64 * self.grid.resolution().powi(2),
             travelled: self.travelled,
-            recognized: self.slam.as_ref().map_or(0, |s| s.loop_closures().len()),
+            recognized: self.recognized + self.slam.as_ref().map_or(0, |s| s.loop_closures().len()),
             revisits: self.revisits,
             left_out,
             back: self.back,
@@ -681,14 +799,21 @@ impl Explorer {
                 high = high.sup(&Vector2::new(p.x, p.y));
             }
             let fronts = slam.node_front_end_poses();
+            let joins = self.joined || self.moved.is_some();
+            let earlier = self.earlier.as_ref().filter(|_| joins);
             self.making = fronts.last().map(|front| Making {
-                grid: blank_grid(&self.config, low, high),
+                grid: blank_grid(&self.config, earlier, low, high),
                 nodes,
                 front: *front,
                 done: 0,
             });
         }
         let Some(making) = &mut self.making else {
+            let long = self.joined && self.moved.is_none() && slam.node_poses().len() >= LONG;
+            let settled = !slam.background_pending();
+            if long && settled && self.earlier.as_ref().is_some_and(Earlier::fits) {
+                self.begin_anew();
+            }
             return;
         };
         let fronts = slam.node_front_end_poses();
@@ -715,6 +840,20 @@ impl Explorer {
         if let Some(making) = self.making.take() {
             self.grid = making.grid;
         }
+        if let Some(by) = self.moved.take() {
+            self.joined = true;
+            let to = |p: Point2D| {
+                let p = compose_pose(by, Pose2D::new(p.x, p.y, 0.0));
+                Point2D::new(p.x, p.y)
+            };
+            self.start = to(self.start);
+            for p in &mut self.been {
+                *p = to(*p);
+            }
+            for (p, _) in &mut self.given_up {
+                *p = to(*p);
+            }
+        }
         let before = std::mem::replace(&mut self.anchor, anchor);
         // Where it goes moves along with where the robot is.
         let Some((_, _, front)) = &self.matched else {
@@ -738,7 +877,7 @@ impl Explorer {
 
     /// A navigator to `target`, on the map as it is now.
     fn set_out(&mut self, target: Point2D) -> RoboticsResult<()> {
-        let map = self.map();
+        let map = map_of(&self.drawn());
         let mut navigator = Navigator::new(self.config.navigator.clone(), &map.map())?;
         navigator.set_goal(Goal {
             position: target,
@@ -779,7 +918,7 @@ impl Explorer {
         }
         let target = leg.target;
         let here = Point2D::new(pose.x, pose.y);
-        let known = Known::new(&self.grid, &self.config, here);
+        let known = Known::new(&self.drawn(), &self.config, here);
         let way = known.cell(target).map_or(f64::INFINITY, |c| known.way[c]);
         match self.status {
             ExplorerStatus::Exploring => {
@@ -801,7 +940,7 @@ impl Explorer {
 
     /// Choose anew, but go on with what the navigator has learned.
     fn next_leg(&mut self) {
-        let Some(pose) = self.pose() else { return };
+        let Some(pose) = self.here() else { return };
         let time = self.state.map_or(0.0, |s| s.time);
         self.decide(pose, time);
     }
@@ -810,7 +949,7 @@ impl Explorer {
     fn decide(&mut self, pose: Pose2D, time: f64) -> bool {
         self.looked = time;
         let here = Point2D::new(pose.x, pose.y);
-        let known = Known::new(&self.grid, &self.config, here);
+        let known = Known::new(&self.drawn(), &self.config, here);
         if self.travelled - self.revisited >= self.config.revisit_after {
             if let Some(target) = self.known_place(&known) {
                 if self.set_out(target).is_ok() {
@@ -987,15 +1126,52 @@ fn beam(k: usize, count: usize) -> f64 {
     rust_robotics_slam::scan_to_map::beam_angle(k, count)
 }
 
-fn blank_grid(config: &ExplorerConfig, low: Vector2<f64>, high: Vector2<f64>) -> OccupancyGrid {
+fn points(beams: &[(f64, f64)]) -> Vec<Vector2<f64>> {
+    let hits = beams.iter().filter(|(_, r)| r.is_finite());
+    hits.map(|(angle, r)| Vector2::new(r * angle.cos(), r * angle.sin()))
+        .collect()
+}
+
+/// As large as what is known.
+fn map_of(drawn: &Drawn) -> MapFile {
+    let (low, high) = known_part_of(drawn);
+    let (r, corner) = (drawn.grid.resolution(), drawn.grid.origin());
+    let cells = (low.1..high.1).flat_map(|y| (low.0..high.0).map(move |x| (x, y)));
+    let cells = cells.map(|(x, y)| match drawn.state(x, y) {
+        CellState::Unknown => -1,
+        CellState::Free => 0,
+        CellState::Occupied => 100,
+    });
+    MapFile {
+        width: high.0 - low.0,
+        height: high.1 - low.1,
+        resolution: r,
+        origin: Point2D::new(corner.x + low.0 as f64 * r, corner.y + low.1 as f64 * r),
+        cells: cells.collect(),
+    }
+}
+
+/// Room for poses between these corners, and for the earlier map.
+fn blank_grid(
+    config: &ExplorerConfig,
+    earlier: Option<&Earlier>,
+    low: Vector2<f64>,
+    high: Vector2<f64>,
+) -> OccupancyGrid {
     let r = config.resolution;
-    let room = config.range + GROW;
+    let room = Vector2::new(config.range + GROW, config.range + GROW);
+    let (mut low, mut high) = (low - room, high + room);
+    let mut from = Vector2::zeros();
+    if let Some(earlier) = earlier {
+        let corners = earlier.corners();
+        (low, high) = (low.inf(&corners[0]), high.sup(&corners[1]));
+        from = corners[0];
+    }
     // Cells stay where they are when the map grows.
-    let snap = |v: f64| (v / r).floor() * r;
-    let low = Vector2::new(snap(low.x - room), snap(low.y - room));
+    let snap = |v: f64, from: f64| ((v - from) / r).floor() * r + from;
     OccupancyGrid::new(
-        low,
-        high + Vector2::new(room, room),
+        Vector2::new(snap(low.x, from.x), snap(low.y, from.y)),
+        high,
         OccupancyConfig {
             resolution: r,
             // A leg of a chair is hit by one beam in five or so from far away.
@@ -1008,11 +1184,11 @@ fn blank_grid(config: &ExplorerConfig, low: Vector2<f64>, high: Vector2<f64>) ->
 
 /// First and last corner, in cells, of the part in which something is known, and a
 /// little around it.
-fn known_part_of(grid: &OccupancyGrid) -> ((usize, usize), (usize, usize)) {
-    let (width, height) = grid.size();
+fn known_part_of(drawn: &Drawn) -> ((usize, usize), (usize, usize)) {
+    let (width, height) = drawn.grid.size();
     let (mut low, mut high) = ((width, height), (0, 0));
     for y in 0..height {
-        let is_known = |x: &usize| grid.state(*x, y) != CellState::Unknown;
+        let is_known = |x: &usize| drawn.state(*x, y) != CellState::Unknown;
         let Some(first) = (0..width).find(is_known) else {
             continue;
         };
@@ -1108,8 +1284,9 @@ struct Known {
 }
 
 impl Known {
-    fn new(grid: &OccupancyGrid, config: &ExplorerConfig, robot: Point2D) -> Self {
-        let (low, high) = known_part_of(grid);
+    fn new(drawn: &Drawn, config: &ExplorerConfig, robot: Point2D) -> Self {
+        let grid = drawn.grid;
+        let (low, high) = known_part_of(drawn);
         let times = ((COARSE / grid.resolution()).round() as usize).max(1);
         let width = (high.0 - low.0).div_ceil(times);
         let height = (high.1 - low.1).div_ceil(times);
@@ -1117,7 +1294,7 @@ impl Known {
         for y in 0..high.1 - low.1 {
             for x in 0..high.0 - low.0 {
                 let cell = &mut cells[y / times * width + x / times];
-                match grid.state(low.0 + x, low.1 + y) {
+                match drawn.state(low.0 + x, low.1 + y) {
                     CellState::Occupied => *cell = CellState::Occupied,
                     CellState::Free if *cell == CellState::Unknown => *cell = CellState::Free,
                     _ => {}

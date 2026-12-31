@@ -264,23 +264,44 @@ Nav2 keeps its parameter file as it is. Only its own localization must not run:
 - **Without `map:=`** the map comes from `/map`, that is, from your map server.
 - When the robot was carried away, or its scans have not fitted the map for 5 s, it says so and searches again.
 
+#### When the building has changed
+
+Shelves were moved, or a wing is missing on the map:
+
+```bash
+ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml new_map:=home2.yaml
+```
+
+goes on with `home.yaml`, whichever program made it, while the robot is driven or does its work under Nav2, and
+writes `home2.yaml` (every 30 s, and complete at Ctrl-C). `home.yaml` stays as it is, and a `home2.yaml` that is
+there already is not overwritten. The coordinates stay the same, so goals and zones on the old map are still right.
+
+- The robot is found on the old map first; until then the status is `Searching`, and the old map is shown. What it saw
+  before that is not lost. If it is never found, nothing is written.
+- What is gone is taken off once the laser has looked through it a few times, what is new is drawn once it was seen
+  in some scans, and what was not on the map yet is added. People who walk by leave nothing; somebody who stands
+  still for long is drawn, until the robot sees the place empty.
+- Only what the laser sees again is mended. The rest stays as it was.
+- Do not carry the robot about meanwhile.
+- Memory and work do not grow with the time: after some hundred metres what was drawn becomes the map to go on with.
+
 | | Topics |
 |---|---|
 | Reads | `/tf` (`odom` to the robot, whoever sends it: the base or `robot_localization`), `/tf_static` (where the laser is), `/scan`, `/initialpose`, `/map` if it has no file, `/clock` |
 | Sends | `/tf` (`map` to `odom`, 20 times a second), `/amcl_pose`, `/map` if it has a file or makes one, `/localization_status` (`WaitingForMap`, `Mapping`, `Searching`, `Found`, `Unsure`, or what it lacks) |
 
 Arguments: `scan:=`, `odom_frame:=`, `base_frame:=`, `use_sim_time:=true`. The node alone takes the same from
-`NAVIGATOR_MAP`, `NAVIGATOR_SCAN_TOPIC`, `NAVIGATOR_ODOM_FRAME`, `NAVIGATOR_BASE_FRAME`, `NAVIGATOR_USE_SIM_TIME`,
-and also `NAVIGATOR_MAP_FRAME`, `NAVIGATOR_MAP_TOPIC`, `NAVIGATOR_EXPLORE_RANGE` and `NAVIGATOR_LASER_X`, `_Y`, `_YAW`,
+`NAVIGATOR_MAP`, `NAVIGATOR_NEW_MAP`, `NAVIGATOR_SCAN_TOPIC`, `NAVIGATOR_ODOM_FRAME`, `NAVIGATOR_BASE_FRAME`,
+`NAVIGATOR_USE_SIM_TIME`, and also `NAVIGATOR_MAP_FRAME`, `NAVIGATOR_MAP_TOPIC`, `NAVIGATOR_EXPLORE_RANGE` and `NAVIGATOR_LASER_X`, `_Y`, `_YAW`,
 `_FLIPPED`.
 
-What it does not do: go on with a map that was begun earlier, or change a finished one. Its covariance on `/amcl_pose` is
-a fixed one. It is no lifecycle node, so `nav2_simple_commander` waits for AMCL in vain unless told
+What it does not do: its covariance on `/amcl_pose` is a
+fixed one. It is no lifecycle node, so `nav2_simple_commander` waits for AMCL in vain unless told
 `waitUntilNav2Active(localizer="robot_localization")`.
 
 How well it does next to AMCL and SLAM Toolbox is [measured here](nav2_parity.md#under-nav2-in-place-of-amcl-and-slam-toolbox).
-[`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room and carries
-the robot off, in a minute and a half; CI does so too. **Not tried on a real robot**, only on records of three.
+[`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room, carries
+the robot off and mends a map that is wrong, in three minutes; CI does so too. **Not tried on a real robot**, only on records of three.
 
 ### `path_planner_node`
 

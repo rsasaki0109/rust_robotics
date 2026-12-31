@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! recorded_drive map LOG OUT.yaml RANGE             # poses go to standard output
+//! recorded_drive go_on LOG OUT.yaml RANGE MAP.yaml  # goes on with an earlier map
 //! recorded_drive localize LOG MAP.yaml X Y YAW      # the pose at the first scan
 //! recorded_drive find LOG MAP.yaml EVERY            # begins anew every so many seconds
 //! ```
@@ -57,7 +58,8 @@ fn main() -> Done {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["map", log, out, range] => map(&read(log)?, out, range.parse()?),
+        ["map", log, out, range] => map(&read(log)?, out, range.parse()?, None),
+        ["go_on", log, out, range, before] => map(&read(log)?, out, range.parse()?, Some(before)),
         ["localize", log, map, x, y, yaw] => {
             let start = Pose2D::new(x.parse()?, y.parse()?, yaw.parse()?);
             localize(&read(log)?, map, start)
@@ -71,12 +73,19 @@ fn print(time: f64, p: Pose2D) {
     println!("{time:.4} {:.4} {:.4} {:.5}", p.x, p.y, p.yaw);
 }
 
-fn map(log: &Log, out: &str, range: f64) -> Done {
-    let mut explorer = Explorer::new(ExplorerConfig {
+fn map(log: &Log, out: &str, range: f64, before: Option<&str>) -> Done {
+    let config = ExplorerConfig {
         sensor: log.laser,
         range,
         ..Default::default()
-    })?;
+    };
+    let mut explorer = match before {
+        None => Explorer::new(config)?,
+        Some(before) => {
+            let before: RoboticsResult<MapFile> = MapFile::read(before);
+            Explorer::going_on(config, &before?.map())?
+        }
+    };
     let mut busy = 0.0;
     let mut before = None;
     let state = |time, pose| RobotState {
@@ -96,7 +105,9 @@ fn map(log: &Log, out: &str, range: f64) -> Done {
         explorer.observe_scan(scan);
         explorer.look_on(&state(*time, *odometry));
         busy += began.elapsed().as_secs_f64();
-        print(*time, explorer.pose().unwrap_or(Pose2D::origin()));
+        if let Some(pose) = explorer.pose() {
+            print(*time, pose);
+        }
     }
     if let Some((time, odometry, _)) = log.scans.last() {
         for _ in 0..2000 {

@@ -224,6 +224,21 @@ impl MapAligner {
         Pose2D::new(x, y, yaw)
     }
 
+    /// How firmly the walls hold a scan there in each direction, along the axes of the
+    /// map: the eigenvalues are the shares of `points` that say something about it.
+    #[cfg(feature = "slam")]
+    pub(super) fn hold(&self, pose: Pose2D, points: &[Point2D]) -> Matrix2<f64> {
+        let mut say = Matrix2::zeros();
+        for (p, (ex, ey, _)) in self.walls_near(pose, points, FIT.1) {
+            let wall = Point2D::new(p.x + ex, p.y + ey);
+            say += match self.line_at(wall, (p.x - pose.x, p.y - pose.y)) {
+                Some((_, n)) => n * n.transpose(),
+                None => Matrix2::identity(),
+            };
+        }
+        say / points.len().max(1) as f64
+    }
+
     /// Share of `points` with a wall close by.
     pub(super) fn share(&self, pose: Pose2D, points: &[Point2D]) -> f64 {
         self.walls_near(pose, points, FIT.1).count() as f64 / points.len().max(1) as f64

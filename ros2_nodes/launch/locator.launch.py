@@ -7,6 +7,11 @@ If there is no home.yaml yet it is made while the robot is driven, with a joysti
 once this is stopped with Ctrl-C. From then on the robot is found on it, without "2D Pose Estimate". Without
 `map:=` the map is taken from /map, that is, from your map server.
 
+    ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml new_map:=home2.yaml  # shelves were moved
+
+goes on with the map while the robot is driven or does its work: adds what was not seen yet, takes away what is
+gone, and writes the result to home2.yaml. home.yaml stays as it is.
+
 `nav2:=default` starts Nav2 with the parameters it comes with. A Nav2 of your own must run without its
 localization: `ros2 launch nav2_bringup bringup_launch.py use_localization:=False ...`.
 """
@@ -37,6 +42,10 @@ def start(context):
         given["MAP"] = path("map")
         if not os.path.isdir(os.path.dirname(given["MAP"])):
             raise RuntimeError(f"there is no folder {os.path.dirname(given['MAP'])}")
+    if arg("new_map"):
+        if not os.path.exists(given.get("MAP", "")):
+            raise RuntimeError("new_map:= goes on with an earlier map: give that as map:=")
+        given["NEW_MAP"] = path("new_map")
     # What is set outside goes before all this.
     env = {f"NAVIGATOR_{k}": v for k, v in given.items() if v and f"NAVIGATOR_{k}" not in os.environ}
     process = ExecuteProcess(cmd=[arg("node")], additional_env=env, output="screen", name="locator_node")
@@ -60,6 +69,7 @@ def generate_launch_description():
     d = DeclareLaunchArgument
     return LaunchDescription([
         d("map", default_value="", description="YAML file of the map; it is made if it is not there"),
+        d("new_map", default_value="", description="go on with the map, and write the new one here"),
         d("nav2", default_value="", description="start Nav2 as well: its parameter file, or default"),
         d("scan", default_value="", description="topic, /scan if not given"),
         d("odom_frame", default_value="", description="odom if not given"),
