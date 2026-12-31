@@ -480,6 +480,8 @@ impl<F: Copy + PartialEq> Routine<F> {
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Fact {
