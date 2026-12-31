@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rust_robotics_core::routine`: steps that are done one after the other, with what each needs and gives. If something
   goes wrong, a `Routine` tries another way or goes back to the step that gives what is missing, and says what it tried
   if it gives up. Without `std` too. `headless_arm_retry` shows it with an arm at a table.
-- `routine.py`: the same for ROS 2, from a file, with Nav2 or any other action or service. Nothing to build.
+- `routine.py`: the same for ROS 2, from a file, with Nav2, MoveIt (`move_arm`) or any other action or service. Nothing to
+  build.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
   `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Lets Nav2, or anything else with ROS 2 actions and services, do several steps one after the
-other, and goes on by itself if one of them fails or its result does not last.
+"""Lets Nav2, MoveIt or anything else with ROS 2 actions and services do several steps one after
+the other, and goes on by itself if one of them fails or its result does not last.
 
     source /opt/ros/jazzy/setup.bash
     python3 routine.py errand.yaml           # does it, once Nav2 is running
@@ -34,16 +34,37 @@ gives. What to do after a failure is not written down, it follows from that:
 A step does one of these:
 
     go_to: [x, y, heading]                       # NavigateToPose of Nav2, in `frame`, or map
+    move_arm: NAME                               # by MoveIt, to a named state of the SRDF,
+    move_arm: {JOINT: VALUE, ...}                # to these joint values,
+    move_arm: [x, y, z, roll, pitch, yaw]        # or the tip to here, in `frame`, or the arm's base
     action: NAME, type: PACKAGE/action/NAME, goal: {...}
     service: NAME, type: PACKAGE/srv/NAME, request: {...}
     say: TOPIC, type: PACKAGE/msg/NAME, message: {...}
     wait: SECONDS
 
-A service has failed if its answer has a `success` that is false. A fact is one of these:
+A service has failed if its answer has a `success` that is false. A GripperCommand that stalls
+is done, since that is how a gripper closes on something; let a fact tell whether it did.
+
+With `straight: true` the tip goes to a pose in a line. `frame` can be anything that /tf has, such
+as what the camera finds; it is looked up when the step begins, so a box that has been moved is
+found where it is. What holds for the whole arm can be said once, beside `steps`. All of it can be
+left out if the SRDF has one arm, and each move_arm can have a group, link and speed of its own:
+
+    arm:
+      group: panda_arm
+      link: panda_link8                          # which one goes to the poses, or the tip
+      speed: 0.3                                 # of its limits, or 0.1
+      holds:                                     # what MoveIt is told to be in the hand,
+        box: {while: holding}                    # as long as this fact is true
+
+`touch: [LINK, ...]` with an object names the links that may touch it, if the SRDF does not list
+those of the hand, and `link` the one that it hangs on. The object itself is told to MoveIt by who
+sees it. A fact is one of these:
 
     topic: NAME, field: a.b.c, and one of is: VALUE, above: NUMBER, below: NUMBER
         (and newer_than: SECONDS, or a sensor that has died is still believed)
     near: [x, y], within: METRES                 # where /tf says that the robot is; or [[x, y], ...]
+        (with `robot` and `frame` for something else than base_link and map, and [x, y, z] in 3D)
 
 What goes on is printed and said on /routine/status. Exit code: 0 if all is done, 1 if it gave
 up, 2 if it could not begin. The rules are those of `rust_robotics_core::routine`.
@@ -217,6 +238,7 @@ class Wrong(Exception):
 # What each may have: which of these it has to have, and which it can.
 WAYS = {
     "go_to": ({}, {"frame": str}),
+    "move_arm": ({}, {"frame": str, "group": str, "link": str, "speed": float, "straight": bool}),
     "action": ({"type": str}, {"goal": dict}),
     "service": ({"type": str}, {"request": dict}),
     "say": ({"type": str}, {"message": dict}),
@@ -228,6 +250,8 @@ FACTS = {
 }
 STEP = {"name": str, "do": dict, "or": list, "needs": None, "keeps": None, "gives": None, "rounds": int,
         "within": float, "unless_so": bool}
+ARM = {"group": str, "link": str, "speed": float, "holds": dict}
+HELD = {"while": str, "link": str, "touch": list}
 KINDS = {str: "text", dict: "a mapping {...}", list: "a list [...]", int: "a whole number", float: "a number",
          bool: "true or false"}
 
@@ -241,7 +265,7 @@ def fits(value, kind):
 
 
 def look_over(data):
-    """The steps, the facts and the number of tries in a file, or `Wrong` with all that is."""
+    """The steps, the facts, the number of tries and the arm in a file, or `Wrong` with all that is."""
     wrong = []
 
     def names(where, found, known):
@@ -264,6 +288,10 @@ def look_over(data):
         if not (isinstance(value, list) and len(value) == count and all(fits(v, float) for v in value)):
             wrong.append(f"{where}: '{name}' has to be {what}, not {value!r}")
 
+    def speed(where, found):
+        if fits(found.get("speed", 1), float) and not 0 < found.get("speed", 1) <= 1:
+            wrong.append(f"{where}: 'speed' has to be more than 0 and at most 1, not {found['speed']!r}")
+
     def one_of(where, found, kinds, more=()):
         kind = [k for k in kinds if k in found]
         if len(kind) != 1:
@@ -277,14 +305,14 @@ def look_over(data):
         for name in must:
             if name not in found:
                 wrong.append(f"{where}: '{name}' is missing")
-        if kind not in ("go_to", "near", "wait"):
+        if kind not in ("go_to", "move_arm", "near", "wait"):
             take(where, found, {kind: str})
         return kind
 
     if not isinstance(data, dict):
         raise Wrong("there are no steps in it")
-    names("the file", data, ["facts", "steps", "tries"])
-    take("the file", data, {"facts": dict, "steps": list, "tries": int})
+    names("the file", data, ["facts", "steps", "tries", "arm"])
+    take("the file", data, {"facts": dict, "steps": list, "tries": int, "arm": dict})
     if isinstance(data.get("tries"), int) and data["tries"] < 0:
         wrong.append("the file: 'tries' has to be 0 or more")
     facts = {str(k): v for k, v in data["facts"].items()} if isinstance(data.get("facts"), dict) else {}
@@ -297,9 +325,33 @@ def look_over(data):
         if kind == "near":
             places = fact["near"]
             for place in places if isinstance(places, list) and places and isinstance(places[0], list) else [places]:
-                numbers(where, "near", place, 2, "[x, y], or several of them in a list")
+                if not (isinstance(place, list) and len(place) == 3 and all(fits(v, float) for v in place)):
+                    numbers(where, "near", place, 2, "[x, y] or [x, y, z], or several of them in a list")
         elif kind == "topic" and sum(k in fact for k in ("is", "above", "below")) != 1:
             wrong.append(f"{where}: has to have one of is, above and below")
+
+    def known_fact(where, what, fact):
+        if fact in facts:
+            return True
+        near = difflib.get_close_matches(fact, list(facts), 1)
+        wrong.append(f"{where}: {what} '{fact}', which is not one of the facts"
+                     + (f", did you mean '{near[0]}'?" if near else ""))
+        return False
+
+    arm = data["arm"] if isinstance(data.get("arm"), dict) else {}
+    names("arm", arm, list(ARM))
+    take("arm", arm, ARM)
+    speed("arm", arm)
+    for name, held in (arm["holds"].items() if isinstance(arm.get("holds"), dict) else ()):
+        where = f"arm, holds '{name}'"
+        if not isinstance(held, dict):
+            wrong.append(f"{where}: has to be {KINDS[dict]}")
+            continue
+        names(where, held, list(HELD))
+        if take(where, held, HELD) and "while" in held:
+            known_fact(where, "while", held["while"])
+        elif "while" not in held:
+            wrong.append(f"{where}: 'while' is missing")
 
     steps = []
     listed = data.get("steps") if isinstance(data.get("steps"), list) else []
@@ -331,6 +383,20 @@ def look_over(data):
                 kind = one_of(there, way, WAYS, ["name"])
                 if kind == "go_to":
                     numbers(there, "go_to", way["go_to"], 3, "[x, y, heading]")
+                if kind == "move_arm":
+                    to = way["move_arm"]
+                    if isinstance(to, list):
+                        numbers(there, "move_arm", to, 6, "[x, y, z, roll, pitch, yaw]")
+                    elif isinstance(to, dict):
+                        for joint, value in to.items():
+                            if not fits(value, float):
+                                wrong.append(f"{there}: '{joint}' has to be a number, not {value!r}")
+                    elif not isinstance(to, str):
+                        wrong.append(f"{there}: 'move_arm' has to be a named state, {{JOINT: VALUE}} or "
+                                     f"[x, y, z, roll, pitch, yaw], not {to!r}")
+                    if not isinstance(to, list) and (way.get("straight") or "frame" in way):
+                        wrong.append(f"{there}: 'straight' and 'frame' are for [x, y, z, roll, pitch, yaw] only")
+                    speed(there, way)
                 if kind == "wait" and not (fits(way["wait"], float) and way["wait"] >= 0):
                     wrong.append(f"{there}: 'wait' has to be a number of seconds, not {way['wait']!r}")
                 ways.append(way)
@@ -340,11 +406,7 @@ def look_over(data):
             value = step.get(what, [])
             of[what] = [str(v) for v in (value if isinstance(value, list) else [value])]
             for fact in of[what]:
-                if fact not in facts:
-                    near = difflib.get_close_matches(str(fact), list(map(str, facts)), 1)
-                    wrong.append(f"{where}: {what} '{fact}', which is not one of the facts"
-                                 + (f", did you mean '{near[0]}'?" if near else ""))
-                elif what != "gives" and fact not in given:
+                if known_fact(where, what, fact) and what != "gives" and fact not in given:
                     print(f"note: {where} {what} '{fact}', which no step before gives: "
                           "if it is not true, there is nothing to go back to", file=sys.stderr)
         given.update(map(str, of["gives"]))
@@ -359,7 +421,7 @@ def look_over(data):
             steps.append(made)
     if wrong:
         raise Wrong("\n".join(wrong))
-    return steps, facts, data.get("tries", 5)
+    return steps, facts, data.get("tries", 5), arm
 
 
 def field_of(message, path):
@@ -407,14 +469,14 @@ class Doer:
     AGAIN = 0.5  # until it asks once more [s]
     SETTLE = 1.0  # for what a step gives to be heard, after it is done [s]
 
-    def __init__(self, node, steps, facts):
+    def __init__(self, node, steps, facts, arm=None):
         from rclpy.action import ActionClient
         from rosidl_runtime_py.utilities import get_action, get_message, get_service
 
         self.node, self.steps, self.facts = node, steps, facts
         self.heard, self.listens, self.buffer = {}, {}, None
-        self.does, self.sent, self.goal, self.since, self.wait_until = [], None, None, 0.0, 0.0
-        self.got = self.ended = None
+        self.does, self.sent, self.goal, self.got, self.ended = [], None, None, None, None
+        self.work = self.arm = None
 
         def of_type(get, name, where):
             try:
@@ -423,18 +485,22 @@ class Doer:
                 raise Wrong(f"{where}: no type '{name}' here, is its package built and sourced? ({e})") from None
 
         for name, fact in facts.items():
-            if "near" in fact and self.buffer is None:
-                from tf2_ros import Buffer, TransformListener
-
-                self.buffer = Buffer()
-                self.listener = TransformListener(self.buffer, node)
+            if "near" in fact:
+                self._hear_places()
             if "type" in fact:
                 self._listen(fact["topic"], of_type(get_message, fact["type"], f"fact '{name}'"))
         for step in steps:
             made = []
             for way in step.does:
                 where = f"step '{step.name}'"
-                if "go_to" in way:
+                if "move_arm" in way:
+                    if self.arm is None:
+                        self.arm = Arm(self, arm or {})
+                    self.arm.ways.append((where, way))
+                    if "frame" in way:
+                        self._hear_places()
+                    made.append(("move_arm", None, way))
+                elif "go_to" in way:
                     from nav2_msgs.action import NavigateToPose
 
                     x, y, yaw = way["go_to"]
@@ -459,6 +525,13 @@ class Doer:
                 else:
                     made.append(("wait", None, way["wait"]))
             self.does.append(made)
+
+    def _hear_places(self):
+        if self.buffer is None:
+            from tf2_ros import Buffer, TransformListener
+
+            self.buffer = Buffer()
+            self.listener = TransformListener(self.buffer, self.node)
 
     def _client(self, make, kind, name):
         self.clients = getattr(self, "clients", {})
@@ -514,8 +587,8 @@ class Doer:
             except Exception as e:
                 return False, f"it is not known where the robot is ({e})"
             places = fact["near"] if isinstance(fact["near"][0], list) else [fact["near"]]
-            away = min(math.dist((p.x, p.y), place) for place in places)
-            return away <= fact["within"], f"the robot is {away:.2f} m away"
+            away = min(math.dist((p.x, p.y, p.z)[:len(place)], place) for place in places)
+            return away <= fact["within"], f"{'the robot' if robot == 'base_link' else robot} is {away:.2f} m away"
         topic, field = fact["topic"], fact["field"]
         if topic not in self.heard:
             return False, f"nothing was heard on {topic}"
@@ -554,53 +627,85 @@ class Doer:
         return DONE if so or self.now() - self.ended > self.SETTLE else BUSY
 
     def _go_on(self, attempt):
-        from action_msgs.msg import GoalStatus
-
-        kind, client, what = self.does[attempt.step][attempt.way]
         if attempt.begins:
             self.sent = self.goal = self.got = None
-            self.since = self.wait_until = self.now()
+            self.work = self._work(*self.does[attempt.step][attempt.way])
+        try:
+            next(self.work)
+            return BUSY
+        except StopIteration as end:
+            return end.value
+
+    def _work(self, kind, client, what):
+        """One way of a step; it goes on each time that it is asked to, and returns how it ended."""
         if kind == "wait":
-            return DONE if self.now() - self.since >= what else BUSY
-        if kind == "say":
+            since = self.now()
+            while self.now() - since < what:
+                yield
+        elif kind == "say":
             client.publish(what)
-            return DONE
-        name = client._action_name if kind == "action" else client.srv_name
-        if self.sent is None:
-            if self.now() < self.wait_until:
-                return BUSY
-            there = client.server_is_ready() if kind == "action" else client.service_is_ready()
-            if there:
-                if hasattr(what, "pose") and hasattr(what.pose, "header"):
-                    what.pose.header.stamp = self.node.get_clock().now().to_msg()
-                self.sent = client.send_goal_async(what) if kind == "action" else client.call_async(what)
-            elif self.now() - self.since > self.PATIENCE:
-                return "failed", f"there is no {kind} {name}"
-            return BUSY
-        if not self.sent.done():
-            return BUSY
-        if kind == "service":
-            answer = self.sent.result()
+        elif kind == "move_arm":
+            return (yield from self.arm.move(what))
+        elif kind == "action":
+            return (yield from self.act(client, what))[0]
+        else:
+            answer, why = yield from self.call(client, what)
+            if why:
+                return "failed", why
             if getattr(answer, "success", True) is False:
-                return "failed", f"{name} said no" + (f": {answer.message}" if getattr(answer, "message", "") else "")
-            return DONE
-        if self.goal is None:
-            goal = self.sent.result()
-            if not goal.accepted:
-                if self.now() - self.since > self.PATIENCE:
-                    return "failed", f"{name} did not take the goal"
-                self.sent, self.wait_until = None, self.now() + self.AGAIN
-                return BUSY
-            self.goal = goal
-            self.got = self.goal.get_result_async()
-        if not self.got.done():
-            return BUSY
+                more = getattr(answer, "message", "")
+                return "failed", f"{client.srv_name} said no" + (f": {more}" if more else "")
+        return DONE
+
+    def _there(self, ready):
+        since = self.now()
+        while not ready():
+            if self.now() - since > self.PATIENCE:
+                return False
+            yield
+        return True
+
+    def call(self, client, request):
+        """The answer of a service, or None and why there is none."""
+        if not (yield from self._there(client.service_is_ready)):
+            return None, f"there is no service {client.srv_name}"
+        self.sent = client.call_async(request)
+        while not self.sent.done():
+            yield
+        return self.sent.result(), None
+
+    def act(self, client, goal):
+        """How an action ended, and its result."""
+        from action_msgs.msg import GoalStatus
+
+        name = client._action_name
+        if not (yield from self._there(client.server_is_ready)):
+            return ("failed", f"there is no action {name}"), None
+        since = self.now()
+        while True:
+            if hasattr(goal, "pose") and hasattr(goal.pose, "header"):
+                goal.pose.header.stamp = self.node.get_clock().now().to_msg()
+            self.sent = client.send_goal_async(goal)
+            while not self.sent.done():
+                yield
+            handle = self.sent.result()
+            if handle.accepted:
+                break
+            if self.now() - since > self.PATIENCE:
+                return ("failed", f"{name} did not take the goal"), None
+            self.sent, again = None, self.now() + self.AGAIN
+            while self.now() < again:
+                yield
+        self.goal, self.got = handle, handle.get_result_async()
+        while not self.got.done():
+            yield
         ended = self.got.result()
-        if ended.status == GoalStatus.STATUS_SUCCEEDED:
-            return DONE
+        # A gripper that closes on something does not get to where it was told to.
+        if ended.status == GoalStatus.STATUS_SUCCEEDED or getattr(ended.result, "stalled", False):
+            return DONE, ended.result
         how = "was cancelled" if ended.status == GoalStatus.STATUS_CANCELED else "gave up"
         why = reason(ended.result)
-        return "failed", f"{name} {how}" + (f": {why}" if why else "")
+        return ("failed", f"{name} {how}" + (f": {why}" if why else "")), ended.result
 
     def stop(self, _attempt=None):
         """Nothing that it began goes on."""
@@ -615,10 +720,237 @@ class Doer:
                     goal.cancel_goal_async()
 
             self.sent.add_done_callback(cancel)
-        self.sent = self.goal = self.got = None
+        self.sent = self.goal = self.got = self.work = None
 
 
-def run(steps, facts, tries, args, out=print):
+class Arm:
+    """Moves an arm with the move_group of MoveIt."""
+
+    STEP = 0.005  # between two points of a straight way [m]
+    JUMP = 0.5  # of a joint between two of them; more is another posture [rad]
+
+    def __init__(self, doer, says):
+        from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+        from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
+        from rcl_interfaces.srv import GetParameters
+        from rclpy.action import ActionClient
+
+        self.doer, self.says, self.ways, self.told = doer, says, [], {}
+        self.groups = None
+        node = doer.node
+        self.ask = node.create_client(GetParameters, "move_group/get_parameters")
+        self.scene = node.create_client(ApplyPlanningScene, "apply_planning_scene")
+        self.straight = node.create_client(GetCartesianPath, "compute_cartesian_path")
+        self.plan = ActionClient(node, MoveGroup, "move_action")
+        self.follow = ActionClient(node, ExecuteTrajectory, "execute_trajectory")
+
+    def learn(self):
+        """Reads the SRDF that MoveIt has, and looks whether the file goes with it. Why it could not, or None."""
+        from rcl_interfaces.srv import GetParameters
+        from xml.etree import ElementTree
+
+        if self.groups is not None:
+            return None
+        answer, why = yield from self.doer.call(self.ask, GetParameters.Request(names=["robot_description_semantic"]))
+        if why:
+            return "MoveIt is not running, " + why
+        try:
+            srdf = ElementTree.fromstring(answer.values[0].string_value)
+        except (IndexError, ElementTree.ParseError):
+            return "move_group has no SRDF"
+        groups = {}
+        for group in srdf.findall("group"):
+            chain = group.find("chain")
+            groups[group.get("name")] = {
+                "base": chain.get("base_link") if chain is not None else None,
+                "tip": chain.get("tip_link") if chain is not None else None,
+                "links": [link.get("name") for link in group.findall("link")], "states": {}, "touch": []}
+        for state in srdf.findall("group_state"):
+            groups.get(state.get("group"), {"states": {}})["states"][state.get("name")] = {
+                j.get("name"): float(j.get("value").split()[0]) for j in state.findall("joint")}
+        for hand in srdf.findall("end_effector"):
+            if hand.get("parent_group") in groups and hand.get("group") in groups:
+                groups[hand.get("parent_group")]["touch"] = groups[hand.get("group")]["links"]
+        wrong = [f"{where}: {why}" for where, way in self.ways if (why := self._look(groups, way))]
+        if wrong:
+            raise Wrong("\n".join(wrong))
+        self.groups = groups
+        return None
+
+    def _group(self, groups, way):
+        name = way.get("group", self.says.get("group"))
+        arms = [g for g in groups if groups[g]["tip"]]
+        return name if name or len(arms) != 1 else arms[0]
+
+    def _look(self, groups, way):
+        """What does not go with the SRDF."""
+        def unknown(what, name, known):
+            near = difflib.get_close_matches(name, known, 1)
+            return f"there is no {what} '{name}' in the SRDF" + (
+                f", did you mean '{near[0]}'?" if near else f"; there is {', '.join(known) or 'none'}")
+
+        name, to = self._group(groups, way), way["move_arm"]
+        if name is None:
+            return f"which 'group' is to move? There is {', '.join(groups) or 'none in the SRDF'}"
+        if name not in groups:
+            return unknown("group", name, list(groups))
+        group = groups[name]
+        if isinstance(to, str) and to not in group["states"]:
+            return unknown(f"state of {name}", to, list(group["states"]))
+        if isinstance(to, list):
+            if not (way.get("link", self.says.get("link")) or group["tip"]):
+                return f"'link' is missing: the group {name} is no chain, so which one goes there?"
+            if not ("frame" in way or group["base"]):
+                return f"'frame' is missing: the group {name} is no chain, so from where is it measured?"
+        for thing, held in self.says.get("holds", {}).items():
+            if not (held.get("link", self.says.get("link")) or group["tip"]):
+                return f"arm, holds '{thing}': 'link' is missing, the one that it hangs on"
+            if not (held.get("touch") or group["touch"]):
+                return f"arm, holds '{thing}': 'touch' is missing, the SRDF does not list the links of the hand"
+        return None
+
+    def _tell_held(self, group, wait):
+        """Lets MoveIt know what is in the hand, and what no longer is. Why it could not, or None."""
+        from moveit_msgs.msg import AttachedCollisionObject, CollisionObject
+        from moveit_msgs.srv import ApplyPlanningScene
+
+        for name, held in self.says.get("holds", {}).items():
+            so = self.doer.is_true(held["while"])
+            before = self.told.get(name)
+            if so == before:
+                continue
+            thing = AttachedCollisionObject()
+            thing.link_name = held.get("link", self.says.get("link")) or group["tip"]
+            thing.object.id = str(name)
+            thing.object.operation = CollisionObject.ADD if so else CollisionObject.REMOVE
+            if so:
+                thing.touch_links = [str(link) for link in held.get("touch") or group["touch"]]
+            request = ApplyPlanningScene.Request()
+            request.scene.is_diff = request.scene.robot_state.is_diff = True
+            request.scene.robot_state.attached_collision_objects = [thing]
+            answer, why = yield from self.doer.call(self.scene, request)
+            if why:
+                return why
+            # That it is not in the hand may be no news to MoveIt.
+            if so and not answer.success:
+                return f"MoveIt knows no object '{name}' to hold"
+            self.told[name] = so
+            if before and wait:
+                # Now it is where the hand was. Who sees it gets a moment to say where it is.
+                since = self.doer.now()
+                while self.doer.now() - since < self.doer.SETTLE:
+                    yield
+        return None
+
+    def _pose(self, way, group):
+        """Where the tip is to go, in the frame of the arm if /tf knows the way there."""
+        from geometry_msgs.msg import PoseStamped
+        from rclpy.time import Time
+
+        x, y, z, *turn = map(float, way["move_arm"])
+        base = group["base"]
+        frame = way.get("frame", base)
+        at, q = (x, y, z), of_rpy(*turn)
+        if base and frame != base:
+            try:
+                found = self.doer.buffer.lookup_transform(base, frame, Time()).transform
+                o, p = found.rotation, found.translation
+                turned = rotate((o.x, o.y, o.z, o.w), at)
+                at = tuple(a + b for a, b in zip((p.x, p.y, p.z), turned))
+                q, frame = times((o.x, o.y, o.z, o.w), q), base
+            except Exception:
+                pass  # MoveIt may know it as one of its objects, or says that it does not
+        pose = PoseStamped()
+        pose.header.frame_id = frame
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = at
+        o = pose.pose.orientation
+        o.x, o.y, o.z, o.w = q
+        return pose
+
+    def move(self, way):
+        from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+        from moveit_msgs.msg import (BoundingVolume, Constraints, JointConstraint, OrientationConstraint,
+                                     PositionConstraint)
+        from moveit_msgs.srv import GetCartesianPath
+        from shape_msgs.msg import SolidPrimitive
+
+        why = yield from self.learn()
+        if why:
+            return "failed", why
+        name = self._group(self.groups, way)
+        group = self.groups[name]
+        why = yield from self._tell_held(group, not way.get("straight"))
+        if why:
+            return "failed", why
+        to = way["move_arm"]
+        link = way.get("link", self.says.get("link")) or group["tip"]
+        speed = float(way.get("speed", self.says.get("speed", 0.1)))
+        if way.get("straight"):
+            pose = self._pose(way, group)
+            request = GetCartesianPath.Request()
+            request.header, request.waypoints = pose.header, [pose.pose]
+            request.start_state.is_diff = True
+            request.group_name, request.link_name = name, link
+            request.max_step, request.avoid_collisions = self.STEP, True
+            for field, value in (("revolute_jump_threshold", self.JUMP), ("max_velocity_scaling_factor", speed),
+                                 ("max_acceleration_scaling_factor", speed)):
+                if hasattr(request, field):  # not in Humble
+                    setattr(request, field, value)
+            answer, why = yield from self.doer.call(self.straight, request)
+            if why:
+                return "failed", why
+            if answer.fraction < 0.999:
+                more = reason(answer) if answer.fraction < 0 else ""
+                return "failed", ("there is no straight way" + (f": {more}" if more else "") if answer.fraction <= 0
+                                  else f"the straight way is free for {100 * answer.fraction:.0f} % only")
+            return (yield from self.doer.act(self.follow, ExecuteTrajectory.Goal(trajectory=answer.solution)))[0]
+        goal = MoveGroup.Goal()
+        r = goal.request
+        r.group_name, r.num_planning_attempts, r.allowed_planning_time = name, 1, 5.0
+        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = speed
+        r.start_state.is_diff = True
+        goal.planning_options.planning_scene_diff.is_diff = True
+        goal.planning_options.planning_scene_diff.robot_state.is_diff = True
+        wanted = Constraints()
+        if isinstance(to, list):
+            pose = self._pose(way, group)
+            place = PositionConstraint(header=pose.header, link_name=link, weight=1.0)
+            place.constraint_region = BoundingVolume(
+                primitives=[SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[1e-4])], primitive_poses=[pose.pose])
+            turn = OrientationConstraint(header=pose.header, link_name=link, weight=1.0)
+            turn.orientation = pose.pose.orientation
+            turn.absolute_x_axis_tolerance = turn.absolute_y_axis_tolerance = turn.absolute_z_axis_tolerance = 1e-3
+            wanted.position_constraints, wanted.orientation_constraints = [place], [turn]
+        else:
+            joints = group["states"][to] if isinstance(to, str) else to
+            wanted.joint_constraints = [
+                JointConstraint(joint_name=str(joint), position=float(value), tolerance_above=1e-4,
+                                tolerance_below=1e-4, weight=1.0) for joint, value in joints.items()]
+        r.goal_constraints = [wanted]
+        return (yield from self.doer.act(self.plan, goal))[0]
+
+
+def times(a, b):
+    """Two turns after each other, as x, y, z, w."""
+    (ax, ay, az, aw), (bx, by, bz, bw) = a, b
+    return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+
+
+def rotate(q, v):
+    return times(times(q, (*v, 0.0)), (-q[0], -q[1], -q[2], q[3]))[:3]
+
+
+def of_rpy(roll, pitch, yaw):
+    """As in a URDF: about x, then y, then z, of the frame."""
+    half = [(math.sin(a / 2), math.cos(a / 2)) for a in (roll, pitch, yaw)]
+    x = (half[0][0], 0.0, 0.0, half[0][1])
+    y = (0.0, half[1][0], 0.0, half[1][1])
+    z = (0.0, 0.0, half[2][0], half[2][1])
+    return times(z, times(y, x))
+
+
+def run(steps, facts, tries, arm, args, out=print):
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
@@ -626,7 +958,7 @@ def run(steps, facts, tries, args, out=print):
     from rclpy.signals import SignalHandlerOptions
     from std_msgs.msg import String
 
-    # It has to say stop to Nav2 when it is told to stop itself.
+    # It has to say stop to Nav2 and MoveIt when it is told to stop itself.
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = Node("routine")
     executor = SingleThreadedExecutor()
@@ -647,12 +979,16 @@ def run(steps, facts, tries, args, out=print):
             executor.spin_once(timeout_sec=max((end - before) * 1e-9, 0.0))
 
     try:
-        doer = Doer(node, steps, facts)
+        doer = Doer(node, steps, facts, arm)
         while doer.now() == 0.0:  # simulated, and not begun yet
             executor.spin_once(timeout_sec=0.1)
         since = doer.now()
         while not doer.find_topics() and doer.now() - since < 5.0:
             spin(0.1)
+        # A name that the SRDF does not have is told before anything moves.
+        learning = doer.arm.learn() if doer.arm else iter(())
+        for _ in learning:
+            spin(0.05)
         start = doer.now()
         while True:
             doer.find_topics()
@@ -695,7 +1031,7 @@ def main():
 
     try:
         with open(args.file) as f:
-            steps, facts, tries = look_over(yaml.safe_load(f))
+            steps, facts, tries, arm = look_over(yaml.safe_load(f))
         if args.check:
             print(f"{args.file}: {len(steps)} steps, {len(facts)} facts, nothing wrong")
             return 0
@@ -704,7 +1040,7 @@ def main():
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, end)
-        return run(steps, facts, tries, [sys.argv[0], *ros])
+        return run(steps, facts, tries, arm, [sys.argv[0], *ros])
     except (Wrong, OSError, yaml.YAMLError) as e:
         print(f"{args.file}: {e}" if not isinstance(e, Wrong) else
               "\n".join(f"{args.file}: {line}" for line in str(e).split("\n")), file=sys.stderr)
