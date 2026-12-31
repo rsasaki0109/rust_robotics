@@ -43,6 +43,8 @@ cargo run -p rust_robotics --example headless_costmap_navigation --features "pla
 cargo run --release -p rust_robotics --example headless_navigator --features "planning,control"  # 地図・スキャン・目的地を渡すと走る Navigator (`rust_robotics::navigation`)
 cargo run --release -p rust_robotics --example headless_navigator_explain --features "planning,control"  # 走行が失敗した理由と、試して確かめた直し方、記録の再生
 cargo run --release -p rust_robotics --example headless_terrain_navigator --features "planning,control"  # 3D の点群地図で坂・橋・2 階をまたいで走る (`navigation::terrain::TerrainNavigator`、面の抽出は `planning::surface_map`)。テストは `cargo test --release -p rust_robotics --test terrain` (遅い 2 件は release だけ)
+cargo run --release -p rust_robotics --example headless_stairs --features "planning,control"  # 脚 (2・4・6 本) で階段を上る。足を置く場所は `planning::walker::Walker`、階段の面は `SurfaceMap` (max_step 0.06 以上・5 cm のマス)。関節と釣り合いはロボット側の歩行制御に任せる
+cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"  # 腕つきの四脚がエレベーターを呼んで上がり、ドアを開け、箱を取り、階段で運び下ろす (`examples/support/errand.rs`、README 冒頭の動画と同じ動き)。体と腕をまとめて計画するのは `manipulation::mobile` (`on_moving_base`、ドアや引き出しは `open`)、階段かエレベーターかは `planning::storeys::route`。playground の Fetch タブは同じ動きをブラウザで少しずつ計算し (`Errand::go_on`)、カメラ・スキャン・計画・制御を並べて見せる。テストは `cargo test --release -p rust_robotics --test errand` (release だけ)
 cargo run --release -p rust_robotics --example headless_explore --features "planning,control,slam" -- MAP.yaml  # 地図のない建物を自分で回って地図を作る (アクティブ SLAM、`navigation::explore::Explorer`)。テストは `cargo test --release -p rust_robotics --test explore` (遅い 2 件は release だけ)
 python3 scripts/parity/explore_bench.py nav2 ROOMS SEED OUT   # 同じ建物を SLAM Toolbox + Nav2 + explore_lite に回らせて比べる (`ours` で自分たち。ROS 2 Jazzy が要る。手順は scripts/parity/README.md)。記録した走行への自分たちの SLAM は `--example explore_bench -- replay LOG`
 cargo run --release -p rust_robotics --example headless_spatial_memory --features "planning,control"  # 物の場所とふさがっていた道を日をまたいで覚える (`navigation::memory::SpatialMemory`、`Navigator::set_doubts`)。画面は playground の Explore タブ
@@ -52,7 +54,7 @@ NAVIGATOR_EXPLORE=map.yaml ros2_nodes/navigator_node/target/release/navigator_no
 ros2 launch ros2_nodes/launch/navigator.launch.py robot:=turtlebot3_burger map:=home.yaml check:=move   # 実機向け: 点検 → 地図がなければ作って戻る → 目的地へ (docs/ros2_integration.md)。テストは `python3 ros2_nodes/launch/navigator_launch_test.py`
 python3 ros2_nodes/launch/robot_check.py --move   # 走る前の点検 (Nav2 を使い続ける人にも。ビルド不要)。通信・時刻・座標・センサーの取り付け・オドメトリの間違いと直し方を言う。テストは `python3 ros2_nodes/launch/robot_check_test.py` (ROS 不要。わざと間違えた仮想ロボット)
 python3 ros2_nodes/launch/robot_check.py --bag PATH   # 同じ点検を `ros2 bag record` の記録に。テストは `python3 ros2_nodes/launch/robot_check_bag_test.py` (ROS が要る)。本物のロボットの公開記録での確認は `scripts/recorded_robots` (fetch.py → judge.py → truth.py。データはリポジトリに入れない)。同じ記録での地図作りと自己位置推定を SLAM Toolbox・AMCL と比べるのは `slam.py` (`map` → `localize`、`--ours` で自分たちだけやり直し)
-ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml   # Nav2 を使い続ける人向け: AMCL と SLAM Toolbox の代わり (`locator_node`、`navigation::locate::Locator`)。地図がなければ走らせている間に作り、あれば最初の位置を教えなくても見つける。`nav2:=params.yaml` で Nav2 も起動。テストは `python3 ros2_nodes/launch/locator_test.py`、比較は `scripts/parity/locate_bench.py`
+ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml   # Nav2 を使い続ける人向け: AMCL と SLAM Toolbox の代わり (`locator_node`、`navigation::locate::Locator`)。地図がなければ走らせている間に作り、あれば最初の位置を教えなくても見つける。`nav2:=params.yaml` で Nav2 も起動。`new_map:=home2.yaml` を足すと、前の地図の続きを作り、変わった所を直して別のファイルに書く (`Explorer::going_on`、比較は `scripts/parity/go_on_bench.py`、テストは `cargo test -p rust_robotics --test go_on`)。テストは `python3 ros2_nodes/launch/locator_test.py`、比較は `scripts/parity/locate_bench.py`
 # 進入禁止・速度制限の区域: `rust_robotics::navigation::zones::Zones` (Nav2 の keepout / speed filter の設定ファイルも読める。navigator_node では NAVIGATOR_ZONES)
 # 円でないロボット: `NavigatorConfig::footprint` (Nav2 の footprint の書き方は `Footprint::from_nav2`、navigator_node では NAVIGATOR_FOOTPRINT)。向きも考えて計画し、狭い所では後退や切り返しをする。比較は parity_benchmark の `--long`
 cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml --map MAP.yaml --from 0,0 --to 5,2   # Nav2 の設定ファイルを引き継いで走る (`navigation::nav2::Nav2Params`、navigator_node では NAVIGATOR_NAV2_PARAMS)。引き継いだもの・挙動が変わるもの・使わないもの・つづり間違いを報告
@@ -95,7 +97,7 @@ cargo run -p rust_robotics --example rear_wheel_feedback --features "control,viz
 ./scripts/generate_gallery_gifs.sh   # media/gallery/*.gif を全再生成
 ```
 
-README 冒頭の動画 `docs/assets/intro.webp` は `python scripts/readme_film/make.py FOLDER` で作り直す (要る物は `make.py` の先頭を参照。GPU なしだと約 1 時間半)。動きは `scripts/readme_film/motion` がこのライブラリで計算し、`scene.py` が Blender (Cycles) で描く。棚や看板の場所は両方に書いてあるので、変えるときは揃える
+README 冒頭の動画 `docs/assets/intro.webp` は `python scripts/readme_film/make.py FOLDER` で作り直す (要る物は `make.py` の先頭を参照。GPU なしだと約 2 時間)。動きと建物は `scripts/readme_film/motion` がこのライブラリで計算し (`headless_dog_errand` と同じ)、`scene.py` が Blender (Cycles) で描く
 
 ## no_std (組み込み)
 

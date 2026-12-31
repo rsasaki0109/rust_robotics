@@ -295,6 +295,9 @@ pub struct LidarGraphSlam {
     wide_matches: Vec<WideMatch>,
     /// Maps of the wide search's targets, built when first needed.
     coarse_maps: HashMap<usize, CoarseMap>,
+    /// Where nodes are by something else than the scans: node, pose and information in
+    /// the frame of that pose.
+    known: Vec<(usize, Pose2D, Matrix3<f64>)>,
 }
 
 impl LidarGraphSlam {
@@ -315,6 +318,7 @@ impl LidarGraphSlam {
             unobserved_yaw_distance: 0.0,
             wide_matches: Vec::new(),
             coarse_maps: HashMap::new(),
+            known: Vec::new(),
         }
     }
 
@@ -375,6 +379,48 @@ impl LidarGraphSlam {
             .iter()
             .flat_map(|node| transform_scan_to_world(&node.scan, node.pose))
             .collect()
+    }
+
+    /// Moves the graph as a whole: what was the origin of its frame is then at `by`.
+    pub fn move_by(&mut self, by: Pose2D) {
+        for node in &mut self.nodes {
+            node.pose = compose_pose(by, node.pose);
+        }
+        for (_, pose, _) in &mut self.known {
+            *pose = compose_pose(by, *pose);
+        }
+    }
+
+    /// Something else than the scans, such as an earlier map, tells where node `index`
+    /// is in the graph frame. `information` is that of x, y and yaw along the axes of the
+    /// graph frame. The graph is optimized if the node is off by more than `most`
+    /// `(xy [m], yaw [rad])`. From the first such pose on no node is fixed any more.
+    /// Nothing happens if there is no such node, or a number is not finite.
+    pub fn know_pose(
+        &mut self,
+        index: usize,
+        pose: Pose2D,
+        information: Matrix3<f64>,
+        most: (f64, f64),
+    ) {
+        let numbers = [pose.x, pose.y, pose.yaw];
+        let sound = numbers.iter().chain(information.iter());
+        if index >= self.nodes.len() || !sound.into_iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let (sin, cos) = pose.yaw.sin_cos();
+        let turn = Matrix3::new(cos, -sin, 0.0, sin, cos, 0.0, 0.0, 0.0, 1.0);
+        let information = turn.transpose() * information * turn;
+        self.known.push((index, pose, information));
+        let off = relative_pose(self.nodes[index].pose, pose);
+        if off.x.hypot(off.y) > most.0 || off.yaw.abs() > most.1 {
+            self.ask_for_optimization();
+        }
+    }
+
+    /// Forget all that [`know_pose`](Self::know_pose) was told.
+    pub fn forget_known_poses(&mut self) {
+        self.known.clear();
     }
 
     /// Integrates one odometry step and the beam-ordered body-frame scan at its end.
@@ -916,11 +962,16 @@ impl LidarGraphSlam {
         if innovation.x.hypot(innovation.y) <= xy && innovation.yaw.abs() <= yaw {
             return false;
         }
+        self.ask_for_optimization()
+    }
+
+    /// Now, or later when deferred. Returns whether it was done now.
+    fn ask_for_optimization(&mut self) -> bool {
         if self.config.deferred_optimization {
             if !self.optimization_pending {
                 self.damping = INITIAL_DAMPING;
             }
-            // A new edge restarts the iteration budget.
+            // Something new restarts the iteration budget.
             self.optimization_iterations = 0;
             self.optimization_pending = true;
             false
@@ -1030,13 +1081,34 @@ impl LidarGraphSlam {
     /// Optimizes the node poses in place from `damping`; returns whether it
     /// converged and the damping it ended with.
     fn run_optimizer(&mut self, config: &PoseGraphConfig, damping: f64) -> (bool, f64) {
-        let initial: Vec<Pose2DNode> = self
+        let as_node = |p: Pose2D| Pose2DNode::new(p.x, p.y, p.yaw);
+        let mut initial: Vec<Pose2DNode> =
+            self.nodes.iter().map(|node| as_node(node.pose)).collect();
+        // The first is fixed. If poses are known, that is the origin and they hang on it.
+        let first = usize::from(!self.known.is_empty());
+        let (result, damping) = if first == 0 {
+            optimize_pose_graph_warm(&initial, &self.edges, config, damping)
+        } else {
+            initial.insert(0, as_node(Pose2D::origin()));
+            let known = self.known.iter().map(|(to, pose, information)| Edge2D {
+                from: 0,
+                to: to + 1,
+                measurement: as_node(*pose),
+                information: *information,
+            });
+            let edges = self.edges.iter().map(|e| Edge2D {
+                from: e.from + 1,
+                to: e.to + 1,
+                ..e.clone()
+            });
+            let edges: Vec<Edge2D> = known.chain(edges).collect();
+            optimize_pose_graph_warm(&initial, &edges, config, damping)
+        };
+        for (node, pose) in self
             .nodes
-            .iter()
-            .map(|node| Pose2DNode::new(node.pose.x, node.pose.y, node.pose.yaw))
-            .collect();
-        let (result, damping) = optimize_pose_graph_warm(&initial, &self.edges, config, damping);
-        for (node, pose) in self.nodes.iter_mut().zip(result.poses) {
+            .iter_mut()
+            .zip(result.poses.into_iter().skip(first))
+        {
             node.pose = Pose2D::new(pose.x, pose.y, pose.yaw);
         }
         (result.converged, damping)
@@ -1087,6 +1159,43 @@ mod tests {
 
     fn scan_at(pose: Pose2D) -> Vec<Vector2<f64>> {
         ranges_to_points(&ray_cast_ranges(pose, &world(), 360, 15.0))
+    }
+
+    #[test]
+    fn known_poses_pull_the_graph_and_free_its_first_node() {
+        let step = |slam: &mut LidarGraphSlam, count| {
+            for _ in 0..count {
+                slam.update(Pose2D::new(1.0, 0.0, 0.0), &[]);
+            }
+        };
+        let mut slam = LidarGraphSlam::new(LidarGraphSlamConfig::default(), Pose2D::origin());
+        step(&mut slam, 6);
+        let by = Pose2D::new(2.0, 1.0, 0.5 * PI);
+        slam.move_by(by);
+        let last = slam.node_poses().len() - 1;
+        let moved = compose_pose(by, slam.front_end_pose());
+        let pose = slam.pose();
+        assert!((pose.x - moved.x).hypot(pose.y - moved.y) < 1e-9);
+
+        // All of it was laid 0.3 m too far to the right.
+        let firm = diagonal_information((0.01, 0.001));
+        let most = (0.05, 0.01);
+        for index in [0, last] {
+            let p = slam.node_poses()[index];
+            slam.know_pose(index, Pose2D::new(moved.x - 0.3, p.y, p.yaw), firm, most);
+        }
+        for p in slam.node_poses() {
+            assert!((p.x - moved.x + 0.3).abs() < 0.02, "{p:?}");
+        }
+        // Nonsense is ignored, and what is forgotten no longer holds it.
+        slam.know_pose(99, Pose2D::origin(), firm, most);
+        slam.know_pose(0, Pose2D::new(f64::NAN, 0.0, 0.0), firm, most);
+        slam.optimize();
+        assert!(slam.node_poses().iter().all(|p| p.x.is_finite()));
+        slam.forget_known_poses();
+        let before = slam.node_poses()[0];
+        slam.optimize();
+        assert_eq!(slam.node_poses()[0], before);
     }
 
     #[test]

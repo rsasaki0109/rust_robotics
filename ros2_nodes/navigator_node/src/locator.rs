@@ -54,6 +54,7 @@ enum Way {
     Waiting,
     Making {
         explorer: Box<Explorer>,
+        /// Where the map goes.
         file: String,
         sent: f64,
         written: f64,
@@ -147,7 +148,7 @@ impl Node {
 
     /// Somebody says where it is.
     fn on_pose(&mut self, msg: &geometry_msgs::msg::PoseWithCovarianceStamped) {
-        if let Way::Making { .. } = self.way {
+        if matches!(&self.way, Way::Making { explorer, .. } if explorer.is_on_map()) {
             pr_warn!(self.logger, "ignoring a pose: the map is being made");
         } else if let Some(pose) = planar(&msg.pose.pose) {
             self.told = Some(pose);
@@ -156,12 +157,23 @@ impl Node {
     }
 
     fn place(&mut self) {
-        let (Way::Knowing(locator), Some(now)) = (&mut self.way, self.odometry.latest()) else {
+        let Some(now) = self.odometry.latest() else {
             return;
         };
-        if let Some(pose) = self.told.take() {
-            pr_info!(self.logger, "told to be at ({:.2}, {:.2})", pose.x, pose.y);
-            locator.place(pose, now.pose);
+        let ready = match &self.way {
+            Way::Waiting => false,
+            // It has to have seen something first.
+            Way::Making { explorer, .. } => !explorer.trail().is_empty(),
+            Way::Knowing(_) => true,
+        };
+        let Some(pose) = self.told.take_if(|_| ready) else {
+            return;
+        };
+        pr_info!(self.logger, "told to be at ({:.2}, {:.2})", pose.x, pose.y);
+        match &mut self.way {
+            Way::Waiting => {}
+            Way::Making { explorer, .. } => explorer.place(pose, now.pose),
+            Way::Knowing(locator) => locator.place(pose, now.pose),
         }
     }
 
@@ -318,7 +330,10 @@ impl Node {
                         }
                     }
                 }
-                "Mapping".to_string()
+                match explorer.is_on_map() {
+                    true => "Mapping".to_string(),
+                    false => "Searching".to_string(),
+                }
             }
             Way::Knowing(locator) => locator.status().to_string(),
         };
@@ -398,6 +413,13 @@ impl Node {
 
     fn close(&mut self) {
         if let Way::Making { explorer, file, .. } = &mut self.way {
+            if !explorer.is_on_map() {
+                pr_warn!(
+                    self.logger,
+                    "the robot was not found on the map, so there is no {}",
+                    file
+                );
+            }
             if let (Some(_), Some(o)) = (explorer.pose(), self.odometry.latest()) {
                 // Also what is still to be corrected.
                 for _ in 0..2000 {
@@ -436,23 +458,47 @@ fn main() -> Result<(), DynError> {
         true => Some(MapFile::read(&file)?),
         false => None,
     };
-    let making = own.is_none() && !file.is_empty();
+    // Going on with a map: where the new one goes.
+    let new = text("NAVIGATOR_NEW_MAP", "");
+    if !new.is_empty() {
+        if own.is_none() {
+            return Err(
+                "NAVIGATOR_NEW_MAP goes on with the map of NAVIGATOR_MAP, which is not there"
+                    .into(),
+            );
+        }
+        for path in [Path::new(&new), &Path::new(&new).with_extension("pgm")] {
+            if path.exists() {
+                return Err(format!(
+                    "{} is there already, and is not overwritten: go on with it (NAVIGATOR_MAP), or give the new map another name",
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
+    let making = !new.is_empty() || (own.is_none() && !file.is_empty());
+    let out = if new.is_empty() { &file } else { &new };
     let way = match making {
         false => Way::Waiting,
         true => {
-            let folder = Path::new(&file)
+            let folder = Path::new(out)
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty());
             if folder.is_some_and(|f| !f.is_dir()) {
-                return Err(format!("there is no folder for {file}").into());
+                return Err(format!("there is no folder for {out}").into());
             }
             let d = ExplorerConfig::default();
+            let config = ExplorerConfig {
+                range: number("NAVIGATOR_EXPLORE_RANGE", d.range)?,
+                ..d
+            };
             Way::Making {
-                explorer: Box::new(Explorer::new(ExplorerConfig {
-                    range: number("NAVIGATOR_EXPLORE_RANGE", d.range)?,
-                    ..d
-                })?),
-                file: file.clone(),
+                explorer: Box::new(match &own {
+                    Some(map) => Explorer::going_on(config, &map.map())?,
+                    None => Explorer::new(config)?,
+                }),
+                file: out.clone(),
                 sent: f64::NEG_INFINITY,
                 written: f64::NEG_INFINITY,
             }
@@ -495,7 +541,15 @@ fn main() -> Result<(), DynError> {
     if let Some(map) = &own {
         let mut node = state.borrow_mut();
         pr_info!(node.logger, "the map is {}", file);
-        node.know(&map.map());
+        if making {
+            pr_info!(
+                node.logger,
+                "it is gone on with; the new map goes to {} and is complete once this node is stopped",
+                new
+            );
+        } else {
+            node.know(&map.map());
+        }
         let time = if use_sim_time { 0.0 } else { time_of_day()? };
         if let Some(maps) = &node.maps {
             maps.send(&map_message(map, &node.frames.0, time)?)?;

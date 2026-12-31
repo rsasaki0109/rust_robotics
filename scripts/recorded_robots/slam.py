@@ -116,15 +116,17 @@ def read_log(path):
 
 
 def ours(log, out, *how):
-    """how: map RANGE, or localize MAP X Y YAW"""
-    args = ["map", log, out + ".yaml", how[1]] if how[0] == "map" else ["localize", log, *how[1:]]
+    """how: map RANGE, go_on RANGE MAP, or localize MAP X Y YAW"""
+    args = ["localize", log, *how[1:]] if how[0] == "localize" else [how[0], log, out + ".yaml", *how[1:]]
     done = subprocess.run([TOOL, *map(str, args)], capture_output=True, text=True, check=True)
     Path(out + ".poses").write_text(done.stdout)
     return float(done.stderr.split()[2])
 
 
 def theirs(log, out, *how):
-    """Runs in a process of its own, for the domain."""
+    """how: map RANGE, go_on RANGE GRAPH X Y YAW sync|lifelong, or localize MAP X Y YAW. The
+    graph is what SLAM Toolbox keeps of its own map: OUT.graph. Runs in a process of its own,
+    for the domain."""
     import rclpy
     import yaml
     from geometry_msgs.msg import TransformStamped
@@ -164,10 +166,14 @@ def theirs(log, out, *how):
     stamp = lambda t: Time(nanoseconds=round(t * 1e9)).to_msg()
     text = open(out + ".ros.txt", "w")
     share = "/opt/ros/jazzy/share/"
-    if how[0] == "map":
-        config = yaml.safe_load(open(share + "slam_toolbox/config/mapper_params_online_sync.yaml"))
+    if how[0] != "localize":
+        kind = how[6] if how[0] == "go_on" else "sync"
+        file = {"sync": "online_sync", "lifelong": "lifelong"}[kind]
+        config = yaml.safe_load(open(share + f"slam_toolbox/config/mapper_params_{file}.yaml"))
         config["slam_toolbox"]["ros__parameters"].update(use_sim_time=True, max_laser_range=float(how[1]))
-        run = ["slam_toolbox", "sync_slam_toolbox_node"]
+        if how[0] == "go_on":
+            config["slam_toolbox"]["ros__parameters"].update(map_file_name=how[2], map_start_pose=[*map(float, how[3:6])])
+        run = ["slam_toolbox", f"{kind}_slam_toolbox_node"]
         name = "slam_toolbox"
     else:
         config = {"amcl": yaml.safe_load(open(share + "nav2_bringup/params/nav2_params.yaml"))["amcl"]}
@@ -212,12 +218,14 @@ def theirs(log, out, *how):
             if state["on_map"]:
                 poses.append((v[0], *times(state["on_map"], v[1:4])))
         used = sum(cpu(p.pid) for p in groups)
-        if how[0] == "map":
+        if how[0] != "localize":
             end = time.monotonic() + 12
             while time.monotonic() < end:
                 clock.publish(Clock(clock=stamp(lines[-1][0] + 13 - (end - time.monotonic()))))
                 rclpy.spin_once(node, timeout_sec=0.02)
             write_map(state["map"], out)
+            keep = [sys.executable, "-c", SERIALIZE, os.path.abspath(out) + ".graph"]
+            subprocess.run(keep, stdout=text, stderr=text, timeout=60)
     finally:
         for p in groups:
             p.send_signal(signal.SIGINT)
@@ -238,6 +246,16 @@ assert to.wait_for_service(20)
 for k in (1, 3):
     r = ChangeState.Request(); r.transition.id = k; f = to.call_async(r); rclpy.spin_until_future_complete(node, f, timeout_sec=20)
     print(k, f.result())
+"""
+
+
+SERIALIZE = """
+import sys, rclpy
+from slam_toolbox.srv import SerializePoseGraph
+rclpy.init(); node = rclpy.create_node('keeper'); to = node.create_client(SerializePoseGraph, '/slam_toolbox/serialize_map')
+assert to.wait_for_service(20)
+f = to.call_async(SerializePoseGraph.Request(filename=sys.argv[1])); rclpy.spin_until_future_complete(node, f, timeout_sec=30)
+print(f.result())
 """
 
 

@@ -41,6 +41,7 @@ pub use files::real_path;
 pub mod ik;
 pub mod load;
 pub mod mesh;
+pub mod mobile;
 pub mod moveit;
 pub mod moveit_check;
 pub mod pick_place;

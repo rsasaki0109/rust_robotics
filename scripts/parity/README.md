@@ -148,6 +148,21 @@ python3 scripts/parity/locate_bench.py place amcl 6 1 /tmp/place_amcl     # or o
 One takes about five minutes. Run one at a time: Nav2 gives up a goal when one of its servers is 20 ms late. The script
 sends such a goal again, up to three times; `again` counts that.
 
+## Going on with a map after the furniture was moved
+
+A first drive maps one half of a simulated office. Then the furniture is put elsewhere, and a second drive goes
+through all of it, past people in the corridors. Ours goes on with the picture of its first map and has to find the
+robot on it; SLAM Toolbox goes on with its own pose graph and is given the exact pose, with its usual settings and with
+those for "lifelong" mapping. Both get the same scans and odometry, in real time.
+
+```bash
+source /opt/ros/jazzy/setup.bash   # with slam_toolbox
+cargo build --release -p rust_robotics --example go_on_bench --example recorded_drive
+python3 scripts/parity/go_on_bench.py /tmp/go_on           # 20 minutes; --ours runs only ours again
+```
+
+[What came of it](../../docs/nav2_parity.md#a-map-that-is-no-longer-right).
+
 ## Gazebo
 
 `gazebo/drive.py` starts a headless simulation of Nav2's TurtleBot3 sandbox,

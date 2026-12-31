@@ -6,6 +6,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-rust_robotics = { path = "../../../crates/rust_robotics", default-features = false, features = ["planning", "control"] }
+rust_robotics = { path = "../../../crates/rust_robotics", default-features = false, features = ["planning", "control", "manipulation"] }
+nalgebra = "0.33"
 
 [workspace]

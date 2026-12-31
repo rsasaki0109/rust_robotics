@@ -80,7 +80,13 @@ impl Floor {
     /// Rooms on both sides of a corridor that goes round a block of two rows of
     /// `rooms` rooms, with furniture. Also where a robot may start.
     pub fn office(seed: u64, rooms: usize) -> (Self, Pose2D) {
+        Self::office_later(seed, rooms, None)
+    }
+
+    /// The same office after the furniture was put elsewhere, in one way or another.
+    pub fn office_later(seed: u64, rooms: usize, moved: Option<u64>) -> (Self, Pose2D) {
         let mut dice = Dice::new(seed);
+        let mut movers = moved.map(|m| Dice::new(seed ^ (m + 1) << 20));
         // Rows of rooms: below, two in the middle, above. Corridors between.
         let (deep, hall) = (4.5, 1.8);
         let wide = 4.5;
@@ -109,8 +115,12 @@ impl Floor {
                 }
                 // A desk or cupboard away from the door.
                 let far = if side > 0.0 { y + 0.8 } else { y + deep - 1.6 };
-                let x = dice.between(a + 0.9, b - 2.1);
-                let long = dice.between(0.6, 1.2);
+                let mut x = dice.between(a + 0.9, b - 2.1);
+                let mut long = dice.between(0.6, 1.2);
+                if let Some(movers) = &mut movers {
+                    x = movers.between(a + 0.9, b - 2.1);
+                    long = movers.between(0.6, 1.2);
+                }
                 blocks.push([x, far, x + long, far + 0.7]);
                 let front = if side > 0.0 { far + 0.6 } else { far + 0.1 };
                 desks.push(Point2D::new(x + 0.5 * long, front));

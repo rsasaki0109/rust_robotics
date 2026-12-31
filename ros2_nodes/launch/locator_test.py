@@ -6,11 +6,13 @@
     python3 ros2_nodes/launch/locator_test.py
 
 The robot is the one of navigator_explore_test.py: its wheels slip, and its laser hangs upside down. In
-about two minutes, by locator.launch.py:
+about three minutes, by locator.launch.py:
 
 - map: there is none yet. The robot is driven through three rooms, and the map shows them
 - place: a new start in another room. Nobody says where the robot is; it is found on the way, is carried
   off to another room, and is found again
+- mend: the map lacks a room and shows a shelf that is not there. It is gone on with while the robot is
+  driven: the new one is right, and the old one stays as it was. A new map that is there is not overwritten
 - server: the map comes from a map server, and somebody says where the robot is
 """
 
@@ -23,11 +25,14 @@ import sys
 import tempfile
 import time
 
+import numpy as np
+
 import navigator_explore_test as made_up
 
 LAUNCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "locator.launch.py")
 ROUND = [(2.5, 1.2), (3.2, 1.2), (5.0, 1.3), (6.75, 1.3), (6.75, 3.5), (7.0, 3.8), (6.75, 3.3), (6.75, 1.3),
          (4.6, 1.3), (3.0, 1.3), (3.0, 4.0), (1.2, 4.2)]
+SHELF = (2.4, 2.9, 3.2, 3.3)
 
 
 class Robot(made_up.Robot):
@@ -76,17 +81,47 @@ class Robot(made_up.Robot):
         return there
 
 
+def spoil(map_file, to):
+    """The map without the room at the upper right, and with a shelf where there is none."""
+    cells, origin, res = made_up.read_map(map_file)
+    cells = cells.copy()
+
+    def part(x0, y0, x1, y1):
+        i = [round((x - made_up.START[0] - origin[0]) / res) for x in (x0, x1)]
+        j = [round((y - made_up.START[1] - origin[1]) / res) for y in (y0, y1)]
+        return slice(max(j[0], 0), j[1]), slice(max(i[0], 0), i[1])
+
+    cells[part(4.1, 2.65, 9.0, 6.0)] = -1
+    cells[part(*SHELF)] = 100
+    grey = np.where(cells < 0, 205, np.where(cells > 50, 0, 254)).astype(np.uint8)
+    with open(to + ".pgm", "wb") as f:
+        f.write(f"P5\n{cells.shape[1]} {cells.shape[0]}\n255\n".encode() + grey[::-1].tobytes())
+    with open(to + ".yaml", "w") as f:
+        f.write(f"image: {os.path.basename(to)}.pgm\nresolution: {res}\norigin: [{origin[0]}, {origin[1]}, 0.0]\n"
+                "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n")
+    return part
+
+
+def bytes_of(name):
+    return [open(name + end, "rb").read() for end in (".yaml", ".pgm")]
+
+
 def run(case, folder):
     import rclpy
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("NAVIGATOR_")}
     map_file = os.path.join(folder, "flat.yaml")
+    old, new = os.path.join(folder, "old"), os.path.join(folder, "new")
+    if case == "mend":
+        spoil(map_file, old)
+        before = bytes_of(old)
+    maps = {"server": [], "mend": [f"map:={old}.yaml", f"new_map:={new}.yaml"]}.get(case, [f"map:={map_file}"])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NAVIGATOR_")}
     rclpy.init()
     node = rclpy.create_node("made_up_robot")
-    robot = Robot(node, made_up.START if case == "map" else (6.6, 3.6, 2.0))
+    robot = Robot(node, made_up.START if case in ("map", "mend") else (6.6, 3.6, 2.0))
     log = open(os.path.join(folder, case + ".log"), "w+")
     command = [sys.executable, shutil.which("ros2"), "launch", LAUNCH]
-    process = subprocess.Popen(command + ([] if case == "server" else [f"map:={map_file}"]), env=env, stdout=log,
+    process = subprocess.Popen(command + maps, env=env, stdout=log,
                                stderr=subprocess.STDOUT, start_new_session=True)
 
     def until(condition, limit, what):
@@ -109,6 +144,13 @@ def run(case, folder):
                               robot.true[1] - made_up.START[1] - robot.told[1])
             assert status() == "Mapping", status()
             worst, said = max(robot.off), f"the odometry was off by {told:.2f} m"
+        elif case == "mend":
+            until(lambda: status() in ("Searching", "Mapping"), 20, "status")
+            drive(ROUND[:3])
+            assert status() == "Mapping", status()
+            robot.off.clear()
+            drive(ROUND[3:])
+            worst, said = max(robot.off), "the map was mended"
         elif case == "place":
             until(lambda: "Searching" in status(), 20, "status")
             drive([(6.75, 3.3), (6.75, 1.3), (5.0, 1.3)])
@@ -154,6 +196,14 @@ def run(case, folder):
         process.wait(15)
         if case == "map":
             made_up.check_map(map_file)
+        if case == "mend":
+            made_up.check_map(new + ".yaml")
+            cells, _, _ = made_up.read_map(new + ".yaml")
+            left = (cells[spoil(new + ".yaml", os.path.join(folder, "scratch"))(*SHELF)] > 50).mean()
+            assert left < 0.02, f"{left:.0%} of the shelf that is gone is still on the map"
+            assert bytes_of(old) == before, "the old map has changed"
+            again = subprocess.run(command + maps, env=env, capture_output=True, text=True, timeout=30)
+            assert "is not overwritten" in again.stdout + again.stderr, again.stdout + again.stderr
         return f"{said}; pose off by {worst:.2f} m at most"
     except BaseException:
         log.seek(0)
@@ -169,7 +219,7 @@ def run(case, folder):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="locator_test_") as folder:
-        for case in ("map", "place", "server"):
+        for case in ("map", "place", "mend", "server"):
             print(f"{case}:", run(case, folder), flush=True)
 
 

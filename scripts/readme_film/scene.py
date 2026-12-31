@@ -1,15 +1,15 @@
 """Draws the pictures of the film at the top of README.md with Blender's Cycles:
 
-    python scene.py ASSETS MOTION FOLDER [--size 960x540] [--samples 20] [--frames 0:203:1]
+    python scene.py ASSETS MOTION FOLDER [--size 960x540] [--samples 20] [--frames 0:300:1]
 
 ASSETS has a folder for each material from ambientCG (CC0) that `make.py` names, MOTION is what
-`motion` writes. The drive, the ways, and the room below the sign are from there; the rest here
-is only looks. Needs `pip install bpy==5.3.1`.
+`motion` writes: where the body, the feet, the joints of the arm, the doors and the box are, and
+the walls of the building. The rest here is only looks. Needs `pip install bpy==5.3.1`.
 """
 import argparse, json, math, os, random, time
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 args = argparse.ArgumentParser()
 args.add_argument('assets'); args.add_argument('motion'); args.add_argument('folder')
@@ -22,8 +22,8 @@ FPS = 15
 random.seed(4)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
-STOREY, RAMP, EDGE, L, D, TOP = 2.5, 14.2, 8.0, 25.0, 12.0, 6.6
-FALL = STOREY / RAMP
+STOREY, EDGE, L, D, TOP = 2.5, 8.0, 25.0, 12.0, 6.6
+BLOCKS = {name: (a, b) for name, a, b in MOTION['blocks']}
 
 def tex(name, size=2.0, tint=None, rough=None, bump=0.6, dirt=0.0, own=False, metal=0.0):
     m = bpy.data.materials.new(name); m.use_nodes = True
@@ -77,6 +77,7 @@ LOWER = tex('PaintedPlaster017', 2.6, (.16,.25,.30), (.8,0), 1, dirt=.2)
 ROOF = tex('CorrugatedSteel005', 2.5, (.8,.82,.85), (1,.1), .5, metal=.6)
 BOX = [tex('Cardboard004', 1.1, t, (1,0), .6, own=True) for t in ((1,1,1),(.86,.8,.74),(1.05,.96,.86))]
 WOOD = tex('Planks037A', 1.6, (1.9,1.6,1.25), (1,0), 1, own=True)
+METAL = plain('metal',(.62,.64,.66),.28,1)
 STEEL = plain('steel', (.32,.33,.35), .38, .9)
 BLUE = plain('rackblue', (.02,.09,.28), .42, 0, .2)
 ORANGE = plain('rackorange', (.72,.16,.015), .42, 0, .2)
@@ -103,7 +104,6 @@ def rod(a, b, r, m, n=16):
     o = bpy.context.object; o.rotation_mode = 'QUATERNION'; o.rotation_quaternion = d.to_track_quat('Z', 'Y')
     o.data.materials.append(m); o.data.polygons.foreach_set('use_smooth', [True]*len(o.data.polygons))
     o.modifiers.new('s','EDGE_SPLIT'); return o
-def ramp_z(x): return STOREY*(1-(x-EDGE)/RAMP)
 
 # The shell, with skylights in the roof.
 block((-.2,-.2,-.2),(L+.2,D+.2,0), FLOOR)
@@ -122,23 +122,70 @@ for x in (2.5,7.5,12.5,17.5,22.5):  # trusses
 block((0,0,STOREY-.2),(EDGE,D,STOREY), SLAB)
 block((EDGE-.02,0,STOREY-.24),(EDGE+.03,D,STOREY-.02), STEEL)
 for y in (.35,3.35,8.65,11.65): block((EDGE-.32,y-.1,0),(EDGE-.12,y+.1,STOREY-.2), STEEL, .01)
-for (y0,y1,z0,z1) in ((0,5.4,0,2.3),(6.6,D,0,2.3),(3.4,8.6,STOREY,5.0)): block((5,y0,z0),(5.15,y1,z1), WALL)
-# Ramps.
-for y0, y1 in ((1,3),(9,11)):
-    e = EDGE + RAMP
-    v = [(EDGE,y0,STOREY),(e,y0,0),(e,y1,0),(EDGE,y1,STOREY),(EDGE,y0,STOREY-.2),(e-.2/FALL,y0,0),(e-.2/FALL,y1,0),(EDGE,y1,STOREY-.2)]
-    mesh('ramp', v, [(0,1,2,3),(7,6,5,4),(0,4,5,1),(2,6,7,3),(0,3,7,4),(1,5,6,2)], SLAB)
-    for y in (y0+.05,y1-.12):
-        v = [(EDGE,y,STOREY+.004),(e,y,.004),(e,y+.07,.004),(EDGE,y+.07,STOREY+.004)]; mesh('line', v, [(0,1,2,3)], YELLOW)
-    for y in (y0-.03,y1+.03):   # railing beside the ramp
-        for k in range(11):
-            x = EDGE + 1.18*k; rod((x,y,ramp_z(x)-.15),(x,y,ramp_z(x)+1.0),.02,YELLOW)
-        for h in (1.0,.52): rod((EDGE,y,STOREY+h),(EDGE+11.8,y,ramp_z(EDGE+11.8)+h),.02,YELLOW)
-    for k in range(3): block((EDGE+3.2*k+3,y0+.1,0),(EDGE+3.2*k+3.14,y0+.24,ramp_z(EDGE+3.2*k+3.14)-.2), STEEL); block((EDGE+3.2*k+3,y1-.24,0),(EDGE+3.2*k+3.14,y1-.1,ramp_z(EDGE+3.2*k+3.14)-.2), STEEL)
-for y0, y1 in ((0,1),(3,9),(11,12)):   # and along the edge above
+for y0, y1 in ((0,5.4),(6.6,D)): block((5,y0,0),(5.15,y1,2.3), WALL)
+# The stairs, with a yellow edge on each step, and railings.
+steps = [BLOCKS[str(k)] for k in range(1,99) if str(k) in BLOCKS]
+Y0, Y1 = steps[0][0][1], steps[0][1][1]
+for a, b in steps:
+    block(a, b, SLAB); block((b[0]-.045,a[1]+.02,b[2]-.001),(b[0]+.003,b[1]-.02,b[2]+.003), YELLOW)
+foot, slope = steps[0][1], (steps[-1][1][2]-steps[0][1][2])/(steps[0][1][0]-steps[-1][1][0])
+def stair_z(x): return foot[2]+(foot[0]-x)*slope
+for y in (Y0-.04,Y1+.04):
+    for k in range(8): x = EDGE+.02+(foot[0]-.1-EDGE)*k/7; rod((x,y,stair_z(x)-.25),(x,y,stair_z(x)+.95),.018,STEEL)
+    for h, r, m in ((.95,.024,WOOD),(.5,.012,STEEL),(.2,.012,STEEL)): rod((EDGE,y,stair_z(EDGE)+h),(foot[0]-.05,y,stair_z(foot[0]-.05)+h),r,m)
+S0, S1 = BLOCKS['shaft, south'][0][1], BLOCKS['shaft, north'][1][1]
+for y0, y1 in ((0,S0),(S1,Y0),(Y1,D)):   # and along the edge above
     n = max(1, round((y1-y0)/1.2))
-    for k in range(n+1): y = y0+(y1-y0)*k/n; rod((EDGE-.06,y,STOREY),(EDGE-.06,y,STOREY+1.05),.02,YELLOW)
-    for h in (1.05,.55): rod((EDGE-.06,y0,STOREY+h),(EDGE-.06,y1,STOREY+h),.02,YELLOW)
+    for k in range(n+1): y = y0+(y1-y0)*k/n; rod((EDGE-.06,y,STOREY),(EDGE-.06,y,STOREY+1.05),.018,STEEL)
+    for h, r, m in ((1.05,.024,WOOD),(.7,.012,STEEL),(.35,.012,STEEL)): rod((EDGE-.06,y0,STOREY+h),(EDGE-.06,y1,STOREY+h),r,m)
+# The room upstairs.
+for name in ('room, south','room, north','room, above'): block(*BLOCKS[name], WALL)
+FRAME = plain('frame',(.06,.075,.09),.4,.1)
+(xa,_,_), (xb,_,_) = BLOCKS['room, above']; ya, yb = BLOCKS['room, south'][1][1], BLOCKS['room, north'][0][1]
+for a, b in (((ya-.06,STOREY),(ya+.012,STOREY+2.1)),((yb-.012,STOREY),(yb+.06,STOREY+2.1)),((ya-.06,STOREY+2.088),(yb+.06,STOREY+2.16))):
+    block((xa-.015,*a),(xb+.015,*b), FRAME, .004)
+def group(at):
+    o = bpy.data.objects.new('g', None); sc.collection.objects.link(o); o.location = at; return o
+def into(o, parent): o.location = o.location-parent.location; o.parent = parent; return o
+door, bar = BLOCKS['door'], BLOCKS['bar']
+HINGE = group((*MOTION['hinge'],0)); PANEL = plain('panel',(.05,.22,.27),.35,0,.3)
+into(block(*door, PANEL, .004), HINGE)
+into(block((door[0][0]-.004,door[0][1]+.2,STOREY+1.3),(door[1][0]+.004,door[1][1]-.2,STOREY+1.8), plain('pane',(.55,.75,.85),.08,0,1), .003), HINGE)
+mx, my = (bar[0][0]+bar[1][0])/2, (bar[0][1]+bar[1][1])/2
+into(rod((mx,my,bar[0][2]),(mx,my,bar[1][2]),.011,METAL), HINGE)
+for z in (bar[0][2]+.03,bar[1][2]-.03): into(rod((door[1][0],my,z),(mx,my,z),.008,METAL), HINGE)
+for name, m in (('table',WOOD),('bench',WOOD)):
+    a, b = BLOCKS[name]; block((a[0],a[1],b[2]-.04),b, m, .006)
+    for x in (a[0]+.05,b[0]-.05):
+        for y in (a[1]+.05,b[1]-.05): block((x-.025,y-.025,a[2]),(x+.025,y+.025,b[2]-.04), FRAME, .003)
+    if name == 'bench': block((a[0]+.02,a[1]+.02,b[2]),(b[0]-.02,b[1]-.02,b[2]+.0005), plain('mat',(.03,.16,.13),.7))
+# The lift: a shaft of glass on a frame, a cabin with light in it, and doors on both storeys.
+pane = plain('shaft glass',(.8,.93,.95),.02); t = pane.node_tree; mix = t.nodes.new('ShaderNodeMixShader'); clear = t.nodes.new('ShaderNodeBsdfTransparent')
+clear.inputs[0].default_value = (.95,.985,.98,1); mix.inputs[0].default_value = .035
+t.links.new(clear.outputs[0], mix.inputs[1]); t.links.new(t.nodes['Principled BSDF'].outputs[0], mix.inputs[2]); t.links.new(mix.outputs[0], t.nodes['Material Output'].inputs[0])
+for name, (a, b) in BLOCKS.items():
+    if not name.startswith('shaft'): continue
+    if name in ('shaft, south','shaft, north','shaft, back below','shaft, front above'):
+        k = 1 if 'th' in name[-2:] else 0; c = (a[k]+b[k])/2; a, b = list(a), list(b); a[k], b[k] = c-.008, c+.008; block(a, b, pane)
+    else: block(a, b, STEEL, .004)
+SX = BLOCKS['shaft, north'][1][0]
+for x in (EDGE+.05,SX-.05):
+    for y in (S0+.05,S1-.05): block((x-.05,y-.05,0),(x+.05,y+.05,5.0), STEEL, .006)
+for z in (2.12,STOREY+.02,4.95):
+    for y in (S0+.05,S1-.05): block((EDGE,y-.05,z-.05),(SX,y+.05,z+.05), STEEL, .006)
+    if z != 2.12: block((SX-.1,S0,z-.05),(SX,S1,z+.05), STEEL, .006)
+CABIN = group((0,0,0)); LIT = plain('cabin light',(1,.95,.88),.5,glow=9)
+for o in (block((EDGE+.02,S0+.12,-.1),(SX-.02,S1-.12,-.002), STEEL, .004), block((EDGE+.12,S0+.12,2.1),(SX-.12,S1-.12,2.16), STEEL, .004),
+          block((EDGE+.35,S0+.35,2.09),(SX-.35,S0+.45,2.099), LIT), block((EDGE+.35,S1-.45,2.09),(SX-.35,S1-.35,2.099), LIT)): o.parent = CABIN
+DOORS = []   # leaves of the doors: which storey, which way they slide
+d0, d1 = BLOCKS['shaft, left below'][1][1], BLOCKS['shaft, right below'][0][1]
+for n, (x, z) in enumerate(((SX-.06,0),(EDGE+.05,STOREY))):
+    for way, y0, y1 in ((-1,d0,(d0+d1)/2-.002),(1,(d0+d1)/2+.002,d1)):
+        DOORS.append((block((x-.012,y0,z+.005),(x+.012,y1,z+2.09), METAL, .003), n, way*(y1-y0-.04)))
+a, b = BLOCKS['button']; my, mz = (a[1]+b[1])/2, (a[2]+b[2])/2
+block((a[0]-.001,my-.06,mz-.11),(a[0]+.006,my+.06,mz+.11), BLACK, .004)
+BUTTON = rod((a[0],my,mz),(b[0],my,mz),.026,METAL,32); RING = rod((a[0],my,mz),(b[0]-.006,my,mz),.036,plain('ring',(.9,.95,1),.4,glow=.6),32)
+CALLED = plain('called',(1,.36,.03),.4,glow=16)
 
 def carton(x, y, z, w, d, h, turn):
     o = block((x-w/2,y-d/2,z),(x+w/2,y+d/2,z+h), random.choice(BOX), .006, turn)
@@ -171,96 +218,126 @@ def rack(x0, y0, x1, y1, levels):
             for y in (y0,y1): block((x0,y-.03,z-.12),(x1,y+.03,z), ORANGE, .004)
         n = round((x1-x0)/1.4)
         for k in range(n): load(x0+(k+.5)*(x1-x0)/n,(y0+y1)/2,z,random.choice((1,2,2)),fill=.6)
-# In the hall: racks, and pallets by the way, all as in `motion`.
-rack(14.2,5.0,17.0,6.0,[.02,1.7,3.2]); rack(10.8,5.0,13.6,6.0,[.02,1.7,3.2])
-for x, y, z, rows, turn, fill in ((19.6,7.4,0,2,0,.7),(18.2,7.5,0,2,.02,.5),(24.3,6.4,0,2,1.57,.6),
-                                  (2.0,2.2,STOREY,2,0,1),(3.3,10.4,STOREY,2,0,.5),(6.6,5.0,STOREY,2,1.57,.6)):
+# In the hall and by the walls, all of it out of the way.
+rack(14.2,5.0,17.0,6.0,[.02,1.7,3.2])
+for x, y, z, rows, turn, fill in ((19.6,7.4,0,2,0,.7),(18.2,7.5,0,2,.02,.5),(21.5,1.0,0,2,0,.5),(19.6,1.0,0,2,.02,.7),(6.3,11.2,STOREY,2,0,.5)):
     load(x,y,z,rows,turn,fill)
-# Lines on the floor.
-for a, b in (((9,3.55),(24,3.63)),((9,8.4),(19.5,8.48))): block((*a,.001),(*b,.004), YELLOW)
-# A low sign over the ramp, read from both sides.
-sx, sz = 14.5, ramp_z(14.5)+.42
-block((sx,.95,sz),(sx+.05,3.05,sz+.42), plain('sign',(.78,.05,.03),.35,0,.4), .01)
-for x, turn in ((sx+.056,math.pi/2),(sx-.006,-math.pi/2)):
-    bpy.ops.object.text_add(location=(x,2.0,sz+.21), rotation=(math.pi/2,0,turn)); t = bpy.context.object
-    t.data.body = 'MAX  0.4 m'; t.data.size = .3; t.data.align_x = 'CENTER'; t.data.align_y = 'CENTER'; t.data.extrude = .001
-    t.data.materials.append(WRAP)
-for y in (1.2,2.8): rod((sx+.02,y,sz+.42),(sx+.02,y,TOP),.008,STEEL,8)
+for x, y, w, d, h, turn in ((1.06,5.42,.24,.3,.22,.1),(1.04,5.75,.2,.22,.3,-.05),(1.05,6.5,.26,.34,.2,.04)): carton(x,y,BLOCKS['table'][1][2],w,d,h,turn)
+for z in (STOREY+.02,STOREY+.6,STOREY+1.2):   # shelves in the room
+    block((.02,7.6,z),(.5,11.6,z+.03), WOOD, .003)
+    for k in range(7): carton(.26,7.95+.55*k,z+.03,.3,random.uniform(.25,.42),random.uniform(.2,.42),random.uniform(-.06,.06))
+for y in (7.6,8.93,10.26,11.57): block((.02,y-.02,STOREY),(.5,y+.02,STOREY+1.7), FRAME)
+for a, b in (((13,3.4),(24,3.48)),((16.4,8.3),(24,8.38))): block((*a,.001),(*b,.004), YELLOW)
 # Lamps.
 LAMP = plain('lamp',(1,.93,.82),.5,glow=14)
-for x in (10,15,20):
-    for y in (4.2,8.0):
+for x in (13.6,18,22):
+    for y in (3.6,9.9):
         block((x-.6,y-.07,TOP-.98),(x+.6,y+.07,TOP-.9), STEEL,.005); block((x-.57,y-.05,TOP-.985),(x+.57,y+.05,TOP-.98), LAMP)
 for y in (3,9): block((2.2,y-.05,STOREY-.25),(3.4,y+.05,STOREY-.21), LAMP)
 
-# The robot: 0.4 m wide, 0.5 m high.
+# The robot: four legs, 0.66 m long, and an arm of six joints on its back, as in
+# `DOG_WITH_ARM_URDF`. Where all of it is comes from `motion`.
+K = 1.3
+HIP, REACH, BONE, STAND = .26, .17, .245, .365   # where the legs begin, and how long and high they are
+FOOT = .026
+LEGS = [(sx,sy) for sx in (1,-1) for sy in (1,-1)]
+def empty(parent, at=(0,0,0)):
+    o = bpy.data.objects.new('joint', None); sc.collection.objects.link(o); o.parent = parent; o.location = at; return o
+def turned(profile, m, squash=1.0, n=48, up=False):
+    """Round a line down from its beginning: (radius, how far down)."""
+    way = 1 if up else -1
+    v = [(r*math.cos(2*math.pi*k/n),squash*r*math.sin(2*math.pi*k/n),way*h) for r,h in profile for k in range(n)]
+    f = [(i*n+(k+1)%n,i*n+k,(i+1)*n+k,(i+1)*n+(k+1)%n) for i in range(len(profile)-1) for k in range(n)]
+    f += [tuple(range(n)), tuple(reversed([(len(profile)-1)*n+k for k in range(n)]))]
+    if up: f = [q[::-1] for q in f]
+    o = mesh('turned', v, f, m, 0, True); o.modifiers.new('e','EDGE_SPLIT').split_angle = .7; return o
+def soft(o, r=.006, n=3): e = o.modifiers.new('b','BEVEL'); e.width = r; e.segments = n; return o
 def robot():
-    root = bpy.data.objects.new('robot', None); sc.collection.objects.link(root)
-    WHITE = plain('shell',(.78,.80,.82),.28,0,.6); DARK = plain('dark',(.02,.022,.026),.35,0,.3)
-    GLASS = plain('glass',(.01,.01,.012),.06,0,1); GLOW = plain('glow',(.03,.45,1),.3,glow=18); RUB = tex('Rubber004',.2,(.5,.5,.5),own=True)
-    parts = []
-    def turned(profile, m, n=96):
-        v = [(r*math.cos(2*math.pi*k/n),r*math.sin(2*math.pi*k/n),h) for r,h in profile for k in range(n)]
-        f = [(i*n+k,i*n+(k+1)%n,(i+1)*n+(k+1)%n,(i+1)*n+k) for i in range(len(profile)-1) for k in range(n)]
-        f += [tuple(range(n-1,-1,-1)), tuple((len(profile)-1)*n+k for k in range(n))]
-        o = mesh('turned', v, f, m, 0, True); o.modifiers.new('e','EDGE_SPLIT').split_angle = .6; parts.append(o); return o
-    turned([(.175,.045),(.195,.06),(.2,.09),(.2,.135)], DARK)
-    turned([(.196,.135),(.196,.149)], GLOW)
-    turned([(.2,.149),(.2,.30),(.197,.325),(.188,.345),(.172,.357),(.15,.36)], WHITE)
-    turned([(.12,.36),(.12,.372),(.062,.376),(.06,.40)], DARK)
-    turned([(.056,.40),(.058,.404),(.058,.452),(.056,.456)], GLASS)
-    turned([(.06,.456),(.06,.475),(.052,.486),(.03,.49)], DARK)
-    # Front window with cameras.
-    def arc(r, a0, a1, z0, z1, m, n=30):
-        v = []; 
-        for q in range(n+1):
-            a = a0+(a1-a0)*q/n; v += [(r*math.cos(a),r*math.sin(a),z0),(r*math.cos(a),r*math.sin(a),z1)]
-        o = mesh('arc', v, [(2*q,2*q+2,2*q+3,2*q+1) for q in range(n)], m, 0, True); parts.append(o)
-    arc(.2025,-.62,.62,.225,.305,GLASS); arc(.2025,math.pi-.45,math.pi+.45,.2,.3,DARK)
-    for a in (-.25,.25):
-        c = Vector((.2045*math.cos(a),.2045*math.sin(a),.265)); parts.append(rod(c, c*1.0+Vector((.006*math.cos(a),.006*math.sin(a),0)), .017, plain('lens',(.02,.03,.06),.05,.4,1)))
-    for s in (-1,1):
-        w = rod((0,s*.155,.075),(0,s*.192,.075),.075,RUB,48); w.modifiers.new('b','BEVEL').width = .006; parts.append(w)
-        parts.append(rod((0,s*.19,.075),(0,s*.196,.075),.035,STEEL,24))
-        parts.append(rod((s*.13,-.02,.03),(s*.13,.02,.03),.03,RUB,24))
-    for o in parts: o.parent = root
-    return root
-ROBOT = robot()
+    root = empty(None)
+    WHITE = plain('shell',(.80,.81,.82),.3,0,.6); DARK = plain('dark',(.018,.02,.024),.38,.2,.3); ACCENT = plain('accent',(.95,.30,.02),.35,0,.4)
+    GLASS = plain('glass',(.008,.008,.01),.06,0,1); GLOW = plain('glow',(.03,.45,1),.3,glow=14); RUB = tex('Rubber004',.2,(.5,.5,.5),own=True)
+    def hull(a, b, m, bevel, parent=root):
+        o = block(a, b, m, bevel); o.modifiers['b'].segments = 6; o.data.polygons.foreach_set('use_smooth',[True]*len(o.data.polygons)); o.parent = parent; return o
+    def across(x, y0, y1, z, r, m, parent=None):
+        o = soft(rod((x,y0,z),(x,y1,z),r,m,48)); o.parent = parent; return o
+    z = STAND
+    hull((-.31,-.106,z-.058),(.305,.106,z+.062), DARK, .036)
+    hull((-.285,-.114,z),(.275,.114,z+.085), WHITE, .034)
+    for s in (-1,1): hull((-.2,s*.1145-.0014,z+.018),(.17,s*.1145+.0014,z+.026), GLOW, .001)
+    # The head: a dark window with cameras, and a ring of light.
+    hull((.25,-.086,z-.03),(.335,.086,z+.066), WHITE, .03)
+    hull((.31,-.068,z-.012),(.341,.068,z+.05), GLASS, .014)
+    for s in (-1,1): rod((.334,s*.036,z+.022),(.3435,s*.036,z+.022),.014,plain('lens',(.02,.03,.06),.05,.4,1)).parent = root
+    hull((.3400,-.028,z-.002),(.3425,.028,z+.003), GLOW, .0008)
+    # The lidar at the back, below the arm.
+    for r, h0, h1, m in ((.046,z+.083,z+.098,DARK),(.042,z+.098,z+.142,GLASS),(.046,z+.142,z+.156,DARK),(.0425,z+.1,z+.1035,GLOW)):
+        rod((-.225,0,h0),(-.225,0,h1),r,m,64).parent = root
+    legs = []
+    for sx, sy in LEGS:
+        across(sx*HIP, sy*.1, sy*.146, z, .058, DARK, root)
+        # The thigh hangs from its hip, the shank from its knee.
+        long = lambda profile, q: [(r*K,h*q) for r, h in profile]
+        thigh = turned(long([(.020,-.040),(.036,-.030),(.044,-.012),(.045,.01),(.038,.05),(.030,.11),(.026,.155),(.025,.185),(.018,.206)],BONE/.185), WHITE, .62)
+        across(0,-.044,.044,0,.044,DARK,thigh); across(0,-.031,.031,-BONE,.027,DARK,thigh)
+        shank = turned(long([(.012,-.014),(.018,-.004),(.0185,.012),(.014,.06),(.011,.12),(.0105,(BONE-FOOT)*.185/BONE)],BONE/.185), DARK, .8)
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=FOOT, segments=32, ring_count=16, location=(0,0,-BONE)); ball = bpy.context.object
+        ball.data.materials.append(RUB); ball.data.polygons.foreach_set('use_smooth',[True]*len(ball.data.polygons)); ball.parent = shank
+        legs.append((thigh, shank))
+    # The arm, one joint on the other.
+    def up(profile, m, parent, squash=1.0): o = turned(profile, m, squash, up=True); o.parent = parent; return o
+    j1 = empty(root,(.24,0,.45)); up([(.05,-.004),(.052,.004),(.052,.03),(.044,.036),(.04,.05)], DARK, j1)
+    j2 = empty(j1,(0,0,.07)); across(0,-.05,.05,0,.04,DARK,j2); across(0,-.053,.053,0,.022,ACCENT,j2)
+    up([(.024,-.034),(.036,-.02),(.038,.0),(.034,.06),(.029,.2),(.028,.32),(.03,.36),(.024,.388)], WHITE, j2, .85)
+    j3 = empty(j2,(0,0,.36)); across(0,-.042,.042,0,.034,DARK,j3); across(0,-.045,.045,0,.018,ACCENT,j3)
+    up([(.02,-.03),(.03,-.018),(.031,.0),(.028,.06),(.025,.176)], WHITE, j3, .9)
+    j4 = empty(j3,(0,0,.18)); up([(.0262,-.004),(.0262,.004),(.025,.006),(.022,.09),(.02,.13)], DARK, j4)
+    j5 = empty(j4,(0,0,.15)); across(0,-.032,.032,0,.027,DARK,j5); across(0,-.034,.034,0,.013,ACCENT,j5)
+    j6 = empty(j5); up([(.02,0),(.024,.012),(.024,.034)], WHITE, j6); hull((-.045,-.024,.032),(.045,.024,.079), DARK, .008, j6)
+    hull((-.03,-.0246,.05),(.03,.0246,.056), GLOW, .0008, j6)
+    fingers = []
+    for s in (1,-1):
+        f = empty(j6); fingers.append((f,s)); hull(*[tuple(sorted(q)[n] for q in ((s*.0,s*.011),(-.012,.012),(.078,.14))) for n in (0,1)], METAL, .002, f)
+        hull(*[tuple(sorted(q)[n] for q in ((s*.0,s*.003),(-.0122,.0122),(.105,.1405))) for n in (0,1)], RUB, .001, f)
+    return root, legs, [(j1,2),(j2,1),(j3,1),(j4,2),(j5,1),(j6,2)], fingers
+ROBOT, PARTS, JOINTS, FINGERS = robot()
+size = MOTION['box']; THING = block([-v/2 for v in size],[v/2 for v in size], plain('thing',(.95,.30,.02),.4,0,.3), .006)
+for a, b in (((-.012,-size[1]/2-.0006,-size[2]/2-.0006),(.012,size[1]/2+.0006,size[2]/2+.0006)),): block(a, b, WRAP).parent = THING
+for o in (THING, ROBOT, *(o for p in PARTS for o in p)): o.rotation_mode = 'QUATERNION'
 
-# The way that it follows, on the ground.
-WAY = plain('way',(.02,.35,1),.4,glow=3.2); RED = plain('red',(1,.03,.015),.4,glow=5)
-way = mesh('way', [(0,0,-9),(1,0,-9),(0,1,-9)], [(0,1,2)], WAY)
-GAUGE = [block((sx+.02,1.12+q,sz-.012),(sx+.055,1.12+q+w,sz+.004), RED) for q, w in ((0,1.76),)]
-GAUGE += [rod((sx+.09,2.62,ramp_z(sx+.09)),(sx+.09,2.62,sz),.007,RED,12)]
-GAUGE += [block((sx+.05,2.62-.09,z-.005),(sx+.13,2.62+.09,z+.005), RED) for z in (ramp_z(sx+.09)+.008,)]
-def smooth(points):
-    out = []
-    for k in range(len(points)):
-        near = points[max(0,k-5):k+6]; out.append(Vector([sum(p[i] for p in near)/len(near) for i in range(3)]))
-    return out
-WAYS = [(w['step'], smooth(w['points'])) for w in MOTION['ways']]
-
-# Where the robot is at a time of the drive, between the steps.
-STEPS = MOTION['steps']; DT = STEPS[1][0]
-def at(t):
-    k = max(0, min(len(STEPS)-2, int(t/DT))); q = min(1, max(0, t/DT-k)); a, b = STEPS[k], STEPS[k+1]
-    turn = (b[4]-a[4]+math.pi) % (2*math.pi) - math.pi
-    return Vector([a[i]+q*(b[i]-a[i]) for i in (1,2,3)]), a[4]+q*turn, k
-def place(t, wide=1):
-    p, yaw, k = at(t)
-    n = Vector((FALL,0,1)).normalized() if EDGE < p.x < EDGE+RAMP and p.z > .01 else Vector((0,0,1))
-    x = Vector((math.cos(yaw),math.sin(yaw),0)); x = (x-n*x.dot(n)).normalized(); y = n.cross(x)
-    ROBOT.matrix_world = Matrix.Translation(p) @ Matrix((x,y,n)).transposed().to_4x4()
-    points = [w for s, w in WAYS if s <= k][-1]
-    near = min(range(len(points)), key=lambda i: (points[i]-p).length)
-    left = points[near+3:]
-    v, f = [], []
-    for i, q in enumerate(left):
-        d = left[min(i+1,len(left)-1)]-left[max(0,i-1)]; s = Vector((-d.y,d.x,0)).normalized()*.022*wide
-        up = Vector((0,0,.008)); v += [q-s+up, q+s+up]
-        if i: f.append((2*i-2,2*i-1,2*i+1,2*i))
-    way.data.clear_geometry(); way.data.from_pydata(v, [], f)
-    return p
+MOMENTS, DT = MOTION['moments'], MOTION['dt']
+def pose(v): return Matrix.Translation(v[:3]) @ Quaternion(v[3:]).to_matrix().to_4x4()
+def hang(o, a, b, side):
+    """Put a limb there: from a to b, with its axle along `side`."""
+    down = (a-b).normalized(); x = side.cross(down).normalized(); y = down.cross(x)
+    o.matrix_world = Matrix.Translation(a) @ Matrix((x,y,down)).transposed().to_4x4()
+def place(t):
+    """Everything as it is then, between two of the moments. The middle of the body."""
+    k = max(0,min(len(MOMENTS)-2,int(t/DT))); q = min(1,max(0,t/DT-k)); a, b = MOMENTS[k], MOMENTS[k+1]
+    mix = lambda name: [u+q*(v-u) for u, v in zip(a[name],b[name])]
+    def between(name):
+        r, s = Quaternion(a[name][3:]), Quaternion(b[name][3:]); return Matrix.Translation(mix(name)[:3]) @ r.slerp(s,q).to_matrix().to_4x4()
+    m = between('body'); ROBOT.matrix_world = m; THING.matrix_world = between('thing'); R = m.to_3x3(); x, y, n = (R.col[i] for i in range(3)); feet = mix('feet')
+    for i, ((sx,sy), (thigh, shank)) in enumerate(zip(LEGS, PARTS)):
+        hip = m @ Vector((sx*HIP,sy*REACH,STAND)); foot = Vector(feet[3*i:3*i+3])+Vector((0,0,FOOT)); d = foot-hip
+        long = min(d.length,1.995*BONE); d.normalize()
+        back = (-x-d*(-x).dot(d)).normalized(); knee = hip+d*long/2+back*math.sqrt(BONE**2-long**2/4)
+        side = back.cross(-d).normalized(); side = side if side.dot(y) > 0 else -side
+        hang(thigh, hip, knee, side); hang(shank, knee, hip+d*long, side)
+    for (j, axis), v in zip(JOINTS, mix('arm')): e = [0,0,0]; e[axis] = v; j.rotation_euler = e
+    finger, door, below, above, cabin = mix('rest')
+    for f, s in FINGERS: f.location = (s*finger,0,0)
+    HINGE.rotation_euler = (0,0,door); CABIN.location = (0,0,cabin)
+    for o, storey, way in DOORS: o.location.y = HOME_Y[o.name]+way*(below,above)[storey]
+    pressed = t > PRESSED and t < THERE
+    RING.data.materials[0] = CALLED if pressed else IDLE
+    return m.translation.copy()
+HOME_Y = {o.name: o.location.y for o, _, _ in DOORS}
+IDLE = RING.data.materials[0]
+def first(test): return DT*next(k for k, m in enumerate(MOMENTS) if test(m))
+def starts(what): return first(lambda m: m['what'] == what)
+# When the finger is on the button: when the arm is out furthest.
+PRESSED = first(lambda m: m['what'] == 'waits for the lift')-1.0
+THERE = first(lambda m: m['rest'][2] > 0)
 
 # Daylight through the skylights.
 w = bpy.data.worlds.new('w'); sc.world = w; w.use_nodes = True
@@ -272,25 +349,27 @@ for y in range(0,9,3):   # light portals make it converge
     o = bpy.data.objects.new('p', p); sc.collection.objects.link(o); o.location = (L/2,y+2.35,TOP-.01)
 
 cam = bpy.data.cameras.new('c'); co = bpy.data.objects.new('c', cam); sc.collection.objects.link(co); sc.camera = co
-BACK = MOTION['ways'][1]['step']*DT   # when it turns back
-END = STEPS[-1][0]
 def ease(q): q = min(1, max(0, q)); return q*q*(3-2*q)
-# Seconds of film, the time of the drive from and to, and the camera: where, at what, lens.
-def climb(q, p): return p+Vector((2.15,.62,.72)), p+Vector((-4.2,.62,.72)), 23
-def stopped(q, p): return Vector((17.0-.12*q,2.85,1.52)), Vector((14.55,1.98,1.36)), 21
-def round_(q, p):
-    e = ease(q); return Vector((24.4,11.55,5.6)), Vector((17.3-.9*e,5.2+.8*e,-.6+1.0*e)), 15.5
-def there(q, p): return Vector((5.45,7.35+.12*q,STOREY+.78)), Vector((10,8.15,STOREY-.12)), 18
-SHOTS = [(3.6,8.0,15.6,climb),(3.4,19.0,BACK+1.2,stopped),(4.4,BACK+1.2,END-9,round_),(2.4,END-7.2,END,there)]
+DOOR, TAKE = starts('opens the door'), starts('takes the box')
+DOWN = first(lambda m: m['what'] == 'brings it down' and m['body'][2] < STOREY-.02)
+BENCH = starts('puts it down'); END = DT*(len(MOMENTS)-1)
+# Seconds of film, the time of the motion from and to, and the camera: where, at what, lens.
+def call(q, p): return Vector((11.75-.1*q,3.75,1.12)), Vector((10.0,2.45,.72)), 26
+def ride(q, p): z = CABIN.location.z; return Vector((9.75-.2*q,5.75,1.0+.86*z)), Vector((8.7,2.0,.72+.98*z)), 33
+def door_(q, p): return Vector((7.25,7.1-.1*q,STOREY+1.4)), Vector((5.2,5.98,STOREY+.68)), 25
+def take(q, p): return Vector((3.0-.1*q,4.75,STOREY+1.1)), Vector((1.75,6.0,STOREY+.55)), 26
+def down(q, p): return Vector((max(p.x+2.35,11.2),10.45-.1*q,max(p.z+.12,.42))), p+Vector((.1,-.03,.36)), 26
+def put_(q, p): return Vector((13.75+.15*q,11.1,1.15)), Vector((14.85,9.35,.52)), 25
+SHOTS = [(3.4,starts('calls the lift')+.6,THERE+1.6,call),(3.2,THERE+5.5,THERE+18.5,ride),(3.4,DOOR+.6,DOOR+8.2,door_),
+         (3.0,TAKE+.3,TAKE+8.0,take),(4.6,DOWN-.5,DOWN+19,down),(2.8,BENCH+.6,END-3.5,put_)]
 def frame(k):
     t = k/FPS
     for long, a, b, view in SHOTS:
         if t < long-1e-6: break
         t -= long
-    q = t/long; p = place(a+q*(b-a), 2 if view is round_ else 1); eye, to, lens = view(q, p)
-    for o in GAUGE: o.hide_render = view is not stopped or q < .12
+    q = t/long; p = place(a+q*(b-a)); eye, to, lens = view(q, p)
     co.location = eye; co.rotation_euler = (to-eye).to_track_quat('-Z','Y').to_euler(); cam.lens = lens
-    cam.dof.use_dof = view in (climb, stopped, there); cam.dof.aperture_fstop = 4; cam.dof.focus_distance = (p-eye).length
+    cam.dof.use_dof = True; cam.dof.aperture_fstop = 4; cam.dof.focus_distance = (p+Vector((0,0,.4))-eye).length
 FRAMES = round(sum(s[0] for s in SHOTS)*FPS)
 
 sc.render.engine = 'CYCLES'; c = sc.cycles; c.device = 'CPU'; c.samples = args.samples; c.use_denoising = True; c.denoiser = 'OPENIMAGEDENOISE'
@@ -299,8 +378,8 @@ sc.render.resolution_x, sc.render.resolution_y = map(int, args.size.split('x'));
 sc.view_settings.view_transform = 'AgX'; sc.view_settings.look = 'AgX - Medium High Contrast'; sc.view_settings.exposure = .45
 sc.render.image_settings.file_format = 'PNG'
 os.makedirs(args.folder, exist_ok=True)
-# For the captions: pictures, and how much faster than the drive.
-json.dump([[round(s[0]*FPS), (s[2]-s[1])/s[0]] for s in SHOTS], open(args.folder+'/shots.json','w'))
+# For what is put over them: pictures, how much faster than the drive, and where in it they begin.
+json.dump([[round(s[0]*FPS), (s[2]-s[1])/s[0], s[1]] for s in SHOTS], open(args.folder+'/shots.json','w'))
 for k in range(FRAMES)[slice(*(int(n) if n else None for n in args.frames.split(':')))]:
     path = os.path.abspath(f'{args.folder}/{k:04d}.png')
     if os.path.exists(path): continue

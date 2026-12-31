@@ -25,6 +25,7 @@ import { checkScanMatching } from './scan_matching.mjs';
 import { checkSafetyLab } from './safety_lab.mjs';
 import { checkDwaLab } from './dwa_lab.mjs';
 import { checkExplore } from './explore.mjs';
+import { checkFetch } from './fetch.mjs';
 import { checkExplorationLab } from './exploration_lab.mjs';
 import { checkMappingLab } from './mapping_lab.mjs';
 import { checkDriveReplay } from './drive_replay.mjs';
@@ -120,6 +121,8 @@ const cases = [
   { name: 'dwa-lab-phone', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'dwa-lab-compact', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, viewport: { width: 900, height: 700 } },
   { name: 'dwa-lab-slow', query: 'tab=arena&arena_view=dwa&dwa_at=0', dwaLab: true, slowPaint: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
+  { name: 'fetch', query: 'tab=fetch', fetch: true },
+  { name: 'fetch-phone', query: 'tab=fetch', fetch: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'exploration-lab', query: 'tab=slam&slam_view=explore&explore_at=0', explorationLab: true },
   { name: 'exploration-lab-phone', query: 'tab=slam&slam_view=explore&explore_at=0', explorationLab: true, viewport: { width: 320, height: 740 }, touch: true, scale: 2 },
   { name: 'exploration-lab-compact', query: 'tab=slam&slam_view=explore&explore_at=0', explorationLab: true, viewport: { width: 900, height: 700 } },
@@ -312,6 +315,14 @@ for (const test of cases.filter(({ name }) => only.test(name))) {
       const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
       problems.push(`${test.name}: ${error.stack ?? error.message}`);
       problems.push(`Explore: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('finder'))))}`);
+    }
+  }
+  if (test.fetch) {
+    try { await checkFetch(page, base, shots, Boolean(test.touch)); }
+    catch (error) {
+      const d=await page.locator('canvas').evaluate((c)=>({...c.dataset}));
+      problems.push(`${test.name}: ${error.stack ?? error.message}`);
+      problems.push(`Fetch: ${JSON.stringify(Object.fromEntries(Object.entries(d).filter(([key])=>key.startsWith('fetch'))))}`);
     }
   }
   if (test.explorationLab) {

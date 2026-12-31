@@ -419,6 +419,15 @@ impl Locator {
         guesses.map(|g| compose(g.origin, odometry)).collect()
     }
 
+    /// How firmly the walls of the map hold this scan where the robot is taken to be:
+    /// see [`MapAligner::hold`].
+    #[cfg(feature = "slam")]
+    pub(super) fn hold(&self, scan: &Scan) -> nalgebra::Matrix2<f64> {
+        let origin = self.origin.unwrap_or(Pose2D::origin());
+        let sensor = compose(origin, scan.sensor);
+        self.aligner.hold(sensor, &thinned(&scan.hits))
+    }
+
     pub fn status(&self) -> LocatorStatus {
         match self.origin {
             None => LocatorStatus::Searching {

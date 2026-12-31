@@ -56,7 +56,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
-| AMCL, SLAM Toolbox | `navigation::locate::Locator`, `navigation::explore::Explorer::look_on` | under Nav2 as `locator_node`, see [below](#under-nav2-in-place-of-amcl-and-slam-toolbox) |
+| AMCL, SLAM Toolbox | `navigation::locate::Locator`, `navigation::explore::Explorer::{look_on, going_on}` | under Nav2 as `locator_node`, see [below](#under-nav2-in-place-of-amcl-and-slam-toolbox) |
 | — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
 | — (SLAM Toolbox, and exploration packages) | `navigation::explore::Explorer` | makes the map by itself, see [Without a map](#without-a-map) |
 | — | `navigation::memory::SpatialMemory`, `Navigator::set_doubts` | shut ways and things from one drive to the next, see [below](#what-it-remembers-from-one-drive-to-the-next); no direct Nav2 counterpart |
@@ -1296,6 +1296,39 @@ The numbers are how far off that pose was at each moment. Averages of the three,
   which Nav2 stood 33 cm beside its goal for 40 s, with the right pose; driven again, it did not.
 - Nothing was touched in any drive. No real robot has driven with it.
 
+### A map that is no longer right
+
+Shelves are moved, a wing is added, and the map stays as it was. AMCL can only drive on with it. SLAM Toolbox goes on
+with a map if its pose graph was saved beside the picture, and if somebody says where the robot is.
+`Explorer::going_on`, and [`locator_node` with `new_map:=`](ros2_integration.md#when-the-building-has-changed), take
+the picture alone, from whatever program, find the robot on it, and write a new map in the same coordinates.
+
+Three simulated offices, of which one half had been mapped. Then all desks and cupboards were moved, and the robot went
+through the whole office, past people in the corridors ([how](../scripts/parity/README.md#going-on-with-a-map-after-the-furniture-was-moved)).
+SLAM Toolbox 2.8.5 was given its pose graph and the exact pose at the start. Averages of the three:
+
+| | SLAM Toolbox | SLAM Toolbox, "lifelong" | RustRobotics |
+|---|---|---|---|
+| Where the robot is | told | told | found after 4 to 5 s |
+| Free ground that is on the new map | 94.2 % | 92.7 % | **97.4 %** |
+| Moved furniture that is gone from where it was | 96 % | 91 % | **99 %** |
+| Moved furniture that is drawn where it is, of all its sides | **53 %** | 51 % | 52 % |
+| Cells with something where nothing is, as traces of people | 76 | 810 | **5** |
+| Position off by, mean, at most | **4.2 cm, 9.6 cm** | 8.7 cm, 50 cm | 6.9 cm, 14.1 cm |
+| The same after laying the whole track on the truth, mean | 2.4 cm | 9.3 cm | **2.3 cm** |
+| CPU time for 6 minutes | 10.3 s | 12.3 s | **4.1 s** |
+
+- **SLAM Toolbox knew better where the robot was in the office.** The form of both maps is equally good, but ours lay 3 to
+  7 cm beside the true one. Some of that is from the first seconds of the first drive, when somebody walked
+  in front of the robot. Then the old map stays where it is, on purpose: goals and zones on it are to hold.
+- **About half of the sides of the furniture** is all that could be seen from the way; a map made anew shows as much.
+- Told to go on ten times, each time with the map from the last, the maps got no worse (3 offices).
+- **On records of a real robot** (the Pioneer above, in a hall that was rearranged between two of the days) it was found
+  in all of six tries, after at most 23 s, and was off by 2.4 to 6.8 cm by motion capture. The boxes that had been
+  taken away were gone from the map. On maps of other buildings it was not found in three of three tries, as it should be.
+- A new room may look like one that is on the map. As long as it is not sure it compares all that it has seen with both.
+- No real robot has done this under Nav2 yet.
+
 ## What it remembers from one drive to the next
 
 A map shows the walls. That the short way is blocked by a trolley on most days, or where
@@ -1383,10 +1416,36 @@ It gave up its way and looked for another in 20 of them. The ground was found in
 building in 15 ms.
 
 **Limits.** Not compared with Nav2 or any other 3D navigation, and not tried on a real
-robot. Wheels only: no stairs. The pose has to come from elsewhere,
+robot. Stairs are for [legs](#on-legs-stairs-lifts-and-doors) only. The pose has to come from elsewhere,
 in 3D, since scans are not aligned to the map here. A hole that the map does not show is
 not seen. The person walks at up to 0.75 m/s, faster than the robot, and never gives way;
 such a person is still met in some of the drives.
+
+### On legs: stairs, lifts and doors
+
+With a `max_step` of 6 cm or more, `SurfaceMap` takes steps for ground to walk on (give it cells of 5 cm or less).
+`planning::walker::Walker` then says where each foot goes, for two, four, six or any other number of legs: on the tread,
+off its edge, and still while it carries the robot. It gives the feet and the body; **to move the joints and to keep
+the balance is left to the walking controller of the robot.** `planning::storeys::route` compares the way on foot with
+the one by lift, also over several lifts, and takes what is sooner.
+
+```bash
+cargo run --release -p rust_robotics --example headless_stairs --features "planning,control"
+cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"
+```
+
+The second is the film at the top of the README, and [on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch) it is worked out while you watch, with what
+the cameras and the lidar see, the ways of body and hand, where each foot lands, and the speeds that were asked for and
+done beside it: a robot on four legs with an arm on its back goes to a lift, presses the
+button, rides up, opens a door, takes a box off a table and brings it down 15 steps to a bench. By its own estimate the
+lift was sooner on the way up, and the stairs on the way down. Arm and body are planned together, see
+[An arm on a base that moves](moveit_parity.md#an-arm-on-a-base-that-moves). A test goes through the 150 s once more
+and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs. The plans keep 2 cm
+away from things, as the feet carry the body a little askew.
+
+**Limits.** One made-up building in simulation, without physics: nothing slips, tips or is heavy. The pose was exact, and
+where lift, button, door and box are was known, not seen. The robot decides by times that you give it for the lift, and
+does not see people in it. Not tried on a real robot.
 
 ### Why there is no way
 
