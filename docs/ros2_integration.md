@@ -339,8 +339,7 @@ on the way, it stops Nav2 and fetches another. After 5 new tries (`tries`) it gi
 why each failed, in words such as `no valid path` instead of Nav2's number 208. What goes on is said on
 `/routine/status` too, as JSON.
 
-**With an arm**, `move_arm` is done by MoveIt. It can be in one file with `go_to`, though
-the two were only tried apart so far. It takes a state that the SRDF names,
+**With an arm**, `move_arm` is done by MoveIt. It takes a state that the SRDF names,
 joint values or a pose, and with `straight: true` goes there in a line:
 
 ```yaml
@@ -365,6 +364,28 @@ empty, and the box is taken from where it lies; if one place is taken, it goes t
 links of the hand come from the SRDF, which move_group is asked for. The speed is 0.1 of the limits if not given, as in MoveIt.
 Where the box is, for /tf and as an object of the planning scene, has to be told by who sees it.
 
+**With both**, a robot on wheels with an arm, one file tells Nav2 and MoveIt what to do:
+
+```yaml
+  - name: go to the box
+    do: {go_to: [-0.45, 0.0, 0.0], frame: box}                   # so far from where the box is now
+    or: [{name: go to the box from the right, go_to: [-0.42, -0.5, 0.85], frame: box}]
+    gives: box in reach
+  - name: go above the box
+    needs: box in reach
+    do: {move_arm: [0, 0, 0.24, 3.1416, 0, 0], frame: box}
+    or: [{name: with the hand turned, move_arm: [0, 0, 0.24, 3.1416, 0, 1.5708], frame: box}]
+    gives: above it
+```
+
+If the arm cannot take the box from where the robot stands, with the hand turned neither, the robot drives to another side of it
+and tries from there. If the box falls on the floor on the way, it is fetched from there.
+[`routine_mobile_example.yaml`](../ros2_nodes/launch/routine_mobile_example.yaml) is all of it. What such a robot needs besides:
+
+- a `virtual_joint` from `map` to the base in the SRDF, so that MoveIt knows where the robot is, and one URDF for both;
+- a smaller `xy_goal_tolerance` than the 0.25 m that Nav2 comes with, which is much for an arm: 0.1 was fine here;
+- tables that MoveIt knows as objects, and a laser or camera that shows Nav2 a box on the floor.
+
 - `go_to` is Nav2's `NavigateToPose`. Any other action, service or message works with its name and type; the beginning of
   `routine.py` lists all that can be in a file.
 - Give `within` to steps that drive: Nav2 may try for minutes to reach a place that something stands on.
@@ -372,10 +393,10 @@ Where the box is, for /tf and as an object of the planning scene, has to be told
   that has fallen silent is not believed any more.
 - It does not work out steps by itself, and does one at a time.
 
-How it does is measured [with the real Nav2](nav2_parity.md#errands-that-go-on-by-themselves) and
-[with the real MoveIt](moveit_parity.md#on-top-of-moveit).
+How it does is measured [with the real Nav2](nav2_parity.md#errands-that-go-on-by-themselves),
+[with the real MoveIt](moveit_parity.md#on-top-of-moveit) and [with both at once](nav2_parity.md#with-an-arm-on-it).
 [`routine_test.py`](../ros2_nodes/launch/routine_test.py) lets things go wrong for a made-up robot in half a minute; CI
-does so too, and holds it against 200 cases of `rust_robotics_core::routine`, whose rules it has. **Not tried on a real robot.**
+does so too, and holds it against 260 cases of `rust_robotics_core::routine`, whose rules it has. **Not tried on a real robot.**
 
 ### `path_planner_node`
 
