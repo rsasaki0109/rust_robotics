@@ -44,6 +44,7 @@ pub mod surface_map;
 pub mod tangent_bug;
 pub mod theta_star;
 pub mod traversal_risk_graph;
+pub mod walker;
 
 // Sampling-based planners
 pub mod batch_informed_rrt_star;

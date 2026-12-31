@@ -34,6 +34,7 @@ use ordered_float::OrderedFloat;
 use rust_robotics_core::{Point2D, Point3D, RoboticsError, RoboticsResult};
 
 mod file;
+mod footholds;
 mod why;
 pub use why::{Limit, MapFault, NoWay, Shortfall};
 
@@ -654,7 +655,7 @@ impl SurfaceMap {
 
     /// Slope along the heading `yaw` \[rad\], positive uphill.
     pub fn pitch(&self, id: SurfaceId, yaw: f64) -> f64 {
-        let (gx, gy) = self.gradient(id, |id, k| self.step(id, k) > 0.0, None);
+        let (gx, gy) = self.gradient(id, |id, k| self.is_step(id, k), None);
         (gx * yaw.cos() + gy * yaw.sin()).atan()
     }
 
@@ -946,6 +947,20 @@ impl SurfaceMap {
         }
     }
 
+    /// Whether the ground ends at a step there, and a new piece begins.
+    fn is_step(&self, id: SurfaceId, k: usize) -> bool {
+        /// Rises this much higher than any slope are no matter of how it goes on
+        /// \[m\]. Those that wheels take are lower, and so told by `step`.
+        const PLAIN: f64 = 0.06;
+        let n = self.next[id][k];
+        if n == NONE {
+            return false;
+        }
+        let far = [1.0, std::f64::consts::SQRT_2][k % 2] * self.config.resolution;
+        let own = (self.surfaces[n as usize].position.z - self.surfaces[id].position.z).abs();
+        own > self.config.max_slope.tan() * far + PLAIN || self.step(id, k) > 0.0
+    }
+
     /// Of a plane through the ground that the robot stands on, as far as the next
     /// step.
     fn gradient(
@@ -983,7 +998,7 @@ impl SurfaceMap {
 
     fn measure_slopes(&mut self) {
         let steps: Vec<u8> = (0..self.surfaces.len())
-            .map(|id| (0..8).fold(0, |all, k| all | u8::from(self.step(id, k) > 0.0) << k))
+            .map(|id| (0..8).fold(0, |all, k| all | u8::from(self.is_step(id, k)) << k))
             .collect();
         let mut marks = Marks::new(self.surfaces.len());
         for id in 0..self.surfaces.len() {
