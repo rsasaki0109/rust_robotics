@@ -6,9 +6,9 @@ use nalgebra::Isometry3;
 use rust_robotics::manipulation::KinematicChain;
 use rust_robotics_core::Point3D;
 
-use super::errand::{look, scan, Moment, DT};
+use super::errand::{edges, in_picture, look, scan, Moment, DT};
 use super::shaded;
-use super::view::{by_height, color, BACKGROUND, HAND, LANDING, WAY};
+use super::view::{by_height, color, BACKGROUND, FOUND, HAND, LANDING, WAY};
 
 /// Pixels of a camera.
 const PIXELS: [usize; 2] = [144, 96];
@@ -140,6 +140,18 @@ impl Panels {
             };
             let part = Rect::from_center_size(pos2(0.5, 0.5), Vec2::new(u, v));
             painter.image(texture.id(), cell, part, Color32::WHITE);
+            let painter = ui.painter_at(cell);
+            let place = |p: [f64; 2]| {
+                let share = Vec2::new(p[0] as f32, p[1] as f32)
+                    / Vec2::new(PIXELS[0] as f32, PIXELS[1] as f32);
+                cell.min + (share - part.min.to_vec2()) / part.size() * cell.size()
+            };
+            for [a, b] in m.found.iter().flat_map(edges) {
+                let ends = [a, b].map(|p| in_picture(pose, PIXELS, &p).map(place));
+                if let [Some(a), Some(b)] = ends {
+                    painter.line_segment([a, b], Stroke::new(1.5_f32, FOUND));
+                }
+            }
             title(ui, cell, text);
         }
     }

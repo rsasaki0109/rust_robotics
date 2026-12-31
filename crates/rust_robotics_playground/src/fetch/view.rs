@@ -6,7 +6,7 @@ use rust_robotics::manipulation::robot_model::Geometry;
 use rust_robotics::manipulation::{KinematicChain, RobotModel};
 use rust_robotics_core::Point3D;
 
-use super::errand::{around, Block, Kind, Moment};
+use super::errand::{around, edges, Block, Kind, Moment};
 use super::point;
 use crate::plan_replay::raster::{Camera, Eye, Layer};
 use crate::plan_replay::solid::{self, Point};
@@ -21,6 +21,8 @@ pub const SCAN: [Color32; 3] = [
 pub const WAY: Color32 = Color32::from_rgb(255, 236, 140);
 pub const HAND: Color32 = Color32::from_rgb(255, 120, 200);
 pub const LANDING: Color32 = Color32::from_rgb(120, 255, 130);
+/// What it has recognized.
+pub const FOUND: Color32 = Color32::from_rgb(70, 235, 255);
 const SHELL: Color32 = Color32::from_rgb(232, 236, 240);
 const DARK: Color32 = Color32::from_rgb(70, 78, 92);
 /// Most pixels.
@@ -225,6 +227,14 @@ fn picture(
     for p in shown.scan {
         let share = (p.z - m.stance.position.z) / 1.8;
         world.dot(&eye, &point(*p), 2.0 * width, by_height(share));
+    }
+    if !m.found.is_empty() {
+        let mut front = Layer::new(size);
+        for [a, b] in m.found.iter().flat_map(edges) {
+            let [a, b] = [a, b].map(|p| Point::new(p.x as f32, p.y as f32, p.z as f32));
+            front.line(&eye, &a, &b, 2.5 * width, FOUND);
+        }
+        world.blend(&front, 1.0, 0.6);
     }
     if shown.plan {
         let mut front = Layer::new(size);

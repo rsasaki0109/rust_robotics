@@ -9,6 +9,8 @@ use std::sync::Arc;
 use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics::core::Point3D;
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
+use rust_robotics::manipulation::find::{surfaces, FindConfig, Surface};
+use rust_robotics::manipulation::ik::solve_ik_filtered;
 use rust_robotics::manipulation::mobile::{open, MovingBase, OpenConfig, Opening, Way, MAP};
 use rust_robotics::manipulation::sample_robots::DOG_WITH_ARM_URDF;
 use rust_robotics::manipulation::time_parameterization::{
@@ -116,12 +118,75 @@ pub fn walls() -> Vec<Block> {
     all
 }
 
+/// Its pose and size.
+fn boxed(object: &WorldObject) -> (Isometry3<f64>, Vector3<f64>) {
+    match &object.shape {
+        Shape::Box { half_extents } => (object.pose, 2.0 * half_extents),
+        _ => (object.pose, Vector3::zeros()),
+    }
+}
+
 fn object((name, low, high): &Block) -> WorldObject {
     let (low, high) = (Vector3::from(*low), Vector3::from(*high));
     let half_extents = 0.5 * (high - low);
     let pose = Isometry3::from(0.5 * (high + low));
     WorldObject::new(*name, Shape::Box { half_extents }, pose)
 }
+
+/// The robot knows how large it is, from its front to the wall, along that and up.
+const BUTTON_SIZE: [f64; 3] = [0.02, 0.06, 0.06];
+
+/// The one box of this size in what was seen, and its size again.
+fn the_box(
+    all: &[Surface],
+    size: &Vector3<f64>,
+    off: f64,
+) -> Option<(Isometry3<f64>, Vector3<f64>)> {
+    let bodies = all.iter().flat_map(|s| &s.bodies);
+    let mut found = bodies.filter_map(|b| b.as_box(size, off));
+    let first = found.next()?;
+    found.next().is_none().then_some((first, *size))
+}
+
+/// The leaf of a door with a bar on it.
+fn the_door(all: &[Surface]) -> Option<SeenDoor> {
+    // Upright, from the leaf to its front, and as wide as it is thick.
+    let bar = Vector3::new(BAR.2[2] - BAR.1[2], 0.02, BAR.2[0] - DOOR.2[0]);
+    all.iter().find_map(|leaf| {
+        let on = leaf.bodies.iter().find_map(|b| b.as_box(&bar, 0.025))?;
+        let on = on * Translation3::new(0.0, 0.0, 0.5 * (bar.z - bar.y));
+        let normal = leaf.pose.rotation * Vector3::z();
+        // To the left of who looks out of the door, level.
+        let along = Vector3::z().cross(&normal).normalize();
+        let lies = (leaf.pose.rotation * Vector3::x()).dot(&along).abs() > 0.7;
+        let wide = if lies { leaf.size[0] } else { leaf.size[1] };
+        if !(0.8..1.1).contains(&wide) {
+            return None;
+        }
+        let middle = leaf.pose.translation.vector;
+        // The hinge is on the other side than the bar.
+        let away = -(on.translation.vector - middle).dot(&along).signum();
+        let mut hinge = middle + along * (away * (0.5 * wide + 0.01)) - normal * 0.02;
+        hinge.z = 0.0;
+        let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), normal.y.atan2(normal.x));
+        // How high a door is, is known.
+        let half = Vector3::new(0.02, 0.5 * wide, 0.5 * (DOOR.2[2] - DOOR.1[2]));
+        let mut at = middle - normal * 0.02;
+        at.z = 0.5 * (DOOR.2[2] + DOOR.1[2]);
+        let part =
+            |name, half_extents, pose| WorldObject::new(name, Shape::Box { half_extents }, pose);
+        Some(SeenDoor {
+            leaf: part(DOOR.0, half, Isometry3::from_parts(at.into(), turn)),
+            bar: part(BAR.0, Vector3::new(0.5 * bar.x, 0.01, 0.01), on),
+            hinge: hinge.into(),
+            sign: -(-along * away).cross(&normal).z.signum(),
+            turned: 0.0,
+        })
+    })
+}
+
+/// Pixels of the depth camera in the hand.
+const DEPTH: [usize; 2] = [160, 120];
 
 /// Points for each turn and ring of the scanner that made the map.
 pub const SURVEY: usize = 720;
@@ -136,6 +201,11 @@ pub fn known() -> Vec<Solid> {
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub from: Stance,
+    /// Where the thing is on the table, along it from the middle \[m\], and how much it is
+    /// turned \[rad\]. The robot is not told, it has to look.
+    pub thing: (f64, f64),
+    /// How far the button is from where [`BUTTON`] is, along the wall and up \[m\]. Neither.
+    pub button: [f64; 2],
     /// How long the lift takes to come and to let the robot in and out, as it is told \[s\].
     pub wait: f64,
     /// Seconds, to see how long it thinks.
@@ -157,6 +227,9 @@ pub struct Moment {
     /// How far the door is turned \[rad\].
     pub door: f64,
     pub thing: Isometry3<f64>,
+    pub button: Block,
+    /// Things that it recognized in the last picture that it took: boxes with their sizes.
+    pub found: Arc<Vec<(Isometry3<f64>, Vector3<f64>)>>,
     /// How far the doors of the lift are open below and above, from 0 to 1, and how high
     /// its floor is \[m\].
     pub lift: [f64; 2],
@@ -185,6 +258,39 @@ impl Moment {
     }
 }
 
+/// The door as it was seen.
+#[derive(Debug, Clone)]
+struct SeenDoor {
+    /// Shut.
+    leaf: WorldObject,
+    bar: WorldObject,
+    hinge: Point3<f64>,
+    /// Which way it turns, away from who sees it.
+    sign: f64,
+    /// How far it was turned \[rad\].
+    turned: f64,
+}
+
+impl SeenDoor {
+    fn way(&self, angle: f64) -> Way {
+        Way::Turns {
+            hinge: self.hinge,
+            axis: Vector3::z_axis(),
+            angle: self.sign * angle,
+        }
+    }
+
+    /// How far it is turned if the hand on its bar is there.
+    fn angle(&self, hand: &Isometry3<f64>) -> f64 {
+        let from = |p: Vector3<f64>| {
+            let p = p - self.hinge.coords;
+            p.y.atan2(p.x)
+        };
+        let shut = from(self.bar.pose.translation.vector);
+        self.sign * wrap(from(hand.translation.vector) - shut)
+    }
+}
+
 /// The robot and the building while it is at work.
 pub struct Errand {
     known: Vec<Solid>,
@@ -197,6 +303,13 @@ pub struct Errand {
     now: Moment,
     /// Where the thing is in the hand.
     held: Option<Isometry3<f64>>,
+    /// All that the robot knows of the button, the door, and the thing, and that once it is
+    /// in the hand: what it saw.
+    seen_button: Option<WorldObject>,
+    seen_door: Option<SeenDoor>,
+    seen_thing: Option<Isometry3<f64>>,
+    seen_held: Option<Isometry3<f64>>,
+    dice: u64,
     pub moments: Vec<Moment>,
     /// The ways that it chose.
     pub routes: Vec<Route>,
@@ -269,9 +382,14 @@ impl Errand {
             door: 0.0,
             thing: Isometry3::translation(
                 TABLE.2[0] - 0.1,
-                0.5 * (TABLE.1[1] + TABLE.2[1]),
+                0.5 * (TABLE.1[1] + TABLE.2[1]) + settings.thing.0,
                 TABLE.2[2] + 0.5 * THING[2] + 0.001,
-            ),
+            ) * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), settings.thing.1),
+            button: {
+                let by = |p: [f64; 3]| [p[0], p[1] + settings.button[0], p[2] + settings.button[1]];
+                (BUTTON.0, by(BUTTON.1), by(BUTTON.2))
+            },
+            found: Arc::default(),
             lift: [0.0, 0.0],
             cabin: 0.0,
             way: Arc::default(),
@@ -299,6 +417,11 @@ impl Errand {
             walker,
             now,
             held: None,
+            seen_button: None,
+            seen_door: None,
+            seen_thing: None,
+            seen_held: None,
+            dice: 88_172_645_463_325_252,
             moments: vec![],
             routes: vec![],
             thought: vec![],
@@ -383,7 +506,8 @@ impl Errand {
             Job::Ride(from, to) => self.ride(from, to)?,
             Job::OpenDoor => self.open_door()?,
             Job::ToTable => {
-                let table = Point3D::new(TABLE.2[0] + 0.75, self.now.thing.translation.y, STOREY);
+                let table =
+                    Point3D::new(TABLE.2[0] + 0.75, 0.5 * (TABLE.1[1] + TABLE.2[1]), STOREY);
                 self.jobs.push_front(Job::Walk("goes in", table, PI));
             }
             Job::Take => self.handle("takes the box", None)?,
@@ -391,7 +515,15 @@ impl Errand {
                 // Above the middle of the bench, near its edge.
                 let high = 0.5 * (BENCH.2[2] - BENCH.1[2] + THING[2]) + 0.001;
                 let x = 0.12 - 0.5 * (BENCH.2[0] - BENCH.1[0]);
-                self.handle("puts it down", Some(Isometry3::translation(x, 0.0, high)))?;
+                let turns = [0.0, PI, 0.5, -0.5, PI - 0.5, 0.5 - PI];
+                let poses = [0.0, 0.2, -0.2].into_iter().flat_map(|y| {
+                    turns.map(|yaw| {
+                        let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw);
+                        Isometry3::from_parts(Translation3::new(x, y, high), turn)
+                    })
+                });
+                let poses: Vec<_> = poses.collect();
+                self.handle("puts it down", Some(poses))?;
             }
         }
         Ok(true)
@@ -405,13 +537,26 @@ impl Errand {
         let model = self.model.on_moving_base(&base)?;
         let mut scene =
             PlanningScene::new(model.chain_with(MAP, "tool0", &[("finger", finger)])?);
-        for block in walls().iter().chain([&BUTTON]) {
+        for block in &walls() {
             scene.add_object(object(block));
         }
-        for block in [DOOR, BAR] {
-            let mut part = object(&block);
-            part.pose = door_way(self.now.door).at(&part.pose, 1.0);
-            scene.add_object(part);
+        if let Some(button) = &self.seen_button {
+            scene.add_object(button.clone());
+        }
+        match &self.seen_door {
+            // Something is in the doorway until it knows better.
+            None => {
+                let [a, b] = ROOM_DOOR;
+                let high = [WALL[1] + 0.06, b, STOREY + 2.1];
+                scene.add_object(object(&(DOOR.0, [WALL[0], a, STOREY], high)));
+            }
+            Some(door) => {
+                for part in [&door.leaf, &door.bar] {
+                    let mut part = part.clone();
+                    part.pose = door.way(door.turned).at(&part.pose, 1.0);
+                    scene.add_object(part);
+                }
+            }
         }
         // Each shut as far as it is.
         let (a, b) = (LIFT_DOOR[0], LIFT_DOOR[1]);
@@ -424,13 +569,13 @@ impl Errand {
                 scene.add_object(object(&(name, [x, a, z], [x + 0.06, b, z + 2.1])));
             }
         }
-        if let Some(held) = &self.held {
+        if let Some(held) = &self.seen_held {
             let pose = self.now.body() * self.arm.forward_kinematics(&self.now.arm) * held;
             scene.add_object(WorldObject::new("thing", thing(), pose));
             self.hand_touches(&mut scene, "thing")?;
             scene.attach_object("thing", "tool0", &self.state())?;
-        } else {
-            scene.add_object(WorldObject::new("thing", thing(), self.now.thing));
+        } else if let Some(pose) = self.seen_thing {
+            scene.add_object(WorldObject::new("thing", thing(), pose));
         }
         scene.generate_collision_matrix(2000, 0.95, 1);
         // The feet carry the body a little askew, and nothing is exactly where it should be.
@@ -479,20 +624,9 @@ impl Errand {
                     format!("{}: collision at {:.2} s", self.now.what, self.now.time).into(),
                 );
             }
-            let before = self.now.stance;
-            let position = Point3D::new(q[0], q[1], before.position.z);
-            let turn = wrap(q[2] - before.yaw);
-            let (dx, dy) = (q[0] - before.position.x, q[1] - before.position.y);
-            let (sin, cos) = before.yaw.sin_cos();
-            let speed = Speed {
-                ahead: (dx * cos + dy * sin) / DT,
-                left: (dy * cos - dx * sin) / DT,
-                turn: turn / DT,
-            };
-            self.now.stance = Stance {
-                position,
-                yaw: q[2],
-            };
+            let mut stance = self.now.stance;
+            let speed = self.steps_to(&mut stance, &q);
+            self.now.stance = stance;
             (self.now.speed, self.now.sent) = (speed, speed);
             self.now.arm.copy_from_slice(&q[3..]);
             let stance = self.now.stance;
@@ -524,12 +658,31 @@ impl Errand {
         let scene = self.scene(self.now.finger)?;
         let start = self.state();
         let t = (self.clock)();
-        let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
         let mut to = to.to_vec();
         to[2] = start[2] + wrap(to[2] - start[2]);
-        let path = planner.plan(&start, &to)?.0;
+        let mut found = Err("it has no way".into());
+        let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
+        for back in [0.0, 0.2, 0.35, 0.5] {
+            // Away from what is in front first, where there is no ground for its feet.
+            let mut via = start.clone();
+            via[0] -= back * start[2].cos();
+            via[1] -= back * start[2].sin();
+            if !scene.is_state_valid(&via) {
+                continue;
+            }
+            let mut path = planner.plan(&via, &to)?.0;
+            if back > 0.0 {
+                path.insert(0, start.clone());
+            }
+            let way = timed(&scene, &path)?;
+            let action = [(0, Action::Free(way.clone()))];
+            found = self.can_walk(&action).map(|()| way);
+            if found.is_ok() {
+                break;
+            }
+        }
+        let way = found?;
         self.thought.push((self.now.what, (self.clock)() - t));
-        let way = timed(&scene, &path)?;
         self.play(&scene, &way)
     }
 
@@ -540,40 +693,175 @@ impl Errand {
         self.go(&q)
     }
 
+    /// Raise the hand to where its camera sees something, from and towards places in front of
+    /// the body, until `find` finds it.
+    fn look_for<T>(
+        &mut self,
+        name: &str,
+        views: &[[[f64; 3]; 2]],
+        find: impl Fn(&[Surface]) -> Option<(T, Vector3<f64>)>,
+    ) -> Result<(T, Vector3<f64>)> {
+        for [from, towards] in views {
+            let (from, towards) = (Vector3::from(*from), Vector3::from(*towards));
+            let scene = self.scene(self.now.finger)?;
+            let mut q = self.state();
+            let state = |arm: &[f64]| [&q[..3], arm].concat();
+            let free = |arm: &[f64]| scene.is_state_valid(&state(arm));
+            // From there or not far from it, whatever the arm can do.
+            let places = [
+                [0.0, 0.0],
+                [0.08, 0.0],
+                [0.0, -0.08],
+                [0.08, -0.1],
+                [-0.1, 0.0],
+                [0.0, 0.1],
+            ];
+            let hands = places.map(|[x, z]| {
+                let from = from + Vector3::new(x, 0.0, z);
+                let ahead = (towards - from).normalize();
+                let left = Vector3::z().cross(&ahead).normalize();
+                let axes = Matrix3::from_columns(&[ahead, left, ahead.cross(&left)]);
+                let turn = Rotation3::from_matrix_unchecked(axes);
+                let turn = UnitQuaternion::from_rotation_matrix(&turn);
+                Isometry3::from_parts(from.into(), turn) * on_hand().inverse()
+            });
+            let config = IkConfig {
+                max_restarts: 10,
+                ..Default::default()
+            };
+            let arms = hands.iter().filter_map(|hand| {
+                let found = solve_ik_filtered(&self.arm, hand, &self.now.arm, &config, free);
+                Some(found.ok()?.q)
+            });
+            // Rather one that is not far from how the arm is.
+            let far = |arm: &Vec<f64>| {
+                let each = arm.iter().zip(&self.now.arm);
+                each.map(|(a, b)| (a - b).abs()).fold(0.0, f64::max)
+            };
+            let mut arms: Vec<Vec<f64>> = arms.collect();
+            arms.sort_by(|a, b| far(a).total_cmp(&far(b)));
+            self.now.found = Arc::default();
+            let mut there = false;
+            for arm in arms {
+                q[3..].copy_from_slice(&arm);
+                there = self.go(&q).is_ok();
+                if there {
+                    break;
+                }
+            }
+            if !there {
+                // Too far for the arm alone.
+                let start = self.state();
+                let t = (self.clock)();
+                let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
+                let to = self.now.body() * hands[0];
+                let path = planner.plan_to_pose(&start, &to, &IkConfig::default(), 8);
+                let path = path
+                    .map_err(|e| format!("cannot look for the {name}: {e}"))?
+                    .0;
+                self.thought.push((self.now.what, (self.clock)() - t));
+                self.play(&scene, &timed(&scene, &path)?)?;
+            }
+            self.stand(0.3, |_, _| ())?;
+            let eye = cameras(&self.now, &self.arm)[1];
+            let points = depth(&self.now, &eye, &mut self.dice);
+            let t = (self.clock)();
+            let from = Point3::from(eye.translation.vector);
+            let found = find(&surfaces(&from, &points, &FindConfig::default()));
+            self.thought.push((self.now.what, (self.clock)() - t));
+            if let Some(found) = found {
+                return Ok(found);
+            }
+        }
+        Err(format!("looked {} times and saw no {name}", views.len()).into())
+    }
+
     /// Push the button, with the hand shut.
     fn press(&mut self) -> Result<()> {
+        self.now.what = "looks for the button";
+        let stood = self.state();
+        // It is beside the door, on the right more often than not.
+        let size = BUTTON_SIZE.into();
+        let views = [-1.0, 1.0].map(|side| {
+            let far = [[0.2, 0.0, 0.95], [0.9, 0.7 * side, 0.95]];
+            [far, [[0.35, 0.25 * side, 0.9], [0.9, 0.7 * side, 0.85]]]
+        });
+        let views = views.concat();
+        let (pose, _) = self.look_for("button", &views, |all| the_box(all, &size, 0.022))?;
+        // Once more, from near and straight ahead.
+        let mut found = Err("it was not looked at".into());
+        for far in [0.42, 0.5, 0.36] {
+            let to_body = self.now.body().inverse();
+            let ends = [Vector3::new(far, 0.0, 0.0), Vector3::zeros()];
+            let near =
+                ends.map(|off| (to_body * Point3::from(pose.translation.vector + off)).into());
+            found = self.look_for("button", &[near], |all| the_box(all, &size, 0.012));
+            if found.is_ok() {
+                break;
+            }
+        }
+        let (pose, _) = found?;
+        let shape = Shape::Box {
+            half_extents: 0.5 * size,
+        };
+        self.now.found = Arc::new(vec![(pose, size)]);
+        self.seen_button = Some(WorldObject::new(BUTTON.0, shape, pose));
         self.now.what = "calls the lift";
         let mut scene = self.scene(0.0)?;
         self.hand_touches(&mut scene, BUTTON.0)?;
-        // It is close to the wall then, which it does not reach.
-        self.hand_touches(&mut scene, "shaft, right below")?;
-        let (a, b) = (Vector3::from(BUTTON.1), Vector3::from(BUTTON.2));
-        let mut middle = 0.5 * (a + b);
+        // While it pushes it is close to the wall, but does not reach that.
+        let mut exact = scene.clone();
+        exact.set_padding(0.0);
+        let mut near = scene.clone();
+        for (name, ..) in walls().iter().filter(|b| b.0.starts_with("shaft")) {
+            self.hand_touches(&mut near, name)?;
+        }
         // The fingers reach 15 mm further than the tool, and push it in by 10.
-        middle.x = BUTTON.2[0] + 0.005;
+        let mut middle = pose.translation.vector;
+        middle.x += 0.5 * size.x + 0.005;
         // Towards the wall, the way the tool points.
         let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -FRAC_PI_2);
         let on = Isometry3::from_parts(middle.into(), ahead);
-        let before = on * Translation3::new(0.0, 0.0, -0.08);
         let start = self.state();
         let t = (self.clock)();
         let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
-        let (path, _) = planner.plan_to_pose(&start, &before, &IkConfig::default(), 8)?;
-        let push = CartesianConfig::default();
-        let there = compute_cartesian_path(&scene, &path[path.len() - 1], &[on], &push)?;
-        if there.fraction < 1.0 {
-            return Err(format!("the button: {:?}", there.stopped_because).into());
-        }
+        let away = CartesianConfig::default();
+        // From the end: not from every place where it can push does it get there.
+        let mut why = "it is out of reach".to_owned();
+        let found = (0..60).find_map(|seed| {
+            let mut from = stood.clone();
+            from[1] += 0.1 * f64::from(seed % 5 - 2);
+            from[0] += 0.1 * f64::from(seed % 3);
+            // However the hand is turned about the way that it goes.
+            let turn = f64::from(seed % 4) * FRAC_PI_2;
+            let on = on * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), turn);
+            let before = on * Translation3::new(0.0, 0.0, -0.08);
+            let config = IkConfig {
+                seed: seed as u64,
+                ..Default::default()
+            };
+            let free = |q: &[f64]| near.is_state_valid(q) && exact.is_state_valid(q);
+            let end = solve_ik_filtered(near.chain(), &on, &from, &config, free).ok()?;
+            let back = compute_cartesian_path(&near, &end.q, &[before], &away).ok()?;
+            if back.fraction < 1.0 || !exact.is_path_valid(&back.states) {
+                why = format!("{:?}", back.stopped_because);
+                return None;
+            }
+            let path = planner.plan(&start, &back.states[back.states.len() - 1]);
+            Some((path.map_err(|e| why = e.to_string()).ok()?.0, back.states))
+        });
+        let (path, back) = found.ok_or_else(|| format!("cannot push the button: {why}"))?;
         self.thought.push((self.now.what, (self.clock)() - t));
-        let mut back = there.states.clone();
-        back.reverse();
-        for (path, wait) in [(path, 0.0), (there.states, 0.3), (back, 0.0)] {
-            let way = timed(&scene, &path)?;
-            self.play(&scene, &way)?;
+        let mut there = back.clone();
+        there.reverse();
+        for (path, scene, wait) in [(path, &scene, 0.0), (there, &near, 0.3), (back, &near, 0.0)] {
+            let way = timed(scene, &path)?;
+            self.play(&exact, &way)?;
             if wait > 0.0 {
                 self.stand(wait, |_, _| ())?;
             }
         }
+        self.now.found = Arc::default();
         self.fold()
     }
 
@@ -641,9 +929,15 @@ impl Errand {
 
     /// Open the door of the room and hold on to it until it is.
     fn open_door(&mut self) -> Result<()> {
+        self.now.what = "looks at the door";
+        let views = [0.0, 0.1, -0.1].map(|y| [[0.1, y, 1.0], [0.97, 0.0, 0.95]]);
+        let find = |all: &[Surface]| Some((the_door(all)?, Vector3::zeros()));
+        let door = self.look_for("door", &views, find)?.0;
+        self.now.found = Arc::new([&door.leaf, &door.bar].map(boxed).to_vec());
+        self.seen_door = Some(door.clone());
         self.now.what = "opens the door";
         let scene = self.scene(OPEN)?;
-        let middle = object(&BAR).pose.translation.vector;
+        let middle = door.bar.pose.translation.vector;
         // The hand level, its fingers left and right of the bar, from several sides.
         let grips = [0.0, 0.4, -0.4, 0.8, -0.8].map(|yaw: f64| {
             let ahead = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -FRAC_PI_2);
@@ -653,7 +947,7 @@ impl Errand {
         });
         let opening = Opening {
             parts: vec![DOOR.0.into(), BAR.0.into()],
-            way: door_way(1.5),
+            way: door.way(1.5),
             grips: grips.to_vec(),
         };
         let t = (self.clock)();
@@ -682,26 +976,31 @@ impl Errand {
         }
         let first = self.moments.len();
         self.play(&held, &timed(&held, &plan.swing)?)?;
+        let hand = |m: &Moment| m.body() * self.arm.forward_kinematics(&m.arm);
+        // It is really where the hand on its bar takes it.
         let turned = |m: &Moment| {
-            let tool = m.body() * self.arm.forward_kinematics(&m.arm);
-            let p = tool.translation.vector;
+            let p = hand(m).translation.vector;
             (HINGE[0] - p.x).atan2(p.y - HINGE[1])
         };
         let shut = turned(&self.moments[first - 1]);
-        let angles: Vec<f64> = self.moments[first..]
-            .iter()
-            .map(|m| turned(m) - shut)
-            .collect();
+        let swing = &self.moments[first..];
+        let angles: Vec<f64> = swing.iter().map(|m| turned(m) - shut).collect();
+        let last = door.angle(&hand(&swing[swing.len() - 1]));
         for (moment, angle) in self.moments[first..].iter_mut().zip(&angles) {
             moment.door = *angle;
         }
         self.now.door = angles[angles.len() - 1];
+        self.seen_door = Some(SeenDoor {
+            turned: last,
+            ..door
+        });
         self.stand(0.4, |now, q| now.finger = 0.01 + (OPEN - 0.01) * q)?;
         let end = self.state();
         for part in [DOOR.0, BAR.0] {
             held.detach_object(part, &end)?;
         }
         self.play(&held, &timed(&held, &plan.leave)?)?;
+        self.now.found = Arc::default();
         // Past the door, which it is close to.
         let y = 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]);
         let mut q = vec![WALL[0] - 1.4, y, PI];
@@ -711,9 +1010,22 @@ impl Errand {
     }
 
     /// Take the thing, or put it down there.
-    fn handle(&mut self, what: &'static str, there: Option<Isometry3<f64>>) -> Result<()> {
-        self.now.what = what;
+    fn handle(&mut self, what: &'static str, there: Option<Vec<Isometry3<f64>>>) -> Result<()> {
         let from = self.state();
+        if there.is_none() {
+            self.now.what = "looks for the box";
+            let size = Vector3::from(THING);
+            let views = [0.0, 0.5, -0.5].map(|y| [[0.42, 0.3 * y, 1.05], [1.0, y, 0.6]]);
+            let found = self.look_for("box", &views, |all| the_box(all, &size, 0.015))?;
+            self.now.found = Arc::new(vec![found]);
+            // The same from both ends, so it may just as well be the right way up.
+            let mut pose = found.0;
+            if (pose.rotation * Vector3::z()).z < 0.0 {
+                pose.rotation *= UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI);
+            }
+            self.seen_thing = Some(pose);
+        }
+        self.now.what = what;
         let scene = self.scene(if self.held.is_some() {
             self.now.finger
         } else {
@@ -727,18 +1039,29 @@ impl Errand {
                 all.extend(pick("thing", grasps, near, near));
                 all
             }
-            Some(pose) => put(vec![pose], Some(BENCH.0), near, near),
+            Some(poses) => put(poses, Some(BENCH.0), near, near),
         };
         let closed = [("finger", 0.0)];
         let gripper = Gripper::new(&self.model_here()?, &HAND, &[("finger", OPEN)], &closed)?;
         // There are many more places to stand than ways to bend an arm.
-        let config = TaskConfig {
-            postures: 40,
-            ..Default::default()
-        };
-        let task = Task::new(&scene, gripper, steps, config)?;
         let t = (self.clock)();
-        let plan = task.plan(&self.state())?;
+        let mut found = Err("it has no way".into());
+        for seed in 1..=6 {
+            let mut config = TaskConfig {
+                postures: 40,
+                ..Default::default()
+            };
+            (config.ik.seed, config.rrt.seed) = (seed, seed);
+            let task = Task::new(&scene, gripper.clone(), steps.clone(), config)?;
+            found = match task.plan(&self.state()) {
+                Ok(plan) => self.can_walk(&plan.actions).map(|()| plan),
+                Err(e) => Err(e.into()),
+            };
+            if found.is_ok() {
+                break;
+            }
+        }
+        let plan = found?;
         self.thought.push((what, (self.clock)() - t));
 
         let mut scene = scene;
@@ -757,17 +1080,54 @@ impl Errand {
                     scene.attach_object(name, "tool0", &q)?;
                     let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
                     self.held = Some(tool.inverse() * self.now.thing);
+                    self.now.found = Arc::default();
+                    self.seen_held = self.seen_thing.map(|pose| tool.inverse() * pose);
                 }
                 Action::Detach(name) => {
                     scene.detach_object(name, &self.state())?;
                     self.held = None;
+                    // It drops the last bit.
+                    self.now.thing.translation.z = BENCH.2[2] + 0.5 * THING[2];
+                    let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
+                    self.seen_thing = self.seen_held.take().map(|held| tool * held);
                 }
             }
         }
+        self.now.found = Arc::default();
         // Back to where it stood, with the arm folded.
         let mut q = from;
         q[3..].copy_from_slice(&HOME);
         self.go(&q)
+    }
+
+    /// Whether there is ground for the feet wherever the body goes.
+    fn can_walk(&self, actions: &[(usize, Action)]) -> Result<()> {
+        let mut walker = self.walker.clone();
+        let mut stance = self.now.stance;
+        for (_, action) in actions {
+            let (Action::Free(way) | Action::Straight(way)) = action else {
+                continue;
+            };
+            for k in 1..=(way.duration() / DT).ceil() as usize {
+                let q = at(way, k as f64 * DT);
+                let speed = self.steps_to(&mut stance, &q);
+                walker.update(self.navigator.map(), stance, speed, DT)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The body goes there within a period. Its speed.
+    fn steps_to(&self, stance: &mut Stance, q: &[f64]) -> Speed {
+        let turn = wrap(q[2] - stance.yaw);
+        let (dx, dy) = (q[0] - stance.position.x, q[1] - stance.position.y);
+        let (sin, cos) = stance.yaw.sin_cos();
+        (stance.position.x, stance.position.y, stance.yaw) = (q[0], q[1], q[2]);
+        Speed {
+            ahead: (dx * cos + dy * sin) / DT,
+            left: (dy * cos - dx * sin) / DT,
+            turn: turn / DT,
+        }
     }
 
     fn model_here(&self) -> Result<RobotModel> {
@@ -814,7 +1174,7 @@ pub fn around(m: &Moment) -> Vec<(Kind, Block, Isometry3<f64>)> {
         _ => Kind::Wall,
     };
     let mut all: Vec<_> = walls().into_iter().map(|b| (kind(b.0), b, still)).collect();
-    all.push((Kind::Thing, BUTTON, still));
+    all.push((Kind::Thing, m.button, still));
     let open = door_way(m.door).at(&still, 1.0);
     all.extend([DOOR, BAR].map(|b| {
         let kind = if b == DOOR { Kind::Door } else { Kind::Metal };
@@ -900,18 +1260,85 @@ pub fn look(m: &Moment, pose: &Isometry3<f64>, [w, h]: [usize; 2]) -> Vec<(Kind,
     picture
 }
 
+/// Where a point is in that picture, in pixels from its upper left. None if it is behind.
+#[allow(dead_code)]
+pub fn in_picture(pose: &Isometry3<f64>, [w, h]: [usize; 2], p: &Point3<f64>) -> Option<[f64; 2]> {
+    let p = pose.inverse() * p;
+    let scale = w as f64 / 1.5;
+    (p.x > 0.05).then(|| {
+        [
+            0.5 * w as f64 - scale * p.y / p.x,
+            0.5 * h as f64 - scale * p.z / p.x,
+        ]
+    })
+}
+
+/// The edges of a box.
+#[allow(dead_code)]
+pub fn edges((pose, size): &(Isometry3<f64>, Vector3<f64>)) -> [[Point3<f64>; 2]; 12] {
+    std::array::from_fn(|k| {
+        let (axis, a, b) = (k / 4, k & 1, k >> 1 & 1);
+        [0, 1].map(|end| {
+            let mut at = Vector3::zeros();
+            at[axis] = end as f64 - 0.5;
+            at[(axis + 1) % 3] = a as f64 - 0.5;
+            at[(axis + 2) % 3] = b as f64 - 0.5;
+            pose * Point3::from(at.component_mul(size))
+        })
+    })
+}
+
 /// Where the camera in the head is, and that in the hand, for [`look`].
 #[allow(dead_code)]
 pub fn cameras(m: &Moment, arm: &KinematicChain) -> [Isometry3<f64>; 2] {
     let head = m.body() * Isometry3::translation(0.345, 0.0, 0.39);
-    // The hand points along z, and its fingers are apart along x.
+    [head, m.body() * arm.forward_kinematics(&m.arm) * on_hand()]
+}
+
+/// The camera on the tool. The hand points along z, and its fingers are apart along x.
+fn on_hand() -> Isometry3<f64> {
     let axes = [Vector3::z(), Vector3::x(), Vector3::y()];
     let turned = Rotation3::from_matrix_unchecked(Matrix3::from_columns(&axes));
-    let on_hand = Isometry3::from_parts(
+    Isometry3::from_parts(
         Translation3::new(0.0, 0.035, -0.07),
         UnitQuaternion::from_rotation_matrix(&turned),
-    );
-    [head, m.body() * arm.forward_kinematics(&m.arm) * on_hand]
+    )
+}
+
+/// The points that the depth camera there gives. They are off by more the further they are,
+/// 3 mm at 1 m, and at edges some float between what is in front and behind.
+fn depth(m: &Moment, pose: &Isometry3<f64>, dice: &mut u64) -> Vec<Point3<f64>> {
+    let [w, h] = DEPTH;
+    let mut even = || {
+        *dice ^= *dice << 13;
+        *dice ^= *dice >> 7;
+        *dice ^= *dice << 17;
+        (*dice >> 12) as f64 / (1_u64 << 52) as f64
+    };
+    let seen = look(m, pose, DEPTH);
+    let away = |k: usize| f64::from(seen[k].2);
+    let mut points = Vec::with_capacity(w * h);
+    for k in (0..w * h).filter(|k| away(*k).is_finite()) {
+        let (u, v) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+        let mut z = away(k);
+        if k % w + 1 < w
+            && (away(k + 1) - z).abs() > 0.02
+            && even() < 0.3
+            && away(k + 1).is_finite()
+        {
+            z += (away(k + 1) - z) * even();
+        }
+        let off = (0..12).map(|_| even()).sum::<f64>() - 6.0;
+        z += off * (0.001 + 0.002 * z * z);
+        let scale = 1.5 / w as f64;
+        let ray = Vector3::new(
+            1.0,
+            scale * (0.5 * w as f64 - u),
+            scale * (0.5 * h as f64 - v),
+        );
+        points.push(pose * Point3::from(ray * z));
+    }
+    points
 }
 
 /// Seconds since the first call.
@@ -932,6 +1359,8 @@ pub fn settings() -> Settings {
             position: Point3D::new(14.0, 3.0, 0.0),
             yaw: 3.0,
         },
+        thing: (0.0, 0.0),
+        button: [0.0, 0.0],
         wait: 12.0,
         clock,
     }

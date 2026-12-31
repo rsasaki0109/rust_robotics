@@ -224,9 +224,13 @@ impl Admissible {
     }
 
     /// Largest squared speed from which some admissible acceleration leads to
-    /// one between zero and `next`, at a distance of `ds`.
+    /// one between zero and `next`, at a distance of `ds`. Not to zero itself unless `next`
+    /// is, or it would stay there: the largest speed can be one that has to brake that hard.
     fn controllable(&self, bands: &[(f64, f64)], ds: f64, next: f64) -> f64 {
         const EPS: f64 = 1e-12;
+        // No more than what it gets to from standing still.
+        let [_, (from_rest, _)] = self.active(bands, 0.0);
+        let least = (1e-2 * next).min(ds * from_rest);
         let mut x = self.x_max.min(1e6);
         // Each condition is convex in x and holds at zero, so Newton's method
         // comes down to where it is met from above, line by line.
@@ -239,8 +243,8 @@ impl Admissible {
             if x + 2.0 * ds * (l + dl * x) > next + EPS {
                 met = met.min((next - 2.0 * ds * l) / (1.0 + 2.0 * ds * dl));
             }
-            if x + 2.0 * ds * (u + du * x) < -EPS {
-                met = met.min(-2.0 * ds * u / (1.0 + 2.0 * ds * du));
+            if x + 2.0 * ds * (u + du * x) < least - EPS.min(0.5 * least) {
+                met = met.min((least - 2.0 * ds * u) / (1.0 + 2.0 * ds * du));
             }
             if met >= x {
                 break;
@@ -919,6 +923,66 @@ mod tests {
             vec![1.0, 1.0],
             vec![0.0, 1.0],
         ]
+    }
+
+    #[test]
+    fn does_not_stall_before_a_short_last_segment() {
+        let waypoints = [
+            [
+                14.345534735191848,
+                9.218432017411509,
+                -0.010901584393391062,
+                0.0,
+                -1.35,
+                2.6,
+                0.0,
+                0.3,
+                0.0,
+            ],
+            [
+                14.825969911495104,
+                9.752588663016484,
+                0.7180477352997038,
+                -1.709682821944403,
+                0.3674800557767133,
+                1.7088720824405204,
+                0.17370165800375006,
+                -0.5154861820345026,
+                1.4091578535469362,
+            ],
+            [
+                14.826199003345442,
+                9.752583487912764,
+                0.7183395827947648,
+                -1.7098592871243488,
+                0.36760929894033834,
+                1.7087681964692623,
+                0.17387535099046586,
+                -0.5153518630317865,
+                1.4092273649161924,
+            ],
+        ];
+        let v = [0.3, 0.3, 0.6, 2.0, 2.0, 2.5, 3.0, 3.0, 3.0];
+        let a = v.map(|v| 2.0 * v);
+        // The first two alone take 2.3 s.
+        for last in [1.0, 0.1, 0.3, 3.0, 10.0] {
+            let mut way = waypoints.map(|w| w.to_vec());
+            for k in 0..9 {
+                way[2][k] = way[1][k] + last * (waypoints[2][k] - waypoints[1][k]);
+            }
+            for max_deviation in [0.05, 0.02, 0.005] {
+                let config = TimeParameterizationConfig {
+                    max_deviation,
+                    ..Default::default()
+                };
+                let timed = parameterize(&way, &v, &a, &config).unwrap();
+                assert!(
+                    timed.duration() < 3.0,
+                    "{last} {max_deviation}: {}",
+                    timed.duration()
+                );
+            }
+        }
     }
 
     #[test]

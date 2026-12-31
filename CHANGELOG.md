@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driven, and finds the robot on it without being told where it is.
 - `rust_robotics_manipulation::mobile`: an arm on a base that moves, planned together (`RobotModel::on_moving_base`),
   and `open`, which opens doors, flaps and drawers.
+- `rust_robotics_manipulation::find`: finds boxes, buttons, handles and panels of known size in the points of a depth
+  camera. `headless_dog_errand` and the Fetch tab look for button, door and box with it; the box can be moved.
 - `rust_robotics_planning::walker::Walker`: where a robot on two, four, six or any other number of legs puts its feet,
   on stairs too.
 - `rust_robotics_planning::storeys::route`: between storeys on foot or by lift, whichever is sooner.
@@ -82,6 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
+- Time parameterization could give a motion that lasts for days, or run out of memory, when the last segment of a path is
+  much shorter than the others.
 - `Explorer` put walls in the middle of the sector of a beam, up to 9 cm beside their place at 10 m, and wiped
   out thin things such as legs of chairs that lay between two beams. Seen on records of real robots.
 - `LidarGraphSlam` and `ScanToMapMatcher` no longer match one side of a wall with the other, which bent

@@ -26,6 +26,9 @@ const WORK: f64 = 0.012;
 const AHEAD: f64 = 20.0;
 /// How long the lift takes to come, at most \[s\].
 const WAITS: std::ops::RangeInclusive<f64> = 0.0..=60.0;
+/// Where the box may be on the table, along it from its middle \[cm\], and how far turned \[deg\].
+const ALONG: std::ops::RangeInclusive<f64> = -60.0..=60.0;
+const TURNED: std::ops::RangeInclusive<f64> = -180.0..=180.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Eye {
@@ -37,6 +40,8 @@ enum Eye {
 
 pub struct FetchDemo {
     wait: f64,
+    along: f64,
+    turned: f64,
     errand: Option<Errand>,
     error: Option<String>,
     done: bool,
@@ -64,6 +69,8 @@ impl Default for FetchDemo {
         let model = RobotModel::from_urdf_str(DOG_WITH_ARM_URDF).expect("ours is right");
         Self {
             wait: 12.0,
+            along: 0.0,
+            turned: 0.0,
             errand: None,
             error: None,
             done: false,
@@ -98,7 +105,10 @@ fn clock() -> f64 {
 impl FetchDemo {
     pub fn share_query(&self) -> String {
         let at = self.at as f64 * DT;
-        format!("tab=fetch&fetch_wait={}&fetch_at={at:.0}", self.wait)
+        format!(
+            "tab=fetch&fetch_wait={}&fetch_along={}&fetch_turned={}&fetch_at={at:.0}",
+            self.wait, self.along, self.turned
+        )
     }
 
     pub fn apply_share_query(&mut self, query: &str) {
@@ -106,6 +116,15 @@ impl FetchDemo {
         if let Some(wait) = wait {
             self.wait = wait as f64;
             self.restart();
+        }
+        for (name, range, value) in [
+            ("fetch_along", ALONG, &mut self.along),
+            ("fetch_turned", TURNED, &mut self.turned),
+        ] {
+            let (low, high) = (*range.start() as f32, *range.end() as f32);
+            if let Some(v) = crate::share::bounded_f32(query, name, low, high) {
+                *value = f64::from(v.round());
+            }
         }
         if let Some(at) = crate::share::bounded_usize(query, "fetch_at", 300) {
             self.wanted = Some(at as f64).filter(|at| *at > 0.0);
@@ -134,6 +153,7 @@ impl FetchDemo {
             }
             let settings = Settings {
                 wait: self.wait,
+                thing: (0.01 * self.along, self.turned.to_radians()),
                 clock,
                 ..errand::settings()
             };
@@ -206,10 +226,28 @@ impl FetchDemo {
                 .text("wait for the lift"),
         );
         self.places.insert("wait", lift.rect);
-        if lift.drag_stopped() || lift.changed() && !lift.dragged() {
+        let along = ui.add(
+            egui::Slider::new(&mut self.along, ALONG)
+                .step_by(1.0)
+                .suffix(" cm")
+                .text("box along the table"),
+        );
+        self.places.insert("along", along.rect);
+        let turned = ui.add(
+            egui::Slider::new(&mut self.turned, TURNED)
+                .step_by(1.0)
+                .suffix("°")
+                .text("box turned"),
+        );
+        let changed = |r: &egui::Response| r.drag_stopped() || r.changed() && !r.dragged();
+        if [lift, along, turned].iter().any(changed) {
             self.restart();
             ctx.request_repaint();
         }
+        ui_kit::hint(
+            ui,
+            "It is not told where the box is: it looks with its hand.",
+        );
         ui_kit::hint(ui, "It takes the stairs where they are sooner.");
         for route in self.errand.iter().flat_map(|e| &e.routes) {
             let by_lift = route.stages.iter().any(|s| matches!(s, Stage::Ride { .. }));
@@ -266,6 +304,7 @@ impl FetchDemo {
                 (view::WAY, "way of the body"),
                 (view::HAND, "way of the hand"),
                 (view::LANDING, "where a foot lands"),
+                (view::FOUND, "recognized"),
             ],
         );
         ui_kit::how_it_works(
@@ -275,8 +314,10 @@ impl FetchDemo {
              the ground in a scanned map, the way over it by stairs or lift, the place for each \
              foot, and body and arm planned together to push the button, open the door and take \
              the box. The lidar and the cameras look at the building as it is at that moment. \
-             There is no physics: nothing slips or is heavy, and where button, door and box are \
-             was known before.",
+             From the map it knows by which wall the button is, which doorway and which table. \
+             Where exactly button, door and box are it finds with the depth camera in its hand, \
+             by their shapes, whose sizes it knows. There is no physics: nothing slips or is \
+             heavy.",
         );
     }
 
@@ -398,6 +439,7 @@ impl FetchDemo {
             .map(|r| if rides(&r.stages) { "lift" } else { "stairs" })
             .collect();
         set("routes", routes.join(","));
+        set("found", m.map_or(0, |m| m.found.len()).to_string());
         set("points", self.panels.points().to_string());
         let end = self.moments().last().map(|m| m.thing.translation.vector);
         set(
