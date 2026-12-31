@@ -204,7 +204,7 @@ impl Stance {
     }
 
     /// Where it will be if it goes on like that for `time` \[s\].
-    fn after(&self, speed: Speed, time: f64) -> Self {
+    pub fn after(&self, speed: Speed, time: f64) -> Self {
         // The heading half way there.
         let half = self.yaw + 0.5 * speed.turn * time;
         let (sin, cos) = half.sin_cos();

@@ -442,10 +442,17 @@ fn time(
     let path = BlendedPath::new(&points, config.max_deviation);
 
     // Grid: piece boundaries are grid points, each piece subdivided evenly.
+    // It rests at both ends of a piece between two stops, so it gets anywhere
+    // on it only with grid points between, however short that is.
+    let rests = |p: usize| p == 0 || p == path.pieces.len() || path.stops.contains(&p);
     let steps: Vec<usize> = path
         .pieces
         .iter()
-        .map(|piece| (piece.length() / config.path_step).ceil().max(1.0) as usize)
+        .enumerate()
+        .map(|(p, piece)| {
+            let least = if rests(p) && rests(p + 1) { 8 } else { 1 };
+            ((piece.length() / config.path_step).ceil() as usize).max(least)
+        })
         .collect();
     let n: usize = steps.iter().sum();
     let mut bands = Vec::new();
@@ -923,6 +930,25 @@ mod tests {
             vec![1.0, 1.0],
             vec![0.0, 1.0],
         ]
+    }
+
+    #[test]
+    fn does_not_stall_on_a_path_shorter_than_a_step() {
+        let config = TimeParameterizationConfig::default();
+        for far in [1e-6, 1e-4, 1e-3, 0.1 * config.path_step] {
+            // There, and there with a stop on the way, as it turns back.
+            let there = vec![vec![0.0, 1.0], vec![far, 1.0]];
+            let back = vec![vec![0.0, 1.0], vec![far, 1.0], vec![0.0, 1.0]];
+            // As fast as with half of the way speeding up, and half slowing down.
+            let best = 2.0 * (far / 2.0_f64).sqrt();
+            for (way, times) in [(there, 1.0), (back, 2.0)] {
+                let time = parameterize(&way, &[1.0; 2], &[2.0; 2], &config).unwrap();
+                let took = time.times[time.len() - 1];
+                assert!(took > 0.99 * times * best, "{far}: {took} s");
+                assert!(took < 1.2 * times * best, "{far}: {took} s");
+                assert_eq!(time.positions[time.len() - 1], way[way.len() - 1]);
+            }
+        }
     }
 
     #[test]

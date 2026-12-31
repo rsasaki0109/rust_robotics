@@ -1450,6 +1450,27 @@ the place of the lift was known. The camera was simulated, with noise that grows
 places of button, door and box were given. The robot decides by times that you give it for the lift, and
 does not see people in it. Not tried on a real robot.
 
+#### When something goes wrong on an errand
+
+In the Fetch tab, buttons in the picture get in the way of the robot at any moment, and the example takes the same with a
+time, such as `-- drops@100 sticks@0`. The robot is not told. It has to see or feel it:
+
+| What happens | How it notices | What it does |
+|---|---|---|
+| Someone moves the box | the hand camera sees through where the box was | looks again and takes it there |
+| The box falls out of the hand | the fingers close further than the box is thick | stops where it can stand, down the stairs if need be, looks around, picks it up, and lays it on its end if it holds it so |
+| The door gets stuck | it does not turn on when pulled | lets it back a little and pulls again, four times |
+| The lift does not come | 10 s more than it was told | takes the stairs |
+
+After five new tries without success it stops and says what is wrong. In the last random cases, 64 with one to three of
+these at random times and the box in random places, it brought the box in all 64, and the test found nothing touched that
+should not be. Those before had found faults that are mended now, so take this as "nearly always" rather than "always".
+
+**Limits.** All made up in simulation: a dropped box falls beside the robot by a simple rule, never breaks and never
+rolls away, and the robot itself never slips or falls. A box that lands out of sight of the places where it looks stays
+lost. It looks in up to 30 directions, which can take two minutes. Only this errand does it: the
+order of new tries is part of the example, not of the library.
+
 ### Why there is no way
 
 `TerrainNavigator::explain`, or `SurfaceMap::why_not` without a robot, names the place, what

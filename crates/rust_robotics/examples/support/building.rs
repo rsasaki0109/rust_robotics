@@ -437,6 +437,13 @@ impl Trip {
         trip
     }
 
+    /// Already at this speed.
+    #[allow(dead_code)]
+    pub fn at_speed(mut self, ahead: f64, turn: f64) -> Self {
+        (self.v, self.w) = (ahead, turn);
+        self
+    }
+
     #[allow(dead_code)]
     pub fn walker(&self) -> Option<&Walker> {
         self.walker.as_ref()

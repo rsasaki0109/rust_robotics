@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `open`, which opens doors, flaps and drawers.
 - `rust_robotics_manipulation::find`: finds boxes, buttons, handles and panels of known size in the points of a depth
   camera. `headless_dog_errand` and the Fetch tab look for button, door and box with it; the box can be moved.
+  `still_there` tells from a later picture whether something is gone.
+- In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
+  that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
+  `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.
 - `rust_robotics_planning::walker::Walker`: where a robot on two, four, six or any other number of legs puts its feet,
   on stairs too.
 - `rust_robotics_planning::storeys::route`: between storeys on foot or by lift, whichever is sooner.
@@ -84,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
+- Time parameterization failed ("stalled") on motions shorter than its step, such as a turn of 0.05 degrees.
 - Time parameterization could give a motion that lasts for days, or run out of memory, when the last segment of a path is
   much shorter than the others.
 - `Explorer` put walls in the middle of the sector of a beam, up to 9 cm beside their place at 10 m, and wiped

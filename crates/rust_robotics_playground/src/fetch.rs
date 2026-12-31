@@ -18,7 +18,15 @@ mod errand;
 mod panels;
 mod view;
 
-use errand::{Errand, Moment, Settings, DT};
+use errand::{Errand, Moment, Settings, Trouble, DT};
+
+/// What one can do to it, and what that is called in links.
+const TROUBLES: [(Trouble, &str, &str); 4] = [
+    (Trouble::Moves, "Move box", "moves"),
+    (Trouble::Drops, "Make it drop", "drops"),
+    (Trouble::Sticks, "Jam door", "sticks"),
+    (Trouble::NoLift, "Stop lift", "nolift"),
+];
 
 const SPEEDS: [usize; 4] = [1, 2, 4, 8];
 /// So long it may work ahead in each frame \[s\], and so far \[s\].
@@ -42,6 +50,8 @@ pub struct FetchDemo {
     wait: f64,
     along: f64,
     turned: f64,
+    /// What went wrong so far, and when \[s\].
+    troubles: Vec<(f64, Trouble)>,
     errand: Option<Errand>,
     error: Option<String>,
     done: bool,
@@ -71,6 +81,7 @@ impl Default for FetchDemo {
             wait: 12.0,
             along: 0.0,
             turned: 0.0,
+            troubles: vec![],
             errand: None,
             error: None,
             done: false,
@@ -105,8 +116,17 @@ fn clock() -> f64 {
 impl FetchDemo {
     pub fn share_query(&self) -> String {
         let at = self.at as f64 * DT;
+        let name = |t: &Trouble| TROUBLES.iter().find(|x| x.0 == *t).map_or("", |x| x.2);
+        let troubles = self.troubles.iter();
+        let troubles: Vec<_> = troubles
+            .map(|(at, t)| format!("{}.{at:.2}", name(t)))
+            .collect();
+        let troubles = match troubles.is_empty() {
+            true => String::new(),
+            false => format!("&fetch_wrong={}", troubles.join("_")),
+        };
         format!(
-            "tab=fetch&fetch_wait={}&fetch_along={}&fetch_turned={}&fetch_at={at:.0}",
+            "tab=fetch&fetch_wait={}&fetch_along={}&fetch_turned={}{troubles}&fetch_at={at:.0}",
             self.wait, self.along, self.turned
         )
     }
@@ -117,6 +137,15 @@ impl FetchDemo {
             self.wait = wait as f64;
             self.restart();
         }
+        if let Some(all) = crate::share::value(query, "fetch_wrong") {
+            let one = |text: &str| {
+                let (name, at) = text.split_once('.')?;
+                let trouble = TROUBLES.iter().find(|t| t.2 == name)?.0;
+                let at = at.parse::<f64>().ok()?;
+                (0.0..600.0).contains(&at).then_some((at, trouble))
+            };
+            self.troubles = all.split('_').take(12).filter_map(one).collect();
+        }
         for (name, range, value) in [
             ("fetch_along", ALONG, &mut self.along),
             ("fetch_turned", TURNED, &mut self.turned),
@@ -126,7 +155,7 @@ impl FetchDemo {
                 *value = f64::from(v.round());
             }
         }
-        if let Some(at) = crate::share::bounded_usize(query, "fetch_at", 300) {
+        if let Some(at) = crate::share::bounded_usize(query, "fetch_at", 600) {
             self.wanted = Some(at as f64).filter(|at| *at > 0.0);
             self.playing = at == 0;
         }
@@ -135,6 +164,26 @@ impl FetchDemo {
     fn restart(&mut self) {
         (self.errand, self.error, self.done) = (None, None, false);
         (self.at, self.owed, self.playing, self.wanted) = (0, 0.0, true, None);
+        self.panels.forget();
+    }
+
+    /// Something goes wrong now, and it plays on from there.
+    fn disturb(&mut self, trouble: Trouble) {
+        let Some(errand) = &mut self.errand else {
+            return;
+        };
+        let time = (self.at + 1) as f64 * DT;
+        if let Err(e) = errand.disturb(time, trouble) {
+            self.error = Some(e.to_string());
+            return;
+        }
+        self.troubles.retain(|t| t.0 <= time);
+        self.troubles.push((time, trouble));
+        (self.error, self.done) = (None, false);
+        // It worked that out before already, and does so in a moment again.
+        self.at = self.at.min(errand.moments.len().saturating_sub(1));
+        self.wanted = Some(time);
+        self.playing = true;
         self.panels.forget();
     }
 
@@ -153,6 +202,7 @@ impl FetchDemo {
             }
             let settings = Settings {
                 wait: self.wait,
+                troubles: self.troubles.clone(),
                 thing: (0.01 * self.along, self.turned.to_radians()),
                 clock,
                 ..errand::settings()
@@ -214,6 +264,10 @@ impl FetchDemo {
             let again = ui.button("↺ Again");
             self.places.insert("again", again.rect);
             if again.clicked() {
+                if !self.troubles.is_empty() {
+                    self.troubles.clear();
+                    self.restart();
+                }
                 self.at = 0;
                 self.playing = true;
                 ctx.request_repaint();
@@ -241,6 +295,7 @@ impl FetchDemo {
         );
         let changed = |r: &egui::Response| r.drag_stopped() || r.changed() && !r.dragged();
         if [lift, along, turned].iter().any(changed) {
+            self.troubles.clear();
             self.restart();
             ctx.request_repaint();
         }
@@ -254,6 +309,12 @@ impl FetchDemo {
             let how = if by_lift { "by lift" } else { "by the stairs" };
             ui.label(format!("{how}: about {:.0} s", route.time));
         }
+
+        ui_kit::section(ui, "Get in its way");
+        ui_kit::hint(
+            ui,
+            "With the buttons in the picture. It is not told that either: it has to see or feel it, and help itself.",
+        );
 
         ui_kit::section(ui, "What it does");
         let mut chosen = None;
@@ -319,6 +380,33 @@ impl FetchDemo {
              by their shapes, whose sizes it knows. There is no physics: nothing slips or is \
              heavy.",
         );
+    }
+
+    /// Buttons for all that can go wrong now, at the bottom of the picture.
+    fn trouble_buttons(&mut self, ui: &mut egui::Ui, world: Rect) {
+        let Some(now) = self.moments().get(self.at).cloned() else {
+            return;
+        };
+        let mut chosen = None;
+        let part = world.shrink(8.0);
+        let high = if part.width() > 400.0 { 28.0 } else { 82.0 };
+        let part = part.with_min_y(part.bottom() - high);
+        let place = egui::UiBuilder::new().max_rect(part);
+        // Its place is taken already, so nothing below moves for them.
+        ui.new_child(place).horizontal_wrapped(|ui| {
+            for (trouble, text, name) in TROUBLES {
+                let can = Errand::can_go_wrong(&now, trouble);
+                let button = ui.add_enabled(can, egui::Button::new(text));
+                self.places.insert(name, button.rect);
+                if button.clicked() {
+                    chosen = Some(trouble);
+                }
+            }
+        });
+        if let Some(trouble) = chosen {
+            self.disturb(trouble);
+            ui.ctx().request_repaint();
+        }
     }
 
     pub fn scene(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -405,6 +493,8 @@ impl FetchDemo {
         panels::speeds(ui, others[2], moments, self.at);
         panels::limbs(ui, others[3], moments, self.at, &self.arm);
         ui_kit::playback(ui, &mut self.playing, &mut self.at, last);
+        // At last, as it may take back moments.
+        self.trouble_buttons(ui, world);
         self.publish();
     }
 

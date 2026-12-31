@@ -341,6 +341,50 @@ fn rectangle(points: &[Point3<f64>], normal: &Vector3<f64>) -> (Isometry3<f64>, 
     (Isometry3::from_parts(middle.into(), turn), size)
 }
 
+/// Whether a box that was found before is still there, by later points of the camera, from
+/// wherever that is now. `None` if too little of its place is seen: it may be out of the
+/// picture, or something is in front of it. Points may be `off` by so much \[m\].
+///
+/// It costs a fraction of [`surfaces`], so it can be asked all the time on the way there.
+pub fn still_there(
+    eye: &Point3<f64>,
+    points: &[Point3<f64>],
+    pose: &Isometry3<f64>,
+    size: &Vector3<f64>,
+    off: f64,
+) -> Option<bool> {
+    // Without its edges, as it may be a little beside its place.
+    let half = 0.4 * size;
+    let to_box = pose.inverse();
+    let from = to_box * eye;
+    let (mut seen, mut through) = (0, 0);
+    for p in points {
+        let ray = to_box * p - from;
+        let long = ray.norm();
+        let (mut near, mut far) = (0.0_f64, f64::INFINITY);
+        for k in 0..3 {
+            let (a, b) = ((-half[k] - from[k]) / ray[k], (half[k] - from[k]) / ray[k]);
+            if ray[k].abs() > 1e-9 {
+                (near, far) = (near.max(a.min(b)), far.min(a.max(b)));
+            } else if from[k].abs() > half[k] {
+                far = -1.0;
+            }
+        }
+        if near > far || long.is_nan() || long <= 0.0 {
+            continue;
+        }
+        // The point is at 1 along the ray. Its real front is a tenth of its size nearer.
+        let behind = (1.0 - near) * long;
+        if behind > off {
+            through += 1;
+        } else if behind > -off - 0.2 * size.max() {
+            seen += 1;
+        }
+    }
+    // Beside its place by a little, a thin one covers only a part of that.
+    (seen + through >= 12).then_some(3 * seen >= through)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +564,40 @@ mod tests {
             let off = found[0].translation.vector - Vector3::new(0.01, off + 0.03, 0.98);
             assert!(off.norm() < 0.005, "{off}");
         }
+    }
+
+    #[test]
+    fn notices_that_something_is_gone() {
+        let mut dice = Dice(3);
+        let size = Vector3::new(0.05, 0.16, 0.12);
+        let table = (
+            Vector3::new(0.5, 0.5, 0.05),
+            Isometry3::translation(0.0, 0.0, -0.05),
+        );
+        let at = |x: f64, y: f64| Isometry3::translation(x, y, 0.06);
+        let place = at(0.0, 0.0);
+        let near = |pose| (0.5 * size, pose);
+        for from in [[0.6, 0.1, 0.6], [0.25, 0.0, 0.3], [0.05, 0.05, 0.4]] {
+            let eye = looking(Point3::from(from), Point3::new(0.0, 0.0, 0.05));
+            let from = Point3::from(eye.translation.vector);
+            let mut there = |solids: &[Solid]| {
+                still_there(&from, &seen(&eye, solids, &mut dice), &place, &size, 0.015)
+            };
+            assert_eq!(there(&[table, near(place)]), Some(true));
+            // A little beside where it was thought to be.
+            assert_eq!(there(&[table, near(at(0.008, -0.008))]), Some(true));
+            assert_eq!(there(&[table]), Some(false));
+            assert_eq!(there(&[table, near(at(0.0, 0.3))]), Some(false));
+            // Something else in front.
+            let middle = nalgebra::center(&from, &Point3::origin());
+            let hides = (Vector3::repeat(0.08), Isometry3::from(middle.coords));
+            assert_eq!(there(&[table, hides]), None);
+        }
+        // The camera looks elsewhere.
+        let away = looking(Point3::new(0.6, 0.1, 0.6), Point3::new(0.6, 5.0, 0.5));
+        let from = Point3::from(away.translation.vector);
+        let points = seen(&away, &[table, near(place)], &mut dice);
+        assert_eq!(still_there(&from, &points, &place, &size, 0.015), None);
     }
 
     #[test]
