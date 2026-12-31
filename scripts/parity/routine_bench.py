@@ -267,3 +267,5 @@ if __name__ == "__main__":
     a.add_argument("folder")
     a = a.parse_args()
     run(a.who, a.trouble, a.seed, os.path.abspath(a.folder))
+    # Once in a while rclpy does not find its end, long after everything is measured and stopped.
+    os._exit(0)
