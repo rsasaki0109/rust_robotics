@@ -1329,6 +1329,33 @@ SLAM Toolbox 2.8.5 was given its pose graph and the exact pose at the start. Ave
 - A new room may look like one that is on the map. As long as it is not sure it compares all that it has seen with both.
 - No real robot has done this under Nav2 yet.
 
+### Errands that go on by themselves
+
+"Fetch a box from the shelf" is more than a goal. Nav2 says that it has arrived, not whether there is a box on the
+robot. [`routine.py`](ros2_integration.md#errands-that-go-on-by-themselves) stays on top of Nav2, and does steps again
+or in another way when something goes wrong. Here the real Nav2 1.3 of Jazzy drives a simulated robot in all three columns, with the
+parameters it is shipped with; the goals come from `routine.py`, or from Nav2's own waypoint follower with its default
+behavior tree. There is a second shelf with boxes. Mean seconds of two drives each
+([how](../scripts/parity/README.md)):
+
+| What goes wrong | Waypoints: shelf, home | Waypoints: both shelves, home | `routine.py` |
+|---|---|---|---|
+| Nothing | 47 | 59 | **46** |
+| The first shelf is empty | no box, and says "done" | 59 | **58** |
+| A door on the way is shut | **65** | 77 | **65** |
+| The box falls off on the way home | no box, and says "done" | no box, and says "done" | **80** |
+| Something stands in front of the first shelf | no box | 231 | **95** |
+| Came home with a box | 4 of 10 | 8 of 10 | **10 of 10** |
+
+- **Driving is Nav2's in all of them.** The shut door was dealt with by Nav2 alone, no worse without us.
+- **Where the time goes with a blocked shelf:** Nav2 itself goes on trying for some minutes. `within: 60` in the file of
+  the routine cuts that short; without it `routine.py` was as slow as the waypoints.
+- **What is not fair about it:** the waypoint follower is not meant to look after a load. A behavior tree
+  written for this errand could do the same as the routine, but Nav2 comes with no node that reads a sensor like this one, so
+  that takes a plugin in C++. We did not write one to compare with.
+- Two drives each are few, the place of the robot was exact, and boxes got onto the robot by themselves. **No real
+  robot has done this, and no arm under MoveIt either.**
+
 ## What it remembers from one drive to the next
 
 A map shows the walls. That the short way is blocked by a trolley on most days, or where
