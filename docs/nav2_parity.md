@@ -1296,6 +1296,39 @@ The numbers are how far off that pose was at each moment. Averages of the three,
   which Nav2 stood 33 cm beside its goal for 40 s, with the right pose; driven again, it did not.
 - Nothing was touched in any drive. No real robot has driven with it.
 
+### A map that is no longer right
+
+Shelves are moved, a wing is added, and the map stays as it was. AMCL can only drive on with it. SLAM Toolbox goes on
+with a map if its pose graph was saved beside the picture, and if somebody says where the robot is.
+`Explorer::going_on`, and [`locator_node` with `new_map:=`](ros2_integration.md#when-the-building-has-changed), take
+the picture alone, from whatever program, find the robot on it, and write a new map in the same coordinates.
+
+Three simulated offices, of which one half had been mapped. Then all desks and cupboards were moved, and the robot went
+through the whole office, past people in the corridors ([how](../scripts/parity/README.md#going-on-with-a-map-after-the-furniture-was-moved)).
+SLAM Toolbox 2.8.5 was given its pose graph and the exact pose at the start. Averages of the three:
+
+| | SLAM Toolbox | SLAM Toolbox, "lifelong" | RustRobotics |
+|---|---|---|---|
+| Where the robot is | told | told | found after 3 to 7 s |
+| Free ground that is on the new map | 94.2 % | 92.7 % | **97.4 %** |
+| Moved furniture that is gone from where it was | 96 % | 91 % | **99 %** |
+| Moved furniture that is drawn where it is, of all its sides | **53 %** | 51 % | 52 % |
+| Cells with something where nothing is, as traces of people | 76 | 810 | **5** |
+| Position off by, mean, at most | **4.2 cm, 9.6 cm** | 8.7 cm, 50 cm | 6.9 cm, 14.1 cm |
+| The same after laying the whole track on the truth, mean | 2.4 cm | 9.3 cm | **2.3 cm** |
+| CPU time for 6 minutes | 10.3 s | 12.3 s | **4.1 s** |
+
+- **SLAM Toolbox knew better where the robot was in the office.** The form of both maps is equally good, but ours lay 3 to
+  7 cm beside the true one. Some of that is from the first seconds of the first drive, when somebody walked
+  in front of the robot. Then the old map stays where it is, on purpose: goals and zones on it are to hold.
+- **About half of the sides of the furniture** is all that could be seen from the way; a map made anew shows as much.
+- Told to go on ten times, each time with the map from the last, the maps got no worse (3 offices).
+- **On records of a real robot** (the Pioneer above, in a hall that was rearranged between two of the days) it was found
+  in all of six tries, after at most 23 s, and was off by 2.4 to 6.8 cm by motion capture. The boxes that had been
+  taken away were gone from the map. On maps of other buildings it was not found in three of three tries, as it should be.
+- A new room may look like one that is on the map. As long as it is not sure it compares all that it has seen with both.
+- No real robot has done this under Nav2 yet.
+
 ## What it remembers from one drive to the next
 
 A map shows the walls. That the short way is blocked by a trolley on most days, or where

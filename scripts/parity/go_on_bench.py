@@ -8,7 +8,7 @@
 A first drive goes through one half of the office, a second one begins in a room of that half and
 goes through all, with the furniture elsewhere. People walk in the corridors. Both get the same
 scans and odometry. Ours gets the picture of its first map and is not told where the robot is;
-SLAM Toolbox gets its own pose graph and the exact pose, which it needs. Takes about 14 minutes.
+SLAM Toolbox gets its own pose graph and the exact pose, which it needs. Takes about 20 minutes.
 """
 
 import argparse
@@ -62,8 +62,9 @@ def main():
         used = slam.ours(where(s, "after.log"), where(s, "after.ours"), "go_on", RANGE, where(s, "before.ours.yaml"))
         Path(where(s, "after.ours.cpu")).write_text(str(used))
     rows = {w: [] for w in WHO}
-    print("                                  pose off [cm]  ground   put there    moved furniture     CPU")
-    print("office                            mean    most   seen [%]  wrongly     gone    drawn       [s]")
+    # Laid: after moving the whole track onto the truth as well as it goes.
+    print("                                  pose off [cm]     ground   put there    moved furniture     CPU")
+    print("office                            mean  most laid  seen [%]  wrongly     gone    drawn       [s]")
     for s in args.seeds:
         truth = np.loadtxt(where(s, "after.log.truth"))
         _, lines = slam.read_log(where(s, "after.log"))
@@ -75,7 +76,8 @@ def main():
             off = np.hypot(*(p - truth)[:, :2].T)
             off = off[np.isfinite(off)] * 100
             r = tool("score", ROOMS, s, where(s, f"after.{w}.yaml"))
-            row = [off.mean(), off.max(), 100 * r["free"], r["ghosts"], 100 * (1 - r["gone_still_there"]),
+            laid = 100 * slam.by_truth(p, truth)[0].mean()
+            row = [off.mean(), off.max(), laid, 100 * r["free"], r["ghosts"], 100 * (1 - r["gone_still_there"]),
                    100 * r["new_drawn"], float(Path(where(s, f"after.{w}.cpu")).read_text())]
             rows[w].append(row)
             print_row(s, title, row)
@@ -86,7 +88,7 @@ def main():
 
 
 def print_row(s, title, v):
-    print(f"  {s:3} {title:26} {v[0]:6.1f} {v[1]:7.1f} {v[2]:9.1f} {v[3]:9.0f} {v[4]:9.0f}% {v[5]:7.0f}% {v[6]:9.1f}")
+    print(f"  {s:3} {title:26} {v[0]:6.1f} {v[1]:5.1f} {v[2]:4.1f} {v[3]:9.1f} {v[4]:9.0f} {v[5]:9.0f}% {v[6]:7.0f}% {v[7]:9.1f}")
 
 
 if __name__ == "__main__":
