@@ -13,6 +13,8 @@
 //! - All ways of a step have failed: it goes back to where that got what it
 //!   needs, since that may have been wrong, such as the place of the box, and
 //!   does that in the next of its ways.
+//! - It still fails after all ways of that one: it goes back further, to where
+//!   that one got what it needs, such as where the robot stands.
 //! - A step that is done again otherwise begins with the way that it did last.
 //! - After too many new tries it gives up, and tells what it tried and why each
 //!   of these failed.
@@ -251,6 +253,9 @@ pub struct Routine<F> {
     /// Whether to do it even if all that it gives seems to be true.
     anew: bool,
     begun: Vec<usize>,
+    /// How often each step sent it back to the one before since that was done
+    /// from another start, or this one worked.
+    sent: Vec<usize>,
     /// Which step failed last. Up to there it is on its way to mend that.
     failed: usize,
     setbacks: Vec<Setback>,
@@ -268,6 +273,7 @@ impl<F: Copy + PartialEq> Routine<F> {
             since: None,
             anew: false,
             begun: steps.iter().map(|_| 0).collect(),
+            sent: steps.iter().map(|_| 0).collect(),
             failed: 0,
             setbacks: Vec::new(),
             outcome: Outcome::Busy,
@@ -302,7 +308,7 @@ impl<F: Copy + PartialEq> Routine<F> {
                 performer.stop(&self.attempt(false));
             }
             let why = performer.describe(fact);
-            let to = self.giver(fact);
+            let to = self.giver(self.at, fact);
             if let (true, true, Some(to)) = (begins, self.anew, to) {
                 // Still on the way back, so this is not another failure.
                 self.begin(to, true);
@@ -332,6 +338,7 @@ impl<F: Copy + PartialEq> Routine<F> {
                     let why = performer.describe(fact);
                     return self.try_anew(performer, time, why);
                 }
+                self.sent[self.at] = 0;
                 self.begin(self.at + 1, false);
                 if self.at == self.steps.len() {
                     self.outcome = Outcome::Done;
@@ -402,10 +409,37 @@ impl<F: Copy + PartialEq> Routine<F> {
         (self.at, self.failures, self.since, self.anew) = (at, 0, None, anew);
     }
 
-    /// The last step before this one that gives a fact.
-    fn giver(&self, fact: F) -> Option<usize> {
-        let before = &self.steps[..self.at];
+    /// The last step before that one that gives a fact.
+    fn giver(&self, at: usize, fact: F) -> Option<usize> {
+        let before = &self.steps[..at];
         before.iter().rposition(|step| step.gives.contains(&fact))
+    }
+
+    /// The last step before that one that gives something it needs.
+    fn source(&self, at: usize) -> Option<usize> {
+        let step = &self.steps[at];
+        let facts = step.needs.iter().chain(&step.keeps);
+        facts.filter_map(|&fact| self.giver(at, fact)).max()
+    }
+
+    /// Where to go back to as all ways of that step have failed. All on the way
+    /// there are to be done in another way than the one that led here.
+    fn back_from(&mut self, mut at: usize) -> Option<usize> {
+        let mut to = self.source(at)?;
+        self.first[at] += 1;
+        loop {
+            self.first[to] += 1;
+            self.sent[at] += 1;
+            // The way that led here first counts, but it may have been bad luck.
+            let ways = self.steps[to].ways.len().max(2);
+            match self.source(to) {
+                Some(further) if self.sent[at] >= ways => {
+                    self.sent[at] = 0;
+                    (at, to) = (to, further);
+                }
+                _ => return Some(to),
+            }
+        }
     }
 
     /// This step failed.
@@ -422,7 +456,7 @@ impl<F: Copy + PartialEq> Routine<F> {
             if missing != why {
                 why = alloc::format!("{why}; {missing}");
             }
-            let to = self.giver(fact);
+            let to = self.giver(self.at, fact);
             return self.set_back(time, why, to);
         }
         let failures = self.failures + 1;
@@ -433,13 +467,12 @@ impl<F: Copy + PartialEq> Routine<F> {
             self.say_then();
             return outcome;
         }
-        let to = facts().filter_map(|fact| self.giver(fact)).max();
         let from = self.at;
-        let outcome = self.set_back(time, why, to);
-        if let (Some(to), Outcome::Busy) = (to, outcome) {
-            // Both in another way than the one that led here.
-            self.first[from] += 1;
-            self.first[to] += 1;
+        let outcome = self.set_back(time, why, self.source(from));
+        if outcome == Outcome::Busy {
+            if let Some(to) = self.back_from(from) {
+                self.at = to;
+            }
             self.say_then();
         }
         outcome
@@ -598,6 +631,32 @@ mod tests {
         let all = ["look", "take", "take from the side", "look", "take"];
         assert_eq!(robot.did[..5], all);
         assert_eq!(robot.did[5..], ["carry", "put"]);
+    }
+
+    #[test]
+    fn goes_back_further_if_that_does_not_help() {
+        // The part cannot be reached from where the robot stands.
+        let steps = [
+            Step::new("look").or("look from there").gives(Seen),
+            Step::new("take")
+                .or("take otherwise")
+                .needs(Seen)
+                .gives(Held),
+            Step::new("lift").needs(Held),
+        ];
+        let mut routine = Routine::new(steps);
+        let mut robot = Robot::default();
+        robot.planned = vec![("lift", failed(), vec![]); 3].into();
+        while routine.go_on(&mut robot, 0.0) == Outcome::Busy {}
+        let did = "look, take, lift, take otherwise, lift, look from there, take, lift, \
+                   take otherwise, lift";
+        assert_eq!(robot.did.join(", "), did);
+        let then: Vec<_> = routine.setbacks().iter().map(|s| s.then.clone()).collect();
+        let then: Vec<_> = then.iter().flatten().collect();
+        assert_eq!(
+            then,
+            ["take otherwise", "look from there", "take otherwise"]
+        );
     }
 
     #[test]

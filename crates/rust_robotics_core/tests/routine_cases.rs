@@ -64,13 +64,24 @@ impl Performer<u32> for Robot {
     }
 }
 
-fn case(dice: &mut Dice) -> String {
-    let tries = dice.below(7) as usize;
-    let count = 1 + dice.below(5) as usize;
+/// `stubborn`: each step needs what the one before gives, and one of them fails again and again.
+fn case(dice: &mut Dice, stubborn: bool) -> String {
+    let more = if stubborn { 6 } else { 0 };
+    let tries = more + dice.below(7) as usize;
+    let count = more / 2 + 1 + dice.below(5 - more as u32 / 2) as usize;
     let (mut steps, mut said, mut gives) = (vec![], vec![], vec![]);
     for k in 0..count {
-        let facts = [dice.facts(6), dice.facts(6), dice.facts(2)];
+        let mut facts = [dice.facts(6), dice.facts(6), dice.facts(2)];
+        if stubborn {
+            let k = k as u32;
+            facts = [
+                (k > 0).then(|| k - 1).into_iter().collect(),
+                vec![],
+                vec![k],
+            ];
+        }
         let (ways, rounds) = (1 + dice.below(3), 1 + dice.below(3) as usize);
+        let rounds = if stubborn { 1 } else { rounds };
         let within = [2.0, 1000.0][dice.below(2) as usize];
         let unless_so = dice.below(4) == 0;
         let mut step = Step::new(&format!("s{k}")).rounds(rounds).within(within);
@@ -86,7 +97,7 @@ fn case(dice: &mut Dice) -> String {
         gives.push(given.clone());
     }
     let facts = dice.facts(2);
-    let planned: Vec<Planned> = (0..dice.below(12))
+    let mut planned: Vec<Planned> = (0..dice.below(12))
         .map(|_| {
             (
                 dice.below(count as u32) as usize,
@@ -95,6 +106,10 @@ fn case(dice: &mut Dice) -> String {
             )
         })
         .collect();
+    if stubborn {
+        let step = count - 1 - dice.below(2) as usize;
+        planned = vec![(step, 2, vec![]); 4 + dice.below(10) as usize];
+    }
     let plan = planned.iter().map(|(s, p, l)| format!("[{s},{p},{l:?}]"));
     let plan = plan.collect::<Vec<_>>().join(",");
     let begins = format!("{facts:?}");
@@ -127,7 +142,7 @@ fn case(dice: &mut Dice) -> String {
 fn does_what_is_written_down() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/routine_cases.json");
     let mut dice = Dice(11);
-    let all: Vec<_> = (0..200).map(|_| case(&mut dice)).collect();
+    let all: Vec<_> = (0..260).map(|k| case(&mut dice, k >= 200)).collect();
     let all = format!("[\n{}\n]\n", all.join(",\n"));
     if std::env::var_os("UPDATE").is_some() {
         std::fs::write(path, &all).unwrap();

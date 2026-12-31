@@ -29,6 +29,8 @@ gives. What to do after a failure is not written down, it follows from that:
   goes back to the step that gives it, and on from there.
 - After all ways have failed it goes back to the step that gave what this one needs, and does
   that in its next way: if one shelf is empty, it goes to the other.
+- If it still fails after all ways of that one, it goes back further, to what that one needs:
+  what the hand cannot reach in any way is reached for from another place.
 - After so many new `tries`, 5 if not given, it gives up and says what it tried and why.
 
 A step does one of these:
@@ -45,9 +47,9 @@ A step does one of these:
 A service has failed if its answer has a `success` that is false. A GripperCommand that stalls
 is done, since that is how a gripper closes on something; let a fact tell whether it did.
 
-With `straight: true` the tip goes to a pose in a line. `frame` can be anything that /tf has, such
-as what the camera finds; it is looked up when the step begins, so a box that has been moved is
-found where it is. What holds for the whole arm can be said once, beside `steps`. All of it can be
+`frame` can be anything that /tf has, such as what the camera finds; it is looked up when the step
+begins, so a box that has been moved is found where it is, by wheels and by hand. With
+`straight: true` the tip goes to a pose in a line. What holds for the whole arm can be said once, beside `steps`. All of it can be
 left out if the SRDF has one arm, and each move_arm can have a group, link and speed of its own:
 
     arm:
@@ -116,7 +118,7 @@ class Routine:
         self.at = self.failures = self.failed = 0
         self.first = [0] * len(steps)
         self.since, self.anew = None, False
-        self.begun = [0] * len(steps)
+        self.begun, self.sent = [0] * len(steps), [0] * len(steps)
         self.setbacks, self.outcome = [], BUSY
 
     def go_on(self, performer, time):
@@ -135,7 +137,7 @@ class Routine:
         if missing is not None:
             if not begins:
                 performer.stop(self.attempt(False))
-            why, to = performer.describe(missing), self._giver(missing)
+            why, to = performer.describe(missing), self._giver(self.at, missing)
             if begins and self.anew and to is not None:
                 # Still on the way back, so this is not another failure.
                 self._begin(to, True)
@@ -154,6 +156,7 @@ class Routine:
             missing = self._missing(step.gives, performer)
             if missing is not None:
                 return self._try_anew(performer, time, performer.describe(missing))
+            self.sent[self.at] = 0
             self._begin(self.at + 1, False)
             if self.at == len(self.steps):
                 self.outcome = DONE
@@ -187,8 +190,24 @@ class Routine:
     def _way(self):
         return (self.first[self.at] + self.failures) % len(self.steps[self.at].ways)
 
-    def _giver(self, fact):
-        return next((k for k in reversed(range(self.at)) if fact in self.steps[k].gives), None)
+    def _giver(self, at, fact):
+        return next((k for k in reversed(range(at)) if fact in self.steps[k].gives), None)
+
+    def _source(self, at):
+        facts = self.steps[at].needs + self.steps[at].keeps
+        return max([g for g in (self._giver(at, f) for f in facts) if g is not None], default=None)
+
+    def _back_from(self, at):
+        to = self._source(at)
+        self.first[at] += 1
+        while True:
+            self.first[to] += 1
+            self.sent[at] += 1
+            further = self._source(to)
+            if further is None or self.sent[at] < max(len(self.steps[to].ways), 2):
+                return to
+            self.sent[at] = 0
+            at, to = to, further
 
     def _try_anew(self, performer, time, why):
         step = self.steps[self.at]
@@ -197,19 +216,16 @@ class Routine:
         if missing is not None:
             said = performer.describe(missing)
             why = why if said == why else f"{why}; {said}"
-            return self._set_back(time, why, self._giver(missing))
+            return self._set_back(time, why, self._giver(self.at, missing))
         at, first, failures = self.at, self.first[self.at], self.failures + 1
         if failures < len(step.ways) * step.rounds:
             outcome = self._set_back(time, why, at)
             self.first[at], self.failures = first, failures
             self._say_then()
             return outcome
-        to = max([g for g in map(self._giver, facts) if g is not None], default=None)
-        outcome = self._set_back(time, why, to)
-        if to is not None and outcome == BUSY:
-            # Both in another way than the one that led here.
-            self.first[at] += 1
-            self.first[to] += 1
+        outcome = self._set_back(time, why, self._source(at))
+        if outcome == BUSY:
+            self.at = self._back_from(at)
             self._say_then()
         return outcome
 
@@ -503,13 +519,9 @@ class Doer:
                 elif "go_to" in way:
                     from nav2_msgs.action import NavigateToPose
 
-                    x, y, yaw = way["go_to"]
-                    goal = NavigateToPose.Goal()
-                    goal.pose.header.frame_id = way.get("frame", "map")
-                    goal.pose.pose.position.x, goal.pose.pose.position.y = float(x), float(y)
-                    goal.pose.pose.orientation.z = math.sin(0.5 * yaw)
-                    goal.pose.pose.orientation.w = math.cos(0.5 * yaw)
-                    made.append(("action", self._client(ActionClient, NavigateToPose, "navigate_to_pose"), goal))
+                    if way.get("frame", "map") != "map":
+                        self._hear_places()
+                    made.append(("go_to", self._client(ActionClient, NavigateToPose, "navigate_to_pose"), way))
                 elif "action" in way:
                     kind = of_type(get_action, way["type"], where)
                     goal = fill(kind.Goal(), way.get("goal", {}), where)
@@ -646,6 +658,19 @@ class Doer:
             client.publish(what)
         elif kind == "move_arm":
             return (yield from self.arm.move(what))
+        elif kind == "go_to":
+            from nav2_msgs.action import NavigateToPose
+
+            x, y, yaw = map(float, what["go_to"])
+            frame, (x, y, _), (a, b, c, d) = self.seen_from("map", what.get("frame", "map"), (x, y, 0.0),
+                                                            of_rpy(0.0, 0.0, yaw))
+            goal = NavigateToPose.Goal()
+            goal.pose.header.frame_id = frame
+            goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
+            # Level, whatever the frame is like.
+            half = 0.5 * math.atan2(2.0 * (d * c + a * b), 1.0 - 2.0 * (b * b + c * c))
+            goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(half), math.cos(half)
+            return (yield from self.act(client, goal))[0]
         elif kind == "action":
             return (yield from self.act(client, what))[0]
         else:
@@ -656,6 +681,20 @@ class Doer:
                 more = getattr(answer, "message", "")
                 return "failed", f"{client.srv_name} said no" + (f": {more}" if more else "")
         return DONE
+
+    def seen_from(self, base, frame, at, turn):
+        """A place and a turn in `frame`, as they are now in `base`; or as they were, if /tf does not know."""
+        from rclpy.time import Time
+
+        if frame == base:
+            return base, at, turn
+        try:
+            found = self.buffer.lookup_transform(base, frame, Time()).transform
+        except Exception:
+            return frame, at, turn
+        p, o = found.translation, found.rotation
+        o = (o.x, o.y, o.z, o.w)
+        return base, tuple(a + b for a, b in zip((p.x, p.y, p.z), rotate(o, at))), times(o, turn)
 
     def _there(self, ready):
         since = self.now()
@@ -845,21 +884,12 @@ class Arm:
     def _pose(self, way, group):
         """Where the tip is to go, in the frame of the arm if /tf knows the way there."""
         from geometry_msgs.msg import PoseStamped
-        from rclpy.time import Time
 
         x, y, z, *turn = map(float, way["move_arm"])
-        base = group["base"]
-        frame = way.get("frame", base)
-        at, q = (x, y, z), of_rpy(*turn)
-        if base and frame != base:
-            try:
-                found = self.doer.buffer.lookup_transform(base, frame, Time()).transform
-                o, p = found.rotation, found.translation
-                turned = rotate((o.x, o.y, o.z, o.w), at)
-                at = tuple(a + b for a, b in zip((p.x, p.y, p.z), turned))
-                q, frame = times((o.x, o.y, o.z, o.w), q), base
-            except Exception:
-                pass  # MoveIt may know it as one of its objects, or says that it does not
+        frame, at, q = way.get("frame", group["base"]), (x, y, z), of_rpy(*turn)
+        if group["base"]:
+            # What /tf does not know may be one of MoveIt's objects. If not, it says so.
+            frame, at, q = self.doer.seen_from(group["base"], frame, at, q)
         pose = PoseStamped()
         pose.header.frame_id = frame
         pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = at
