@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   if it gives up. Without `std` too. `headless_arm_retry` shows it with an arm at a table.
 - `routine.py`: the same for ROS 2, from a file, with Nav2, MoveIt (`move_arm`) or any other action or service. Nothing to
   build. `go_to` takes a `frame`, such as the box, and `routine_mobile_example.yaml` is for an arm on wheels.
+- `navigator_node` takes goals by Nav2's action `NavigateToPose` as well, so that `nav2_simple_commander`, `routine.py` and other
+  clients of Nav2 work with it. A drive that fails says why in `error_msg`.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
   `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.
@@ -99,6 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `core::routine::Routine` and `routine.py` went to and fro between two steps until all tries were used up. If no way of
   the step before helps, they now go back further.
 - `routine.py` could leave the robot driving if Ctrl-C came at a bad moment. It now stops it however it ends.
+- `navigator_node` left the robot driving if it was stopped with Ctrl-C on the way: the last command never went out.
+- `Navigator`: near a table or a wall the robot could stop some 20 cm before the goal and turn to and fro for up to
+  10 s. It now goes straight there.
 - `navigator_node` and `locator_node` ended with an error if Ctrl-C came in the middle of a step.
 - `LqrRrtStar`: a node ended short of where it was steered to, so that about 1 in 1,500 plans did not get to the goal.
 - Time parameterization failed ("stalled") on motions shorter than its step, such as a turn of 0.05 degrees.

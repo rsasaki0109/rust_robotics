@@ -21,7 +21,7 @@ every result with the same code.
 | 2m. Files for MoveIt | same as 2b, plus `ros2_control`, `ros2_controllers` and a C++ compiler | `moveit_parameters.py` writes the table that `rr-arm --check` compares with, for the version in `ROS_DISTRO`, as all of these; `moveit_config_check.py OUT.json URDF SRDF FOLDER...` starts MoveIt with the YAML files of each folder and moves; `moveit_config_mistakes.py GOOD OUT COUNT SEED` makes folders with mistakes, and `moveit_check_compare.py RR_ARM URDF SRDF OUT.json` compares |
 | 2n. Errands | same as 2a, with `nav2_bringup` | `routine_bench.py WHO TROUBLE SEED FOLDER`: Nav2 fetches a box while something goes wrong, told by `routine.py` or by its own waypoint follower |
 | 2o. Errands of an arm | same as 2d, with `moveit-resources-panda-moveit-config` and `moveit-task-constructor-capabilities` | `routine_arm_bench.py WHO TROUBLE SEED FOLDER`: MoveIt puts a box somewhere else while something goes wrong, told by `routine.py` or by the Task Constructor |
-| 2p. Errands on wheels with an arm | 2n and 2o together | `routine_mobile_bench.py WHO TROUBLE SEED FOLDER`: Nav2 drives and MoveIt takes a box to a desk, told by one file for `routine.py`, or step by step and from the beginning if one fails |
+| 2p. Errands on wheels with an arm | 2n and 2o together | `routine_mobile_bench.py WHO TROUBLE SEED FOLDER`: Nav2 drives and MoveIt takes a box to a desk, told by one file for `routine.py`, or step by step and from the beginning if one fails. `--driver ours`: `navigator_node` drives, with the same parameter file |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if
