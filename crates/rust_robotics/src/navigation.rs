@@ -106,8 +106,9 @@ use rust_robotics_planning::costmap::{
 };
 
 /// While approaching a goal: progress that counts \[m\], and how long to wait
-/// for it \[s\].
-const APPROACH_STEP: f64 = 0.01;
+/// for it \[s\]. Turning aside for the last few centimetres and back to the
+/// goal's heading takes longer than they are worth.
+const APPROACH_STEP: f64 = 0.02;
 const APPROACH_PATIENCE: f64 = 0.7;
 /// Within `APPROACH_REACH` \[m\] of a goal the robot brakes no harder than
 /// `APPROACH_DECEL` \[m/s^2\], where the controller alone would creep, and
@@ -115,6 +116,10 @@ const APPROACH_PATIENCE: f64 = 0.7;
 const APPROACH_REACH: f64 = 0.7;
 const APPROACH_DECEL: f64 = 0.6;
 const APPROACH_TURN: f64 = 0.3;
+/// Within this distance of a goal \[m\], and pointing at it this well \[rad\],
+/// the robot goes straight to it if nothing is in between. It stands still
+/// to turn where it points off by this much \[rad\].
+const STRAIGHT: (f64, f64, f64) = (0.5, 1.2, 0.5);
 /// The way counts as shorter if it is by this much \[m\], and may be found shut
 /// this many times without getting shorter before that counts as no progress.
 const SHUT: (f64, usize) = (0.5, 3);
@@ -1622,7 +1627,13 @@ impl Navigator {
             return command;
         }
         // Among moving obstacles slowing down may be on purpose.
-        if v < STILL.0 || left > APPROACH_REACH || !self.tracker.obstacles(state.time).is_empty() {
+        if left > APPROACH_REACH || !self.tracker.obstacles(state.time).is_empty() {
+            return command;
+        }
+        if let Some(straight) = self.straight(goal, left, speed, state) {
+            return straight;
+        }
+        if v < STILL.0 {
             return command;
         }
         // Not beyond the present speed.
@@ -1630,6 +1641,38 @@ impl Navigator {
         let step = APPROACH_TURN * self.period();
         let turn = (w * scale).clamp(self.last.1 - step, self.last.1 + step);
         (v * scale, turn)
+    }
+
+    /// Straight to a goal `left` away, at no more than `speed`. The controller
+    /// weighs being near something against getting there, and may turn to and
+    /// fro over the last bit.
+    fn straight(
+        &self,
+        goal: Point2D,
+        left: f64,
+        speed: f64,
+        state: &RobotState,
+    ) -> Option<(f64, f64)> {
+        let (x, y) = (goal.x - state.pose.x, goal.y - state.pose.y);
+        let error = self.yaw_error(y.atan2(x), state);
+        if left > STRAIGHT.0 || error.abs() > STRAIGHT.1 {
+            return None;
+        }
+        let map = self.local.costmap();
+        let steps = (2.0 * left / map.resolution()).ceil().max(1.0);
+        let free = (0..=steps as usize).all(|k| {
+            let part = k as f64 / steps;
+            let cost = map.cost_at_world(state.pose.x + part * x, state.pose.y + part * y);
+            cost.is_some_and(|c| c < INSCRIBED_INFLATED_OBSTACLE)
+        });
+        if !free {
+            return None;
+        }
+        let (_, turn) = self.face_by(error, 0.0);
+        let step = STOP_DECEL * self.period();
+        let wanted = speed * (1.0 - error.abs() / STRAIGHT.2).max(0.0);
+        let last = self.last.0;
+        Some((wanted.clamp(last - step, last + step), turn))
     }
 
     /// Whether something fixed is so close that there is no room to turn or
