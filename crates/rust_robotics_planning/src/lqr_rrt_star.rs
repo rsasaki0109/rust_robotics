@@ -229,6 +229,12 @@ impl LqrRrtStar {
                 t += step;
             }
         }
+        // The path ends where the trajectory does. Without this a node stays short of where it
+        // was steered to, and one near the goal could be steered at it for ever and not get there.
+        if wx.len() > 1 {
+            px.extend(wx.last());
+            py.extend(wy.last());
+        }
 
         if px.len() < 2 {
             return (px, py, Vec::new());
@@ -545,6 +551,7 @@ mod tests {
         assert!(!px.is_empty());
         assert_eq!(px.len(), py.len());
         assert!(!clen.is_empty());
+        assert_eq!((px.last(), py.last()), (Some(&2.0), Some(&2.0)));
         // All segment lengths should be positive
         for &c in &clen {
             assert!(c >= 0.0);
@@ -587,6 +594,15 @@ mod tests {
         assert!(!node.path_x.is_empty());
         assert!(!node.path_y.is_empty());
         assert!(node.cost > 0.0);
+    }
+
+    #[test]
+    fn test_steer_ends_at_its_target() {
+        let planner = LqrRrtStar::new((0.0, 0.0), (5.0, 5.0), vec![], default_config());
+        // From here the last leg to the goal is long, and nodes used to end 0.56 m short of it.
+        let from = Node::new(4.44, 5.0077);
+        let node = planner.steer(&from, &Node::new(5.0, 5.0)).unwrap();
+        assert!(planner.calc_dist_to_goal(node.x, node.y) <= 0.1);
     }
 
     #[test]
