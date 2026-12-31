@@ -12,7 +12,7 @@
 //! ```
 //! use rust_robotics_core::{Point3D, RoboticsResult};
 //! use rust_robotics_planning::surface_map::{SurfaceConfig, SurfaceMap};
-//! use rust_robotics_planning::walker::{LegsConfig, Stance, Walker};
+//! use rust_robotics_planning::walker::{LegsConfig, Speed, Stance, Walker};
 //!
 //! # fn main() -> RoboticsResult<()> {
 //! // Three steps up, 16 cm high and 30 cm deep.
@@ -30,7 +30,7 @@
 //! while at.position.x < 1.5 {
 //!     at.position.x += speed * dt;
 //!     at.position.z = height(at.position.x);
-//!     walker.update(&map, at, (speed, 0.0), dt)?;
+//!     walker.update(&map, at, Speed::ahead(speed, 0.0), dt)?;
 //! }
 //! assert!(walker.feet().iter().all(|f| (f.position.z - 0.48).abs() < 0.1));
 //! # Ok(())
@@ -83,11 +83,11 @@ pub struct LegsConfig {
 }
 
 impl LegsConfig {
-    /// Four legs, the size of a dog, that trots: two feet across from each other are
+    /// Four legs, the size of a large dog, that trots: two feet across from each other are
     /// lifted at a time.
     pub fn quadruped() -> Self {
         let leg = |x: f64, y: f64, turn| LegPlace {
-            below: [0.2 * x, 0.135 * y],
+            below: [0.26 * x, 0.17 * y],
             turn,
         };
         Self {
@@ -97,7 +97,7 @@ impl LegsConfig {
                 leg(-1.0, 1.0, 0.5),
                 leg(-1.0, -1.0, 0.0),
             ],
-            stride: 0.4,
+            stride: 0.45,
             stride_on_steps: 0.29,
             speed: 0.8,
             speed_on_steps: 0.25,
@@ -204,18 +204,38 @@ impl Stance {
     }
 
     /// Where it will be if it goes on like that for `time` \[s\].
-    fn after(&self, (v, w): (f64, f64), time: f64) -> Self {
+    fn after(&self, speed: Speed, time: f64) -> Self {
         // The heading half way there.
-        let half = self.yaw + 0.5 * w * time;
+        let half = self.yaw + 0.5 * speed.turn * time;
+        let (sin, cos) = half.sin_cos();
+        let (ahead, left) = (speed.ahead * time, speed.left * time);
         let p = self.position;
         Self {
             position: Point3D::new(
-                p.x + v * time * half.cos(),
-                p.y + v * time * half.sin(),
+                p.x + ahead * cos - left * sin,
+                p.y + ahead * sin + left * cos,
                 p.z,
             ),
-            yaw: self.yaw + w * time,
+            yaw: self.yaw + speed.turn * time,
         }
+    }
+}
+
+/// How the body moves.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Speed {
+    /// Along its heading, and to the left of that \[m/s\].
+    pub ahead: f64,
+    pub left: f64,
+    /// \[rad/s\].
+    pub turn: f64,
+}
+
+impl Speed {
+    /// Only along its heading, as wheels go.
+    pub fn ahead(ahead: f64, turn: f64) -> Self {
+        let left = 0.0;
+        Self { ahead, left, turn }
     }
 }
 
@@ -318,26 +338,30 @@ impl Walker {
     }
 
     /// The command, slowed down to what the legs do there, along the same way.
-    pub fn slow_down(&self, map: &SurfaceMap, (v, w): (f64, f64)) -> (f64, f64) {
+    pub fn slow_down(&self, map: &SurfaceMap, speed: Speed) -> Speed {
         let most = match stand(map, self.at) {
             Ok(id) if self.is_by_a_step(map, id) => self.config.speed_on_steps,
             _ => self.config.speed,
         };
-        let less = (most / self.fastest((v, w)).max(1e-9)).min(1.0);
-        (v * less, w * less)
+        let less = (most / self.fastest(speed).max(1e-9)).min(1.0);
+        Speed {
+            ahead: speed.ahead * less,
+            left: speed.left * less,
+            turn: speed.turn * less,
+        }
     }
 
-    /// The body is `at` now, and goes on with this speed \[m/s\] and yaw rate \[rad/s\].
-    /// `dt` \[s\] have gone by since the last time. If a foot finds no ground, everything
+    /// The body is `at` now, and goes on with this speed. `dt` \[s\] have gone by since the last time. If a foot finds no ground, everything
     /// stays as it was: stop, or go another way.
     pub fn update(
         &mut self,
         map: &SurfaceMap,
         at: Stance,
-        speed: (f64, f64),
+        speed: Speed,
         dt: f64,
     ) -> RoboticsResult<()> {
-        if !(dt.is_finite() && dt >= 0.0 && speed.0.is_finite() && speed.1.is_finite()) {
+        let all = [dt, speed.ahead, speed.left, speed.turn];
+        if !all.iter().all(|v| v.is_finite()) || dt < 0.0 {
             return Err(invalid("time and speed must be finite".into()));
         }
         let ground = stand(map, at)?;
@@ -424,9 +448,9 @@ impl Walker {
     }
 
     /// How fast the fastest hip goes \[m/s\].
-    fn fastest(&self, (v, w): (f64, f64)) -> f64 {
-        let legs = self.config.legs.iter();
-        legs.map(|leg| (v - w * leg.below[1]).hypot(w * leg.below[0]))
+    fn fastest(&self, s: Speed) -> f64 {
+        let legs = self.config.legs.iter().map(|leg| leg.below);
+        legs.map(|[x, y]| (s.ahead - s.turn * y).hypot(s.left + s.turn * x))
             .fold(0.0, f64::max)
     }
 
@@ -506,9 +530,9 @@ mod tests {
         let mut jolt = 0.0f64;
         let mut slowest = f64::INFINITY;
         while (x - from).abs() < (to - from).abs() {
-            let speed = walker.slow_down(&map, (0.6, 0.0));
-            slowest = slowest.min(speed.0);
-            x += speed.0 * DT * (to - from).signum();
+            let speed = walker.slow_down(&map, Speed::ahead(0.6, 0.0));
+            slowest = slowest.min(speed.ahead);
+            x += speed.ahead * DT * (to - from).signum();
             let (before, trunk) = (walker.feet().to_vec(), walker.trunk());
             walker.update(&map, on(x), speed, DT).unwrap();
             jolt = jolt.max((walker.trunk().ground - trunk.ground).abs());
@@ -563,20 +587,34 @@ mod tests {
         let mut walker = Walker::new(LegsConfig::quadruped(), &map, at).unwrap();
         for _ in 0..13 {
             at.position.x += 0.4 * 0.05;
-            walker.update(&map, at, (0.4, 0.0), 0.05).unwrap();
+            walker
+                .update(&map, at, Speed::ahead(0.4, 0.0), 0.05)
+                .unwrap();
         }
         assert!(walker.feet().iter().any(|f| f.going.is_some()));
         for _ in 0..40 {
-            walker.update(&map, at, (0.0, 0.0), 0.05).unwrap();
+            walker.update(&map, at, Speed::default(), 0.05).unwrap();
         }
         let feet = walker.feet().to_vec();
         assert!(feet.iter().all(|f| f.going.is_none()));
-        walker.update(&map, at, (0.0, 0.0), 0.05).unwrap();
+        walker.update(&map, at, Speed::default(), 0.05).unwrap();
         assert_eq!(walker.feet(), feet);
         // It turns on the spot too.
-        for _ in 0..60 {
+        for _ in 0..124 {
             at.yaw += 0.05;
-            walker.update(&map, at, (0.0, 1.0), 0.05).unwrap();
+            walker
+                .update(&map, at, Speed::ahead(0.0, 1.0), 0.05)
+                .unwrap();
+        }
+        // And steps aside.
+        for _ in 0..40 {
+            at.position.x -= 0.3 * 0.05 * at.yaw.sin();
+            at.position.y += 0.3 * 0.05 * at.yaw.cos();
+            let aside = Speed {
+                left: 0.3,
+                ..Default::default()
+            };
+            walker.update(&map, at, aside, 0.05).unwrap();
         }
         for (foot, leg) in walker.feet().iter().zip(&walker.config().legs) {
             let p = at.place(leg.below);
@@ -595,7 +633,7 @@ mod tests {
         // The map ends at x = -2.
         let end = (0..60).find_map(|_| {
             at.position.x -= 0.02;
-            walker.update(&map, at, (0.4, 0.0), 0.05).err()
+            walker.update(&map, at, Speed::ahead(0.4, 0.0), 0.05).err()
         });
         let end = end.unwrap().to_string();
         assert!(

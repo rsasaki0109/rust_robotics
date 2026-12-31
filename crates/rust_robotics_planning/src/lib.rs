@@ -40,6 +40,7 @@ pub mod rigid_body_mip;
 pub mod safe_decode_nav;
 pub mod sipp;
 pub mod stl_cbs;
+pub mod storeys;
 pub mod surface_map;
 pub mod tangent_bug;
 pub mod theta_star;

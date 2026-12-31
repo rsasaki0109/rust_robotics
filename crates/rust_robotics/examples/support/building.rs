@@ -5,7 +5,7 @@ use rust_robotics::core::{Point3D, Pose2D};
 use rust_robotics::navigation::terrain::record::TerrainRecorder;
 use rust_robotics::navigation::terrain::{PointScan, SurfaceMap, TerrainNavigator, TerrainState};
 use rust_robotics::navigation::{NavigationStatus, NavigationUpdate};
-use rust_robotics::planning::walker::{LegsConfig, Stance, Walker};
+use rust_robotics::planning::walker::{LegsConfig, Speed, Stance, Walker};
 
 /// Height of the upper storey, and length of the ramps to it \[m\]: 10 degrees.
 pub const STOREY: f64 = 2.5;
@@ -402,7 +402,7 @@ impl Trip {
         (Point3D::new(p.x, p.y, self.z + SENSOR), pitch)
     }
 
-    /// Whether the trunk of a walking robot, 0.2 m to 0.5 m above the ground, is in there.
+    /// Whether the trunk of a walking robot, 0.25 m to 0.5 m above the ground, is in there.
     fn trunk_touches(&self, walker: &Walker, solid: &Solid) -> bool {
         let (trunk, stance) = (walker.trunk(), self.stance());
         let (sin, cos) = stance.yaw.sin_cos();
@@ -411,7 +411,7 @@ impl Trip {
         (0..7 * 5 * 4).any(|k| {
             let x = (long + 0.1) * (f64::from(k % 7) / 3.0 - 1.0);
             let y = 0.12 * (f64::from(k / 7 % 5) / 2.0 - 1.0);
-            let up = 0.2 + 0.1 * f64::from(k / 35);
+            let up = 0.25 + 0.08 * f64::from(k / 35);
             let z = trunk.ground + trunk.ahead * x + trunk.left * y + up;
             let p = [
                 stance.position.x + x * cos - y * sin,
@@ -465,8 +465,8 @@ impl Trip {
         });
         if let Some(walker) = &self.walker {
             let map = navigator.navigator().map();
-            let slower = walker.slow_down(map, (update.linear, update.angular));
-            (update.linear, update.angular) = slower;
+            let slower = walker.slow_down(map, Speed::ahead(update.linear, update.angular));
+            (update.linear, update.angular) = (slower.ahead, slower.turn);
         }
         let step = Step {
             time,
@@ -499,7 +499,7 @@ impl Trip {
         let near = known.iter().cloned().chain(things(time + dt));
         if let Some(mut walker) = self.walker.take() {
             let map = navigator.navigator().map();
-            let walks = walker.update(map, self.stance(), (v, w), dt);
+            let walks = walker.update(map, self.stance(), Speed::ahead(v, w), dt);
             walks.map_err(|e| format!("{e}, after {time:.1} s"))?;
             self.walker = Some(walker);
         }
