@@ -389,7 +389,7 @@ impl FetchDemo {
         };
         let mut chosen = None;
         let part = world.shrink(8.0);
-        let high = if part.width() > 400.0 { 28.0 } else { 82.0 };
+        let high = if part.width() > 520.0 { 28.0 } else { 82.0 };
         let part = part.with_min_y(part.bottom() - high);
         let place = egui::UiBuilder::new().max_rect(part);
         // Its place is taken already, so nothing below moves for them.
