@@ -55,9 +55,14 @@ const GONE: (f64, f64) = (1.0, 0.7);
 const MOVED: (f64, f64) = (0.15, 0.2);
 /// Weight of the latest scan.
 const LATEST: f64 = 0.25;
-/// It no longer knows where it is after so long without a scan that fits \[s\], and
+/// It no longer knows where it is after scans have not fitted for so long \[s\], and
 /// searches again every so often.
 const LOST: f64 = 5.0;
+/// Time with scans that fit makes up for so much of the time with others. In a wrong place
+/// that looks a little like the right one about half of them fit.
+const TRUST: f64 = 0.5;
+/// Longest time between scans that counts \[s\].
+const PAUSE: f64 = 1.0;
 
 /// How sure a [`Locator`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +72,7 @@ pub enum LocatorStatus {
     Searching { places: usize },
     /// It knows, and the scans fit the map.
     Found,
-    /// The scans have not fitted for a while: the surroundings have changed much, there
+    /// Too many scans have not fitted for a while: the surroundings have changed much, there
     /// are people all round, or the robot was carried away. The pose is by the odometry
     /// alone. If the robot turns out to be elsewhere it goes there.
     Unsure,
@@ -107,8 +112,10 @@ pub struct Locator {
     /// Odometry at the last scan that counted, and the way since the search began.
     last: Option<Pose2D>,
     way: f64,
-    /// Time of the last scan that fitted, and of the last search.
-    fitted: f64,
+    /// How long the scans have not fitted, less what those that did make up for.
+    doubt: f64,
+    /// Time of the last scan, and of the last search.
+    heard: f64,
     searched: f64,
     unsure: bool,
 }
@@ -188,7 +195,8 @@ impl Locator {
             guesses: Vec::new(),
             last: None,
             way: 0.0,
-            fitted: f64::NEG_INFINITY,
+            doubt: 0.0,
+            heard: f64::NEG_INFINITY,
             searched: f64::NEG_INFINITY,
             unsure: false,
         })
@@ -200,7 +208,6 @@ impl Locator {
         let sound = |p: Pose2D| p.x.is_finite() && p.y.is_finite() && p.yaw.is_finite();
         if sound(pose) && sound(odometry) {
             self.settle_on(compose(pose, inverse(odometry)));
-            self.fitted = f64::NEG_INFINITY;
         }
     }
 
@@ -221,25 +228,30 @@ impl Locator {
         if !numbers.iter().all(|v| v.is_finite()) {
             return false;
         }
-        if scan.time < self.fitted || self.fitted == f64::NEG_INFINITY || scan.time < self.searched
-        {
+        if scan.time < self.heard || self.heard == f64::NEG_INFINITY {
             // The clock went back, or it is the first.
-            self.fitted = scan.time;
+            self.heard = scan.time;
             self.searched = self.searched.min(scan.time - LOST);
         }
+        let passed = (scan.time - self.heard).min(PAUSE);
+        self.heard = scan.time;
         if let Some(origin) = self.origin {
             let _ = self.aligner.observe(compose(origin, s), &scan.hits);
-            if self.aligner.fits() {
+            let fits = self.aligner.fits();
+            let more = if fits { -TRUST * passed } else { passed };
+            self.doubt = (self.doubt + more).clamp(0.0, LOST);
+            if fits {
                 self.origin = Some(compose(self.aligner.take(), origin));
-                self.fitted = scan.time;
+            }
+            // Once in doubt, one scan that fits is not enough.
+            if self.doubt < if self.unsure { 0.5 * LOST } else { LOST } {
                 self.unsure = false;
                 self.guesses.clear();
-                return true;
-            }
-            if scan.time - self.fitted < LOST {
-                return false;
+                return fits;
             }
             self.unsure = true;
+            self.search(scan, odometry);
+            return fits || !self.unsure;
         }
         self.search(scan, odometry);
         self.status() == LocatorStatus::Found
@@ -251,6 +263,7 @@ impl Locator {
         let _ = self.aligner.take();
         self.guesses.clear();
         self.last = None;
+        self.doubt = 0.0;
         self.unsure = false;
     }
 
@@ -279,7 +292,6 @@ impl Locator {
             if let Some(best) = self.guesses.first().copied() {
                 if best.fits >= CLEAR.0 && best.fits - rest >= CLEAR.1 {
                     self.settle_on(best.origin);
-                    self.fitted = scan.time;
                     return;
                 }
             }
@@ -312,7 +324,6 @@ impl Locator {
             }
             let origin = *origin;
             self.settle_on(origin);
-            self.fitted = scan.time;
         }
     }
 

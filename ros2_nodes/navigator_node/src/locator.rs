@@ -617,15 +617,17 @@ fn main() -> Result<(), DynError> {
         );
     }
 
+    // Ctrl-C is how it is meant to end, also in the middle of a step. safe_drive keeps the type of
+    // this to itself.
+    let end = |e: DynError| match e.to_string() == "Signaled" {
+        true => Ok(()),
+        false => Err(e),
+    };
     let mut last = f64::NEG_INFINITY;
     loop {
         if let Err(e) = selector.wait_timeout(Duration::from_secs_f64(PERIOD)) {
             state.borrow_mut().close();
-            // Ctrl-C is how it is meant to end. safe_drive keeps the type of this to itself.
-            return match e.to_string() == "Signaled" {
-                true => Ok(()),
-                false => Err(e),
-            };
+            return end(e);
         }
         let mut node = state.borrow_mut();
         let now = match use_sim_time {
@@ -637,7 +639,7 @@ fn main() -> Result<(), DynError> {
             last = now;
             if let Err(e) = node.step(now) {
                 node.close();
-                return Err(e);
+                return end(e);
             }
         }
     }

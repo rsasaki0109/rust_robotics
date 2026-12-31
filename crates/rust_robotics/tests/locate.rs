@@ -138,6 +138,44 @@ fn notices_that_it_was_carried_away() {
     assert!(off < 0.12, "{off}");
 }
 
+/// Half a turn round, the room on the left looks a little like the one that the robot is in:
+/// about half of the scans fit there too.
+#[test]
+fn notices_it_also_where_some_scans_fit() {
+    let floor = Floor::new(
+        [8.0, 5.0],
+        vec![
+            [3.9, 0.0, 4.05, 0.75],
+            [3.9, 1.8, 4.05, 5.0],
+            [4.05, 2.45, 6.25, 2.6],
+            [7.25, 2.45, 8.0, 2.6],
+            [1.0, 3.0, 1.75, 3.75],
+        ],
+    );
+    for seed in 0..24 {
+        let mut locator = locator(&floor);
+        let turn = 0.02 * (seed % 12) as f64;
+        let mut base = Base::new(Pose2D::new(3.0, 1.3, 3.0 + turn), seed);
+        locator.place(base.truth, base.odometry);
+        drive(
+            &floor,
+            &mut base,
+            &mut locator,
+            &[(2.6, 1.3)],
+            &[],
+            |_, _| {},
+        );
+        base.truth = Pose2D::new(6.6, 3.6, 0.3);
+        let ways = [(6.75, 3.3), (6.75, 1.3), (5.0, 1.3), (6.5, 1.3), (5.0, 1.3)];
+        let mut last = None;
+        drive(&floor, &mut base, &mut locator, &ways, &[], |_, off| {
+            last = off;
+        });
+        assert!(last.unwrap() < 0.12, "{seed}: off by {last:?}");
+        assert_eq!(locator.status(), LocatorStatus::Found, "{seed}");
+    }
+}
+
 #[test]
 fn people_in_the_way_do_not_mislead_it() {
     let floor = alike(true);

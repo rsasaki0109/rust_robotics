@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
+- `Locator` and `locator_node`: a robot that was carried to a place that looks a little like the one where it was taken to
+  be went on in the wrong place for good, in 68 of 200 simulated tries, now in none. After many scans that do not fit it
+  now says `Unsure` until others have made up for them.
+- `navigator_node` and `locator_node` ended with an error if Ctrl-C came in the middle of a step.
 - `LqrRrtStar`: a node ended short of where it was steered to, so that about 1 in 1,500 plans did not get to the goal.
 - Time parameterization failed ("stalled") on motions shorter than its step, such as a turn of 0.05 degrees.
 - Time parameterization could give a motion that lasts for days, or run out of memory, when the last segment of a path is
