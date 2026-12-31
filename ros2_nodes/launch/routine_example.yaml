@@ -1,0 +1,21 @@
+# The robot fetches a box from a shelf: `python3 routine.py routine_example.yaml`, once Nav2 is running.
+# See the beginning of routine.py for all that can be in here.
+facts:
+  # A switch, scale or camera of the robot that says whether there is a box on it, as a std_msgs/Bool.
+  loaded: {topic: /load, field: data, is: true}
+  at a shelf: {near: [[6.8, 4.8], [6.8, 1.2]], within: 0.5}
+
+steps:
+  - name: go to the shelf
+    do: {go_to: [6.8, 4.8, 0.0]}                  # x, y and heading on the map
+    or:
+      - {name: go to the other shelf, go_to: [6.8, 1.2, 0.0]}
+    gives: at a shelf
+  - name: take a box
+    needs: at a shelf
+    do: {service: /take, type: std_srvs/srv/Trigger}
+    gives: loaded
+  - name: bring it
+    keeps: loaded
+    do: {go_to: [1.2, 3.0, 3.14]}
+    rounds: 2
