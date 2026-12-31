@@ -30,8 +30,8 @@ steps:
   - name: go to the box
     do: {go_to: [-0.45, 0.0, 0.0], frame: box}    # so far from where it is now
     or:                                           # and from other sides
-      - {name: go to the box from the right, go_to: [-0.45, -0.4, 0.7], frame: box}
-      - {name: go to the box from the left, go_to: [-0.45, 0.4, -0.7], frame: box}
+      - {name: go to the box from the right, go_to: [-0.42, -0.5, 0.85], frame: box}
+      - {name: go to the box from the left, go_to: [-0.42, 0.5, -0.85], frame: box}
       - {name: go to the box from behind, go_to: [0.45, 0.0, 3.14], frame: box}
     gives: box in reach
     within: 60

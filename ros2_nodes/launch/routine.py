@@ -981,6 +981,8 @@ def of_rpy(roll, pitch, yaw):
 
 
 def run(steps, facts, tries, arm, args, out=print):
+    import signal
+
     import rclpy
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
@@ -990,6 +992,10 @@ def run(steps, facts, tries, arm, args, out=print):
 
     # It has to say stop to Nav2 and MoveIt when it is told to stop itself.
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    # Only noted, as an exception from within rclpy may come out as another one, or not at all.
+    asked = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: asked.append(True))
     node = Node("routine")
     executor = SingleThreadedExecutor()
     executor.add_node(node)
@@ -1000,18 +1006,23 @@ def run(steps, facts, tries, arm, args, out=print):
     def tell(time, now, **more):
         status.publish(String(data=json.dumps({"time": round(time, 2), "now": now, **more})))
 
+    def once(seconds):
+        executor.spin_once(timeout_sec=seconds)
+        if asked:
+            raise KeyboardInterrupt
+
     def spin(seconds):
         # Everything that is there, and then until the time is up.
         end = node.get_clock().now().nanoseconds + seconds * 1e9
-        executor.spin_once(timeout_sec=seconds)
+        once(seconds)
         while node.get_clock().now().nanoseconds < end:
             before = node.get_clock().now().nanoseconds
-            executor.spin_once(timeout_sec=max((end - before) * 1e-9, 0.0))
+            once(max((end - before) * 1e-9, 0.0))
 
     try:
         doer = Doer(node, steps, facts, arm)
         while doer.now() == 0.0:  # simulated, and not begun yet
-            executor.spin_once(timeout_sec=0.1)
+            once(0.1)
         since = doer.now()
         while not doer.find_topics() and doer.now() - since < 5.0:
             spin(0.1)
@@ -1039,11 +1050,15 @@ def run(steps, facts, tries, arm, args, out=print):
         tell(time, outcome, **({"why": routine.why()} if routine.why() else {}))
         spin(0.3)
         return 0 if outcome == DONE else 1
-    except KeyboardInterrupt:
-        out("stopped", flush=True)
+    except BaseException as e:
+        # Whatever it is, the robot is not to go on by itself.
         if doer is not None:
             doer.stop()
-            spin(0.5)
+            for _ in range(10):
+                executor.spin_once(timeout_sec=0.05)
+        if not isinstance(e, KeyboardInterrupt):
+            raise
+        out("stopped", flush=True)
         return 1
     finally:
         node.destroy_node()
@@ -1055,8 +1070,6 @@ def main():
     parser.add_argument("file")
     parser.add_argument("--check", action="store_true", help="only look over the file")
     args, ros = parser.parse_known_args()
-    import signal
-
     import yaml
 
     try:
@@ -1066,10 +1079,6 @@ def main():
             print(f"{args.file}: {len(steps)} steps, {len(facts)} facts, nothing wrong")
             return 0
 
-        def end(*_):
-            raise KeyboardInterrupt
-
-        signal.signal(signal.SIGTERM, end)
         return run(steps, facts, tries, arm, [sys.argv[0], *ros])
     except (Wrong, OSError, yaml.YAMLError) as e:
         print(f"{args.file}: {e}" if not isinstance(e, Wrong) else

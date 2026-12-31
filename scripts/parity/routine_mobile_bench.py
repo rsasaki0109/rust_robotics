@@ -108,6 +108,8 @@ def run(who, trouble, seed, folder):
         params = yaml.safe_load(f)
     for costmap in ("local_costmap", "global_costmap"):
         params[costmap][costmap]["ros__parameters"]["robot_radius"] = RADIUS
+    # The 0.25 m it comes with are too much for an arm.
+    params["controller_server"]["ros__parameters"]["general_goal_checker"]["xy_goal_tolerance"] = 0.1
     with open(name + ".nav2.yaml", "w") as f:
         yaml.safe_dump(params, f)
     chain = Chain(with_base(name))
@@ -175,14 +177,15 @@ def run(who, trouble, seed, folder):
         return REST if on else SIZE[2] / 2
 
     def beside():
-        """A free place on the floor beside the robot."""
-        for away in np.arange(0.6, 2.0, 0.1):
-            for s in (side, -side):
-                at = np.array([w.x, w.y]) + away * s * np.array([-math.sin(w.yaw), math.cos(w.yaw)])
-                inside = 0 < at[0] < WIDTH * RES and 0 < at[1] < HEIGHT * RES
-                if inside and np.hypot(*(walls - at).T).min() > 0.5:
-                    return at
-        return np.array([w.x, w.y])
+        """The next free place on the floor beside or behind the robot."""
+        for free in (0.5, 0.35):
+            for away in np.arange(0.6, 3.0, 0.1):
+                for to in (side * math.pi / 2, -side * math.pi / 2, math.pi):
+                    at = np.array([w.x + away * math.cos(w.yaw + to), w.y + away * math.sin(w.yaw + to)])
+                    inside = 0 < at[0] < WIDTH * RES and 0 < at[1] < HEIGHT * RES
+                    if inside and np.hypot(*(walls - at).T).min() > free:
+                        return at
+        raise RuntimeError("no place for the box to fall to")
 
     def step():
         w.v += float(np.clip(w.told[0] - w.v, -2.5 * DT, 2.5 * DT))
@@ -323,6 +326,9 @@ def run(who, trouble, seed, folder):
                 with open(name + ".ros.txt", errors="replace") as f:
                     return "You can start planning now" in f.read()
             asked.clear()
+        with open(name + ".ros.txt", errors="replace") as f:
+            if "Aborting bringup" in f.read():
+                raise RuntimeError("Nav2 did not come up, as it sometimes does on a busy computer; start this anew")
         if not asked and states[0].service_is_ready():
             asked.append(states[0].call_async(GetState.Request()))
         return False
