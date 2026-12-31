@@ -8,6 +8,7 @@ mod drive_replay;
 mod drone_race;
 mod engagement;
 mod explore;
+mod fetch;
 mod files;
 mod grid_planners;
 mod localization;

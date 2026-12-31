@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SurfaceMap` finds the steps of stairs, for a `max_step` of 6 cm and more, and `SurfaceMap::foothold` a place for a foot.
 - `headless_stairs`, and `headless_dog_errand`: a robot on legs with an arm rides a lift, opens a door, takes a box and
   brings it down the stairs.
+- Playground: the **Fetch** tab goes through that errand in the browser and shows what the robot sees (cameras,
+  distances, lidar), plans (ways, footholds, the hand) and does (speeds asked for and done, feet, joints).
 - `Explorer::going_on`: goes on with an earlier map, whoever made it. Finds the robot on it, adds what was not seen yet,
   takes away what is gone and draws what is new, in the same coordinates. `locator_node` does it with
   `NAVIGATOR_NEW_MAP` (`new_map:=` in the launch file) and leaves the earlier file as it is.

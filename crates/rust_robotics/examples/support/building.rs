@@ -19,6 +19,9 @@ pub const STEPS: usize = 15;
 pub const TREAD: f64 = 0.29;
 const SENSOR: f64 = 0.45;
 const RANGE: f64 = 12.0;
+/// Rings of the lidar, the lowest and the highest \[deg\], and how often it looks in a turn.
+const BEAMS: (usize, f64, f64) = (24, -30.0, 10.0);
+const AROUND: usize = 240;
 
 /// What drives: a navigator, recorded or not.
 pub trait Drives {
@@ -72,6 +75,21 @@ impl Solid {
         Self(sides)
     }
 
+    /// Any other with flat sides.
+    #[allow(dead_code)]
+    pub fn of(sides: Vec<([f64; 3], f64)>) -> Self {
+        Self(sides)
+    }
+
+    /// The normal of the side that a place on its surface is on.
+    #[allow(dead_code)]
+    pub fn side(&self, p: [f64; 3]) -> [f64; 3] {
+        let away =
+            |(n, limit): &([f64; 3], f64)| (n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - limit).abs();
+        let nearest = self.0.iter().min_by(|a, b| away(a).total_cmp(&away(b)));
+        nearest.map_or([0.0; 3], |side| side.0)
+    }
+
     /// Down from the upper storey along x, 0.2 m thick.
     fn ramp(y: [f64; 2]) -> Self {
         let mut solid = Self::block([EDGE, y[0], -1.0], [EDGE + RAMP, y[1], STOREY]);
@@ -102,7 +120,7 @@ impl Solid {
     }
 
     /// Distance along a ray from `p`.
-    fn hit(&self, p: [f64; 3], d: [f64; 3]) -> f64 {
+    pub fn hit(&self, p: [f64; 3], d: [f64; 3]) -> f64 {
         let (mut enter, mut leave) = (0.0f64, f64::INFINITY);
         for (n, limit) in &self.0 {
             let dot = |v: [f64; 3]| n[0] * v[0] + n[1] * v[1] + n[2] * v[2];
@@ -256,32 +274,71 @@ fn lidar(
     points
 }
 
+/// What the lidar of a robot that stands there sees in one turn.
+#[allow(dead_code)]
+pub fn turn(solids: &[Solid], ground: Point3D, yaw: f64, pitch: f64) -> Vec<Point3D> {
+    let sensor = Point3D::new(ground.x, ground.y, ground.z + SENSOR);
+    lidar(solids, sensor, (yaw, pitch), BEAMS, AROUND, &mut Noise(7))
+}
+
 /// The points of a map, as somebody with a scanner on a stick would take them, `around` for each
 /// turn and ring.
 pub fn survey(solids: &[Solid], around: usize) -> Vec<Point3D> {
-    let mut noise = Noise(1);
-    let mut points = Vec::new();
-    let mut take = |x: f64, y: f64, z: f64| {
-        let sensor = Point3D::new(x, y, z + 1.3);
-        points.extend(lidar(
-            solids,
-            sensor,
-            (0.0, 0.0),
-            (90, -89.0, 60.0),
-            around,
-            &mut noise,
-        ));
-    };
-    for i in 0..12 {
-        for y in [2.0, 4.5, 7.5, 10.0] {
-            let x = 1.0 + 2.0 * i as f64;
-            take(x, y, 0.0);
-            if ground(x, y, 9.0) > 0.0 {
-                take(x, y, ground(x, y, 9.0));
+    let mut survey = Survey::new(around);
+    while survey.go_on(solids) {}
+    survey.points
+}
+
+/// The same from one place after the other.
+pub struct Survey {
+    around: usize,
+    noise: Noise,
+    places: Vec<Point3D>,
+    done: usize,
+    pub points: Vec<Point3D>,
+}
+
+impl Survey {
+    pub fn new(around: usize) -> Self {
+        let mut places = Vec::new();
+        for i in 0..12 {
+            for y in [2.0, 4.5, 7.5, 10.0] {
+                let x = 1.0 + 2.0 * i as f64;
+                places.push(Point3D::new(x, y, 0.0));
+                let up = ground(x, y, 9.0);
+                if up > 0.0 {
+                    places.push(Point3D::new(x, y, up));
+                }
             }
         }
+        Self {
+            around,
+            noise: Noise(1),
+            places,
+            done: 0,
+            points: Vec::new(),
+        }
     }
-    points
+
+    /// Scans from the next place. `false` if there is none.
+    pub fn go_on(&mut self, solids: &[Solid]) -> bool {
+        let Some(p) = self.places.get(self.done) else {
+            return false;
+        };
+        let sensor = Point3D::new(p.x, p.y, p.z + 1.3);
+        let rings = (90, -89.0, 60.0);
+        let (level, noise) = ((0.0, 0.0), &mut self.noise);
+        let seen = lidar(solids, sensor, level, rings, self.around, noise);
+        self.points.extend(seen);
+        self.done += 1;
+        true
+    }
+
+    /// From 0 to 1.
+    #[allow(dead_code)]
+    pub fn share(&self) -> f64 {
+        self.done as f64 / self.places.len() as f64
+    }
 }
 
 /// Where the robot was, and what it was doing.
@@ -452,8 +509,8 @@ impl Trip {
                 &solids,
                 sensor,
                 (pose.yaw, pitch),
-                (24, -30.0, 10.0),
-                240,
+                BEAMS,
+                AROUND,
                 &mut self.noise,
             );
             self.seen.clone_from(&points);

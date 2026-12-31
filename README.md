@@ -12,7 +12,7 @@ No ROS needed, but works with it. Plus localization, SLAM, control and many more
 to try in your browser.
 
 <p align="center">
-  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=map3d"><img src="docs/assets/intro.webp" width="900" alt="A simulated building of two storeys. A robot on four legs with an arm presses the button of a lift, rides up, opens a door, takes a box off a table, carries it down the stairs and puts it on a bench."></a>
+  <a href="https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch"><img src="docs/assets/intro.webp" width="900" alt="A simulated building of two storeys. A robot on four legs with an arm presses the button of a lift, rides up, opens a door, takes a box off a table, carries it down the stairs and puts it on a bench. Small displays show what its lidar sees, its plan, its speeds and its steps."></a>
 </p>
 
 <p align="center">
@@ -80,7 +80,8 @@ The folder has them and files with mistakes in them to try: `./rr-nav examples/n
 | A robot that you want to keep on MoveIt | `cargo run --release -p rust_robotics --bin rr-arm -- YOUR_moveit_config --check` |
 | The `nav2_params.yaml` of a robot, or its behavior trees | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=nav2), nothing to install; or `cargo run --release -p rust_robotics --bin rr-nav -- nav2_params.yaml`, with `--map map.yaml --from 0,0 --to 5,2` for a drive, no ROS needed |
 | A 3D map as PCD, PLY or LAS file | [Drop it on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=map3d), nothing to install: where a robot of your size can drive, the way, or what is in it |
-| Nothing but curiosity | [Watch a robot map a building](https://rsasaki0109.github.io/rust_robotics/playground/?tab=explore) that it has never seen, then hide its cup and ask for it |
+| Nothing but curiosity | [Look over the shoulder of the robot in the film](https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch): its cameras, lidar, plans and speeds, worked out in the page. Make the lift slow, and it takes the stairs |
+| Nothing but curiosity, on one floor | [Watch a robot map a building](https://rsasaki0109.github.io/rust_robotics/playground/?tab=explore) that it has never seen, then hide its cup and ask for it |
 | A robot with ROS 2, a map, a laser and AMCL | [`navigator_node`](docs/ros2_integration.md#navigator_node) in place of Nav2's servers, with `NAVIGATOR_NAV2_PARAMS=nav2_params.yaml`; `NAVIGATOR_RECORD=drive.rrnav` keeps the drive |
 | A TurtleBot or another robot with ROS 2 and a laser, but no map | [`ros2 launch ros2_nodes/launch/navigator.launch.py robot:=turtlebot3_burger map:=home.yaml check:=move`](docs/ros2_integration.md#a-robot-of-your-own-in-one-command): it looks over the robot, makes the map, comes back, and takes goals on it without AMCL. In simulation so far |
 | A robot that you want to keep on Nav2, without AMCL or SLAM Toolbox | [`ros2 launch ros2_nodes/launch/locator.launch.py map:=home.yaml`](docs/ros2_integration.md#locator_node): makes the map while you drive, and from then on finds the robot on it without "2D Pose Estimate". Under Nav2 in simulation the pose was off by [0.9 cm instead of 14 cm](docs/nav2_parity.md#under-nav2-in-place-of-amcl-and-slam-toolbox) with less CPU time, on records of real robots by 4 to 6 instead of 5 to 8 cm; no real robot has driven with it yet |

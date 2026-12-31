@@ -7,7 +7,7 @@ mod view;
 
 #[path = "../../rust_robotics/examples/support/building.rs"]
 #[allow(dead_code)]
-mod building;
+pub(crate) mod building;
 
 use egui::Color32;
 use rust_robotics::navigation::terrain::record::is_terrain;

@@ -9,11 +9,9 @@ mod errand;
 
 use errand::{Errand, Moment, BAR, BENCH, BUTTON, DOOR, DT, HINGE, THING, WALL};
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};
-use rust_robotics::core::Point3D;
 use rust_robotics::manipulation::sample_robots::DOG_WITH_ARM_URDF;
 use rust_robotics::manipulation::{PlanningScene, RobotModel, Shape, WorldObject};
 use rust_robotics::planning::storeys::Stage;
-use rust_robotics::planning::walker::Stance;
 
 /// The shapes around as the robot sees them, from its body. Both are as they are, without
 /// any distance to spare.
@@ -67,11 +65,7 @@ fn touches(model: &RobotModel, m: &Moment, holds: bool) -> Vec<String> {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow without optimization")]
 fn fetches_the_box_and_touches_nothing_else() {
-    let from = Stance {
-        position: Point3D::new(14.0, 3.0, 0.0),
-        yaw: 3.0,
-    };
-    let mut errand = Errand::new(from).unwrap();
+    let mut errand = Errand::new(errand::settings()).unwrap();
     errand.run().unwrap();
 
     // Up by lift, and down by the stairs once the lift would not be sooner.
@@ -108,7 +102,7 @@ fn fetches_the_box_and_touches_nothing_else() {
             let moved = before.thing.translation.vector - m.thing.translation.vector;
             most = most.max(moved.norm());
         }
-        if k % 4 == 0 {
+        if k % 2 == 0 {
             let holds = m.thing != start && m.thing != end.thing;
             let all = touches(&model, m, holds);
             assert!(all.is_empty(), "{:.2} s, {}: {all:?}", m.time, m.what);

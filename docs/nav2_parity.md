@@ -1434,11 +1434,14 @@ cargo run --release -p rust_robotics --example headless_stairs --features "plann
 cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"
 ```
 
-The second is the film at the top of the README: a robot on four legs with an arm on its back goes to a lift, presses the
+The second is the film at the top of the README, and [on this page](https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch) it is worked out while you watch, with what
+the cameras and the lidar see, the ways of body and hand, where each foot lands, and the speeds that were asked for and
+done beside it: a robot on four legs with an arm on its back goes to a lift, presses the
 button, rides up, opens a door, takes a box off a table and brings it down 15 steps to a bench. By its own estimate the
 lift was sooner on the way up, and the stairs on the way down. Arm and body are planned together, see
 [An arm on a base that moves](moveit_parity.md#an-arm-on-a-base-that-moves). A test goes through the 150 s once more
-and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs.
+and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs. The plans keep 2 cm
+away from things, as the feet carry the body a little askew.
 
 **Limits.** One made-up building in simulation, without physics: nothing slips, tips or is heavy. The pose was exact, and
 where lift, button, door and box are was known, not seen. The robot decides by times that you give it for the lift, and

@@ -378,8 +378,8 @@ sc.render.resolution_x, sc.render.resolution_y = map(int, args.size.split('x'));
 sc.view_settings.view_transform = 'AgX'; sc.view_settings.look = 'AgX - Medium High Contrast'; sc.view_settings.exposure = .45
 sc.render.image_settings.file_format = 'PNG'
 os.makedirs(args.folder, exist_ok=True)
-# For the captions: pictures, and how much faster than the drive.
-json.dump([[round(s[0]*FPS), (s[2]-s[1])/s[0]] for s in SHOTS], open(args.folder+'/shots.json','w'))
+# For what is put over them: pictures, how much faster than the drive, and where in it they begin.
+json.dump([[round(s[0]*FPS), (s[2]-s[1])/s[0], s[1]] for s in SHOTS], open(args.folder+'/shots.json','w'))
 for k in range(FRAMES)[slice(*(int(n) if n else None for n in args.frames.split(':')))]:
     path = os.path.abspath(f'{args.folder}/{k:04d}.png')
     if os.path.exists(path): continue

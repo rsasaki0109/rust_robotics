@@ -1,11 +1,12 @@
 //! A made-up building of two storeys with stairs, a lift and a door, and a robot on four
 //! legs with an arm that fetches something from upstairs.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
-use std::time::Instant;
+use std::sync::Arc;
 
-use nalgebra::{Isometry3, Point3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics::core::Point3D;
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
 use rust_robotics::manipulation::mobile::{open, MovingBase, OpenConfig, Opening, Way, MAP};
@@ -22,7 +23,7 @@ use rust_robotics::navigation::NavigationStatus;
 use rust_robotics::planning::storeys::{route, Landing, Lift, Pace, Route, Stage};
 use rust_robotics::planning::walker::{LegsConfig, Speed, Stance, Trunk, Walker};
 
-use crate::building::{survey, Solid, Trip, EDGE, RAMPS, SIZE, STEPS, STOREY, TREAD};
+use super::building::{survey, turn, Solid, Trip, EDGE, RAMPS, SIZE, STEPS, STOREY, TREAD};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -30,6 +31,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const HOME: [f64; 6] = [0.0, -1.35, 2.6, 0.0, 0.3, 0.0];
 const HAND: [&str; 3] = ["hand", "left_finger", "right_finger"];
 const OPEN: f64 = 0.035;
+/// So far from everything body and arm stay, but for what they are to touch \[m\].
+const SPARE: f64 = 0.02;
 /// Between two of the pictures, and calls of the navigator \[s\].
 pub const DT: f64 = 0.05;
 
@@ -120,6 +123,25 @@ fn object((name, low, high): &Block) -> WorldObject {
     WorldObject::new(*name, Shape::Box { half_extents }, pose)
 }
 
+/// Points for each turn and ring of the scanner that made the map.
+pub const SURVEY: usize = 720;
+
+/// What the map is made of.
+pub fn known() -> Vec<Solid> {
+    let blocks = walls().into_iter();
+    blocks.map(|(_, a, b)| Solid::block(a, b)).collect()
+}
+
+/// What can be chosen.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    pub from: Stance,
+    /// How long the lift takes to come and to let the robot in and out, as it is told \[s\].
+    pub wait: f64,
+    /// Seconds, to see how long it thinks.
+    pub clock: fn() -> f64,
+}
+
 /// All of it at one time.
 #[derive(Debug, Clone)]
 pub struct Moment {
@@ -139,6 +161,14 @@ pub struct Moment {
     /// its floor is \[m\].
     pub lift: [f64; 2],
     pub cabin: f64,
+    /// The way that it follows on foot, or that of the hand.
+    pub way: Arc<Vec<Point3D>>,
+    pub by_hand: bool,
+    /// Where the feet in the air are to land.
+    pub steps: Vec<Option<Point3D>>,
+    /// The speed that the controller asked for, and that of the body.
+    pub sent: Speed,
+    pub speed: Speed,
 }
 
 impl Moment {
@@ -172,13 +202,36 @@ pub struct Errand {
     pub routes: Vec<Route>,
     /// How long it thought about each motion of the arm \[s\].
     pub thought: Vec<(&'static str, f64)>,
+    clock: fn() -> f64,
+    jobs: VecDeque<Job>,
+    /// While it walks: that, and the door.
+    trip: Option<(Trip, Vec<Solid>)>,
+}
+
+/// What is to be done one after the other.
+#[derive(Debug, Clone)]
+enum Job {
+    /// By the way that takes the least time.
+    GoBest(&'static str, Point3D, f64),
+    Walk(&'static str, Point3D, f64),
+    Ride(usize, usize),
+    OpenDoor,
+    /// In front of the table.
+    ToTable,
+    Take,
+    Put,
 }
 
 impl Errand {
-    pub fn new(from: Stance) -> Result<Self> {
-        let known = walls().into_iter().map(|(_, a, b)| Solid::block(a, b));
-        let known: Vec<Solid> = known.collect();
-        let mut points = survey(&known, 720);
+    #[allow(dead_code)]
+    pub fn new(settings: Settings) -> Result<Self> {
+        Self::on_map(settings, survey(&known(), SURVEY))
+    }
+
+    /// With what a scanner saw of the building before.
+    pub fn on_map(settings: Settings, mut points: Vec<Point3D>) -> Result<Self> {
+        let from = settings.from;
+        let known = known();
         // The floor of the lift, where it stops.
         for i in 0..72 {
             for j in 0..72 {
@@ -201,7 +254,7 @@ impl Errand {
         };
         let lift = Lift {
             landings: vec![landing(SHAFT_END + 0.9, 0.0), landing(EDGE - 0.9, STOREY)],
-            wait: 12.0,
+            wait: settings.wait,
             ride: 6.0,
         };
         let model = RobotModel::from_urdf_str(DOG_WITH_ARM_URDF)?;
@@ -221,7 +274,22 @@ impl Errand {
             ),
             lift: [0.0, 0.0],
             cabin: 0.0,
+            way: Arc::default(),
+            by_hand: false,
+            steps: vec![],
+            sent: Speed::default(),
+            speed: Speed::default(),
         };
+        let door = Point3D::new(WALL[1] + 1.0, 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]), STOREY);
+        let bench = Point3D::new(BENCH.1[0] - 0.75, 0.5 * (BENCH.1[1] + BENCH.2[1]), 0.0);
+        let jobs = [
+            Job::GoBest("goes to the room", door, PI),
+            Job::OpenDoor,
+            Job::ToTable,
+            Job::Take,
+            Job::GoBest("brings it down", bench, 0.0),
+            Job::Put,
+        ];
         Ok(Self {
             known,
             navigator,
@@ -234,13 +302,18 @@ impl Errand {
             moments: vec![],
             routes: vec![],
             thought: vec![],
+            clock: settings.clock,
+            jobs: jobs.into(),
+            trip: None,
         })
     }
 
     /// Take a picture, a period after the last one.
     fn keep(&mut self) {
         self.now.trunk = self.walker.trunk();
-        self.now.feet = self.walker.feet().iter().map(|f| f.position).collect();
+        let feet = self.walker.feet().iter();
+        self.now.feet = feet.clone().map(|f| f.position).collect();
+        self.now.steps = feet.map(|f| f.going.map(|g| g.0)).collect();
         if let Some(held) = &self.held {
             self.now.thing = self.now.body() * self.arm.forward_kinematics(&self.now.arm) * held;
         }
@@ -261,26 +334,67 @@ impl Errand {
         (0..12).map(piece).collect()
     }
 
-    /// Walk over the ground, as the navigator says.
-    fn walk(&mut self, what: &'static str, to: Point3D, yaw: f64) -> Result<()> {
-        self.now.what = what;
-        let yaw = Some(yaw);
-        self.navigator.set_goal(TerrainGoal { position: to, yaw })?;
-        let things = self.door_now();
-        let mut trip = Trip::go_on(self.now.stance, self.walker.clone());
-        let seen = |_| things.clone();
-        while let Some(step) = trip.step(&self.known, &mut self.navigator, seen)? {
-            self.now.stance = Stance {
-                position: step.position,
-                yaw: step.yaw,
-            };
-            self.walker.clone_from(trip.walker().ok_or("it walks")?);
-            self.keep();
+    /// One period of walking, as the navigator says. Whether it goes on.
+    fn walk(&mut self) -> Result<bool> {
+        let Some((trip, door)) = &mut self.trip else {
+            return Ok(false);
+        };
+        let Some(step) = trip.step(&self.known, &mut self.navigator, |_| door.clone())? else {
+            self.trip = None;
+            if self.navigator.status() != NavigationStatus::Reached {
+                return Err(format!("{}: {}", self.now.what, self.navigator.explain()).into());
+            }
+            return Ok(false);
+        };
+        let before = self.now.stance.yaw;
+        self.now.stance = Stance {
+            position: step.position,
+            yaw: step.yaw,
+        };
+        self.now.sent = Speed::ahead(step.sent.0, step.sent.1);
+        self.now.speed = Speed::ahead(step.speed, wrap(step.yaw - before) / DT);
+        self.walker.clone_from(trip.walker().ok_or("it walks")?);
+        let way = self.navigator.way();
+        if *self.now.way != way {
+            self.now.way = Arc::new(way);
         }
-        if self.navigator.status() != NavigationStatus::Reached {
-            return Err(format!("{what}: {}", self.navigator.explain()).into());
+        self.now.by_hand = false;
+        self.keep();
+        Ok(true)
+    }
+
+    /// Does a little more, and says whether something is left to do.
+    pub fn go_on(&mut self) -> Result<bool> {
+        if self.trip.is_some() && self.walk()? {
+            return Ok(true);
         }
-        Ok(())
+        let Some(job) = self.jobs.pop_front() else {
+            return Ok(false);
+        };
+        match job {
+            Job::GoBest(what, to, yaw) => self.go_by_the_best_way(what, to, yaw)?,
+            Job::Walk(what, position, yaw) => {
+                self.now.what = what;
+                let yaw = Some(yaw);
+                self.navigator.set_goal(TerrainGoal { position, yaw })?;
+                let trip = Trip::go_on(self.now.stance, self.walker.clone());
+                self.trip = Some((trip, self.door_now()));
+            }
+            Job::Ride(from, to) => self.ride(from, to)?,
+            Job::OpenDoor => self.open_door()?,
+            Job::ToTable => {
+                let table = Point3D::new(TABLE.2[0] + 0.75, self.now.thing.translation.y, STOREY);
+                self.jobs.push_front(Job::Walk("goes in", table, PI));
+            }
+            Job::Take => self.handle("takes the box", None)?,
+            Job::Put => {
+                // Above the middle of the bench, near its edge.
+                let high = 0.5 * (BENCH.2[2] - BENCH.1[2] + THING[2]) + 0.001;
+                let x = 0.12 - 0.5 * (BENCH.2[0] - BENCH.1[0]);
+                self.handle("puts it down", Some(Isometry3::translation(x, 0.0, high)))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Everything around for the arm, with the body on joints too.
@@ -319,6 +433,14 @@ impl Errand {
             scene.add_object(WorldObject::new("thing", thing(), self.now.thing));
         }
         scene.generate_collision_matrix(2000, 0.95, 1);
+        // The feet carry the body a little askew, and nothing is exactly where it should be.
+        scene.set_padding(SPARE);
+        for part in [DOOR.0, BAR.0] {
+            for (name, ..) in walls() {
+                // It is hung there.
+                scene.allow_objects_touching(part, name);
+            }
+        }
         Ok(scene)
     }
 
@@ -339,6 +461,16 @@ impl Errand {
 
     /// Move body and arm along these states, with the legs below. Checked in `scene`.
     fn play(&mut self, scene: &PlanningScene, way: &JointTrajectory) -> Result<()> {
+        // What it holds may be put down, so without anything to spare.
+        let mut scene = scene.clone();
+        scene.set_padding(0.0);
+        let hand = |q: &Vec<f64>| -> Point3D {
+            let p = scene.chain().forward_kinematics(q).translation;
+            Point3D::new(p.x, p.y, p.z)
+        };
+        let some = way.positions.iter().step_by((way.len() / 60).max(1));
+        self.now.way = Arc::new(some.chain(way.positions.last()).map(hand).collect());
+        self.now.by_hand = true;
         let end = (way.duration() / DT).ceil() as usize;
         for k in 1..=end {
             let q = at(way, k as f64 * DT);
@@ -361,6 +493,7 @@ impl Errand {
                 position,
                 yaw: q[2],
             };
+            (self.now.speed, self.now.sent) = (speed, speed);
             self.now.arm.copy_from_slice(&q[3..]);
             let stance = self.now.stance;
             self.walker
@@ -372,6 +505,7 @@ impl Errand {
 
     /// Stand for so long, while something else goes on, from 0 to 1.
     fn stand(&mut self, time: f64, mut goes: impl FnMut(&mut Moment, f64)) -> Result<()> {
+        (self.now.sent, self.now.speed) = Default::default();
         let n = (time / DT).round().max(1.0) as usize;
         for k in 1..=n {
             goes(&mut self.now, k as f64 / n as f64);
@@ -389,13 +523,12 @@ impl Errand {
     fn go(&mut self, to: &[f64]) -> Result<()> {
         let scene = self.scene(self.now.finger)?;
         let start = self.state();
-        let t = Instant::now();
+        let t = (self.clock)();
         let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
         let mut to = to.to_vec();
         to[2] = start[2] + wrap(to[2] - start[2]);
         let path = planner.plan(&start, &to)?.0;
-        self.thought
-            .push((self.now.what, t.elapsed().as_secs_f64()));
+        self.thought.push((self.now.what, (self.clock)() - t));
         let way = timed(&scene, &path)?;
         self.play(&scene, &way)
     }
@@ -412,6 +545,8 @@ impl Errand {
         self.now.what = "calls the lift";
         let mut scene = self.scene(0.0)?;
         self.hand_touches(&mut scene, BUTTON.0)?;
+        // It is close to the wall then, which it does not reach.
+        self.hand_touches(&mut scene, "shaft, right below")?;
         let (a, b) = (Vector3::from(BUTTON.1), Vector3::from(BUTTON.2));
         let mut middle = 0.5 * (a + b);
         // The fingers reach 15 mm further than the tool, and push it in by 10.
@@ -421,7 +556,7 @@ impl Errand {
         let on = Isometry3::from_parts(middle.into(), ahead);
         let before = on * Translation3::new(0.0, 0.0, -0.08);
         let start = self.state();
-        let t = Instant::now();
+        let t = (self.clock)();
         let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
         let (path, _) = planner.plan_to_pose(&start, &before, &IkConfig::default(), 8)?;
         let push = CartesianConfig::default();
@@ -429,8 +564,7 @@ impl Errand {
         if there.fraction < 1.0 {
             return Err(format!("the button: {:?}", there.stopped_because).into());
         }
-        self.thought
-            .push((self.now.what, t.elapsed().as_secs_f64()));
+        self.thought.push((self.now.what, (self.clock)() - t));
         let mut back = there.states.clone();
         back.reverse();
         for (path, wait) in [(path, 0.0), (there.states, 0.3), (back, 0.0)] {
@@ -485,19 +619,23 @@ impl Errand {
         let lifts = std::slice::from_ref(&self.lift);
         let found = route(self.navigator.map(), lifts, from, to, Pace::default())?;
         let n = found.stages.len();
-        self.routes.push(found.clone());
-        for (k, stage) in found.stages.iter().enumerate() {
-            match stage {
-                Stage::Ride { from, to, .. } => self.ride(*from, *to)?,
-                Stage::Go(_) if k + 1 == n => self.walk(what, to, yaw)?,
+        let jobs = found
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(k, stage)| match stage {
+                Stage::Ride { from, to, .. } => Job::Ride(*from, *to),
+                Stage::Go(_) if k + 1 == n => Job::Walk(what, to, yaw),
                 Stage::Go(way) => {
                     let end = way[way.len() - 1];
                     let cabin = self.lift.landings[0].inside;
-                    let yaw = (cabin.y - end.y).atan2(cabin.x - end.x);
-                    self.walk(what, end, yaw)?;
+                    Job::Walk(what, end, (cabin.y - end.y).atan2(cabin.x - end.x))
                 }
-            }
+            });
+        for job in jobs.collect::<Vec<_>>().into_iter().rev() {
+            self.jobs.push_front(job);
         }
+        self.routes.push(found);
         Ok(())
     }
 
@@ -518,7 +656,7 @@ impl Errand {
             way: door_way(1.5),
             grips: grips.to_vec(),
         };
-        let t = Instant::now();
+        let t = (self.clock)();
         let plan = open(
             &scene,
             &HAND,
@@ -526,8 +664,7 @@ impl Errand {
             &opening,
             &OpenConfig::default(),
         )?;
-        self.thought
-            .push((self.now.what, t.elapsed().as_secs_f64()));
+        self.thought.push((self.now.what, (self.clock)() - t));
 
         let mut touching = scene.clone();
         for part in [DOOR.0, BAR.0] {
@@ -594,10 +731,15 @@ impl Errand {
         };
         let closed = [("finger", 0.0)];
         let gripper = Gripper::new(&self.model_here()?, &HAND, &[("finger", OPEN)], &closed)?;
-        let task = Task::new(&scene, gripper, steps, TaskConfig::default())?;
-        let t = Instant::now();
+        // There are many more places to stand than ways to bend an arm.
+        let config = TaskConfig {
+            postures: 40,
+            ..Default::default()
+        };
+        let task = Task::new(&scene, gripper, steps, config)?;
+        let t = (self.clock)();
         let plan = task.plan(&self.state())?;
-        self.thought.push((what, t.elapsed().as_secs_f64()));
+        self.thought.push((what, (self.clock)() - t));
 
         let mut scene = scene;
         self.hand_touches(&mut scene, "thing")?;
@@ -636,19 +778,162 @@ impl Errand {
     }
 
     /// Fetch the thing from the room upstairs, and put it on the bench.
+    #[allow(dead_code)]
     pub fn run(&mut self) -> Result<()> {
-        let door = Point3D::new(WALL[1] + 1.0, 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]), STOREY);
-        self.go_by_the_best_way("goes to the room", door, PI)?;
-        self.open_door()?;
-        let table = Point3D::new(TABLE.2[0] + 0.75, self.now.thing.translation.y, STOREY);
-        self.walk("goes in", table, PI)?;
-        self.handle("takes the box", None)?;
-        let bench = Point3D::new(BENCH.1[0] - 0.75, 0.5 * (BENCH.1[1] + BENCH.2[1]), 0.0);
-        self.go_by_the_best_way("brings it down", bench, 0.0)?;
-        // Above the middle of the bench, near its edge.
-        let high = 0.5 * (BENCH.2[2] - BENCH.1[2] + THING[2]) + 0.001;
-        let on = Isometry3::translation(0.12 - 0.5 * (BENCH.2[0] - BENCH.1[0]), 0.0, high);
-        self.handle("puts it down", Some(on))
+        while self.go_on()? {}
+        Ok(())
+    }
+}
+
+/// What a thing is, for its colour in a picture.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Ground,
+    Wall,
+    Step,
+    Glass,
+    Wood,
+    Rack,
+    Door,
+    Metal,
+    Thing,
+}
+
+/// All that is around at a moment, with where it is: low and high corner, and what moved it
+/// from there.
+#[allow(dead_code)]
+pub fn around(m: &Moment) -> Vec<(Kind, Block, Isometry3<f64>)> {
+    let still = Isometry3::identity();
+    let kind = |name: &str| match name {
+        "floor" | "storey" => Kind::Ground,
+        "rack" => Kind::Rack,
+        "table" | "bench" => Kind::Wood,
+        _ if name.starts_with("shaft") => Kind::Glass,
+        _ if name.starts_with(|c: char| c.is_ascii_digit()) => Kind::Step,
+        _ => Kind::Wall,
+    };
+    let mut all: Vec<_> = walls().into_iter().map(|b| (kind(b.0), b, still)).collect();
+    all.push((Kind::Thing, BUTTON, still));
+    let open = door_way(m.door).at(&still, 1.0);
+    all.extend([DOOR, BAR].map(|b| {
+        let kind = if b == DOOR { Kind::Door } else { Kind::Metal };
+        (kind, b, open)
+    }));
+    let half = THING.map(|v| 0.5 * v);
+    all.push((Kind::Thing, ("thing", half.map(|v| -v), half), m.thing));
+    // The leaves of the lift doors slide apart.
+    let [a, b] = LIFT_DOOR;
+    let middle = 0.5 * (a + b);
+    let ends = [
+        ("lift below", SHAFT_END - 0.08, 0.0),
+        ("lift above", EDGE + 0.02, STOREY),
+    ];
+    for ((name, x, z), open) in ends.into_iter().zip(m.lift) {
+        let away = open * (middle - a - 0.03);
+        for (y, by) in [([a, middle], -away), ([middle, b], away)] {
+            let leaf = (name, [x, y[0], z], [x + 0.06, y[1], z + 2.1]);
+            all.push((Kind::Metal, leaf, Isometry3::translation(0.0, by, 0.0)));
+        }
+    }
+    let inside = [EDGE + 0.1, SHAFT[0] + 0.1, -0.1];
+    let floor = ("cabin", inside, [SHAFT_END - 0.1, SHAFT[1] - 0.1, 0.0]);
+    let up = Isometry3::translation(0.0, 0.0, m.cabin);
+    all.push((Kind::Ground, floor, up));
+    all
+}
+
+/// The same for rays.
+#[allow(dead_code)]
+pub fn solids((_, (_, low, high), pose): &(Kind, Block, Isometry3<f64>)) -> Solid {
+    let mut sides = Vec::new();
+    for k in 0..3 {
+        for (sign, limit) in [(1.0, high[k]), (-1.0, -low[k])] {
+            let normal = pose.rotation * (Vector3::ith(k, sign));
+            let limit = limit + normal.dot(&pose.translation.vector);
+            sides.push((normal.into(), limit));
+        }
+    }
+    Solid::of(sides)
+}
+
+/// One turn of the lidar at a moment, as in the drives.
+#[allow(dead_code)]
+pub fn scan(m: &Moment) -> Vec<Point3D> {
+    let all: Vec<Solid> = around(m).iter().map(solids).collect();
+    let p = m.stance.position;
+    let sensor = Point3D::new(p.x, p.y, m.trunk.ground);
+    turn(&all, sensor, m.stance.yaw, m.trunk.ahead.atan())
+}
+
+/// What a camera sees that looks along the x axis of `pose`, with z up: for each pixel what
+/// it is, how much it is turned to the light, and how far away it is \[m\].
+#[allow(dead_code)]
+pub fn look(m: &Moment, pose: &Isometry3<f64>, [w, h]: [usize; 2]) -> Vec<(Kind, f32, f32)> {
+    let all = around(m);
+    let shapes: Vec<Solid> = all.iter().map(solids).collect();
+    let from: [f64; 3] = pose.translation.vector.into();
+    let light = Vector3::new(0.35, -0.45, 0.8).normalize();
+    let mut picture = Vec::with_capacity(w * h);
+    for v in 0..h {
+        for u in 0..w {
+            let scale = 1.5 / w as f64;
+            let left = -scale * (u as f64 + 0.5 - 0.5 * w as f64);
+            let up = -scale * (v as f64 + 0.5 - 0.5 * h as f64);
+            let ray = pose.rotation * Vector3::new(1.0, left, up);
+            let hits = shapes.iter().map(|s| s.hit(from, ray.into()));
+            let (k, away) = hits
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap_or((0, f64::INFINITY));
+            if !away.is_finite() {
+                // Out into the open.
+                picture.push((Kind::Wall, 0.12, f32::INFINITY));
+                continue;
+            }
+            let at = pose.translation.vector + ray * away;
+            let normal = Vector3::from(shapes[k].side(at.into()));
+            let bright = 0.45 + 0.55 * (0.5 + 0.5 * normal.dot(&light));
+            picture.push((all[k].0, bright as f32, away as f32));
+        }
+    }
+    picture
+}
+
+/// Where the camera in the head is, and that in the hand, for [`look`].
+#[allow(dead_code)]
+pub fn cameras(m: &Moment, arm: &KinematicChain) -> [Isometry3<f64>; 2] {
+    let head = m.body() * Isometry3::translation(0.345, 0.0, 0.39);
+    // The hand points along z, and its fingers are apart along x.
+    let axes = [Vector3::z(), Vector3::x(), Vector3::y()];
+    let turned = Rotation3::from_matrix_unchecked(Matrix3::from_columns(&axes));
+    let on_hand = Isometry3::from_parts(
+        Translation3::new(0.0, 0.035, -0.07),
+        UnitQuaternion::from_rotation_matrix(&turned),
+    );
+    [head, m.body() * arm.forward_kinematics(&m.arm) * on_hand]
+}
+
+/// Seconds since the first call.
+#[allow(dead_code)]
+pub fn clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
+/// As in the film.
+#[allow(dead_code)]
+pub fn settings() -> Settings {
+    Settings {
+        from: Stance {
+            position: Point3D::new(14.0, 3.0, 0.0),
+            yaw: 3.0,
+        },
+        wait: 12.0,
+        clock,
     }
 }
 

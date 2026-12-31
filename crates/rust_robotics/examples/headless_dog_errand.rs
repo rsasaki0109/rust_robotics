@@ -13,16 +13,10 @@ mod building;
 mod errand;
 
 use errand::Errand;
-use rust_robotics::core::Point3D;
 use rust_robotics::planning::storeys::Stage;
-use rust_robotics::planning::walker::Stance;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let from = Stance {
-        position: Point3D::new(14.0, 3.0, 0.0),
-        yaw: 3.0,
-    };
-    let mut errand = Errand::new(from)?;
+    let mut errand = Errand::new(errand::settings())?;
     let done = errand.run();
     let mut last = "";
     for m in &errand.moments {
