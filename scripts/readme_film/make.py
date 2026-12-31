@@ -3,7 +3,7 @@
     python scripts/readme_film/make.py FOLDER
 
 Takes some hours without a graphics card, and goes on where it stopped. `motion` works out
-the drive with this library, `scene.py` draws it, and here the captions are put on. Needs Rust,
+what the robot does with this library, `scene.py` draws it, and here the captions are put on. Needs Rust,
 ffmpeg, the font Inter, and `pip install bpy==5.3.1 pillow` (Python 3.13). The materials are
 from https://ambientcg.com, CC0.
 """
@@ -70,27 +70,24 @@ def shade(picture, top):
     return Image.alpha_composite(picture, dark)
 
 
-def captions(folder, out, motion):
-    room, needs = motion["room"], motion["needs"]
-    white, soft, red = (255, 255, 255), (205, 214, 224), (255, 128, 112)
+def captions(folder, out):
+    white, soft = (255, 255, 255), (205, 214, 224)
     big, small, tiny = font("SemiBold", 33), font("Medium", 19), font("Medium", 14)
     says = [
-        [("Two ramps go up. It takes the nearer one.", big, white, 34)],
-        [
-            (f"{room:.2f} m of room. The robot needs {needs:.2f} m.", big, red, 436),
-            ("A sign hangs there that is not on its map.", small, soft, 484),
-        ],
-        [("So it goes round by the other ramp, by itself.", big, white, 34)],
-        [("And is there.", big, white, 462)],
+        ("Fetch the box from upstairs.", "It walks to the lift and presses the button."),
+        ("It rides up.", "The lift is sooner than the stairs, from there."),
+        ("It opens the door.", "Body and arm are planned together, so it steps back and round as the door turns."),
+        ("It takes the box.", "And finds by itself where to stand for that."),
+        ("Down it takes the stairs.", "They are sooner now. Each foot looks for its place on the step."),
+        ("Done.", "Nothing was touched that was not to be touched."),
     ]
+    says = [[(title, big, white, 436), (more, small, soft, 484)] for title, more in says]
     out.mkdir(exist_ok=True)
     k = 0
-    for shot, ((pictures, faster), lines) in enumerate(zip(json.loads((folder / "shots.json").read_text()), says)):
+    for (pictures, faster), lines in zip(json.loads((folder / "shots.json").read_text()), says):
         for n in range(pictures):
-            picture = shade(Image.open(folder / f"{k:04d}.png").convert("RGBA"), top=lines[0][3] < 270)
-            # What is in the way is only known once the robot has seen it.
-            late = 0.5 if shot == 1 else 0.1
-            picture = write(picture, lines, ease((n / FPS - late) / 0.35))
+            picture = shade(Image.open(folder / f"{k:04d}.png").convert("RGBA"), top=False)
+            picture = write(picture, lines, ease((n / FPS - 0.1) / 0.35))
             label = f"simulation, {faster:.0f}x speed"
             layer = Image.new("RGBA", picture.size)
             draw = ImageDraw.Draw(layer)
@@ -106,10 +103,10 @@ def captions(folder, out, motion):
         t = n / FPS
         dark = Image.new("RGBA", last.size, (6, 9, 14, round(205 * ease(t / 0.4))))
         picture = write(Image.alpha_composite(last, dark), [
-            ("Where can your robot drive?", title, white, 176),
+            ("Up, in, and back with it.", title, white, 176),
         ], ease((t - 0.2) / 0.4))
         picture = write(picture, [
-            ("Drop your own 3D map on the page: where your robot can go, and what is in its way.", small, soft, 252),
+            ("Stairs, lifts, doors and arms: ways and motions from one Rust library, with or without ROS.", small, soft, 252),
             ("RustRobotics   rsasaki0109.github.io/rust_robotics", url, (120, 190, 255), 306),
         ], ease((t - 0.5) / 0.4))
         picture.convert("RGB").save(out / f"{k:04d}.png")
@@ -125,7 +122,7 @@ def main():
         run = ["cargo", "run", "--release", "--manifest-path", HERE / "motion/Cargo.toml", "--target-dir", work / "target"]
         motion.write_bytes(subprocess.run(run, check=True, stdout=subprocess.PIPE).stdout)
     subprocess.run([sys.executable, HERE / "scene.py", work / "assets", motion, frames], check=True)
-    captions(frames, film, json.loads(motion.read_text()))
+    captions(frames, film)
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-framerate", str(FPS), "-i", film / "%04d.png", "-pix_fmt", "yuv420p",
          "-crf", "18", "-preset", "slow", "-movflags", "+faststart", work / "intro.mp4"], check=True)

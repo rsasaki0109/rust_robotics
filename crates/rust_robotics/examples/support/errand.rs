@@ -565,7 +565,11 @@ impl Errand {
             held.detach_object(part, &end)?;
         }
         self.play(&held, &timed(&held, &plan.leave)?)?;
-        self.fold()?;
+        // Past the door, which it is close to.
+        let y = 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]);
+        let mut q = vec![WALL[0] - 1.4, y, PI];
+        q.extend(HOME);
+        self.go(&q)?;
         self.stand(0.2, |now, q| now.finger = OPEN * (1.0 - q))
     }
 

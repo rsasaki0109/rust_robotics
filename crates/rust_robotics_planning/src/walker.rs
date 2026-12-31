@@ -400,10 +400,12 @@ impl Walker {
                 _ => {
                     // Below the hip when half of the time that it stands is over.
                     let left = (1.0 - share) * (1.0 - c.stands) + 0.5 * c.stands;
-                    let wish = at.after(speed, left / pace).place(leg.below);
-                    let to = map
-                        .foothold(ground, wish, c.foot, c.reach)
-                        .ok_or_else(|| nowhere(wish))?;
+                    let wish = |part: f64| at.after(speed, part * left / pace).place(leg.below);
+                    // Where there is no ground that far on, it will turn or stop before.
+                    let mut nearer = [1.0, 0.5, 0.0].into_iter();
+                    let to = nearer
+                        .find_map(|part| map.foothold(ground, wish(part), c.foot, c.reach))
+                        .ok_or_else(|| nowhere(wish(1.0)))?;
                     (to, map.highest_between(foot.from, to) + c.lift)
                 }
             };
