@@ -1439,12 +1439,15 @@ the cameras and the lidar see, the ways of body and hand, where each foot lands,
 done beside it: a robot on four legs with an arm on its back goes to a lift, presses the
 button, rides up, opens a door, takes a box off a table and brings it down 15 steps to a bench. By its own estimate the
 lift was sooner on the way up, and the stairs on the way down. Arm and body are planned together, see
-[An arm on a base that moves](moveit_parity.md#an-arm-on-a-base-that-moves). A test goes through the 150 s once more
-and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs. The plans keep 2 cm
+[An arm on a base that moves](moveit_parity.md#an-arm-on-a-base-that-moves). It is told by which wall the button is, which doorway and which table; where exactly button, door
+and box are it finds with a simulated depth camera in its hand, see
+[Finding what to take hold of](moveit_parity.md#finding-what-to-take-hold-of). A test goes through all of it once more,
+with box and button in three different places, and looks for anything that body, arm or box touch (away from the feet), with boxes for the legs. The plans keep 2 cm
 away from things, as the feet carry the body a little askew.
 
 **Limits.** One made-up building in simulation, without physics: nothing slips, tips or is heavy. The pose was exact, and
-where lift, button, door and box are was known, not seen. The robot decides by times that you give it for the lift, and
+the place of the lift was known. The camera was simulated, with noise that grows with the distance, and sizes and rough
+places of button, door and box were given. The robot decides by times that you give it for the lift, and
 does not see people in it. Not tried on a real robot.
 
 ### Why there is no way

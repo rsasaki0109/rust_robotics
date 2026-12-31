@@ -966,6 +966,29 @@ let plan = open(&scene, &["hand", "left_finger", "right_finger"], &start, &door,
 - **Limits:** no latch or knob that has to be turned first, and no closer that pushes back: forces are not
   looked at. The base is taken to be upright on even ground. Not compared with MoveIt, and not tried on a real robot.
 
+
+### Finding what to take hold of
+
+`manipulation::find` finds things in the points of a depth camera by their size, without training: flat surfaces first,
+then what stands on them or out of them, such as a box on a table, a button on a wall or the handle of a door.
+`Surface` gives the size of a panel and with it its hinge edge, `Body::as_box` the pose of a box of a known size.
+
+```rust
+let found = surfaces(&eye, &points, &FindConfig::default());
+let pose = found[0].bodies.iter().find_map(|body| body.as_box(&size, 0.01));
+```
+
+`headless_dog_errand` does its whole errand with it. It worked in all of 64 random cases, with the box anywhere within
+60 cm of the middle of the table, turned in any way, and the button up to 15 cm to the side and 20 cm up or down.
+You can move the box in the [Fetch tab](https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch), and see
+what was recognized drawn into the camera picture.
+
+**Limits.** Only simulated cameras so far, with 1 mm noise and 2 mm more at 1 m, and false points at edges. In one test
+view with other things around, a box was found in 40 of 40 pictures, at most 8 mm and 5 degrees off. In the errand the
+box was up to about 1 cm off from a metre away. The thing has to stand on something flat that is seen around it, apart
+from others by 2 cm or more, and the size has to be known. It tells things apart by size alone, and gives no answer
+in the errand if two of them fit.
+
 ## When a plan fails
 
 `explain::explain` looks for everything that keeps a path from being found and says

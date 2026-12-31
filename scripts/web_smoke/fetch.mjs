@@ -23,16 +23,19 @@ export async function checkFetch(page, base, shots, touch) {
   assert(Number(d.fetchPoints) > 1000, d.fetchPoints);
   await shot('begins');
   // Links lead to a moment.
-  for (const [at, what] of [[34, 'takes the lift'], [58, 'opens the door'], [78, 'takes the box'], [110, 'brings it down']]) {
+  for (const [at, what, found] of [[32, 'takes the lift', 0], [64, 'opens the door', 2], [89, 'takes the box', 1], [115, 'brings it down', 0]]) {
     await page.goto(`${base}?tab=fetch&fetch_wait=12&fetch_at=${at}`, { waitUntil: 'load' });
     await ready(page, at - 1);
     await page.waitForTimeout(800);
     d = await state(page);
     assert.equal(d.fetchWhat, what);
+    // What it recognized: the door and its bar, the box.
+    assert.equal(Number(d.fetchFound), found, what);
     await shot(what.replaceAll(' ', '-'));
   }
   // The stairs where the lift takes long, and all of it to the end.
-  await page.goto(`${base}?tab=fetch&fetch_wait=60&fetch_at=300`, { waitUntil: 'load' });
+  // It finds the box elsewhere on the table too.
+  await page.goto(`${base}?tab=fetch&fetch_wait=60&fetch_along=45&fetch_turned=70&fetch_at=300`, { waitUntil: 'load' });
   await ready(page, 100);
   d = await state(page);
   assert.equal(d.fetchDone, '1');

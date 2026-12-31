@@ -1,11 +1,15 @@
 //! A robot on four legs with an arm fetches a box from upstairs: it calls the lift, rides
 //! up, opens a door, takes the box from a table, and brings it down the stairs, since that
 //! is sooner then. Body and arm are planned together, and all of it is checked against the
-//! building.
+//! building. Where exactly the button, the door and the box are it finds with a depth camera
+//! in its hand.
 //!
 //! ```bash
 //! cargo run --release -p rust_robotics --example headless_dog_errand --features "planning,control,manipulation"
 //! ```
+//!
+//! With four numbers after ` -- ` the box and the button are elsewhere: the box along the table
+//! \[m\] and turned \[rad\], the button along the wall and up \[m\], such as `0.4 1.2 -0.1 0.15`.
 
 #[path = "support/building.rs"]
 mod building;
@@ -16,7 +20,17 @@ use errand::Errand;
 use rust_robotics::planning::storeys::Stage;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut errand = Errand::new(errand::settings())?;
+    let numbers: Result<Vec<f64>, _> = std::env::args().skip(1).map(|a| a.parse()).collect();
+    let mut settings = errand::settings();
+    match numbers?[..] {
+        [] => {}
+        [along, turned, aside, up] => {
+            settings.thing = (along, turned);
+            settings.button = [aside, up];
+        }
+        _ => return Err("four numbers, or none".into()),
+    }
+    let mut errand = Errand::new(settings)?;
     let done = errand.run();
     let mut last = "";
     for m in &errand.moments {

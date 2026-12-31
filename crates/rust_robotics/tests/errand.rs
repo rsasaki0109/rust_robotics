@@ -7,7 +7,7 @@ mod building;
 #[path = "../examples/support/errand.rs"]
 mod errand;
 
-use errand::{Errand, Moment, BAR, BENCH, BUTTON, DOOR, DT, HINGE, THING, WALL};
+use errand::{Errand, Moment, BAR, BENCH, DOOR, DT, HINGE, THING, WALL};
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};
 use rust_robotics::manipulation::sample_robots::DOG_WITH_ARM_URDF;
 use rust_robotics::manipulation::{PlanningScene, RobotModel, Shape, WorldObject};
@@ -62,10 +62,44 @@ fn touches(model: &RobotModel, m: &Moment, holds: bool) -> Vec<String> {
         .collect()
 }
 
+/// With the box and the button elsewhere: along the table and turned, along the wall and up.
+fn placed(thing: (f64, f64), button: [f64; 2]) -> Errand {
+    let settings = errand::Settings {
+        thing,
+        button,
+        ..errand::settings()
+    };
+    Errand::new(settings).unwrap()
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow without optimization")]
 fn fetches_the_box_and_touches_nothing_else() {
-    let mut errand = Errand::new(errand::settings()).unwrap();
+    fetches((0.0, 0.0), [0.0, 0.0]);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimization")]
+fn finds_the_box_at_one_end_of_the_table_and_the_button_low() {
+    fetches((0.55, 1.2), [0.14, -0.2]);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimization")]
+fn finds_the_box_at_the_other_end_and_the_button_high() {
+    fetches((-0.6, -2.5), [-0.1, 0.2]);
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimization")]
+fn says_so_if_there_is_no_box() {
+    let mut errand = placed((3.0, 0.0), [0.0, 0.0]);
+    let said = errand.run().unwrap_err().to_string();
+    assert!(said.contains("saw no box"), "{said}");
+}
+
+fn fetches(thing: (f64, f64), button: [f64; 2]) {
+    let mut errand = placed(thing, button);
     errand.run().unwrap();
 
     // Up by lift, and down by the stairs once the lift would not be sooner.
@@ -110,7 +144,7 @@ fn fetches_the_box_and_touches_nothing_else() {
     }
     assert!(most < 2.5 * DT, "the box went {most} m at once");
 
-    // While the door turns, the tool stays on its bar.
+    // While the door turns, the tool stays on its bar, as far as the camera told where that is.
     let chain = model.chain("body", "tool0").unwrap();
     let turning = moments.windows(2).filter(|w| w[0].door != w[1].door);
     let mut count = 0;
@@ -120,16 +154,35 @@ fn fetches_the_box_and_touches_nothing_else() {
             - Vector3::new(HINGE[0], HINGE[1], 0.0);
         let bar = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), m.door) * bar;
         let off = tool.translation.vector - bar - Vector3::new(HINGE[0], HINGE[1], 0.0);
-        assert!(off.norm() < 0.01, "{} s: {off}", m.time);
+        assert!(off.norm() < 0.015, "{} s: {off}", m.time);
         count += 1;
     }
     assert!(count > 20 && WALL[0] < DOOR.1[0]);
+
+    // The box was where it was seen, about two pixels of the camera off at most.
+    let seen = moments
+        .iter()
+        .filter(|m| m.what.contains("box") && !m.found.is_empty());
+    let mut count = 0;
+    for m in seen.filter(|m| m.thing == start) {
+        for (pose, _) in m.found.iter() {
+            let off = pose.translation.vector - start.translation.vector;
+            assert!(off.norm() < 0.015, "{} s: {off}", m.time);
+            count += 1;
+        }
+    }
+    assert!(count > 0);
+    let held = moments.iter().find(|m| m.thing != start).unwrap();
+    let tool = held.body() * chain.forward_kinematics(&held.arm);
+    let off = tool.rotation.inverse() * (held.thing.translation.vector - tool.translation.vector);
+    // Higher up than that, as the fingers are short.
+    assert!(off.xy().norm() < 0.015 && off.z < 0.06, "{off}");
 
     // The button is pushed by a finger.
     let pushed = moments.iter().any(|m| {
         let tool = m.body() * chain.forward_kinematics(&m.arm);
         let tip = tool * nalgebra::Point3::new(0.0, 0.0, 0.015);
-        (0..3).all(|k| tip[k] > BUTTON.1[k] - 0.001 && tip[k] < BUTTON.2[k])
+        (0..3).all(|k| tip[k] > m.button.1[k] - 0.001 && tip[k] < m.button.2[k])
     });
     assert!(pushed);
 }

@@ -20,6 +20,8 @@ of what MoveIt provides for a single arm:
   stay upright
 - picking an object up and putting it down elsewhere: the object is part of the
   arm while it is held
+- finding boxes, buttons and handles of a known size in the points of a depth
+  camera (`find`)
 - time-optimal time parameterization (TOPP-RA) with blended corners
 - Cartesian paths with jump detection
 
