@@ -40,7 +40,8 @@ CASES = {
     "late": ("shelf, box, bring", 0, ""),
     "nowhere": ("shelf, box, other, box, shelf, box, other, box", 1, "no box here"),
     "no server": ("shelf, box, other, box", 1, "there is no service /take"),
-    "stop": ("shelf", 1, ""),
+    "frame": ("shelf, box, bring", 0, ""),
+    "stop": ("shelf", 1, "stopped"),
 }
 PICK, PLACE = "open, above, down, close, lift, bring", "put, let go, leave"
 ARM_CASES = {
@@ -186,10 +187,16 @@ def world(case, folder):
         t = TransformStamped()
         t.header.stamp, t.header.frame_id, t.child_frame_id = node.get_clock().now().to_msg(), "map", "base_link"
         t.transform.translation.x, t.transform.translation.y, t.transform.rotation.w = *at, 1.0
-        tf.sendTransform(t)
+        spot = TransformStamped()
+        spot.header.stamp, spot.header.frame_id, spot.child_frame_id = t.header.stamp, "map", "spot"
+        spot.transform.translation.x, spot.transform.translation.y = 6.8, 3.8
+        spot.transform.rotation.z = spot.transform.rotation.w = math.sqrt(0.5)
+        tf.sendTransform([t, spot])
 
     def drive(handle):
-        goal = handle.request.pose.pose.position
+        goal, turn = handle.request.pose.pose.position, handle.request.pose.pose.orientation
+        if case == "frame" and goal.x > 4:
+            state["heading"] = 2 * math.atan2(turn.z, turn.w)
         while (left := math.dist(at, (goal.x, goal.y))) > 0.05:
             if handle.is_cancel_requested:
                 state["cancelled"] += 1
@@ -236,6 +243,15 @@ def world(case, folder):
         path = os.path.join(folder, "routine.yaml")
         with open(path, "w") as f:
             f.write(text)
+    elif case == "frame":
+        # The shelf is a metre ahead of something that is turned to the left.
+        with open(EXAMPLE) as f:
+            text = f.read()
+        old = "go_to: [6.8, 4.8, 0.0]"
+        assert text.count(old) == 1
+        path = os.path.join(folder, "routine.yaml")
+        with open(path, "w") as f:
+            f.write(text.replace(old, "go_to: [1.0, 0.0, 0.1], frame: spot"))
     elif case == "no server":
         with open(EXAMPLE) as f:
             text = "tries: 1\n" + f.read()
@@ -266,6 +282,8 @@ def world(case, folder):
     assert reason in text, f"no '{reason}' in what it says"
     if code == 0:
         assert state["load"] and math.dist(at, HOME) < 0.1, f"the box is not where it belongs: {state} at {at}"
+    if case == "frame":
+        assert abs(state["heading"] - math.pi / 2 - 0.1) < 1e-6, f"it looks to {state['heading']}"
     if case == "stop":
         for _ in range(20):
             executor.spin_once(timeout_sec=0.05)

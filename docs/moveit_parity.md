@@ -1012,6 +1012,8 @@ Routine::new([
 
 If the hand is empty on the way, it goes back to "take it", and if the part is not where it was seen, to "look for the
 part". A step that fails, takes too long, or does not give what it should is tried once more or in another way (`or`).
+If no way works, it goes back to what the step needs, and if that does not help either, further: the arm cannot reach the part
+however it is turned, so the robot has to stand somewhere else.
 If it gives up, it says what it tried, when, and why each of these failed:
 
 ```text
@@ -1028,8 +1030,7 @@ with it too.
 
 **Limits.** It is only as good as the answers about facts: if the robot takes an empty hand for a full one, nothing is
 noticed. It goes back to one step and on from there, does not work out new orders of steps, and does one thing at a
-time. It does not undo anything: a robot that holds something and has to take it anew has to put it down itself. No
-node for ROS 2 yet, so it does not start actions of Nav2 or MoveIt by itself. Only in simulation, and not compared with
+time. It does not undo anything: a robot that holds something and has to take it anew has to put it down itself. Only in simulation, and not compared with
 behavior trees.
 
 ### On top of MoveIt

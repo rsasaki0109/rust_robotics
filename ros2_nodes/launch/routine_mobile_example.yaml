@@ -1,0 +1,82 @@
+# A robot on wheels with an arm takes a box from a table to a desk: Nav2 drives, MoveIt moves the arm.
+# `python3 routine.py routine_mobile_example.yaml`, once both are running. For a Panda on a round base;
+# see the beginning of routine.py for all that can be in here.
+tries: 10
+arm:
+  group: panda_arm
+  link: panda_hand
+  speed: 0.5
+  holds:
+    box: {while: holding}
+
+facts:
+  holding: {topic: /holding, field: data, is: true}
+  open: {topic: /joint_states, field: "position[7]", above: 0.035}
+  # `box` is on /tf, from a camera, wherever it is: on the table, on another one or on the floor.
+  box in reach: {near: [0.0, 0.0], frame: box, robot: panda_link0, within: 0.75}
+  above it: {near: [0.0, 0.0, 0.24], frame: box, robot: panda_hand, within: 0.02}
+  around it: {near: [0.0, 0.0, 0.1234], frame: box, robot: panda_hand, within: 0.01}
+  at the desk: {near: [1.45, 4.6], robot: panda_link0, within: 0.75}
+  over the desk: {near: [[1.45, 4.6, 0.82], [1.2, 4.5, 0.82]], robot: panda_hand, within: 0.03}
+  delivered: {near: [[1.45, 4.6, 0.55], [1.2, 4.5, 0.55]], robot: box, within: 0.03}
+
+steps:
+  - name: open the hand
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.04, max_effort: 20.0}}}
+    gives: open
+  - name: fold the arm
+    do: {move_arm: ready}
+  - name: go to the box
+    do: {go_to: [-0.45, 0.0, 0.0], frame: box}    # so far from where it is now
+    or:                                           # and from other sides
+      - {name: go to the box from the right, go_to: [-0.42, -0.5, 0.85], frame: box}
+      - {name: go to the box from the left, go_to: [-0.42, 0.5, -0.85], frame: box}
+      - {name: go to the box from behind, go_to: [0.45, 0.0, 3.14], frame: box}
+    gives: box in reach
+    within: 60
+  - name: go above the box
+    needs: [open, box in reach]
+    do: {move_arm: [0.0, 0.0, 0.24, 3.1416, 0.0, 0.0], frame: box}
+    or: [{name: go above the box with the hand turned, move_arm: [0.0, 0.0, 0.24, 3.1416, 0.0, 1.5708], frame: box}]
+    gives: above it
+  - name: go down
+    needs: above it
+    do: {move_arm: [0.0, 0.0, 0.1166, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}  # as it is turned now
+    gives: around it
+  - name: close the hand
+    needs: around it
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.019, max_effort: 20.0}}}
+    gives: holding
+  - name: lift it
+    keeps: holding
+    do: {move_arm: [0.0, 0.0, -0.145, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}
+  - name: hold it close
+    keeps: holding
+    do: {move_arm: ready}
+  - name: drive to the desk
+    keeps: holding
+    do: {go_to: [1.45, 4.1, 1.57]}
+    or: [{name: drive to the desk from the side, go_to: [1.1, 4.0, 1.2]}]
+    gives: at the desk
+    within: 90
+  - name: reach over the desk
+    needs: at the desk
+    keeps: holding
+    do: {move_arm: [1.45, 4.6, 0.82, 3.1416, 0.0, 0.0], frame: map}
+    or: [{name: reach over another place, move_arm: [1.2, 4.5, 0.82, 3.1416, 0.0, 0.0], frame: map}]
+    gives: over the desk
+  - name: put it down
+    needs: over the desk
+    keeps: holding
+    do: {move_arm: [0.0, 0.0, 0.144, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}
+  - name: let go
+    needs: holding
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.04, max_effort: 20.0}}}
+    gives: delivered
+  - name: leave
+    do: {move_arm: [0.0, 0.0, -0.15, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}
+  - name: fold the arm again
+    do: {move_arm: ready}
