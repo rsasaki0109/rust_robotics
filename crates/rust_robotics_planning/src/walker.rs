@@ -417,6 +417,21 @@ impl Walker {
         Ok(())
     }
 
+    /// The same with all of it that much higher, as in a lift \[m\].
+    pub fn lifted(&self, up: f64) -> Self {
+        let mut lifted = self.clone();
+        lifted.at.position.z += up;
+        for foot in &mut lifted.feet {
+            foot.position.z += up;
+            foot.from.z += up;
+            foot.top += up;
+            if let Some((to, _)) = &mut foot.going {
+                to.z += up;
+            }
+        }
+        lifted
+    }
+
     /// The body as the feet carry it. It moves evenly, on stairs too.
     pub fn trunk(&self) -> Trunk {
         let legs = &self.config.legs;

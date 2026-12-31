@@ -86,8 +86,8 @@ pub fn arm6_with_fingers() -> String {
     ARM6_URDF.replace(closed, palm).replace("</robot>", &end)
 }
 
-/// A robot on four legs, 0.75 m long, with an arm of six joints and a hand of two fingers
-/// on its back, which reaches 0.75 m. `body` is on the ground below its middle. The legs
+/// A robot on four legs, 0.66 m long, with an arm of six joints and a hand of two fingers
+/// on its back, which reaches 0.8 m. `body` is on the ground below its middle. The legs
 /// are only a block here: where the feet go is not a matter of the arm. The joint `finger`
 /// opens the fingers from 0 to 3.5 cm each.
 pub const DOG_WITH_ARM_URDF: &str = r#"<?xml version="1.0"?>
@@ -100,13 +100,13 @@ pub const DOG_WITH_ARM_URDF: &str = r#"<?xml version="1.0"?>
     <collision><origin xyz="0 0 0.035"/><geometry><cylinder radius="0.05" length="0.07"/></geometry></collision>
   </link>
   <link name="upper_arm">
-    <collision><origin xyz="0 0 0.15"/><geometry><cylinder radius="0.032" length="0.3"/></geometry></collision>
+    <collision><origin xyz="0 0 0.18"/><geometry><cylinder radius="0.032" length="0.36"/></geometry></collision>
   </link>
   <link name="forearm">
-    <collision><origin xyz="0 0 0.08"/><geometry><cylinder radius="0.028" length="0.16"/></geometry></collision>
+    <collision><origin xyz="0 0 0.09"/><geometry><cylinder radius="0.028" length="0.18"/></geometry></collision>
   </link>
   <link name="roll">
-    <collision><origin xyz="0 0 0.05"/><geometry><cylinder radius="0.026" length="0.1"/></geometry></collision>
+    <collision><origin xyz="0 0 0.06"/><geometry><cylinder radius="0.026" length="0.12"/></geometry></collision>
   </link>
   <link name="wrist">
     <collision><geometry><sphere radius="0.03"/></geometry></collision>
@@ -123,7 +123,7 @@ pub const DOG_WITH_ARM_URDF: &str = r#"<?xml version="1.0"?>
   <link name="tool0"/>
 
   <joint name="arm_turn" type="revolute">
-    <parent link="body"/><child link="shoulder"/><origin xyz="0.2 0 0.45"/>
+    <parent link="body"/><child link="shoulder"/><origin xyz="0.24 0 0.45"/>
     <axis xyz="0 0 1"/><limit lower="-2.8" upper="2.8" velocity="2.0" effort="30"/>
   </joint>
   <joint name="arm_lift" type="revolute">
@@ -131,15 +131,15 @@ pub const DOG_WITH_ARM_URDF: &str = r#"<?xml version="1.0"?>
     <axis xyz="0 1 0"/><limit lower="-1.6" upper="1.9" velocity="2.0" effort="30"/>
   </joint>
   <joint name="arm_elbow" type="revolute">
-    <parent link="upper_arm"/><child link="forearm"/><origin xyz="0 0 0.3"/>
+    <parent link="upper_arm"/><child link="forearm"/><origin xyz="0 0 0.36"/>
     <axis xyz="0 1 0"/><limit lower="0" upper="2.75" velocity="2.5" effort="30"/>
   </joint>
   <joint name="arm_roll" type="revolute">
-    <parent link="forearm"/><child link="roll"/><origin xyz="0 0 0.16"/>
+    <parent link="forearm"/><child link="roll"/><origin xyz="0 0 0.18"/>
     <axis xyz="0 0 1"/><limit lower="-2.9" upper="2.9" velocity="3.0" effort="10"/>
   </joint>
   <joint name="arm_bend" type="revolute">
-    <parent link="roll"/><child link="wrist"/><origin xyz="0 0 0.13"/>
+    <parent link="roll"/><child link="wrist"/><origin xyz="0 0 0.15"/>
     <axis xyz="0 1 0"/><limit lower="-1.9" upper="1.9" velocity="3.0" effort="10"/>
   </joint>
   <joint name="arm_twist" type="revolute">

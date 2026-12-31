@@ -28,6 +28,8 @@
 //! # }
 //! ```
 
+use std::f64::consts::TAU;
+
 use nalgebra::{Isometry3, Point3, Translation3, Unit, UnitQuaternion, Vector3};
 use rust_robotics_core::{RoboticsError, RoboticsResult};
 
@@ -70,7 +72,8 @@ impl MovingBase {
 
 impl RobotModel {
     /// This robot with its root on joints that move it over the ground, below a link
-    /// [`MAP`]. They come first in each state, as [`BASE`] names them.
+    /// [`MAP`]. They come first in each state, as [`BASE`] names them. The heading goes from
+    /// -2π to 2π: with a start between -π and π there is room to turn either way.
     pub fn on_moving_base(&self, base: &MovingBase) -> RoboticsResult<Self> {
         let sizes = [base.speed, base.turning, base.high[0] - base.low[0]];
         let sizes = sizes.into_iter().chain([base.high[1] - base.low[1]]);
@@ -98,7 +101,7 @@ impl RobotModel {
             Joint {
                 name: BASE[k].into(),
                 joint_type: if turns {
-                    JointType::Continuous
+                    JointType::Revolute
                 } else {
                     JointType::Prismatic
                 },
@@ -107,8 +110,8 @@ impl RobotModel {
                 origin: Isometry3::translation(0.0, 0.0, up),
                 axis: [Vector3::x_axis(), Vector3::y_axis(), Vector3::z_axis()][k],
                 limits: Some(JointLimits {
-                    lower: if turns { 0.0 } else { base.low[k] },
-                    upper: if turns { 0.0 } else { base.high[k] },
+                    lower: if turns { -TAU } else { base.low[k] },
+                    upper: if turns { TAU } else { base.high[k] },
                     velocity: if turns { base.turning } else { base.speed },
                     effort: 0.0,
                 }),

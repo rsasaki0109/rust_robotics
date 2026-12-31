@@ -284,6 +284,11 @@ path = "examples/headless_terrain_navigator.rs"
 required-features = ["planning", "control"]
 
 [[example]]
+name = "headless_dog_errand"
+path = "examples/headless_dog_errand.rs"
+required-features = ["planning", "control", "manipulation"]
+
+[[example]]
 name = "headless_stairs"
 path = "examples/headless_stairs.rs"
 required-features = ["planning", "control"]

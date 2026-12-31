@@ -371,6 +371,15 @@ impl Trip {
         Ok(trip)
     }
 
+    /// From where it stands.
+    #[allow(dead_code)]
+    pub fn go_on(from: Stance, walker: Walker) -> Self {
+        let mut trip = Self::from(from.position);
+        trip.pose.yaw = from.yaw;
+        trip.walker = Some(walker);
+        trip
+    }
+
     #[allow(dead_code)]
     pub fn walker(&self) -> Option<&Walker> {
         self.walker.as_ref()
