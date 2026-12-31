@@ -297,6 +297,15 @@ impl<F: Copy + PartialEq> Routine<F> {
             }
             let why = performer.describe(fact);
             let to = self.giver(fact);
+            if let (true, true, Some(to)) = (begins, self.anew, to) {
+                // Still on the way back, so this is not another failure.
+                let name = self.steps[to].name.clone();
+                if let Some(last) = self.setbacks.last_mut() {
+                    last.then = Some(name);
+                }
+                self.begin(to, true);
+                return self.outcome;
+            }
             return self.set_back(time, why, to);
         }
         let since = *self.since.get_or_insert(time);
@@ -542,9 +551,9 @@ mod tests {
         let (robot, routine) = run(vec![("carry", Progress::Busy, vec![Held, Seen])]);
         let all = ["look", "take", "carry", "look", "take", "carry", "put"];
         assert_eq!(robot.did, all);
-        // One for what was lost, and one for what is needed to get that again.
+        // One for both, as only one thing went wrong.
         let then: Vec<_> = routine.setbacks().iter().map(|s| s.then.clone()).collect();
-        assert_eq!(then, [Some("take".to_string()), Some("look".to_string())]);
+        assert_eq!(then, [Some("look".to_string())]);
     }
 
     #[test]

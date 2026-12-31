@@ -1023,7 +1023,7 @@ look for the part: no part to be seen there, after 3 more tries:
 
 `go_on` never waits, so it goes into a control loop, and it works without `std`. `headless_arm_retry` is an arm at a
 table with a simulated camera. In 600 random cases, four in five of them with one to four troubles in the first 12 s, it brought the part
-in all 600, with 514 new tries. The robot dog does [its errand](nav2_parity.md#when-something-goes-wrong-on-an-errand)
+in all 600, with 368 new tries. The robot dog does [its errand](nav2_parity.md#when-something-goes-wrong-on-an-errand)
 with it too.
 
 **Limits.** It is only as good as the answers about facts: if the robot takes an empty hand for a full one, nothing is
