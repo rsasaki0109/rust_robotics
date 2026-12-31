@@ -23,6 +23,7 @@ cargo run --release -p rust_robotics --example headless_pick_and_place --feature
 
 # Swap two parts and stack them with fingers: 24 steps put together freely
 cargo run --release -p rust_robotics --example headless_arm_task --features manipulation
+cargo run --release -p rust_robotics --example headless_arm_retry --features manipulation
 
 # Reach into a bin made of triangles; with arguments, try another URDF
 cargo run --release -p rust_robotics --example headless_arm_meshes --features manipulation
@@ -993,6 +994,43 @@ view with other things around, a box was found in 40 of 40 pictures, at most 8 m
 box was up to about 1 cm off from a metre away. The thing has to stand on something flat that is seen around it, apart
 from others by 2 cm or more, and the size has to be known. It tells things apart by size alone, and gives no answer
 in the errand if two of them fit.
+
+### Going on after a failure
+
+A plan is made for how things were when it was made. Then the part is moved, or slips out of the hand.
+`core::routine::Routine` goes on from there. You write down the steps, with what each needs and gives, and how your
+robot tells whether that is so. There is no tree to build, and nothing to write about failures:
+
+```rust
+Routine::new([
+    Step::new("look for the part").gives(Seen).rounds(3),
+    Step::new("take it").needs(Seen).gives(Held).rounds(2).within(30.0),
+    Step::new("bring it").keeps(Held).within(30.0),
+    Step::new("let go of it").needs(Held).gives(There),
+])
+```
+
+If the hand is empty on the way, it goes back to "take it", and if the part is not where it was seen, to "look for the
+part". A step that fails, takes too long, or does not give what it should is tried once more or in another way (`or`).
+If it gives up, it says what it tried, when, and why each of these failed:
+
+```text
+look for the part: no part to be seen there, after 3 more tries:
+  - 3.2 s, take it: the hand is empty; no part to be seen there; went on with: look for the part
+  - 4.6 s, look for the part: no part to be seen there; went on with: look for the part
+  ...
+```
+
+`go_on` never waits, so it goes into a control loop, and it works without `std`. `headless_arm_retry` is an arm at a
+table with a simulated camera. In 600 random cases, four in five of them with one to four troubles in the first 12 s, it brought the part
+in all 600, with 514 new tries. The robot dog does [its errand](nav2_parity.md#when-something-goes-wrong-on-an-errand)
+with it too.
+
+**Limits.** It is only as good as the answers about facts: if the robot takes an empty hand for a full one, nothing is
+noticed. It goes back to one step and on from there, does not work out new orders of steps, and does one thing at a
+time. It does not undo anything: a robot that holds something and has to take it anew has to put it down itself. No
+node for ROS 2 yet, so it does not start actions of Nav2 or MoveIt by itself. Only in simulation, and not compared with
+behavior trees.
 
 ## When a plan fails
 
