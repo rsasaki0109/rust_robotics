@@ -1309,7 +1309,7 @@ SLAM Toolbox 2.8.5 was given its pose graph and the exact pose at the start. Ave
 
 | | SLAM Toolbox | SLAM Toolbox, "lifelong" | RustRobotics |
 |---|---|---|---|
-| Where the robot is | told | told | found after 3 to 7 s |
+| Where the robot is | told | told | found after 4 to 5 s |
 | Free ground that is on the new map | 94.2 % | 92.7 % | **97.4 %** |
 | Moved furniture that is gone from where it was | 96 % | 91 % | **99 %** |
 | Moved furniture that is drawn where it is, of all its sides | **53 %** | 51 % | 52 % |
