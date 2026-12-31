@@ -1354,7 +1354,7 @@ behavior tree. There is a second shelf with boxes. Mean seconds of two drives ea
   written for this errand could do the same as the routine, but Nav2 comes with no node that reads a sensor like this one, so
   that takes a plugin in C++. We did not write one to compare with.
 - Two drives each are few, the place of the robot was exact, and boxes got onto the robot by themselves. **No real
-  robot has done this, and no arm under MoveIt either.**
+  robot has done this.** The same with an arm is [here](moveit_parity.md#on-top-of-moveit).
 
 ## What it remembers from one drive to the next
 

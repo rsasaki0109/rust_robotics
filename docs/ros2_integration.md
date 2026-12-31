@@ -339,7 +339,8 @@ on the way, it stops Nav2 and fetches another. After 5 new tries (`tries`) it gi
 why each failed, in words such as `no valid path` instead of Nav2's number 208. What goes on is said on
 `/routine/status` too, as JSON.
 
-**With an arm**, `move_arm` is done by MoveIt, for a robot on wheels in the same file. It takes a state that the SRDF names,
+**With an arm**, `move_arm` is done by MoveIt. It can be in one file with `go_to`, though
+the two were only tried apart so far. It takes a state that the SRDF names,
 joint values or a pose, and with `straight: true` goes there in a line:
 
 ```yaml
