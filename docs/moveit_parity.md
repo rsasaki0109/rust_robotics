@@ -983,6 +983,11 @@ let pose = found[0].bodies.iter().find_map(|body| body.as_box(&size, 0.01));
 You can move the box in the [Fetch tab](https://rsasaki0109.github.io/rust_robotics/playground/?tab=fetch), and see
 what was recognized drawn into the camera picture.
 
+Things may go wrong then, and it goes on by itself. While the hand goes for the box, `still_there` looks whether that is
+still where it was seen; in the hand, the gap between the fingers tells. If the box is gone, the robot looks for it
+around itself, then where its hand was empty first, then where it was going to, and takes it again.
+See [what it does if something goes wrong](nav2_parity.md#when-something-goes-wrong-on-an-errand).
+
 **Limits.** Only simulated cameras so far, with 1 mm noise and 2 mm more at 1 m, and false points at edges. In one test
 view with other things around, a box was found in 40 of 40 pictures, at most 8 mm and 5 degrees off. In the errand the
 box was up to about 1 cm off from a metre away. The thing has to stand on something flat that is seen around it, apart

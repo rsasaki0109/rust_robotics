@@ -10,18 +10,35 @@
 //!
 //! With four numbers after ` -- ` the box and the button are elsewhere: the box along the table
 //! \[m\] and turned \[rad\], the button along the wall and up \[m\], such as `0.4 1.2 -0.1 0.15`.
+//!
+//! With `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` something goes wrong at that time
+//! \[s\]: someone moves the box, it slips out of the hand, the door gets stuck, the lift does
+//! not come. The robot is not told, it notices and helps itself.
 
 #[path = "support/building.rs"]
 mod building;
 #[path = "support/errand.rs"]
 mod errand;
 
-use errand::Errand;
+use errand::{Errand, Trouble};
 use rust_robotics::planning::storeys::Stage;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let numbers: Result<Vec<f64>, _> = std::env::args().skip(1).map(|a| a.parse()).collect();
     let mut settings = errand::settings();
+    let (wrong, numbers): (Vec<_>, Vec<_>) =
+        std::env::args().skip(1).partition(|a| a.contains('@'));
+    for a in &wrong {
+        let (what, time) = a.split_once('@').ok_or("what@time")?;
+        let trouble = match what {
+            "moves" => Trouble::Moves,
+            "drops" => Trouble::Drops,
+            "sticks" => Trouble::Sticks,
+            "no-lift" => Trouble::NoLift,
+            _ => return Err(format!("{what}: moves, drops, sticks or no-lift").into()),
+        };
+        settings.troubles.push((time.parse()?, trouble));
+    }
+    let numbers: Result<Vec<f64>, _> = numbers.iter().map(|a| a.parse()).collect();
     match numbers?[..] {
         [] => {}
         [along, turned, aside, up] => {
@@ -37,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if m.what != last {
             let p = m.stance.position;
             println!(
-                "{:6.1} s  {:20} from ({:5.2}, {:5.2}, {:4.2})",
+                "{:6.1} s  {:26} from ({:5.2}, {:5.2}, {:4.2})",
                 m.time, m.what, p.x, p.y, p.z
             );
             last = m.what;

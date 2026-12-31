@@ -9,7 +9,7 @@ use std::sync::Arc;
 use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rust_robotics::core::Point3D;
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
-use rust_robotics::manipulation::find::{surfaces, FindConfig, Surface};
+use rust_robotics::manipulation::find::{still_there, surfaces, FindConfig, Surface};
 use rust_robotics::manipulation::ik::solve_ik_filtered;
 use rust_robotics::manipulation::mobile::{open, MovingBase, OpenConfig, Opening, Way, MAP};
 use rust_robotics::manipulation::sample_robots::DOG_WITH_ARM_URDF;
@@ -197,8 +197,73 @@ pub fn known() -> Vec<Solid> {
     blocks.map(|(_, a, b)| Solid::block(a, b)).collect()
 }
 
+/// Something that goes wrong. The robot is not told, it has to notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// Someone puts the box elsewhere on the table, unless the robot has it.
+    Moves,
+    /// The box slips out of the hand, once it is in there and not in the lift.
+    Drops,
+    /// The door gets stuck half open, until it is pushed anew.
+    Sticks,
+    /// The lift does not come any more.
+    NoLift,
+}
+
+/// Why it has to do something once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setback {
+    /// The box is not where it was seen.
+    Gone,
+    /// The box is not in the hand any more.
+    Lost,
+    /// It saw no box where that should be.
+    Unseen,
+    /// It cannot reach the box from where it is.
+    TooFar,
+    /// It does not get on, on foot.
+    Stands,
+}
+
+impl std::fmt::Display for Setback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Gone => "the box is not where it was",
+            Self::Lost => "the box is not in the hand any more",
+            Self::Unseen => "it sees no box",
+            Self::TooFar => "it finds no way to take the box",
+            Self::Stands => "it does not get on",
+        })
+    }
+}
+
+impl Error for Setback {}
+
+/// If it has not got anywhere for so long, it goes about it in another way \[s\].
+const PATIENCE: f64 = 12.0;
+
+/// So often it begins anew with the box before it gives up, and so often it pushes the door.
+const TRIES: usize = 5;
+const PUSHES: usize = 4;
+
+/// What happens around the robot, without it.
+#[derive(Debug, Clone, Default)]
+struct World {
+    /// Those of the troubles that are yet to come, and those that wait for their chance.
+    coming: Vec<(f64, Trouble)>,
+    waiting: Vec<Trouble>,
+    /// The box on its way through these places: since when, how long, and where.
+    moving: Option<(f64, f64, Vec<Isometry3<f64>>)>,
+    /// How often the door gets stuck.
+    stuck: usize,
+    no_lift: bool,
+    in_lift: bool,
+    /// Nothing holds the fingers apart any more.
+    closing: bool,
+}
+
 /// What can be chosen.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub from: Stance,
     /// Where the thing is on the table, along it from the middle \[m\], and how much it is
@@ -208,6 +273,8 @@ pub struct Settings {
     pub button: [f64; 2],
     /// How long the lift takes to come and to let the robot in and out, as it is told \[s\].
     pub wait: f64,
+    /// What goes wrong, and when \[s\].
+    pub troubles: Vec<(f64, Trouble)>,
     /// Seconds, to see how long it thinks.
     pub clock: fn() -> f64,
 }
@@ -227,6 +294,8 @@ pub struct Moment {
     /// How far the door is turned \[rad\].
     pub door: f64,
     pub thing: Isometry3<f64>,
+    /// Whether that is in the hand.
+    pub holds: bool,
     pub button: Block,
     /// Things that it recognized in the last picture that it took: boxes with their sizes.
     pub found: Arc<Vec<(Isometry3<f64>, Vector3<f64>)>>,
@@ -245,6 +314,13 @@ pub struct Moment {
 }
 
 impl Moment {
+    /// Whether all feet that stand are as high as the ground below the body.
+    fn is_level(&self) -> bool {
+        let stand = self.feet.iter().zip(&self.steps).filter(|f| f.1.is_none());
+        let z = self.stance.position.z;
+        stand.into_iter().all(|(f, _)| (f.z - z).abs() < 0.04)
+    }
+
     /// The body as the feet carry it.
     pub fn body(&self) -> Isometry3<f64> {
         let p = self.stance.position;
@@ -319,6 +395,48 @@ pub struct Errand {
     jobs: VecDeque<Job>,
     /// While it walks: that, and the door.
     trip: Option<(Trip, Vec<Solid>)>,
+    /// What it did last on foot.
+    walk: Option<Job>,
+    /// Where it is going to on foot, for good.
+    bound: Option<(&'static str, Point3D, f64)>,
+    /// Whether it has given up on the lift.
+    on_foot: bool,
+    /// Whether it looks if the box is still there while it moves.
+    watches: bool,
+    /// Where the hand was when the box was lost.
+    lost_at: Option<Vector3<f64>>,
+    /// Where it stood when its hand was empty first.
+    felt: Option<Stance>,
+    /// Whether it looks for it elsewhere already.
+    went_on: bool,
+    tries: usize,
+    world: World,
+    saved: Vec<Saved>,
+}
+
+/// All that changes, to go back to and try something else from.
+struct Saved {
+    moments: usize,
+    routes: usize,
+    thought: usize,
+    walker: Walker,
+    now: Moment,
+    held: Option<Isometry3<f64>>,
+    seen_button: Option<WorldObject>,
+    seen_door: Option<SeenDoor>,
+    seen_thing: Option<Isometry3<f64>>,
+    seen_held: Option<Isometry3<f64>>,
+    dice: u64,
+    jobs: VecDeque<Job>,
+    /// How fast it walks where, if it does.
+    walks: Option<(f64, f64, TerrainGoal)>,
+    bound: Option<(&'static str, Point3D, f64)>,
+    on_foot: bool,
+    lost_at: Option<Vector3<f64>>,
+    felt: Option<Stance>,
+    went_on: bool,
+    tries: usize,
+    world: World,
 }
 
 /// What is to be done one after the other.
@@ -330,9 +448,118 @@ enum Job {
     Ride(usize, usize),
     OpenDoor,
     /// In front of the table.
-    ToTable,
+    ToTable(&'static str),
+    /// The arm back to its place.
+    Fold,
+    /// Look for the box all around.
+    Search,
     Take,
     Put,
+}
+
+fn bring_down() -> Job {
+    let bench = Point3D::new(BENCH.1[0] - 0.75, 0.5 * (BENCH.1[1] + BENCH.2[1]), 0.0);
+    Job::GoBest("brings it down", bench, 0.0)
+}
+
+/// Down from the hand to what is below, and a little on from there.
+fn falls(m: &Moment) -> Vec<Isometry3<f64>> {
+    let from = m.thing;
+    let p = from.translation.vector;
+    let (sin, cos) = m.stance.yaw.sin_cos();
+    let all = walls();
+    let below = |x: f64, y: f64| {
+        let under = all
+            .iter()
+            .filter(|(_, a, b)| x > a[0] && x < b[0] && y > a[1] && y < b[1] && b[2] < p.z);
+        let top = |a: &&Block, b: &&Block| a.2[2].total_cmp(&b.2[2]);
+        under.max_by(top).map_or(("floor", 0.0), |b| (b.0, b.2[2]))
+    };
+    // It slips off the robot, not into it.
+    let beside = |x: f64, y: f64| {
+        let (dx, dy) = (x - m.stance.position.x, y - m.stance.position.y);
+        let (along, across) = (dx * cos + dy * sin, dy * cos - dx * sin);
+        along > 0.52 + 0.4 * m.speed.ahead.max(0.0) || across.abs() > 0.42
+    };
+    let free = |x: f64, y: f64, z: f64| {
+        let r = 0.12;
+        all.iter().all(|(_, a, b)| {
+            x < a[0] - r
+                || x > b[0] + r
+                || y < a[1] - r
+                || y > b[1] + r
+                || b[2] < z + 0.01
+                || a[2] > z + 0.2
+        })
+    };
+    let heading = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), {
+        let ahead = from.rotation * Vector3::y();
+        ahead.y.atan2(ahead.x) - FRAC_PI_2
+    });
+    let lies = |x: f64, y: f64, z: f64| {
+        Isometry3::from_parts(Translation3::new(x, y, z + 0.5 * THING[2] + 0.001), heading)
+    };
+    let (name, z) = below(p.x, p.y);
+    // On ahead of the body, as it was going with that, but not into what stands there.
+    // From just above a table it stays about where it was.
+    let deep = p.z - z > 0.35;
+    let on = if deep {
+        0.08 + 0.6 * m.speed.ahead.max(0.0)
+    } else {
+        0.0
+    };
+    let back = (0..16).map(|k| 0.05 * f64::from(k) - on);
+    let near: Vec<_> = back.map(|b| (p.x - b * cos, p.y - b * sin)).collect();
+    // Ahead of the body or beside it.
+    let (at, ahead) = (m.stance.position, m.speed.ahead.max(0.0));
+    let around = [0.0, 0.1, 0.2].map(|along| [0.54 + 0.4 * ahead + along, 0.0]);
+    let sides = [0.4, 0.2, 0.0].map(|along| [[along, 0.46], [along, -0.46]]);
+    let around = around.into_iter().chain(sides.into_iter().flatten());
+    let around = around.map(|[a, b]| (at.x + a * cos - b * sin, at.y + a * sin + b * cos));
+    let rests = |&(x, y): &(f64, f64)| below(x, y).1 == z && free(x, y, z);
+    let around: Vec<_> = around.filter(|_| deep).collect();
+    let mut all_off = near.iter().filter(|p| !deep || beside(p.0, p.1));
+    let off = all_off.find(|p| rests(p)).copied();
+    let off = off.or_else(|| around.iter().find(|p| rests(p)).copied());
+    let off = off.or_else(|| near.iter().find(|p| rests(p)).copied());
+    let (px, py) = off.unwrap_or((p.x, p.y));
+    // Off the back of the robot first, if it was carried above that.
+    let over = |x: f64, y: f64| Isometry3::from_parts(Translation3::new(x, y, p.z - 0.12), heading);
+    let mut way = vec![from];
+    if deep && !beside(p.x, p.y) && beside(px, py) {
+        way.push(over(px, py));
+    }
+    let on_steps = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
+    // It does not stay on the brink either.
+    let brink = below(px + 0.1, py).0;
+    if on_steps(name) || on_steps(brink) || (p.x > EDGE && !m.is_level()) {
+        // From step to step, all the way down.
+        let mut x = p.x;
+        if !beside(x, p.y) {
+            while !beside(x, p.y) {
+                x += 0.05;
+            }
+            way = vec![from, over(x, p.y)];
+        }
+        way.push(lies(x, p.y, below(x, p.y).1));
+        loop {
+            x += TREAD;
+            let (name, z) = below(x, p.y);
+            way.push(lies(x, p.y, z));
+            if !on_steps(name) {
+                way.push(lies(x + 1.2, p.y, z));
+                return way;
+            }
+        }
+    }
+    way.push(lies(px, py, z));
+    // It keeps some of the speed that it was carried with.
+    let slide = if deep { on + 0.02 } else { 0.0 };
+    let (x, y) = (px + slide * cos, py + slide * sin);
+    if below(x, y).1 == z && below(x + 0.1, y).1 == z && free(x, y, z) {
+        way.push(lies(x, y, z));
+    }
+    way
 }
 
 impl Errand {
@@ -385,6 +612,7 @@ impl Errand {
                 0.5 * (TABLE.1[1] + TABLE.2[1]) + settings.thing.0,
                 TABLE.2[2] + 0.5 * THING[2] + 0.001,
             ) * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), settings.thing.1),
+            holds: false,
             button: {
                 let by = |p: [f64; 3]| [p[0], p[1] + settings.button[0], p[2] + settings.button[1]];
                 (BUTTON.0, by(BUTTON.1), by(BUTTON.2))
@@ -399,13 +627,12 @@ impl Errand {
             speed: Speed::default(),
         };
         let door = Point3D::new(WALL[1] + 1.0, 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]), STOREY);
-        let bench = Point3D::new(BENCH.1[0] - 0.75, 0.5 * (BENCH.1[1] + BENCH.2[1]), 0.0);
         let jobs = [
             Job::GoBest("goes to the room", door, PI),
             Job::OpenDoor,
-            Job::ToTable,
+            Job::ToTable("goes in"),
             Job::Take,
-            Job::GoBest("brings it down", bench, 0.0),
+            bring_down(),
             Job::Put,
         ];
         Ok(Self {
@@ -428,11 +655,25 @@ impl Errand {
             clock: settings.clock,
             jobs: jobs.into(),
             trip: None,
+            walk: None,
+            bound: None,
+            on_foot: false,
+            watches: false,
+            lost_at: None,
+            felt: None,
+            went_on: false,
+            tries: 0,
+            world: World {
+                coming: settings.troubles,
+                ..World::default()
+            },
+            saved: vec![],
         })
     }
 
     /// Take a picture, a period after the last one.
     fn keep(&mut self) {
+        self.world_goes_on();
         self.now.trunk = self.walker.trunk();
         let feet = self.walker.feet().iter();
         self.now.feet = feet.clone().map(|f| f.position).collect();
@@ -440,8 +681,120 @@ impl Errand {
         if let Some(held) = &self.held {
             self.now.thing = self.now.body() * self.arm.forward_kinematics(&self.now.arm) * held;
         }
+        self.now.holds = self.held.is_some();
         self.moments.push(self.now.clone());
         self.now.time += DT;
+    }
+
+    /// What happens without the robot in this period.
+    fn world_goes_on(&mut self) {
+        let time = self.now.time + 0.5 * DT;
+        let world = &mut self.world;
+        let due = |t: &(f64, Trouble)| t.0 <= time;
+        world
+            .waiting
+            .extend(world.coming.iter().filter(|t| due(t)).map(|t| t.1));
+        world.coming.retain(|t| !due(t));
+        if world.closing {
+            self.now.finger = (self.now.finger - 0.2 * DT).max(0.0);
+            world.closing = self.now.finger > 0.0;
+        }
+        for trouble in std::mem::take(&mut self.world.waiting) {
+            let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
+            let p = self.now.thing.translation.vector;
+            let on_table = (p.z - TABLE.2[2] - 0.5 * THING[2]).abs() < 0.01 && p.x < TABLE.2[0];
+            let busy = self.held.is_some() || self.world.moving.is_some();
+            match trouble {
+                Trouble::Sticks => self.world.stuck += 1,
+                Trouble::NoLift => self.world.no_lift = true,
+                // Not out from under the hand.
+                Trouble::Moves if on_table && !busy => {
+                    if (tool.translation.vector - p).norm() < 0.2 {
+                        self.world.waiting.push(trouble);
+                        continue;
+                    }
+                    let middle = 0.5 * (TABLE.1[1] + TABLE.2[1]);
+                    let by = if p.y > middle { -0.5 } else { 0.5 };
+                    let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 1.0);
+                    let from = self.now.thing;
+                    let mut to = from;
+                    to.translation.y += by;
+                    to.rotation = turn * from.rotation;
+                    let up = |pose: Isometry3<f64>| Translation3::new(0.0, 0.0, 0.2) * pose;
+                    let way = vec![from, up(from), up(to), to];
+                    self.world.moving = Some((self.now.time, 1.5, way));
+                }
+                Trouble::Moves => {}
+                Trouble::Drops if self.held.is_none() || self.world.in_lift => {
+                    self.world.waiting.push(trouble);
+                }
+                Trouble::Drops => {
+                    self.held = None;
+                    self.world.closing = true;
+                    let way = falls(&self.now);
+                    let far = (way[way.len() - 1].translation.vector - p).norm();
+                    let time = (0.7 * far).max(0.45);
+                    self.world.moving = Some((self.now.time, time, way));
+                }
+            }
+        }
+        if let Some((since, long, way)) = &self.world.moving {
+            // As fast on all of the way.
+            let length = |w: &[Isometry3<f64>]| {
+                (w[1].translation.vector - w[0].translation.vector)
+                    .norm()
+                    .max(1e-6)
+            };
+            let whole: f64 = way.windows(2).map(length).sum();
+            let mut left = ((time - since) / long).min(1.0) * whole;
+            let mut part = way.windows(2).peekable();
+            while let Some(w) = part.next() {
+                let q = left / length(w);
+                if q < 1.0 || part.peek().is_none() {
+                    let q = q.min(1.0);
+                    let at = w[0].translation.vector.lerp(&w[1].translation.vector, q);
+                    let turn = w[0].rotation.slerp(&w[1].rotation, q);
+                    self.now.thing = Isometry3::from_parts(at.into(), turn);
+                    break;
+                }
+                left -= length(w);
+            }
+            if time - since >= *long {
+                self.world.moving = None;
+            }
+        }
+    }
+
+    /// Whether something can go wrong in that way at such a moment.
+    #[allow(dead_code)]
+    pub fn can_go_wrong(m: &Moment, trouble: Trouble) -> bool {
+        let p = m.thing.translation.vector;
+        match trouble {
+            Trouble::Moves => !m.holds && p.x < TABLE.2[0] && p.z > TABLE.2[2],
+            Trouble::Drops => m.holds,
+            Trouble::Sticks => m.door < 0.6,
+            Trouble::NoLift => m.lift == [0.0; 2] && !m.what.contains("takes the lift"),
+        }
+    }
+
+    fn has_box(&self) -> bool {
+        self.seen_held.is_some()
+    }
+
+    /// Whether it feels the box between its fingers, if it is to have it there.
+    fn is_lost(&self) -> bool {
+        self.seen_held.is_some() && self.now.finger < 0.45 * THING[0]
+    }
+
+    /// Whether the camera in the hand sees through the place where the box was.
+    fn is_gone(&mut self) -> bool {
+        let Some(pose) = self.seen_thing.filter(|_| self.watches) else {
+            return false;
+        };
+        let eye = cameras(&self.now, &self.arm)[1];
+        let points = depth(&self.now, &eye, [80, 60], &mut self.dice);
+        let from = Point3::from(eye.translation.vector);
+        still_there(&from, &points, &pose, &THING.into(), 0.02) == Some(false)
     }
 
     /// The door for the lidar, in pieces.
@@ -462,10 +815,20 @@ impl Errand {
         let Some((trip, door)) = &mut self.trip else {
             return Ok(false);
         };
-        let Some(step) = trip.step(&self.known, &mut self.navigator, |_| door.clone())? else {
+        let p = self.now.thing.translation.vector;
+        let around = |_| {
+            let mut all = door.clone();
+            // It is in the way where it was dropped.
+            if self.lost_at.is_some() && self.held.is_none() && self.world.moving.is_none() {
+                let [a, b] = [-0.06, 0.06].map(|r| [p.x + r, p.y + r, p.z + r]);
+                all.push(Solid::block(a, b));
+            }
+            all
+        };
+        let Some(step) = trip.step(&self.known, &mut self.navigator, around)? else {
             self.trip = None;
             if self.navigator.status() != NavigationStatus::Reached {
-                return Err(format!("{}: {}", self.now.what, self.navigator.explain()).into());
+                return Err(Setback::Stands.into());
             }
             return Ok(false);
         };
@@ -483,13 +846,338 @@ impl Errand {
         }
         self.now.by_hand = false;
         self.keep();
+        if self.seen_held.is_some() && !self.is_lost() {
+            self.felt = None;
+        } else if self.is_lost() && self.felt.is_none() {
+            self.felt = Some(self.now.stance);
+        }
+        // It cannot bend down on the stairs.
+        if self.is_lost() && self.stands_level() && self.has_room()? {
+            self.halt()?;
+            return Err(Setback::Lost.into());
+        }
+        let stood = self.moments.iter().rev();
+        let mut stood = stood.take((PATIENCE / DT) as usize);
+        let (here, what) = (self.now.stance, self.now.what);
+        let stood = self.moments.len() as f64 * DT > PATIENCE
+            && stood.all(|m| m.what == what && m.stance == here);
+        if stood {
+            return Err(Setback::Stands.into());
+        }
         Ok(true)
+    }
+
+    /// Whether it stands level, and the ground goes on like that below its hand. Otherwise what
+    /// it lost is further down.
+    fn stands_level(&self) -> bool {
+        let map = self.navigator.map();
+        let z = self.now.stance.position.z;
+        let hand = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
+        let p = hand.translation.vector;
+        let below = map.surface_at(Point3D::new(p.x, p.y, z), 0.08);
+        let here = map.surface_at(self.now.stance.position, 0.04);
+        self.now.is_level() && here.is_some() && below.is_some()
+    }
+
+    /// Whether it is far enough from everything to begin with body and arm from here.
+    fn has_room(&self) -> Result<bool> {
+        Ok(self.scene(self.now.finger)?.is_state_valid(&self.state()))
+    }
+
+    /// Stop from walking.
+    fn halt(&mut self) -> Result<()> {
+        self.trip = None;
+        let Speed { ahead, turn, .. } = self.now.speed;
+        let n = (ahead.abs().max(0.5 * turn.abs()) / 1.5 / DT).ceil() as usize;
+        for k in (0..n).rev() {
+            let share = k as f64 / n as f64;
+            let speed = Speed::ahead(ahead * share, turn * share);
+            self.now.stance = self.now.stance.after(speed, DT);
+            (self.now.sent, self.now.speed) = (Speed::default(), speed);
+            self.walker
+                .update(self.navigator.map(), self.now.stance, speed, DT)?;
+            self.keep();
+        }
+        Ok(())
+    }
+
+    /// What to do about it, instead of giving up.
+    fn begin_anew(&mut self, why: Setback) -> Result<()> {
+        self.tries += 1;
+        if self.tries > TRIES {
+            let but = match why {
+                Setback::Stands => format!(". {}", self.navigator.explain()),
+                _ => String::new(),
+            };
+            return Err(format!("{why}, after {TRIES} more tries{but}").into());
+        }
+        if why == Setback::Stands {
+            return self.make_room();
+        }
+        (self.trip, self.watches) = (None, false);
+        self.now.found = Arc::default();
+        self.seen_held = None;
+        if why != Setback::TooFar {
+            // Else it still knows where that is, and keeps off it.
+            self.seen_thing = None;
+        }
+        self.jobs = [bring_down(), Job::Put].into();
+        let first = match why {
+            Setback::Gone | Setback::Unseen => {
+                self.now.what = match why {
+                    Setback::Gone => "sees that the box is gone",
+                    _ => "sees no box",
+                };
+                match self.lost_at {
+                    Some(_) => vec![Job::Fold, Job::Search, Job::Take],
+                    None => vec![Job::Fold, Job::ToTable("looks again"), Job::Take],
+                }
+            }
+            Setback::TooFar => {
+                self.now.what = "tries from another side";
+                vec![Job::Fold, Job::Search, Job::Take]
+            }
+            Setback::Stands => vec![],
+            Setback::Lost => {
+                self.now.what = "feels that the box is gone";
+                let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
+                self.lost_at = Some(tool.translation.vector);
+                vec![Job::Fold, Job::Search, Job::Take]
+            }
+        };
+        for job in first.into_iter().rev() {
+            self.jobs.push_front(job);
+        }
+        self.stand(0.5, |_, _| ())
+    }
+
+    /// How far it is from there to what is known to stand around, the door too.
+    fn room(&self, x: f64, y: f64) -> f64 {
+        let z = self.now.stance.position.z;
+        let all = walls();
+        let high = all
+            .iter()
+            .filter(|(_, a, b)| b[2] > z + 0.25 && a[2] < z + 0.7);
+        let far = |(_, a, b): &Block| {
+            let (dx, dy) = ((a[0] - x).max(x - b[0]), (a[1] - y).max(y - b[1]));
+            dx.max(0.0).hypot(dy.max(0.0))
+        };
+        let (sin, cos) = self.now.door.sin_cos();
+        let leaf = (0..=12).map(|k| {
+            let along = (DOOR.2[1] - HINGE[1]) * f64::from(k) / 12.0;
+            (HINGE[0] - along * sin - x).hypot(HINGE[1] + along * cos - y)
+        });
+        let leaf = leaf.filter(|_| z > STOREY - 0.1);
+        high.map(far).chain(leaf).fold(f64::INFINITY, f64::min)
+    }
+
+    /// A little away from all that it is close to, by the planner for body and arm, and on
+    /// from there to where it was going.
+    fn make_room(&mut self) -> Result<()> {
+        let Some(walk @ Job::Walk(what, ..)) = self.walk.clone() else {
+            return Err("it goes nowhere".into());
+        };
+        self.trip = None;
+        self.jobs.push_front(walk);
+        self.now.what = "makes room";
+        let here = self.now.stance;
+        let mut places: Vec<[f64; 2]> = Vec::new();
+        for far in [0.3, 0.5, 0.7] {
+            for k in 0..12 {
+                let (sin, cos) = (f64::from(k) * TAU / 12.0).sin_cos();
+                places.push([here.position.x + far * cos, here.position.y + far * sin]);
+            }
+        }
+        // Enough is enough, then rather near.
+        places.retain(|p| self.room(p[0], p[1]) > 0.5);
+        for [x, y] in places {
+            let mut q = self.state();
+            (q[0], q[1]) = (x, y);
+            match self.go(&q) {
+                Err(e) if e.is::<Setback>() => return Err(e),
+                Err(_) => {}
+                Ok(()) => return Ok(()),
+            }
+        }
+        Err(format!("{what}: it is stuck. {}", self.navigator.explain()).into())
+    }
+
+    /// Look for the box on the ground: first where the hand was, then all around.
+    fn search(&mut self) -> Result<()> {
+        self.now.what = "looks for the box around it";
+        let here = self.now.stance;
+        let at = self.lost_at.ok_or("nothing was lost")?;
+        let first = (at.y - here.position.y).atan2(at.x - here.position.x);
+        let size = Vector3::from(THING);
+        // It may lie right before its feet, so a step back is the best to begin with.
+        let turns = [0.0, 1.0, -1.0, 2.0, -2.0, PI];
+        // Then beside that, and last over there, as it may be right in the way.
+        let ways: [(f64, f64, &[f64]); 9] = [
+            (-0.4, 0.0, &[0.0]),
+            (0.0, 0.0, &turns),
+            (-0.6, 0.0, &turns),
+            (0.6, 1.8, &[0.0]),
+            (0.6, -1.8, &[0.0]),
+            (0.9, 1.2, &[0.0]),
+            (0.9, -1.2, &[0.0]),
+            (0.7, 0.0, &turns),
+            (1.4, 0.0, &turns),
+        ];
+        for (far, aside, turns) in ways {
+            for turn in turns {
+                let mut q = self.state();
+                q[0] = here.position.x + far * (first + aside).cos();
+                q[1] = here.position.y + far * (first + aside).sin();
+                let there = match aside == 0.0 {
+                    true => first,
+                    false => (at.y - q[1]).atan2(at.x - q[0]),
+                };
+                q[2] = wrap(there + turn);
+                if self.go(&q).is_err() {
+                    continue;
+                }
+                let views = [
+                    [[0.42, 0.0, 0.95], [0.95, 0.0, 0.0]],
+                    [[0.42, 0.0, 1.05], [1.0, 0.0, 0.6]],
+                ];
+                let found = self.look_for("box", &views, |all| the_box(all, &size, 0.015));
+                if let Ok(found) = found {
+                    self.sees_box(found);
+                    self.went_on = false;
+                    return Ok(());
+                }
+                self.fold()?;
+            }
+        }
+        let here = self.now.stance.position;
+        // It went on for a while after that, down the stairs perhaps.
+        let felt = self.felt.take().filter(|s| {
+            let p = s.position;
+            (p.x - here.x).hypot(p.y - here.y) > 1.0 || (p.z - here.z).abs() > 0.5
+        });
+        if let Some(s) = felt {
+            let (sin, cos) = s.yaw.sin_cos();
+            let hand = Vector3::new(0.4 * cos, 0.4 * sin, 0.0);
+            let mut p = s.position;
+            self.lost_at = Some(Vector3::new(p.x, p.y, p.z) + hand);
+            if p.z > STOREY - 0.1 {
+                // With room to turn, away from where that ends.
+                p.x = p.x.min(EDGE - 1.0);
+            }
+            self.jobs.push_front(Job::Search);
+            let what = "looks for the box where it lost it";
+            self.jobs.push_front(Job::GoBest(what, p, s.yaw));
+            return Ok(());
+        }
+        if self.went_on {
+            return Err("the box is lost, and it is nowhere around".into());
+        }
+        // It may have fallen down to where it was to go.
+        self.went_on = true;
+        let Job::GoBest(_, to, yaw) = bring_down() else {
+            return Ok(());
+        };
+        self.jobs.push_front(Job::Search);
+        self.jobs
+            .push_front(Job::GoBest("looks for the box further on", to, yaw));
+        Ok(())
+    }
+
+    /// It knows where the box is now.
+    fn sees_box(&mut self, found: (Isometry3<f64>, Vector3<f64>)) {
+        self.now.found = Arc::new(vec![found]);
+        // The same from both ends, so it may just as well be the right way up.
+        let mut pose = found.0;
+        if (pose.rotation * Vector3::z()).z < 0.0 {
+            pose.rotation *= UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI);
+        }
+        self.seen_thing = Some(pose);
+    }
+
+    /// As it was at the last moment before that time that it can go back to.
+    fn save(&mut self) {
+        let walks = self.trip.as_ref().and_then(|_| {
+            let goal = self.navigator.goal()?;
+            Some((self.now.speed.ahead, self.now.speed.turn, goal))
+        });
+        self.saved.push(Saved {
+            moments: self.moments.len(),
+            routes: self.routes.len(),
+            thought: self.thought.len(),
+            walker: self.walker.clone(),
+            now: self.now.clone(),
+            held: self.held,
+            seen_button: self.seen_button.clone(),
+            seen_door: self.seen_door.clone(),
+            seen_thing: self.seen_thing,
+            seen_held: self.seen_held,
+            dice: self.dice,
+            jobs: self.jobs.clone(),
+            walks,
+            bound: self.bound,
+            on_foot: self.on_foot,
+            lost_at: self.lost_at,
+            felt: self.felt,
+            went_on: self.went_on,
+            tries: self.tries,
+            world: self.world.clone(),
+        });
+    }
+
+    /// Something goes wrong at that time \[s\]. What was worked out for later is forgotten,
+    /// and some of what was before.
+    #[allow(dead_code)]
+    pub fn disturb(&mut self, time: f64, trouble: Trouble) -> Result<()> {
+        let before = |s: &Saved| s.now.time <= time;
+        let k = self.saved.iter().rposition(before).unwrap_or(0);
+        self.saved.truncate(k + 1);
+        let Some(s) = self.saved.pop() else {
+            self.world.coming.push((time, trouble));
+            return Ok(());
+        };
+        self.moments.truncate(s.moments);
+        self.routes.truncate(s.routes);
+        self.thought.truncate(s.thought);
+        (self.walker, self.now, self.held) = (s.walker, s.now, s.held);
+        (self.seen_button, self.seen_door) = (s.seen_button, s.seen_door);
+        (self.seen_thing, self.seen_held) = (s.seen_thing, s.seen_held);
+        (self.dice, self.jobs, self.bound) = (s.dice, s.jobs, s.bound);
+        (self.on_foot, self.lost_at, self.tries) = (s.on_foot, s.lost_at, s.tries);
+        (self.world, self.watches, self.trip) = (s.world, false, None);
+        (self.went_on, self.felt) = (s.went_on, s.felt);
+        if let Some((ahead, turn, goal)) = s.walks {
+            self.walk = Some(Job::Walk(
+                self.now.what,
+                goal.position,
+                goal.yaw.unwrap_or(0.0),
+            ));
+            self.navigator.set_goal(goal)?;
+            let trip = Trip::go_on(self.now.stance, self.walker.clone()).at_speed(ahead, turn);
+            self.trip = Some((trip, self.door_now()));
+        }
+        self.world.coming.push((time, trouble));
+        Ok(())
     }
 
     /// Does a little more, and says whether something is left to do.
     pub fn go_on(&mut self) -> Result<bool> {
+        let last = self.saved.last().map_or(0, |s| s.moments);
+        if self.trip.is_none() || self.moments.len() >= last + 20 {
+            self.save();
+        }
+        let done = self.does_more();
+        match done.as_ref().map_err(|e| e.downcast_ref::<Setback>()) {
+            Err(Some(&why)) => self.begin_anew(why).map(|()| true),
+            _ => done,
+        }
+    }
+
+    fn does_more(&mut self) -> Result<bool> {
         if self.trip.is_some() && self.walk()? {
             return Ok(true);
+        }
+        if self.is_lost() {
+            return Err(Setback::Lost.into());
         }
         let Some(job) = self.jobs.pop_front() else {
             return Ok(false);
@@ -498,6 +1186,16 @@ impl Errand {
             Job::GoBest(what, to, yaw) => self.go_by_the_best_way(what, to, yaw)?,
             Job::Walk(what, position, yaw) => {
                 self.now.what = what;
+                self.walk = Some(Job::Walk(what, position, yaw));
+                let here = self.now.stance.position;
+                if self.lost_at.is_some() && self.room(here.x, here.y) < 0.4 {
+                    // It picked something up there, closer to things than it walks.
+                    if self.make_room().is_ok() {
+                        return Ok(true);
+                    }
+                    self.jobs.pop_front();
+                    self.now.what = what;
+                }
                 let yaw = Some(yaw);
                 self.navigator.set_goal(TerrainGoal { position, yaw })?;
                 let trip = Trip::go_on(self.now.stance, self.walker.clone());
@@ -505,25 +1203,76 @@ impl Errand {
             }
             Job::Ride(from, to) => self.ride(from, to)?,
             Job::OpenDoor => self.open_door()?,
-            Job::ToTable => {
+            Job::Fold => {
+                let mut q = self.state();
+                q[3..].copy_from_slice(&HOME);
+                // Back from what is in front, if it has no room there.
+                let (from, yaw) = (q.clone(), q[2]);
+                let mut done = Err("it has no way".into());
+                for back in [0.0, 0.2, 0.4] {
+                    q[0] = from[0] - back * yaw.cos();
+                    q[1] = from[1] - back * yaw.sin();
+                    done = self.go(&q);
+                    if done.is_ok() {
+                        break;
+                    }
+                }
+                done?;
+            }
+            Job::Search => self.search()?,
+            Job::ToTable(what) => {
                 let table =
                     Point3D::new(TABLE.2[0] + 0.75, 0.5 * (TABLE.1[1] + TABLE.2[1]), STOREY);
-                self.jobs.push_front(Job::Walk("goes in", table, PI));
+                self.jobs.push_front(Job::Walk(what, table, PI));
             }
-            Job::Take => self.handle("takes the box", None)?,
+            Job::Take => match self.handle("takes the box", None) {
+                // It was dropped somewhere awkward, so once more from another side.
+                Err(e) if !e.is::<Setback>() && self.lost_at.is_some() && !self.has_box() => {
+                    return Err(Setback::TooFar.into());
+                }
+                done => done?,
+            },
             Job::Put => {
                 // Above the middle of the bench, near its edge.
                 let high = 0.5 * (BENCH.2[2] - BENCH.1[2] + THING[2]) + 0.001;
                 let x = 0.12 - 0.5 * (BENCH.2[0] - BENCH.1[0]);
-                let turns = [0.0, PI, 0.5, -0.5, PI - 0.5, 0.5 - PI];
-                let poses = [0.0, 0.2, -0.2].into_iter().flat_map(|y| {
-                    turns.map(|yaw| {
-                        let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw);
-                        Isometry3::from_parts(Translation3::new(x, y, high), turn)
-                    })
-                });
-                let poses: Vec<_> = poses.collect();
-                self.handle("puts it down", Some(poses))?;
+                let turns = [
+                    0.0,
+                    PI,
+                    0.5,
+                    -0.5,
+                    PI - 0.5,
+                    0.5 - PI,
+                    FRAC_PI_2,
+                    -FRAC_PI_2,
+                ];
+                let places = [
+                    (x, 0.0),
+                    (x, 0.2),
+                    (x, -0.2),
+                    (x + 0.1, 0.1),
+                    (x + 0.1, -0.1),
+                ];
+                let set = |up: f64, tilt: UnitQuaternion<f64>| {
+                    let poses = places.into_iter().flat_map(move |(x, y)| {
+                        turns.map(|yaw| {
+                            let turn = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), yaw);
+                            Isometry3::from_parts(Translation3::new(x, y, high + up), turn * tilt)
+                        })
+                    });
+                    poses.collect::<Vec<_>>()
+                };
+                let upright = set(0.0, UnitQuaternion::identity());
+                if self.handle("puts it down", Some(upright)).is_err() {
+                    if self.is_lost() {
+                        return Err(Setback::Lost.into());
+                    }
+                    // Held by its top it goes there on its end.
+                    let end = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), FRAC_PI_2);
+                    let mut poses = set(0.5 * (THING[1] - THING[2]), end);
+                    poses.extend(set(0.5 * (THING[1] - THING[2]), end.inverse()));
+                    self.handle("puts it down", Some(poses))?;
+                }
             }
         }
         Ok(true)
@@ -539,6 +1288,14 @@ impl Errand {
             PlanningScene::new(model.chain_with(MAP, "tool0", &[("finger", finger)])?);
         for block in &walls() {
             scene.add_object(object(block));
+        }
+        // Where the storey ends, but for the lift.
+        let [y0, y1] = SHAFT;
+        for (name, a, b) in [("edge, south", 0.0, y0), ("edge, north", y1, SIZE[1])] {
+            let high = [EDGE + 0.3, b, STOREY + 0.6];
+            if at.z > STOREY - 0.1 {
+                scene.add_object(object(&(name, [EDGE, a, STOREY - 0.1], high)));
+            }
         }
         if let Some(button) = &self.seen_button {
             scene.add_object(button.clone());
@@ -616,24 +1373,46 @@ impl Errand {
         let some = way.positions.iter().step_by((way.len() / 60).max(1));
         self.now.way = Arc::new(some.chain(way.positions.last()).map(hand).collect());
         self.now.by_hand = true;
-        let end = (way.duration() / DT).ceil() as usize;
-        for k in 1..=end {
-            let q = at(way, k as f64 * DT);
+        let (mut at_time, mut rate) = (0.0, 1.0);
+        let mut why = None;
+        for k in 0.. {
+            if at_time >= way.duration() || rate <= 0.0 {
+                break;
+            }
+            // The same times as those that it was checked at before.
+            at_time = match why {
+                None => (k + 1) as f64 * DT,
+                Some(_) => at_time + rate * DT,
+            };
+            let q = at(way, at_time);
             if !scene.is_state_valid(&q) {
                 return Err(
                     format!("{}: collision at {:.2} s", self.now.what, self.now.time).into(),
                 );
             }
-            let mut stance = self.now.stance;
-            let speed = self.steps_to(&mut stance, &q);
-            self.now.stance = stance;
-            (self.now.speed, self.now.sent) = (speed, speed);
-            self.now.arm.copy_from_slice(&q[3..]);
-            let stance = self.now.stance;
-            self.walker
-                .update(self.navigator.map(), stance, speed, DT)?;
-            self.keep();
+            self.move_to(&q)?;
+            // It stops softly.
+            if why.is_some() {
+                rate -= DT / 0.3;
+            } else if self.is_lost() {
+                why = Some(Setback::Lost);
+            } else if k % 4 == 0 && self.is_gone() {
+                why = Some(Setback::Gone);
+            }
         }
+        why.map_or(Ok(()), |why| Err(why.into()))
+    }
+
+    /// Body and arm are there a period later.
+    fn move_to(&mut self, q: &[f64]) -> Result<()> {
+        let mut stance = self.now.stance;
+        let speed = self.steps_to(&mut stance, q);
+        self.now.stance = stance;
+        (self.now.speed, self.now.sent) = (speed, speed);
+        self.now.arm.copy_from_slice(&q[3..]);
+        self.walker
+            .update(self.navigator.map(), stance, speed, DT)?;
+        self.keep();
         Ok(())
     }
 
@@ -655,18 +1434,41 @@ impl Errand {
 
     /// Over there without touching anything, body and arm.
     fn go(&mut self, to: &[f64]) -> Result<()> {
-        let scene = self.scene(self.now.finger)?;
+        let far = self.state().into_iter().zip(to).map(|(a, b)| (a - b).abs());
+        if far.fold(0.0, f64::max) < 1e-6 {
+            return Ok(());
+        }
+        let mut scene = self.scene(self.now.finger)?;
         let start = self.state();
+        if !scene.is_state_valid(&start) {
+            // It had to stop closer to something than it likes to.
+            scene.set_padding(0.1 * SPARE);
+        }
         let t = (self.clock)();
         let mut to = to.to_vec();
         to[2] = start[2] + wrap(to[2] - start[2]);
         let mut found = Err("it has no way".into());
-        let planner = RrtConnect::new(&scene, RrtConnectConfig::default())?;
-        for back in [0.0, 0.2, 0.35, 0.5] {
-            // Away from what is in front first, where there is no ground for its feet.
+        // Away from what is in front first, where there is no ground for its feet.
+        let vias = [
+            [0.0, 0.0],
+            [0.2, 0.0],
+            [0.35, 0.0],
+            [0.5, 0.0],
+            [0.2, 0.2],
+            [0.2, -0.2],
+            [0.05, 0.25],
+            [0.05, -0.25],
+        ];
+        for (seed, [back, left]) in vias.into_iter().enumerate() {
+            let config = RrtConnectConfig {
+                seed: RrtConnectConfig::default().seed + seed as u64,
+                ..Default::default()
+            };
+            let planner = RrtConnect::new(&scene, config)?;
             let mut via = start.clone();
-            via[0] -= back * start[2].cos();
-            via[1] -= back * start[2].sin();
+            let (sin, cos) = start[2].sin_cos();
+            via[0] += -back * cos - left * sin;
+            via[1] += -back * sin + left * cos;
             if !scene.is_state_valid(&via) {
                 continue;
             }
@@ -764,7 +1566,7 @@ impl Errand {
             }
             self.stand(0.3, |_, _| ())?;
             let eye = cameras(&self.now, &self.arm)[1];
-            let points = depth(&self.now, &eye, &mut self.dice);
+            let points = depth(&self.now, &eye, DEPTH, &mut self.dice);
             let t = (self.clock)();
             let from = Point3::from(eye.translation.vector);
             let found = find(&surfaces(&from, &points, &FindConfig::default()));
@@ -872,9 +1674,28 @@ impl Errand {
         let landing = self.lift.landings[from];
         let ground = landing.before.z;
         let away = self.now.cabin - ground;
+        if self.world.no_lift {
+            // It sees that the doors stay shut, and has other ways.
+            let patience = 10.0 + self.lift.wait;
+            while !self.sees_open(&landing) {
+                let since = self.moments.iter().rev();
+                let since = since.take_while(|m| m.what == self.now.what).count();
+                if since as f64 * DT > patience {
+                    self.now.what = "gives up on the lift";
+                    self.stand(0.5, |_, _| ())?;
+                    self.on_foot = true;
+                    let (what, to, yaw) = self.bound.ok_or("it goes nowhere")?;
+                    while !matches!(self.jobs.pop_front(), Some(Job::Walk(w, ..)) if w == what) {}
+                    self.jobs.push_front(Job::GoBest(what, to, yaw));
+                    return Ok(());
+                }
+                self.stand(1.0, |_, _| ())?;
+            }
+        }
         self.stand(2.0, |now, q| now.cabin = ground + away * (1.0 - ease(q)))?;
         self.stand(1.5, |now, q| now.lift[from] = ease(q))?;
         self.now.what = "takes the lift";
+        self.world.in_lift = true;
         let inside = landing.inside;
         let ahead = (inside.y - landing.before.y).atan2(inside.x - landing.before.x);
         let mut q = self.state();
@@ -898,13 +1719,30 @@ impl Errand {
         q[..2].copy_from_slice(&[end.before.x, end.before.y]);
         q[2] = (end.before.y - inside.y).atan2(end.before.x - inside.x);
         self.go(&q)?;
+        self.world.in_lift = false;
         self.stand(0.05, |_, _| ())
+    }
+
+    /// Whether the camera in the head sees through the doors of the lift.
+    fn sees_open(&mut self, landing: &Landing) -> bool {
+        let eye = cameras(&self.now, &self.arm)[0];
+        let points = depth(&self.now, &eye, [80, 60], &mut self.dice);
+        let (from, to) = (landing.before, landing.inside);
+        let inside = |p: &&Point3<f64>| {
+            let along = (p.x - from.x) / (to.x - from.x);
+            along > 0.8 && (p.y - to.y).abs() < 0.3 && p.z > from.z + 0.1
+        };
+        points.iter().filter(inside).count() > 50
     }
 
     /// Go somewhere by the way that takes the least time.
     fn go_by_the_best_way(&mut self, what: &'static str, to: Point3D, yaw: f64) -> Result<()> {
         let from = self.now.stance.position;
-        let lifts = std::slice::from_ref(&self.lift);
+        self.bound = Some((what, to, yaw));
+        let lifts = match self.on_foot {
+            true => &[],
+            false => std::slice::from_ref(&self.lift),
+        };
         let found = route(self.navigator.map(), lifts, from, to, Pace::default())?;
         let n = found.stages.len();
         let jobs = found
@@ -975,7 +1813,25 @@ impl Errand {
             held.attach_object(part, "tool0", &hold)?;
         }
         let first = self.moments.len();
-        self.play(&held, &timed(&held, &plan.swing)?)?;
+        let swing = timed(&held, &plan.swing)?;
+        // Forward, and if it does not follow, back a little and on again.
+        let (mut done, end) = (0.0, swing.duration());
+        for push in 1.. {
+            let stops = self.world.stuck > 0;
+            let to = if stops { 0.45 * end } else { end };
+            self.sweep(&swing, done, to)?;
+            if !stops {
+                break;
+            }
+            self.world.stuck -= 1;
+            if push == PUSHES {
+                return Err(format!("the door is stuck, it pushed {PUSHES} times").into());
+            }
+            self.now.what = "frees the door";
+            self.stand(0.3, |_, _| ())?;
+            done = 0.25 * end;
+            self.sweep(&swing, to, done)?;
+        }
         let hand = |m: &Moment| m.body() * self.arm.forward_kinematics(&m.arm);
         // It is really where the hand on its bar takes it.
         let turned = |m: &Moment| {
@@ -1009,24 +1865,30 @@ impl Errand {
         self.stand(0.2, |now, q| now.finger = OPEN * (1.0 - q))
     }
 
+    /// Along a part of these states, forth or back.
+    fn sweep(&mut self, way: &JointTrajectory, from: f64, to: f64) -> Result<()> {
+        let n = (1.5 * (to - from).abs() / DT).ceil() as usize;
+        for k in 1..=n {
+            let q = at(way, from + (to - from) * ease(k as f64 / n as f64));
+            self.move_to(&q)?;
+        }
+        Ok(())
+    }
+
     /// Take the thing, or put it down there.
     fn handle(&mut self, what: &'static str, there: Option<Vec<Isometry3<f64>>>) -> Result<()> {
         let from = self.state();
-        if there.is_none() {
+        if there.is_none() && self.seen_thing.is_none() {
             self.now.what = "looks for the box";
             let size = Vector3::from(THING);
             let views = [0.0, 0.5, -0.5].map(|y| [[0.42, 0.3 * y, 1.05], [1.0, y, 0.6]]);
-            let found = self.look_for("box", &views, |all| the_box(all, &size, 0.015))?;
-            self.now.found = Arc::new(vec![found]);
-            // The same from both ends, so it may just as well be the right way up.
-            let mut pose = found.0;
-            if (pose.rotation * Vector3::z()).z < 0.0 {
-                pose.rotation *= UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI);
-            }
-            self.seen_thing = Some(pose);
+            let found = self.look_for("box", &views, |all| the_box(all, &size, 0.015));
+            // It may have been moved just then.
+            let found = found.map_err(|_| Setback::Unseen)?;
+            self.sees_box(found);
         }
         self.now.what = what;
-        let scene = self.scene(if self.held.is_some() {
+        let scene = self.scene(if self.seen_held.is_some() {
             self.now.finger
         } else {
             OPEN
@@ -1039,7 +1901,7 @@ impl Errand {
                 all.extend(pick("thing", grasps, near, near));
                 all
             }
-            Some(poses) => put(poses, Some(BENCH.0), near, near),
+            Some(ref poses) => put(poses.clone(), Some(BENCH.0), near, near),
         };
         let closed = [("finger", 0.0)];
         let gripper = Gripper::new(&self.model_here()?, &HAND, &[("finger", OPEN)], &closed)?;
@@ -1066,6 +1928,7 @@ impl Errand {
 
         let mut scene = scene;
         self.hand_touches(&mut scene, "thing")?;
+        self.watches = there.is_none();
         for (_, action) in &plan.actions {
             match action {
                 Action::Free(way) | Action::Straight(way) => self.play(&scene, way)?,
@@ -1079,7 +1942,14 @@ impl Errand {
                     let q = self.state();
                     scene.attach_object(name, "tool0", &q)?;
                     let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
-                    self.held = Some(tool.inverse() * self.now.thing);
+                    self.watches = false;
+                    // Only what is between the fingers.
+                    let at = tool.inverse() * self.now.thing;
+                    if at.translation.vector.xy().norm() < 0.05 && self.world.moving.is_none() {
+                        self.held = Some(at);
+                    } else {
+                        self.world.closing = true;
+                    }
                     self.now.found = Arc::default();
                     self.seen_held = self.seen_thing.map(|pose| tool.inverse() * pose);
                 }
@@ -1087,16 +1957,33 @@ impl Errand {
                     scene.detach_object(name, &self.state())?;
                     self.held = None;
                     // It drops the last bit.
-                    self.now.thing.translation.z = BENCH.2[2] + 0.5 * THING[2];
+                    let turn = self.now.thing.rotation.to_rotation_matrix();
+                    let high = (0..3).map(|k| (turn[(2, k)] * THING[k]).abs()).sum::<f64>();
+                    self.now.thing.translation.z = BENCH.2[2] + 0.5 * high;
                     let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
                     self.seen_thing = self.seen_held.take().map(|held| tool * held);
                 }
             }
         }
         self.now.found = Arc::default();
-        // Back to where it stood, with the arm folded.
+        // Back to where it stood, with the arm folded, and further if it is not one of the
+        // places that it had walked to: those keep away from things.
         let mut q = from;
         q[3..].copy_from_slice(&HOME);
+        let further: &[f64] = match self.lost_at {
+            Some(_) if there.is_none() => &[0.4, 0.2],
+            _ => &[],
+        };
+        for back in further {
+            let mut q = q.clone();
+            q[0] -= back * q[2].cos();
+            q[1] -= back * q[2].sin();
+            match self.go(&q) {
+                Err(e) if e.is::<Setback>() => return Err(e),
+                Err(_) => {}
+                Ok(()) => return Ok(()),
+            }
+        }
         self.go(&q)
     }
 
@@ -1105,12 +1992,28 @@ impl Errand {
         let mut walker = self.walker.clone();
         let mut stance = self.now.stance;
         for (_, action) in actions {
-            let (Action::Free(way) | Action::Straight(way)) = action else {
-                continue;
+            let way = match action {
+                Action::Free(way) | Action::Straight(way) => way,
+                Action::Fingers { duration, .. } => {
+                    // It stands meanwhile, and may put down a foot.
+                    for _ in 0..(duration.max(0.3) / DT).round() as usize {
+                        walker.update(self.navigator.map(), stance, Speed::default(), DT)?;
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             for k in 1..=(way.duration() / DT).ceil() as usize {
                 let q = at(way, k as f64 * DT);
                 let speed = self.steps_to(&mut stance, &q);
+                if self
+                    .navigator
+                    .map()
+                    .surface_at(stance.position, 0.08)
+                    .is_none()
+                {
+                    return Err("the ground is not level there".into());
+                }
                 walker.update(self.navigator.map(), stance, speed, DT)?;
             }
         }
@@ -1307,15 +2210,19 @@ fn on_hand() -> Isometry3<f64> {
 
 /// The points that the depth camera there gives. They are off by more the further they are,
 /// 3 mm at 1 m, and at edges some float between what is in front and behind.
-fn depth(m: &Moment, pose: &Isometry3<f64>, dice: &mut u64) -> Vec<Point3<f64>> {
-    let [w, h] = DEPTH;
+fn depth(
+    m: &Moment,
+    pose: &Isometry3<f64>,
+    [w, h]: [usize; 2],
+    dice: &mut u64,
+) -> Vec<Point3<f64>> {
     let mut even = || {
         *dice ^= *dice << 13;
         *dice ^= *dice >> 7;
         *dice ^= *dice << 17;
         (*dice >> 12) as f64 / (1_u64 << 52) as f64
     };
-    let seen = look(m, pose, DEPTH);
+    let seen = look(m, pose, [w, h]);
     let away = |k: usize| f64::from(seen[k].2);
     let mut points = Vec::with_capacity(w * h);
     for k in (0..w * h).filter(|k| away(*k).is_finite()) {
@@ -1362,6 +2269,7 @@ pub fn settings() -> Settings {
         thing: (0.0, 0.0),
         button: [0.0, 0.0],
         wait: 12.0,
+        troubles: vec![],
         clock,
     }
 }
