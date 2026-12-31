@@ -56,7 +56,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_mppi_controller` | `control::diff_drive_mppi::DiffDriveMppi` | done; differential drive only, own cost terms; avoids predicted positions of moving obstacles (`MovingObstacleTracker`); allows for command delay, learned while driving (`CommandDelay`) |
 | `nav2_dwb_controller` | `planning::dwa` | integrate |
 | Behaviors (spin, drive on heading, backup, wait), progress checker, recovery order | `control::recovery` (no_std); assisted teleop is missing | done |
-| AMCL, SLAM Toolbox | `navigation::locate::Locator`, `navigation::explore::Explorer::look_on` | under Nav2 as `locator_node`, see [below](#under-nav2-in-place-of-amcl-and-slam-toolbox) |
+| AMCL, SLAM Toolbox | `navigation::locate::Locator`, `navigation::explore::Explorer::{look_on, going_on}` | under Nav2 as `locator_node`, see [below](#under-nav2-in-place-of-amcl-and-slam-toolbox) |
 | — (left to AMCL) | `Navigator` lays each scan over the map and corrects the localizer's pose (`NavigatorConfig::align_to_map`) | ours; no direct Nav2 counterpart |
 | — (SLAM Toolbox, and exploration packages) | `navigation::explore::Explorer` | makes the map by itself, see [Without a map](#without-a-map) |
 | — | `navigation::memory::SpatialMemory`, `Navigator::set_doubts` | shut ways and things from one drive to the next, see [below](#what-it-remembers-from-one-drive-to-the-next); no direct Nav2 counterpart |

@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a transform and without `NAVIGATOR_LASER_*` it now stands still**, instead of taking the laser to be in the middle.
 - `locator_node` and `locator.launch.py`: in place of AMCL and SLAM Toolbox under Nav2. Makes the map while the robot is
   driven, and finds the robot on it without being told where it is.
+- `Explorer::going_on`: goes on with an earlier map, whoever made it. Finds the robot on it, adds what was not seen yet,
+  takes away what is gone and draws what is new, in the same coordinates. `locator_node` does it with
+  `NAVIGATOR_NEW_MAP` (`new_map:=` in the launch file) and leaves the earlier file as it is.
+- `LidarGraphSlam::know_pose` and `move_by`: poses of nodes that are known from something else than the scans.
+- `scripts/parity/go_on_bench.py`: that next to SLAM Toolbox, in offices whose furniture was moved.
 - `rust_robotics::navigation::locate::Locator`: finds a robot on a map from its scans, follows it, and notices when it
   was carried away.
 - `scripts/parity/locate_bench.py`: Nav2 with AMCL or SLAM Toolbox, or with `locator_node`, in the same buildings.

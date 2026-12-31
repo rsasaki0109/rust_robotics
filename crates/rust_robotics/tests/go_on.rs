@@ -159,6 +159,28 @@ fn adds_what_was_not_seen_and_mends_what_has_changed() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow without --release")]
+fn half_an_hour_costs_no_more_than_a_few_minutes() {
+    let floor = rooms(&[TABLE]);
+    let mut explorer = going_on(&map_until(&rooms(&[SHELF]), 6.1));
+    let mut base = Base::new(Pose2D::new(1.2, 1.2, 0.8), 4);
+    let mut most = 0;
+    for _ in 0..22 {
+        drive(&mut explorer, &floor, &mut base, &ROUND, &[]);
+        most = most.max(explorer.trail().len());
+    }
+    // It has begun anew, without anybody noticing.
+    assert!(explorer.trail().len() < most, "{most} poses are kept");
+    let (p, t) = (explorer.pose().unwrap(), base.truth);
+    let off = (p.x - t.x + 3.02).hypot(p.y - t.y - 1.01);
+    assert!(off < 0.06, "off by {off}");
+    let (free, full) = within(&explorer.map(), [6.3, 1.0, 11.8, 3.4]);
+    assert!(free > 0.99 && full == 0.0, "{free} {full}");
+    let (free, _) = within(&explorer.map(), [3.05, 0.25, 4.15, 0.7]);
+    assert!(free > 0.97, "{free}");
+}
+
+#[test]
 fn drives_to_what_is_not_on_the_map_yet() {
     let before = map_until(&rooms(&[SHELF]), 6.1);
     let floor = rooms(&[SHELF, TABLE]);

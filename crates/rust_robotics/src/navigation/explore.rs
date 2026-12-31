@@ -378,14 +378,14 @@ impl Explorer {
     }
 
     /// Somebody knows where the robot is on the earlier map, to half a metre or so, where
-    /// its odometry says `odometry`. Without an earlier map, before the first scan, or if
-    /// something is not finite, nothing happens.
+    /// its odometry says `odometry`. Nothing happens without an earlier map, before the first
+    /// scan, once it has found that out itself, or if something is not finite.
     pub fn place(&mut self, pose: Pose2D, odometry: Pose2D) {
         let sound = |p: Pose2D| [p.x, p.y, p.yaw].iter().all(|v| v.is_finite());
         let (Some(earlier), Some((before, _, front))) = (&mut self.earlier, &self.matched) else {
             return;
         };
-        if !(sound(pose) && sound(odometry)) {
+        if self.joined || !(sound(pose) && sound(odometry)) {
             return;
         }
         let front = *front;
