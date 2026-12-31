@@ -8,7 +8,9 @@ Before that, without ROS: the rules are the same as those of `rust_robotics_core
 and mistakes in files are found. Then routine_example.yaml, each time in a ROS domain of its
 own: with nothing wrong, with a Nav2 that takes no goals yet, an empty shelf, a way that is
 shut, a box that falls off, a load that is said late, no box anywhere, no server for the box,
-and told to stop on the way.
+and told to stop on the way. At last routine_arm_example.yaml with a made-up MoveIt: with nothing
+wrong, a box that is moved, that slips, that falls, a place that is taken, and a state that the
+SRDF does not have.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from routine import BUSY, DONE, Routine, Step, Wrong, look_over
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT, EXAMPLE = os.path.join(HERE, "routine.py"), os.path.join(HERE, "routine_example.yaml")
+ARM_EXAMPLE = os.path.join(HERE, "routine_arm_example.yaml")
 KNOWN = os.path.join(HERE, "../../crates/rust_robotics_core/tests/routine_cases.json")
 SHELVES, HOME = [(6.8, 4.8), (6.8, 1.2)], (1.2, 3.0)
 # What has to be done, in this order, how it ends, and a word that has to be in the reason.
@@ -39,6 +42,25 @@ CASES = {
     "no server": ("shelf, box, other, box", 1, "there is no service /take"),
     "stop": ("shelf", 1, ""),
 }
+PICK, PLACE = "open, above, down, close, lift, bring", "put, let go, leave"
+ARM_CASES = {
+    "arm": (f"{PICK}, {PLACE}", 0, ""),
+    "arm, moved": (f"open, above, {PICK}, {PLACE}", 0, "not above it, panda_hand is"),
+    "arm, slips": (f"open, above, down, close, {PICK}, {PLACE}", 0, "not holding"),
+    "arm, falls": (f"{PICK}, {PICK}, {PLACE}", 0, "not holding"),
+    "arm, taken": (f"{PICK}, other, {PLACE}", 0, "move_action gave up: no ik solution"),
+    "arm, half": (f"{PICK}, put, other, {PLACE}", 0, "the straight way is free for 40 % only"),
+    "arm, no state": ("", 2, "there is no state of panda_arm 'redy' in the SRDF, did you mean 'ready'?"),
+}
+ARM_SHORT = {"open the hand": "open", "go above the box": "above", "go down": "down", "close the hand": "close",
+             "lift it": "lift", "bring it": "bring", "bring it to the other place": "other", "put it down": "put",
+             "let go": "let go", "leave": "leave"}
+SRDF = """<robot name="panda">
+  <group name="panda_arm"><chain base_link="panda_link0" tip_link="panda_link8"/></group>
+  <group name="hand"><link name="panda_hand"/><link name="panda_leftfinger"/></group>
+  <group_state name="ready" group="panda_arm"><joint name="panda_joint1" value="0"/></group_state>
+  <end_effector name="hand" parent_link="panda_link8" group="hand" parent_group="panda_arm"/>
+</robot>"""
 SHORT = {"go to the shelf": "shelf", "go to the other shelf": "other", "take a box": "box", "bring it": "bring"}
 
 
@@ -107,6 +129,28 @@ def finds_mistakes():
             assert said in str(e), f"{new!r}: {e}"
         else:
             raise AssertionError(f"{new!r} was not found")
+    with open(ARM_EXAMPLE) as f:
+        good = f.read()
+    look_over(yaml.safe_load(good))
+    arm_mistakes = [
+        ("{while: holding}", "{while: holdin}", "did you mean 'holding'"),
+        ("{while: holding}", "{}", "'while' is missing"),
+        ("{while: holding}", "{while: holding, tuch: [a]}", "did you mean 'touch'"),
+        ("group: panda_arm", "groop: panda_arm", "did you mean 'group'"),
+        ("speed: 0.5", "speed: 50", "at most 1"),
+        ("[0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]", "[0.45, -0.3, 0.52]", "[x, y, z, roll, pitch, yaw]"),
+        ("[0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]", "{panda_joint1: a}", "'panda_joint1' has to be a number"),
+        ("[0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]", "ready, straight: true", "are for [x, y, z, roll, pitch, yaw] only"),
+        ("[0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]", "3", "a named state"),
+    ]
+    for old, new, said in arm_mistakes:
+        assert good.count(old) >= 1, old
+        try:
+            look_over(yaml.safe_load(good.replace(old, new)))
+        except Wrong as e:
+            assert said in str(e), f"{new!r}: {e}"
+        else:
+            raise AssertionError(f"{new!r} was not found")
     for odd in (None, 3, [], {}, {"steps": 3}, {"steps": [3]}, {"steps": [{}], "facts": 3}, {"steps": [{"do": 3}]},
                 {"steps": [{"name": "a", "do": {"wait": "x"}, "or": [3]}], "facts": {"b": 3}, "tries": "many"},
                 {"steps": [{"name": 3, "do": {"go_to": 1, "wait": 2}, "gives": {"a": 1}}]}):
@@ -115,7 +159,7 @@ def finds_mistakes():
         except Wrong:
             continue
         raise AssertionError(f"{odd!r} was not found")
-    print(f"ok    {len(mistakes)} mistakes in a file are found")
+    print(f"ok    {len(mistakes) + len(arm_mistakes)} mistakes in a file are found")
 
 
 def world(case, folder):
@@ -232,14 +276,167 @@ def world(case, folder):
     os._exit(0)
 
 
+def arm_world(case, folder):
+    """The hand goes straight to where the made-up MoveIt is told to."""
+    import rclpy
+    from control_msgs.action import GripperCommand
+    from geometry_msgs.msg import TransformStamped
+    from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+    from moveit_msgs.srv import ApplyPlanningScene, GetCartesianPath
+    from rclpy.action import ActionServer, CancelResponse
+    from rclpy.callback_groups import ReentrantCallbackGroup
+    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.node import Node
+    from sensor_msgs.msg import JointState
+    from std_msgs.msg import Bool
+    from tf2_ros import TransformBroadcaster
+    from trajectory_msgs.msg import JointTrajectoryPoint
+
+    places, rest, deep = [(0.45, -0.3), (0.6, -0.15)], 0.252, 0.1234
+    rclpy.init()
+    node, move_group = Node("world"), Node("move_group")
+    move_group.declare_parameter("robot_description_semantic", SRDF)
+    hand, box = [0.3, 0.0, 0.6], [0.5, 0.25, rest]
+    state = {"finger": 0.0, "held": False, "happened": False, "told": [], "turned": []}
+    joints, holding = node.create_publisher(JointState, "/joint_states", 1), node.create_publisher(Bool, "/holding", 1)
+    tf = TransformBroadcaster(node)
+
+    def tick():
+        joints.publish(JointState(name=["j"] * 9, position=[0.0] * 7 + [state["finger"]] * 2))
+        holding.publish(Bool(data=state["held"]))
+        now, all = node.get_clock().now().to_msg(), []
+        for name, at, down in (("panda_hand", hand, True), ("box", box, False)):
+            t = TransformStamped()
+            t.header.stamp, t.header.frame_id, t.child_frame_id = now, "panda_link0", name
+            t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = at
+            t.transform.rotation.x, t.transform.rotation.w = (1.0, 0.0) if down else (0.0, 1.0)
+            all.append(t)
+        tf.sendTransform(all)
+
+    def go(handle, to):
+        """Whether it got there."""
+        while (left := math.dist(hand, to)) > 1e-4:
+            if handle.is_cancel_requested:
+                handle.canceled()
+                return False
+            part = min(0.02, left) / left
+            hand[:] = [a + (b - a) * part for a, b in zip(hand, to)]
+            if state["held"]:
+                box[:] = [hand[0], hand[1], hand[2] - deep]
+            if case == "arm, falls" and state["held"] and not state["happened"] and hand[1] < 0.1:
+                state["held"], state["happened"], box[2] = False, True, rest
+            if case == "arm, moved" and not state["happened"] and math.dist(hand, box) < 0.3:
+                state["happened"] = True
+                box[0] += 0.1
+            time.sleep(0.02)
+        handle.succeed()
+        return True
+
+    def move(handle):
+        wanted = handle.request.request.goal_constraints[0]
+        place, turn = wanted.position_constraints[0], wanted.orientation_constraints[0]
+        assert place.link_name == turn.link_name == "panda_hand" and place.header.frame_id == "panda_link0"
+        p, o = place.constraint_region.primitive_poses[0].position, turn.orientation
+        state["turned"].append(abs(o.x))
+        if case == "arm, taken" and math.dist((p.x, p.y), places[0]) < 0.01:
+            handle.abort()
+            result = MoveGroup.Result()
+            result.error_code.val = -31
+            return result
+        go(handle, [p.x, p.y, p.z])
+        return MoveGroup.Result()
+
+    def line(request, answer):
+        p, o = request.waypoints[0].position, request.waypoints[0].orientation
+        assert request.header.frame_id == "panda_link0" and request.link_name == "panda_hand"
+        state["turned"].append(abs(o.x))
+        shut = case == "arm, half" and state["held"] and p.z < 0.45 and math.dist((p.x, p.y), places[0]) < 0.01
+        answer.fraction = 0.4 if shut else 1.0
+        answer.solution.joint_trajectory.points = [JointTrajectoryPoint(positions=[p.x, p.y, p.z])]
+        return answer
+
+    def follow(handle):
+        go(handle, list(handle.request.trajectory.joint_trajectory.points[0].positions))
+        return ExecuteTrajectory.Result()
+
+    def grip(handle):
+        state["finger"] = handle.request.command.position
+        around = math.dist(hand, (box[0], box[1], box[2] + deep)) < 0.005
+        if state["finger"] > 0.03:
+            state["held"], box[2] = False, rest
+        elif case == "arm, slips" and not state["happened"]:
+            state["happened"] = True
+        else:
+            state["held"] = around
+        # It closes on something, and does not get to where it was told to.
+        stalled = state["held"]
+        handle.abort() if stalled else handle.succeed()
+        return GripperCommand.Result(position=state["finger"], stalled=stalled, reached_goal=not stalled)
+
+    def scene(request, answer):
+        for thing in request.scene.robot_state.attached_collision_objects:
+            on = thing.object.operation == thing.object.ADD
+            assert not on or (thing.link_name == "panda_hand" and list(thing.touch_links) == ["panda_hand", "panda_leftfinger"])
+            answer.success = on or state["told"][-1:] == [True]
+            state["told"].append(on)
+        return answer
+
+    group = ReentrantCallbackGroup()
+    more = {"callback_group": group, "cancel_callback": lambda _: CancelResponse.ACCEPT}
+    servers = [ActionServer(node, MoveGroup, "move_action", move, **more),
+               ActionServer(node, ExecuteTrajectory, "execute_trajectory", follow, **more),
+               ActionServer(node, GripperCommand, "/panda_hand_controller/gripper_cmd", grip, **more)]
+    node.create_service(GetCartesianPath, "compute_cartesian_path", line, callback_group=group)
+    node.create_service(ApplyPlanningScene, "apply_planning_scene", scene, callback_group=group)
+    node.create_timer(0.03, tick, callback_group=group)
+    executor = MultiThreadedExecutor(4)
+    executor.add_node(node)
+    executor.add_node(move_group)
+    path = ARM_EXAMPLE
+    if case == "arm, no state":
+        with open(ARM_EXAMPLE) as f:
+            text = f.read().replace("[0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]", "redy")
+        path = os.path.join(folder, "routine.yaml")
+        with open(path, "w") as f:
+            f.write(text)
+    began = time.monotonic()
+    with open(os.path.join(folder, "said.txt"), "w+") as said:
+        run = subprocess.Popen([sys.executable, SCRIPT, path], stdout=said, stderr=subprocess.STDOUT)
+        while run.poll() is None and time.monotonic() - began < 90:
+            executor.spin_once(timeout_sec=0.05)
+        late = run.poll() is None
+        if late:
+            run.kill()
+        said.seek(0)
+        text = said.read()
+    print(text, end="")
+    want, code, reason = ARM_CASES[case]
+    did = [ARM_SHORT[line.split("s  ", 1)[1]] for line in text.splitlines()
+           if "s  " in line and line.split("s  ", 1)[1] in ARM_SHORT]
+    assert not late, "it did not end"
+    assert ", ".join(did) == want, f"it did {', '.join(did)}"
+    assert run.returncode == code, f"exit code {run.returncode}"
+    assert reason in text, f"no '{reason}' in what it says"
+    if code == 0:
+        there = places[case in ("arm, taken", "arm, half")]
+        assert not state["held"] and math.dist(box, (*there, rest)) < 0.005, f"the box is not where it belongs: {box}"
+        assert min(state["turned"]) > 0.999, "the hand does not look down"
+        want = [False, True, False] + [True, False] * (case == "arm, falls")
+        assert state["told"] == want, f"MoveIt was told that the box is in the hand: {state['told']}"
+    for server in servers:
+        server.destroy()
+    sys.stdout.flush()
+    os._exit(0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cases", nargs="*", default=list(CASES))
+    parser.add_argument("cases", nargs="*", default=[*CASES, *ARM_CASES])
     parser.add_argument("--one", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.one:
         with tempfile.TemporaryDirectory(prefix="routine_") as folder:
-            world(args.one, folder)
+            (arm_world if args.one in ARM_CASES else world)(args.one, folder)
     same_rules()
     finds_mistakes()
     domain, failed = int(os.environ.get("ROS_DOMAIN_ID", "70")), 0

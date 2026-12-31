@@ -305,7 +305,7 @@ the robot off and mends a map that is wrong, in three minutes; CI does so too. *
 
 ### Errands that go on by themselves
 
-For those who keep Nav2: [`routine.py`](../ros2_nodes/launch/routine.py) does several steps one after the other, and
+For those who keep Nav2 and MoveIt: [`routine.py`](../ros2_nodes/launch/routine.py) does several steps one after the other, and
 if one fails, or what it gave does not last, it tries another way or goes back to where that came from. There is
 nothing to build, and no behavior tree or program to write: a file says what each step needs and gives, and how to tell.
 
@@ -339,6 +339,32 @@ on the way, it stops Nav2 and fetches another. After 5 new tries (`tries`) it gi
 why each failed, in words such as `no valid path` instead of Nav2's number 208. What goes on is said on
 `/routine/status` too, as JSON.
 
+**With an arm**, `move_arm` is done by MoveIt. It can be in one file with `go_to`, though
+the two were only tried apart so far. It takes a state that the SRDF names,
+joint values or a pose, and with `straight: true` goes there in a line:
+
+```yaml
+arm:
+  holds:
+    box: {while: holding}        # MoveIt is told that the box is in the hand, and when it no longer is
+facts:
+  holding: {topic: /holding, field: data, is: true}
+  above it: {near: [0, 0, 0.24], frame: box, robot: panda_hand, within: 0.02}
+steps:
+  - name: go above the box
+    do: {move_arm: [0, 0, 0.24, 3.1416, 0, 0], frame: box}      # `box` from /tf, looked up as the step begins
+    gives: above it
+  - name: go down
+    needs: above it
+    do: {move_arm: [0, 0, 0.1234, 3.1416, 0, 0], frame: box, straight: true}
+```
+
+If somebody moves the box, the hand goes above it again; if it falls out, the arm stops, MoveIt is told that the hand is
+empty, and the box is taken from where it lies; if one place is taken, it goes to the other.
+[`routine_arm_example.yaml`](../ros2_nodes/launch/routine_arm_example.yaml) is all of it, for the Panda. Group, tip and the
+links of the hand come from the SRDF, which move_group is asked for. The speed is 0.1 of the limits if not given, as in MoveIt.
+Where the box is, for /tf and as an object of the planning scene, has to be told by who sees it.
+
 - `go_to` is Nav2's `NavigateToPose`. Any other action, service or message works with its name and type; the beginning of
   `routine.py` lists all that can be in a file.
 - Give `within` to steps that drive: Nav2 may try for minutes to reach a place that something stands on.
@@ -346,9 +372,10 @@ why each failed, in words such as `no valid path` instead of Nav2's number 208. 
   that has fallen silent is not believed any more.
 - It does not work out steps by itself, and does one at a time.
 
-How it does with the real Nav2 is [measured here](nav2_parity.md#errands-that-go-on-by-themselves).
+How it does is measured [with the real Nav2](nav2_parity.md#errands-that-go-on-by-themselves) and
+[with the real MoveIt](moveit_parity.md#on-top-of-moveit).
 [`routine_test.py`](../ros2_nodes/launch/routine_test.py) lets things go wrong for a made-up robot in half a minute; CI
-does so too, and holds it against 200 cases of `rust_robotics_core::routine`, whose rules it has. **Not tried on a real robot, nor with a real MoveIt.**
+does so too, and holds it against 200 cases of `rust_robotics_core::routine`, whose rules it has. **Not tried on a real robot.**
 
 ### `path_planner_node`
 

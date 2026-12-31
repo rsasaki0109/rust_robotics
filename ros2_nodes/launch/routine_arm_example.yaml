@@ -1,0 +1,56 @@
+# An arm with a hand puts a box somewhere else: `python3 routine.py routine_arm_example.yaml`, once
+# MoveIt is running. For the Panda; see the beginning of routine.py for all that can be in here.
+arm:
+  group: panda_arm
+  link: panda_hand                                # all poses below are where this one goes
+  speed: 0.5
+  holds:
+    box: {while: holding}                         # MoveIt then keeps the box clear of things too
+
+facts:
+  # A switch, a current or the width of the hand that says whether something is in it, as a std_msgs/Bool.
+  holding: {topic: /holding, field: data, is: true}
+  open: {topic: /joint_states, field: "position[7]", above: 0.035}
+  # `box` is on /tf, from a camera.
+  above it: {near: [0.0, 0.0, 0.24], frame: box, robot: panda_hand, within: 0.02}
+  around it: {near: [0.0, 0.0, 0.1234], frame: box, robot: panda_hand, within: 0.01}
+  over a place: {near: [[0.45, -0.3, 0.52], [0.6, -0.15, 0.52]], frame: panda_link0, robot: panda_hand, within: 0.03}
+  delivered: {near: [[0.45, -0.3, 0.25], [0.6, -0.15, 0.25]], frame: panda_link0, robot: box, within: 0.03}
+
+steps:
+  - name: open the hand
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.04, max_effort: 20.0}}}
+    gives: open
+  - name: go above the box
+    needs: open
+    do: {move_arm: [0.0, 0.0, 0.24, 3.1416, 0.0, 0.0], frame: box}
+    gives: above it
+  - name: go down
+    needs: above it
+    do: {move_arm: [0.0, 0.0, 0.1234, 3.1416, 0.0, 0.0], frame: box, straight: true}
+    gives: around it
+  - name: close the hand
+    needs: around it
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.019, max_effort: 20.0}}}
+    gives: holding
+  - name: lift it
+    keeps: holding
+    do: {move_arm: [0.0, 0.0, -0.145, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}  # from where it is
+  - name: bring it
+    keeps: holding
+    do: {move_arm: [0.45, -0.3, 0.52, 3.1416, 0.0, 0.0]}
+    or: [{name: bring it to the other place, move_arm: [0.6, -0.15, 0.52, 3.1416, 0.0, 0.0]}]
+    gives: over a place
+  - name: put it down
+    needs: over a place
+    keeps: holding
+    do: {move_arm: [0.0, 0.0, 0.144, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}
+  - name: let go
+    needs: holding
+    do: {action: /panda_hand_controller/gripper_cmd, type: control_msgs/action/GripperCommand,
+         goal: {command: {position: 0.04, max_effort: 20.0}}}
+    gives: delivered
+  - name: leave
+    do: {move_arm: [0.0, 0.0, -0.15, 0.0, 0.0, 0.0], frame: panda_hand, straight: true}

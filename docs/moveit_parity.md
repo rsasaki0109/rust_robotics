@@ -1032,6 +1032,31 @@ time. It does not undo anything: a robot that holds something and has to take it
 node for ROS 2 yet, so it does not start actions of Nav2 or MoveIt by itself. Only in simulation, and not compared with
 behavior trees.
 
+### On top of MoveIt
+
+The same for those who keep MoveIt: [`routine.py`](ros2_integration.md#errands-that-go-on-by-themselves) lets it do the
+steps of a file, `move_arm` and `straight` ways, with nothing to build. Here the real MoveIt 2.12 of Jazzy moves a
+simulated Panda in all three columns, with the files that come for it. A box has to go to one of two places. The Task
+Constructor plans all of it first, with the stages of its own demo and the same grasp; "again" opens the hand and starts
+anew if planning or moving fails. Mean seconds of three runs each ([how](../scripts/parity/README.md)):
+
+| What goes wrong | Task Constructor | Task Constructor, again if it fails | `routine.py` |
+|---|---|---|---|
+| Nothing | **8.7** | 8.8 | 10.9 |
+| One of the places is taken | **8.7** | 9.2 | 11.7 |
+| The box is not held the first time | gives up | 16.9 | **14.4** |
+| Something is put into the way of the arm | gives up | 19.7 | **15.4** |
+| Somebody moves the box as the hand comes near | no box, and says "done" | no box, and says "done" | **13.3** |
+| The box falls out on the way | no box, and says "done" | no box, and says "done" | **15.8** |
+| The box is where it belongs | 6 of 18 | 12 of 18 | **18 of 18** |
+
+- **If nothing goes wrong the Task Constructor is faster,** by two seconds of eleven. It plans everything
+  at once, and knows before it moves whether all of it can be done; the routine finds out at the place that it is taken.
+- **What is not fair about it:** the Task Constructor is for planning, and does not look whether something is in the hand. A program
+  around it that does, and that plans anew from there, could do the same; `routine.py` is that program.
+- The time differs with the ways that OMPL finds. The arm followed exactly, box and hand were told without errors, and
+  the box always fell straight down and stood. **No real robot has done this.**
+
 ## When a plan fails
 
 `explain::explain` looks for everything that keeps a path from being found and says
