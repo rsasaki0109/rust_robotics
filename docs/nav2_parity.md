@@ -1462,14 +1462,17 @@ time, such as `-- drops@100 sticks@0`. The robot is not told. It has to see or f
 | The door gets stuck | it does not turn on when pulled | lets it back a little and pulls again, four times |
 | The lift does not come | 10 s more than it was told | takes the stairs |
 
-After five new tries without success it stops and says what is wrong. In the last random cases, 64 with one to three of
-these at random times and the box in random places, it brought the box in all 64, and the test found nothing touched that
+The order of new tries is not written down for each case. It follows from what each step needs and gives, see
+[Going on after a failure](moveit_parity.md#going-on-after-a-failure).
+
+After five new tries without success it stops and says what is wrong. In the last random cases, 112 with one to three of
+these at random times and the box in random places, it brought the box in all 112, and the test found nothing touched that
 should not be. Those before had found faults that are mended now, so take this as "nearly always" rather than "always".
 
 **Limits.** All made up in simulation: a dropped box falls beside the robot by a simple rule, never breaks and never
 rolls away, and the robot itself never slips or falls. A box that lands out of sight of the places where it looks stays
-lost. It looks in up to 30 directions, which can take two minutes. Only this errand does it: the
-order of new tries is part of the example, not of the library.
+lost. It looks in up to 30 directions, which can take two minutes. How it looks for the
+box, frees the door and waits for the lift is part of the example, not of the library.
 
 ### Why there is no way
 

@@ -299,7 +299,8 @@ RRT-Connect, TOPP-RA time parameterization with optional jerk limits, Cartesian
 moves, pick and place and longer tasks with fingers, for arms described by boxes and cylinders or by
 meshes, around obstacles that are described or seen by depth cameras. A servo loop
 follows a joystick or a camera, slides along obstacles, plans a way around when it
-is stuck and brakes before collisions. A tray can be carried so that nothing on it slips:
+is stuck and brakes before collisions. If a part was moved or dropped, the arm
+looks again and takes it anew, without a word about that in your program. A tray can be carried so that nothing on it slips:
 
 ```bash
 cargo run --release -p rust_robotics --example headless_arm_motion_planning \
@@ -307,6 +308,9 @@ cargo run --release -p rust_robotics --example headless_arm_motion_planning \
 cargo run --release -p rust_robotics --example headless_pick_and_place \
   --features manipulation
 cargo run --release -p rust_robotics --example headless_arm_task \
+  --features manipulation
+# Someone moves the part, and it slips out of the hand: it goes on by itself
+cargo run --release -p rust_robotics --example headless_arm_retry \
   --features manipulation
 cargo run --release -p rust_robotics --example headless_arm_servo \
   --features manipulation

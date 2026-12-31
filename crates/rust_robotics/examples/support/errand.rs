@@ -7,6 +7,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
 use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, UnitQuaternion, Vector3};
+use rust_robotics::core::routine::{Attempt, Outcome, Performer, Progress, Routine, Step};
 use rust_robotics::core::Point3D;
 use rust_robotics::manipulation::cartesian::{compute_cartesian_path, CartesianConfig};
 use rust_robotics::manipulation::find::{still_there, surfaces, FindConfig, Surface};
@@ -223,6 +224,8 @@ enum Setback {
     TooFar,
     /// It does not get on, on foot.
     Stands,
+    /// The lift does not come.
+    NoLift,
 }
 
 impl std::fmt::Display for Setback {
@@ -233,11 +236,34 @@ impl std::fmt::Display for Setback {
             Self::Unseen => "it sees no box",
             Self::TooFar => "it finds no way to take the box",
             Self::Stands => "it does not get on",
+            Self::NoLift => "the lift does not come",
         })
     }
 }
 
 impl Error for Setback {}
+
+/// What it can tell about how things are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    /// The door is open.
+    Open,
+    /// The box is in the hand.
+    Held,
+}
+
+/// What it does if something goes wrong follows from this.
+fn errand() -> Routine<Fact> {
+    let often = |name| Step::new(name).rounds(TRIES + 1);
+    let steps = [
+        often("go to the room"),
+        Step::new("open the door").gives(Fact::Open),
+        often("take the box").needs(Fact::Open).gives(Fact::Held),
+        often("bring it down").needs(Fact::Held),
+        often("put it down").needs(Fact::Held),
+    ];
+    Routine::new(steps).with_tries(TRIES)
+}
 
 /// If it has not got anywhere for so long, it goes about it in another way \[s\].
 const PATIENCE: f64 = 12.0;
@@ -392,13 +418,15 @@ pub struct Errand {
     /// How long it thought about each motion of the arm \[s\].
     pub thought: Vec<(&'static str, f64)>,
     clock: fn() -> f64,
+    routine: Routine<Fact>,
+    /// Why it has to do something once more, if that is one of those.
+    why: Option<Setback>,
+    /// What is left of the step that it is at.
     jobs: VecDeque<Job>,
     /// While it walks: that, and the door.
     trip: Option<(Trip, Vec<Solid>)>,
     /// What it did last on foot.
     walk: Option<Job>,
-    /// Where it is going to on foot, for good.
-    bound: Option<(&'static str, Point3D, f64)>,
     /// Whether it has given up on the lift.
     on_foot: bool,
     /// Whether it looks if the box is still there while it moves.
@@ -409,7 +437,6 @@ pub struct Errand {
     felt: Option<Stance>,
     /// Whether it looks for it elsewhere already.
     went_on: bool,
-    tries: usize,
     world: World,
     saved: Vec<Saved>,
 }
@@ -427,15 +454,15 @@ struct Saved {
     seen_thing: Option<Isometry3<f64>>,
     seen_held: Option<Isometry3<f64>>,
     dice: u64,
+    routine: Routine<Fact>,
+    why: Option<Setback>,
     jobs: VecDeque<Job>,
     /// How fast it walks where, if it does.
     walks: Option<(f64, f64, TerrainGoal)>,
-    bound: Option<(&'static str, Point3D, f64)>,
     on_foot: bool,
     lost_at: Option<Vector3<f64>>,
     felt: Option<Stance>,
     went_on: bool,
-    tries: usize,
     world: World,
 }
 
@@ -626,15 +653,6 @@ impl Errand {
             sent: Speed::default(),
             speed: Speed::default(),
         };
-        let door = Point3D::new(WALL[1] + 1.0, 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]), STOREY);
-        let jobs = [
-            Job::GoBest("goes to the room", door, PI),
-            Job::OpenDoor,
-            Job::ToTable("goes in"),
-            Job::Take,
-            bring_down(),
-            Job::Put,
-        ];
         Ok(Self {
             known,
             navigator,
@@ -653,16 +671,16 @@ impl Errand {
             routes: vec![],
             thought: vec![],
             clock: settings.clock,
-            jobs: jobs.into(),
+            routine: errand(),
+            why: None,
+            jobs: VecDeque::new(),
             trip: None,
             walk: None,
-            bound: None,
             on_foot: false,
             watches: false,
             lost_at: None,
             felt: None,
             went_on: false,
-            tries: 0,
             world: World {
                 coming: settings.troubles,
                 ..World::default()
@@ -901,53 +919,65 @@ impl Errand {
         Ok(())
     }
 
-    /// What to do about it, instead of giving up.
-    fn begin_anew(&mut self, why: Setback) -> Result<()> {
-        self.tries += 1;
-        if self.tries > TRIES {
-            let but = match why {
-                Setback::Stands => format!(". {}", self.navigator.explain()),
-                _ => String::new(),
-            };
-            return Err(format!("{why}, after {TRIES} more tries{but}").into());
+    /// Begin a step, and look at what went wrong before, if something did.
+    fn begin(&mut self, attempt: &Attempt) -> Result<()> {
+        let mut why = self.why.take();
+        if self.seen_held.is_some() && self.is_lost() {
+            why = Some(Setback::Lost);
         }
-        if why == Setback::Stands {
+        if why == Some(Setback::Stands) {
             return self.make_room();
         }
-        (self.trip, self.watches) = (None, false);
-        self.now.found = Arc::default();
+        self.jobs.clear();
+        let again = attempt.after.is_some();
+        if again {
+            (self.trip, self.watches) = (None, false);
+            self.now.found = Arc::default();
+            let folded = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-3;
+            if !self.now.arm.iter().zip(&HOME).all(folded) && attempt.step != "put it down" {
+                self.jobs.push_back(Job::Fold);
+            }
+        }
+        match attempt.step {
+            "go to the room" => {
+                let y = 0.5 * (ROOM_DOOR[0] + ROOM_DOOR[1]);
+                let door = Point3D::new(WALL[1] + 1.0, y, STOREY);
+                self.jobs
+                    .push_back(Job::GoBest("goes to the room", door, PI));
+            }
+            "open the door" => self.jobs.push_back(Job::OpenDoor),
+            "take the box" => return self.begin_to_take(again, why),
+            "bring it down" => self.jobs.push_back(bring_down()),
+            _ => self.jobs.push_back(Job::Put),
+        }
+        Ok(())
+    }
+
+    fn begin_to_take(&mut self, again: bool, why: Option<Setback>) -> Result<()> {
+        if !again {
+            self.jobs = [Job::ToTable("goes in"), Job::Take].into();
+            return Ok(());
+        }
+        if why == Some(Setback::Lost) {
+            let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
+            self.lost_at = Some(tool.translation.vector);
+        }
         self.seen_held = None;
-        if why != Setback::TooFar {
+        if why != Some(Setback::TooFar) {
             // Else it still knows where that is, and keeps off it.
             self.seen_thing = None;
         }
-        self.jobs = [bring_down(), Job::Put].into();
-        let first = match why {
-            Setback::Gone | Setback::Unseen => {
-                self.now.what = match why {
-                    Setback::Gone => "sees that the box is gone",
-                    _ => "sees no box",
-                };
-                match self.lost_at {
-                    Some(_) => vec![Job::Fold, Job::Search, Job::Take],
-                    None => vec![Job::Fold, Job::ToTable("looks again"), Job::Take],
-                }
-            }
-            Setback::TooFar => {
-                self.now.what = "tries from another side";
-                vec![Job::Fold, Job::Search, Job::Take]
-            }
-            Setback::Stands => vec![],
-            Setback::Lost => {
-                self.now.what = "feels that the box is gone";
-                let tool = self.now.body() * self.arm.forward_kinematics(&self.now.arm);
-                self.lost_at = Some(tool.translation.vector);
-                vec![Job::Fold, Job::Search, Job::Take]
-            }
+        self.now.what = match why {
+            Some(Setback::Gone) => "sees that the box is gone",
+            Some(Setback::Lost) => "feels that the box is gone",
+            Some(Setback::Unseen) => "sees no box",
+            _ => "tries from another side",
         };
-        for job in first.into_iter().rev() {
-            self.jobs.push_front(job);
-        }
+        let look = match self.lost_at {
+            Some(_) => Job::Search,
+            None => Job::ToTable("looks again"),
+        };
+        self.jobs = [Job::Fold, look, Job::Take].into();
         self.stand(0.5, |_, _| ())
     }
 
@@ -1112,14 +1142,14 @@ impl Errand {
             seen_thing: self.seen_thing,
             seen_held: self.seen_held,
             dice: self.dice,
+            routine: self.routine.clone(),
+            why: self.why,
             jobs: self.jobs.clone(),
             walks,
-            bound: self.bound,
             on_foot: self.on_foot,
             lost_at: self.lost_at,
             felt: self.felt,
             went_on: self.went_on,
-            tries: self.tries,
             world: self.world.clone(),
         });
     }
@@ -1141,8 +1171,8 @@ impl Errand {
         (self.walker, self.now, self.held) = (s.walker, s.now, s.held);
         (self.seen_button, self.seen_door) = (s.seen_button, s.seen_door);
         (self.seen_thing, self.seen_held) = (s.seen_thing, s.seen_held);
-        (self.dice, self.jobs, self.bound) = (s.dice, s.jobs, s.bound);
-        (self.on_foot, self.lost_at, self.tries) = (s.on_foot, s.lost_at, s.tries);
+        (self.dice, self.routine, self.why, self.jobs) = (s.dice, s.routine, s.why, s.jobs);
+        (self.on_foot, self.lost_at) = (s.on_foot, s.lost_at);
         (self.world, self.watches, self.trip) = (s.world, false, None);
         (self.went_on, self.felt) = (s.went_on, s.felt);
         if let Some((ahead, turn, goal)) = s.walks {
@@ -1165,13 +1195,24 @@ impl Errand {
         if self.trip.is_none() || self.moments.len() >= last + 20 {
             self.save();
         }
-        let done = self.does_more();
-        match done.as_ref().map_err(|e| e.downcast_ref::<Setback>()) {
-            Err(Some(&why)) => self.begin_anew(why).map(|()| true),
-            _ => done,
+        let mut routine = self.routine.clone();
+        let outcome = routine.go_on(self, self.now.time);
+        self.routine = routine;
+        match outcome {
+            Outcome::Busy => Ok(true),
+            Outcome::Done => Ok(false),
+            Outcome::GaveUp => {
+                let mut said = self.routine.why().unwrap_or_default();
+                let last = self.routine.setbacks().last();
+                if last.is_some_and(|s| s.why == Setback::Stands.to_string()) {
+                    said += &format!("\n{}", self.navigator.explain());
+                }
+                Err(said.into())
+            }
         }
     }
 
+    /// Does a little more of a step, and says whether something of that is left to do.
     fn does_more(&mut self) -> Result<bool> {
         if self.trip.is_some() && self.walk()? {
             return Ok(true);
@@ -1684,10 +1725,7 @@ impl Errand {
                     self.now.what = "gives up on the lift";
                     self.stand(0.5, |_, _| ())?;
                     self.on_foot = true;
-                    let (what, to, yaw) = self.bound.ok_or("it goes nowhere")?;
-                    while !matches!(self.jobs.pop_front(), Some(Job::Walk(w, ..)) if w == what) {}
-                    self.jobs.push_front(Job::GoBest(what, to, yaw));
-                    return Ok(());
+                    return Err(Setback::NoLift.into());
                 }
                 self.stand(1.0, |_, _| ())?;
             }
@@ -1738,7 +1776,6 @@ impl Errand {
     /// Go somewhere by the way that takes the least time.
     fn go_by_the_best_way(&mut self, what: &'static str, to: Point3D, yaw: f64) -> Result<()> {
         let from = self.now.stance.position;
-        self.bound = Some((what, to, yaw));
         let lifts = match self.on_foot {
             true => &[],
             false => std::slice::from_ref(&self.lift),
@@ -2045,6 +2082,37 @@ impl Errand {
     pub fn run(&mut self) -> Result<()> {
         while self.go_on()? {}
         Ok(())
+    }
+}
+
+impl Performer<Fact> for Errand {
+    fn is_true(&mut self, fact: Fact) -> bool {
+        match fact {
+            Fact::Open => self.seen_door.as_ref().is_some_and(|d| d.turned > 1.4),
+            Fact::Held => self.seen_held.is_some() && !self.is_lost(),
+        }
+    }
+
+    fn go_on(&mut self, attempt: &Attempt) -> Progress {
+        let done = match attempt.begins {
+            true => self.begin(attempt).map(|()| true),
+            false => self.does_more(),
+        };
+        match done {
+            Ok(true) => Progress::Busy,
+            Ok(false) => Progress::Done,
+            Err(e) => {
+                self.why = e.downcast_ref::<Setback>().copied();
+                Progress::Failed(e.to_string())
+            }
+        }
+    }
+
+    fn describe(&self, fact: Fact) -> String {
+        match fact {
+            Fact::Open => "the door is not open".into(),
+            Fact::Held => Setback::Lost.to_string(),
+        }
     }
 }
 

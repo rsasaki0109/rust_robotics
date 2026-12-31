@@ -18,7 +18,7 @@
 //!
 //! | Module | Feature | Crate | Highlights |
 //! | --- | --- | --- | --- |
-//! | [`core`] / [`prelude`] | always | `rust_robotics_core` | `Point2D`, `Pose2D`, `Path2D`, `Obstacles`, error types, shared traits, SO(2)/SE(2)/SO(3)/SE(3) |
+//! | [`core`] / [`prelude`] | always | `rust_robotics_core` | `Point2D`, `Pose2D`, `Path2D`, `Obstacles`, error types, shared traits, steps with new tries (`core::routine`), SO(2)/SE(2)/SO(3)/SE(3) |
 //! | [`optimization`] | always | `rust_robotics_optimization` | Robust Gauss-Newton / Levenberg-Marquardt factor graphs, block-sparse solvers |
 //! | `planning` | `planning` | `rust_robotics_planning` | A\*, JPS, Theta\*, D\* Lite, RRT family, PRM, DWA, Hybrid A\*, Frenet, MAPF |
 //! | `localization` | `localization` | `rust_robotics_localization` | EKF, UKF, CKF, particle filter, MCL, histogram filter |

@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rust_robotics_manipulation::find`: finds boxes, buttons, handles and panels of known size in the points of a depth
   camera. `headless_dog_errand` and the Fetch tab look for button, door and box with it; the box can be moved.
   `still_there` tells from a later picture whether something is gone.
+- `rust_robotics_core::routine`: steps that are done one after the other, with what each needs and gives. If something
+  goes wrong, a `Routine` tries another way or goes back to the step that gives what is missing, and says what it tried
+  if it gives up. Without `std` too. `headless_arm_retry` shows it with an arm at a table.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
   `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.

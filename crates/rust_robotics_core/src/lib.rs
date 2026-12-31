@@ -15,6 +15,7 @@ pub mod error;
 pub mod experiments;
 pub mod lie;
 pub mod point_cloud_file;
+pub mod routine;
 pub mod traits;
 pub mod types;
 
