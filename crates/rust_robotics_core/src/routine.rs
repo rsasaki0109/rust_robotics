@@ -11,7 +11,9 @@
 //! - A fact that a step needs is not true any more: it goes back to the step
 //!   that gives it, however far that is, and on from there.
 //! - All ways of a step have failed: it goes back to where that got what it
-//!   needs, since that may have been wrong, such as the place of the box.
+//!   needs, since that may have been wrong, such as the place of the box, and
+//!   does that in the next of its ways.
+//! - A step that is done again otherwise begins with the way that it did last.
 //! - After too many new tries it gives up, and tells what it tried and why each
 //!   of these failed.
 //!
@@ -240,7 +242,10 @@ pub struct Routine<F> {
     steps: Vec<Step<F>>,
     most: usize,
     at: usize,
-    way: usize,
+    /// So many ways of this step failed since it began with it.
+    failures: usize,
+    /// The way that each step begins with.
+    first: Vec<usize>,
     /// Since when it does this step, if it has begun.
     since: Option<f64>,
     /// Whether to do it even if all that it gives seems to be true.
@@ -258,7 +263,8 @@ impl<F: Copy + PartialEq> Routine<F> {
         Self {
             most: 5,
             at: 0,
-            way: 0,
+            failures: 0,
+            first: steps.iter().map(|_| 0).collect(),
             since: None,
             anew: false,
             begun: steps.iter().map(|_| 0).collect(),
@@ -299,11 +305,8 @@ impl<F: Copy + PartialEq> Routine<F> {
             let to = self.giver(fact);
             if let (true, true, Some(to)) = (begins, self.anew, to) {
                 // Still on the way back, so this is not another failure.
-                let name = self.steps[to].name.clone();
-                if let Some(last) = self.setbacks.last_mut() {
-                    last.then = Some(name);
-                }
                 self.begin(to, true);
+                self.say_then();
                 return self.outcome;
             }
             return self.set_back(time, why, to);
@@ -367,7 +370,7 @@ impl<F: Copy + PartialEq> Routine<F> {
 
     fn attempt(&self, begins: bool) -> Attempt<'_> {
         let step = &self.steps[self.at];
-        let way = self.way % step.ways.len();
+        let way = self.way();
         let mends = self.setbacks.last().filter(|_| self.at <= self.failed);
         Attempt {
             step: &step.name,
@@ -390,8 +393,13 @@ impl<F: Copy + PartialEq> Routine<F> {
         }
     }
 
+    fn way(&self) -> usize {
+        (self.first[self.at] + self.failures) % self.steps[self.at].ways.len()
+    }
+
     fn begin(&mut self, at: usize, anew: bool) {
-        (self.at, self.way, self.since, self.anew) = (at, 0, None, anew);
+        self.first[self.at] = self.way();
+        (self.at, self.failures, self.since, self.anew) = (at, 0, None, anew);
     }
 
     /// The last step before this one that gives a fact.
@@ -417,14 +425,24 @@ impl<F: Copy + PartialEq> Routine<F> {
             let to = self.giver(fact);
             return self.set_back(time, why, to);
         }
-        if self.way + 1 < step.ways.len() * step.rounds {
-            let way = self.way + 1;
-            let outcome = self.set_back(time, why, Some(self.at));
-            self.way = way;
+        let failures = self.failures + 1;
+        if failures < step.ways.len() * step.rounds {
+            let (at, first) = (self.at, self.first[self.at]);
+            let outcome = self.set_back(time, why, Some(at));
+            (self.first[at], self.failures) = (first, failures);
+            self.say_then();
             return outcome;
         }
         let to = facts().filter_map(|fact| self.giver(fact)).max();
-        self.set_back(time, why, to)
+        let from = self.at;
+        let outcome = self.set_back(time, why, to);
+        if let (Some(to), Outcome::Busy) = (to, outcome) {
+            // Both in another way than the one that led here.
+            self.first[from] += 1;
+            self.first[to] += 1;
+            self.say_then();
+        }
+        outcome
     }
 
     /// Go on with that step, if there is one and it has not tried too often.
@@ -435,15 +453,26 @@ impl<F: Copy + PartialEq> Routine<F> {
         self.setbacks.push(Setback {
             time,
             step: step.name.clone(),
-            way: step.ways[self.way % step.ways.len()].clone(),
+            way: step.ways[self.way()].clone(),
             why,
-            then: to.map(|to| self.steps[to].name.clone()),
+            then: None,
         });
         match to {
-            Some(to) => self.begin(to, true),
+            Some(to) => {
+                self.begin(to, true);
+                self.say_then();
+            }
             None => self.outcome = Outcome::GaveUp,
         }
         self.outcome
+    }
+
+    /// What it goes on with after the last setback.
+    fn say_then(&mut self) {
+        let way = self.steps[self.at].ways[self.way()].clone();
+        if let (Some(last), Outcome::Busy) = (self.setbacks.last_mut(), self.outcome) {
+            last.then = Some(way);
+        }
     }
 }
 
@@ -576,7 +605,28 @@ mod tests {
         assert_eq!(robot.stopped, 1);
         assert_eq!(routine.setbacks()[0].why, "not done after 5 s");
         // What it held may have been the reason, as there is no other way.
-        assert_eq!(robot.did[2..4], ["carry", "take"]);
+        assert_eq!(robot.did[2..4], ["carry", "take from the side"]);
+    }
+
+    #[test]
+    fn begins_with_another_way_or_with_the_one_that_worked() {
+        let step = Step::new;
+        let mut routine = Routine::new([
+            step("look").or("look there").gives(Seen),
+            step("take").needs(Seen).gives(Held),
+            step("carry").keeps(Held),
+        ]);
+        let empty = || Progress::Failed("empty".to_string());
+        let mut robot = Robot::default();
+        // Nothing is in the first place, and what is from the other one falls down.
+        robot.planned.push_back(("take", empty(), vec![]));
+        robot
+            .planned
+            .push_back(("carry", Progress::Busy, vec![Held, Seen]));
+        while routine.go_on(&mut robot, 0.0) == Outcome::Busy {}
+        let did = "look, take, look there, take, carry, look there, take, carry";
+        assert_eq!(robot.did.join(", "), did);
+        assert_eq!(routine.setbacks().len(), 2);
     }
 
     #[test]

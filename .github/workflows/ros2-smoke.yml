@@ -86,7 +86,8 @@ jobs:
         sudo apt-get install -y --no-install-recommends \
           ros-jazzy-turtlebot3-bringup \
           ros-jazzy-turtlebot3-description \
-          ros-jazzy-turtlebot3-gazebo
+          ros-jazzy-turtlebot3-gazebo \
+          ros-jazzy-nav2-msgs
 
     # Pinned: safe_drive (SAFE_DRIVE_REF, and its main branch as of 2026-12-26)
     # imports `std::intrinsics::transmute`, which Rust 1.101 denies
@@ -147,6 +148,11 @@ jobs:
       run: |
         source /opt/ros/jazzy/setup.bash
         timeout 10m python3 ros2_nodes/launch/robot_check_test.py --robots 3
+
+    - name: Let routine.py fetch a box while things go wrong
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        ROS_DOMAIN_ID=70 timeout 5m python3 ros2_nodes/launch/routine_test.py
 
     - name: Let robot_check.py look over records of robots
       run: |
