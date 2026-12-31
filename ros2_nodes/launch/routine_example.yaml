@@ -11,6 +11,7 @@ steps:
     or:
       - {name: go to the other shelf, go_to: [6.8, 1.2, 0.0]}
     gives: at a shelf
+    within: 60                                    # Nav2 may try for minutes to get to a place that is taken
   - name: take a box
     needs: at a shelf
     do: {service: /take, type: std_srvs/srv/Trigger}

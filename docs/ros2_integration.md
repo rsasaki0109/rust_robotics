@@ -303,6 +303,53 @@ How well it does next to AMCL and SLAM Toolbox is [measured here](nav2_parity.md
 [`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room, carries
 the robot off and mends a map that is wrong, in three minutes; CI does so too. **Not tried on a real robot**, only on records of three.
 
+### Errands that go on by themselves
+
+For those who keep Nav2: [`routine.py`](../ros2_nodes/launch/routine.py) does several steps one after the other, and
+if one fails, or what it gave does not last, it tries another way or goes back to where that came from. There is
+nothing to build, and no behavior tree or program to write: a file says what each step needs and gives, and how to tell.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 ros2_nodes/launch/routine.py ros2_nodes/launch/routine_example.yaml --check   # mistakes in the file, no robot needed
+python3 ros2_nodes/launch/routine.py ros2_nodes/launch/routine_example.yaml           # once Nav2 is running
+```
+
+```yaml
+facts:
+  loaded: {topic: /load, field: data, is: true}
+  at a shelf: {near: [[6.8, 4.8], [6.8, 1.2]], within: 0.5}
+steps:
+  - name: go to the shelf
+    do: {go_to: [6.8, 4.8, 0.0]}
+    or: [{name: go to the other shelf, go_to: [6.8, 1.2, 0.0]}]
+    gives: at a shelf
+    within: 60
+  - name: take a box
+    needs: at a shelf
+    do: {service: /take, type: std_srvs/srv/Trigger}
+    gives: loaded
+  - name: bring it
+    keeps: loaded
+    do: {go_to: [1.2, 3.0, 3.14]}
+```
+
+From that follows: if the first shelf is empty or cannot be reached, it goes to the other one, and if the box falls off
+on the way, it stops Nav2 and fetches another. After 5 new tries (`tries`) it gives up and says what it tried, when, and
+why each failed, in words such as `no valid path` instead of Nav2's number 208. What goes on is said on
+`/routine/status` too, as JSON.
+
+- `go_to` is Nav2's `NavigateToPose`. Any other action, service or message works with its name and type; the beginning of
+  `routine.py` lists all that can be in a file.
+- Give `within` to steps that drive: Nav2 may try for minutes to reach a place that something stands on.
+- A fact is as good as what says it. One wrong value of a sensor counts as "lost". With `newer_than: SECONDS` a sensor
+  that has fallen silent is not believed any more.
+- It does not work out steps by itself, and does one at a time.
+
+How it does with the real Nav2 is [measured here](nav2_parity.md#errands-that-go-on-by-themselves).
+[`routine_test.py`](../ros2_nodes/launch/routine_test.py) lets things go wrong for a made-up robot in half a minute; CI
+does so too, and holds it against 200 cases of `rust_robotics_core::routine`, whose rules it has. **Not tried on a real robot, nor with a real MoveIt.**
+
 ### `path_planner_node`
 
 - **Role**: Global path planning with A*

@@ -6,8 +6,9 @@
 
 Before that, without ROS: the rules are the same as those of `rust_robotics_core::routine`,
 and mistakes in files are found. Then routine_example.yaml, each time in a ROS domain of its
-own: with nothing wrong, with an empty shelf, a way that is shut, a box that falls off, a load
-that is said late, no box anywhere, no server for the box, and told to stop on the way.
+own: with nothing wrong, with a Nav2 that takes no goals yet, an empty shelf, a way that is
+shut, a box that falls off, a load that is said late, no box anywhere, no server for the box,
+and told to stop on the way.
 """
 
 import argparse
@@ -29,8 +30,9 @@ SHELVES, HOME = [(6.8, 4.8), (6.8, 1.2)], (1.2, 3.0)
 # What has to be done, in this order, how it ends, and a word that has to be in the reason.
 CASES = {
     "none": ("shelf, box, bring", 0, ""),
+    "early": ("shelf, box, bring", 0, ""),
     "empty": ("shelf, box, other, box, bring", 0, ""),
-    "shut": ("shelf, other, box, bring", 0, ""),
+    "shut": ("shelf, other, box, bring", 0, "no valid path"),
     "falls": ("shelf, box, bring, shelf, box, bring", 0, ""),
     "late": ("shelf, box, bring", 0, ""),
     "nowhere": ("shelf, box, other, box, shelf, box, other, box", 1, "no box here"),
@@ -121,7 +123,7 @@ def world(case, folder):
     import rclpy
     from geometry_msgs.msg import TransformStamped
     from nav2_msgs.action import NavigateToPose
-    from rclpy.action import ActionServer, CancelResponse
+    from rclpy.action import ActionServer, CancelResponse, GoalResponse
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
@@ -131,7 +133,8 @@ def world(case, folder):
 
     rclpy.init()
     node = Node("world")
-    at, state = list(HOME), {"load": False, "until": 0.0, "fell": False, "cancelled": 0}
+    at, state = list(HOME), {"load": False, "until": 0.0, "fell": False, "cancelled": 0,
+                             "born": time.monotonic()}
     load, tf = node.create_publisher(Bool, "/load", 1), TransformBroadcaster(node)
 
     def tick():
@@ -174,6 +177,8 @@ def world(case, folder):
     group = ReentrantCallbackGroup()
     node.create_timer(0.05, tick, callback_group=group)
     server = ActionServer(node, NavigateToPose, "navigate_to_pose", drive, callback_group=group,
+                          goal_callback=lambda _: GoalResponse.REJECT if case == "early" and
+                          time.monotonic() < state["born"] + 5.0 else GoalResponse.ACCEPT,
                           cancel_callback=lambda _: CancelResponse.ACCEPT)
     if case != "no server":
         node.create_service(Trigger, "/take", take, callback_group=group)

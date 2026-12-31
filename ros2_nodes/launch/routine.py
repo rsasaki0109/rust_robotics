@@ -380,17 +380,20 @@ def fill(message, values, where):
 
 
 def reason(result):
-    """What an action says about its failure: Nav2 has numbers, whose names are with its servers."""
-    code, text = getattr(result, "error_code", 0), getattr(result, "error_msg", "")
-    if not code:
-        return text
-    try:
+    """What an action says about its failure. Nav2 passes on numbers whose names are with its other actions,
+    MoveIt has a message of its own for them."""
+    code = getattr(result, "error_code", 0)
+    text = getattr(result, "error_msg", "") or getattr(result, "error_string", "")
+    kinds = [type(result)]
+    if hasattr(code, "val"):
+        kinds, text, code = [type(code)], text or getattr(code, "message", ""), code.val
+    elif type(result).__module__.startswith("nav2_msgs"):
         from nav2_msgs import action
 
-        kinds = [getattr(action, n) for n in dir(action) if hasattr(getattr(action, n), "Result")]
-    except ImportError:
-        kinds = []
-    for kind in [type(result), *(k.Result for k in kinds)]:
+        kinds += [getattr(action, n).Result for n in dir(action) if hasattr(getattr(action, n), "Result")]
+    if not code:
+        return text
+    for kind in kinds:
         for name in dir(type(kind)):
             if name.isupper() and getattr(kind, name) == code:
                 return ": ".join(filter(None, [name.lower().replace("_", " "), text]))
@@ -400,7 +403,8 @@ def reason(result):
 class Doer:
     """Does the steps and tells about the facts, with ROS."""
 
-    PATIENCE = 10.0  # for a server to be there [s]
+    PATIENCE = 10.0  # for a server to be there and to take a goal: Nav2 turns all down until it is active [s]
+    AGAIN = 0.5  # until it asks once more [s]
     SETTLE = 1.0  # for what a step gives to be heard, after it is done [s]
 
     def __init__(self, node, steps, facts):
@@ -409,7 +413,7 @@ class Doer:
 
         self.node, self.steps, self.facts = node, steps, facts
         self.heard, self.listens, self.buffer = {}, {}, None
-        self.does, self.sent, self.goal, self.since = [], None, None, 0.0
+        self.does, self.sent, self.goal, self.since, self.wait_until = [], None, None, 0.0, 0.0
         self.got = self.ended = None
 
         def of_type(get, name, where):
@@ -555,7 +559,7 @@ class Doer:
         kind, client, what = self.does[attempt.step][attempt.way]
         if attempt.begins:
             self.sent = self.goal = self.got = None
-            self.since = self.now()
+            self.since = self.wait_until = self.now()
         if kind == "wait":
             return DONE if self.now() - self.since >= what else BUSY
         if kind == "say":
@@ -563,6 +567,8 @@ class Doer:
             return DONE
         name = client._action_name if kind == "action" else client.srv_name
         if self.sent is None:
+            if self.now() < self.wait_until:
+                return BUSY
             there = client.server_is_ready() if kind == "action" else client.service_is_ready()
             if there:
                 if hasattr(what, "pose") and hasattr(what.pose, "header"):
@@ -579,9 +585,13 @@ class Doer:
                 return "failed", f"{name} said no" + (f": {answer.message}" if getattr(answer, "message", "") else "")
             return DONE
         if self.goal is None:
-            self.goal = self.sent.result()
-            if not self.goal.accepted:
-                return "failed", f"{name} did not take the goal"
+            goal = self.sent.result()
+            if not goal.accepted:
+                if self.now() - self.since > self.PATIENCE:
+                    return "failed", f"{name} did not take the goal"
+                self.sent, self.wait_until = None, self.now() + self.AGAIN
+                return BUSY
+            self.goal = goal
             self.got = self.goal.get_result_async()
         if not self.got.done():
             return BUSY
