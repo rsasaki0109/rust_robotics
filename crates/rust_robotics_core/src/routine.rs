@@ -645,8 +645,10 @@ mod tests {
             Step::new("lift").needs(Held),
         ];
         let mut routine = Routine::new(steps);
-        let mut robot = Robot::default();
-        robot.planned = vec![("lift", failed(), vec![]); 3].into();
+        let mut robot = Robot {
+            planned: vec![("lift", failed(), vec![]); 3].into(),
+            ..Robot::default()
+        };
         while routine.go_on(&mut robot, 0.0) == Outcome::Busy {}
         let did = "look, take, lift, take otherwise, lift, look from there, take, lift, \
                    take otherwise, lift";
