@@ -20,6 +20,8 @@ use rust_robotics::navigation::NavigationStatus;
 
 /// Where the sign hangs, and how high above the ramp \[m\]: as in `scene.py`.
 const SIGN: (f64, f64) = (14.5, 0.42);
+/// Of the circle around the robot \[m\].
+const RADIUS: f64 = 0.3;
 /// Middles of the pallets with goods, as in `scene.py`: 1.2 m x 0.8 m, and whether
 /// they stand across.
 const PALLETS: [([f64; 3], bool); 6] = [
@@ -71,13 +73,16 @@ fn list(points: &[Point3D]) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let known = warehouse();
-    let config = TerrainConfig {
+    let mut config = TerrainConfig {
         ground: SurfaceConfig {
             robot_height: 0.5,
             ..Default::default()
         },
         ..Default::default()
     };
+    // A walking robot, 0.6 m long.
+    config.navigator.robot_radius = RADIUS;
+    config.ground.robot_radius = RADIUS;
     let needs = config.ground.robot_height;
     let mut navigator = TerrainNavigator::new(config, survey(&known, 360))?;
     let start = Point3D::new(23.3, 2.7, 0.0);

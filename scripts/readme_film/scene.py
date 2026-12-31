@@ -6,7 +6,7 @@ ASSETS has a folder for each material from ambientCG (CC0) that `make.py` names,
 `motion` writes. The drive, the ways, and the room below the sign are from there; the rest here
 is only looks. Needs `pip install bpy==5.3.1`.
 """
-import argparse, json, math, os, random, time
+import argparse, bisect, json, math, os, random, time
 
 import bpy
 from mathutils import Matrix, Vector
@@ -193,39 +193,53 @@ for x in (10,15,20):
         block((x-.6,y-.07,TOP-.98),(x+.6,y+.07,TOP-.9), STEEL,.005); block((x-.57,y-.05,TOP-.985),(x+.57,y+.05,TOP-.98), LAMP)
 for y in (3,9): block((2.2,y-.05,STOREY-.25),(3.4,y+.05,STOREY-.21), LAMP)
 
-# The robot: 0.4 m wide, 0.5 m high.
+# The robot: four legs, 0.6 m long, 0.3 m wide, 0.5 m high. `motion` works out where its body
+# goes; where it puts its feet is made up here, so that they stand still while they carry it.
+HIP, REACH, BONE, STAND = .2, .135, .185, .285   # where the legs begin, and how long and high they are
+FOOT = .022
+LEGS = [(sx,sy) for sx in (1,-1) for sy in (1,-1)]
 def robot():
     root = bpy.data.objects.new('robot', None); sc.collection.objects.link(root)
-    WHITE = plain('shell',(.78,.80,.82),.28,0,.6); DARK = plain('dark',(.02,.022,.026),.35,0,.3)
-    GLASS = plain('glass',(.01,.01,.012),.06,0,1); GLOW = plain('glow',(.03,.45,1),.3,glow=18); RUB = tex('Rubber004',.2,(.5,.5,.5),own=True)
+    WHITE = plain('shell',(.80,.81,.82),.3,0,.6); DARK = plain('dark',(.018,.02,.024),.38,.2,.3)
+    GLASS = plain('glass',(.008,.008,.01),.06,0,1); GLOW = plain('glow',(.03,.45,1),.3,glow=14); RUB = tex('Rubber004',.2,(.5,.5,.5),own=True)
     parts = []
-    def turned(profile, m, n=96):
-        v = [(r*math.cos(2*math.pi*k/n),r*math.sin(2*math.pi*k/n),h) for r,h in profile for k in range(n)]
-        f = [(i*n+k,i*n+(k+1)%n,(i+1)*n+(k+1)%n,(i+1)*n+k) for i in range(len(profile)-1) for k in range(n)]
-        f += [tuple(range(n-1,-1,-1)), tuple((len(profile)-1)*n+k for k in range(n))]
-        o = mesh('turned', v, f, m, 0, True); o.modifiers.new('e','EDGE_SPLIT').split_angle = .6; parts.append(o); return o
-    turned([(.175,.045),(.195,.06),(.2,.09),(.2,.135)], DARK)
-    turned([(.196,.135),(.196,.149)], GLOW)
-    turned([(.2,.149),(.2,.30),(.197,.325),(.188,.345),(.172,.357),(.15,.36)], WHITE)
-    turned([(.12,.36),(.12,.372),(.062,.376),(.06,.40)], DARK)
-    turned([(.056,.40),(.058,.404),(.058,.452),(.056,.456)], GLASS)
-    turned([(.06,.456),(.06,.475),(.052,.486),(.03,.49)], DARK)
-    # Front window with cameras.
-    def arc(r, a0, a1, z0, z1, m, n=30):
-        v = []; 
-        for q in range(n+1):
-            a = a0+(a1-a0)*q/n; v += [(r*math.cos(a),r*math.sin(a),z0),(r*math.cos(a),r*math.sin(a),z1)]
-        o = mesh('arc', v, [(2*q,2*q+2,2*q+3,2*q+1) for q in range(n)], m, 0, True); parts.append(o)
-    arc(.2025,-.62,.62,.225,.305,GLASS); arc(.2025,math.pi-.45,math.pi+.45,.2,.3,DARK)
-    for a in (-.25,.25):
-        c = Vector((.2045*math.cos(a),.2045*math.sin(a),.265)); parts.append(rod(c, c*1.0+Vector((.006*math.cos(a),.006*math.sin(a),0)), .017, plain('lens',(.02,.03,.06),.05,.4,1)))
+    def turned(profile, m, squash=1.0, n=48):
+        """Round a line down from its beginning: (radius, how far down)."""
+        v = [(r*math.cos(2*math.pi*k/n),squash*r*math.sin(2*math.pi*k/n),-h) for r,h in profile for k in range(n)]
+        f = [(i*n+(k+1)%n,i*n+k,(i+1)*n+k,(i+1)*n+(k+1)%n) for i in range(len(profile)-1) for k in range(n)]
+        f += [tuple(range(n)), tuple(reversed([(len(profile)-1)*n+k for k in range(n)]))]
+        o = mesh('turned', v, f, m, 0, True); o.modifiers.new('e','EDGE_SPLIT').split_angle = .7; return o
+    def hull(a, b, m, bevel):
+        o = block(a, b, m, bevel); o.modifiers['b'].segments = 6; o.data.polygons.foreach_set('use_smooth',[True]*len(o.data.polygons)); parts.append(o); return o
+    def across(x, y0, y1, z, r, m):
+        o = rod((x,y0,z),(x,y1,z),r,m,48); e = o.modifiers.new('b','BEVEL'); e.width = .006; e.segments = 3; return o
+    z = STAND
+    hull((-.235,-.082,z-.045),(.235,.082,z+.05), DARK, .03)
+    hull((-.215,-.088,z+.0),(.2,.088,z+.068), WHITE, .028)
+    for s in (-1,1): hull((-.15,s*.0885-.0012,z+.014),(.15,s*.0885+.0012,z+.02), GLOW, .001)
+    hull((-.12,-.05,z+.062),(.06,.05,z+.076), DARK, .006)
+    # The head: a dark window with cameras, and a ring of light.
+    hull((.19,-.066,z-.022),(.285,.066,z+.062), WHITE, .026)
+    hull((.268,-.052,z-.008),(.29,.052,z+.048), GLASS, .012)
     for s in (-1,1):
-        w = rod((0,s*.155,.075),(0,s*.192,.075),.075,RUB,48); w.modifiers.new('b','BEVEL').width = .006; parts.append(w)
-        parts.append(rod((0,s*.19,.075),(0,s*.196,.075),.035,STEEL,24))
-        parts.append(rod((s*.13,-.02,.03),(s*.13,.02,.03),.03,RUB,24))
+        parts.append(rod((.285,s*.028,z+.026),(.2925,s*.028,z+.026),.0115,plain('lens',(.02,.03,.06),.05,.4,1)))
+    hull((.2895,-.022,z+.001),(.2915,.022,z+.005), GLOW, .0008)
+    # The lidar on its mast.
+    for r, h0, h1, m in ((.036,z+.07,z+.088,DARK),(.05,z+.088,z+.098,DARK),(.046,z+.098,z+.15,GLASS),(.05,z+.15,z+.17,DARK),(.0465,z+.1,z+.103,GLOW)):
+        o = rod((.1,0,h0),(.1,0,h1),r,m,64); parts.append(o)
+    legs = []
+    for sx, sy in LEGS:
+        o = across(sx*HIP, sy*.078, sy*.112, z, .046, DARK); parts.append(o)
+        # The thigh hangs from its hip, the shank from its knee.
+        thigh = turned([(.020,-.040),(.036,-.030),(.044,-.012),(.045,.01),(.038,.05),(.030,.11),(.026,.155),(.025,.185),(.018,.206)], WHITE, .62)
+        for a in (across(0,-.034,.034,0,.034,DARK), across(0,-.024,.024,-BONE,.021,DARK)): a.parent = thigh
+        shank = turned([(.012,-.014),(.018,-.004),(.0185,.012),(.014,.06),(.011,.12),(.0105,BONE-FOOT)], DARK, .8)
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=FOOT, segments=32, ring_count=16, location=(0,0,-BONE)); ball = bpy.context.object
+        ball.data.materials.append(RUB); ball.data.polygons.foreach_set('use_smooth',[True]*len(ball.data.polygons)); ball.parent = shank
+        legs.append((thigh, shank))
     for o in parts: o.parent = root
-    return root
-ROBOT = robot()
+    return root, legs
+ROBOT, PARTS = robot()
 
 # The way that it follows, on the ground.
 WAY = plain('way',(.02,.35,1),.4,glow=3.2); RED = plain('red',(1,.03,.015),.4,glow=5)
@@ -246,11 +260,59 @@ def at(t):
     k = max(0, min(len(STEPS)-2, int(t/DT))); q = min(1, max(0, t/DT-k)); a, b = STEPS[k], STEPS[k+1]
     turn = (b[4]-a[4]+math.pi) % (2*math.pi) - math.pi
     return Vector([a[i]+q*(b[i]-a[i]) for i in (1,2,3)]), a[4]+q*turn, k
-def place(t, wide=1):
-    p, yaw, k = at(t)
-    n = Vector((FALL,0,1)).normalized() if EDGE < p.x < EDGE+RAMP and p.z > .01 else Vector((0,0,1))
-    x = Vector((math.cos(yaw),math.sin(yaw),0)); x = (x-n*x.dot(n)).normalized(); y = n.cross(x)
+def ground(x, y, z):
+    """Under the robot's feet while its body is about at height z."""
+    if EDGE < x < EDGE+RAMP and (.8 < y < 3.2 or 8.8 < y < 11.2): return ramp_z(x)
+    return STOREY if x <= EDGE and z > 1.2 else 0.0
+def body(t):
+    """Middle on the ground, and axes: as steep as the ground from the front to the hind feet."""
+    p, yaw, _ = at(t); c, s = math.cos(yaw), math.sin(yaw)
+    f, h = (ground(p.x+q*HIP*c, p.y+q*HIP*s, p.z) for q in (1,-1))
+    x = Vector((2*HIP*c,2*HIP*s,f-h)).normalized(); y = Vector((-s,c,0)); return Vector((p.x,p.y,(f+h)/2)), x, y, x.cross(y)
+# A trot: two feet across from each other carry it, the others swing. A round of that for every so
+# many metres that the feet go, whether ahead or in a turn.
+ROUND, CARRY, LIFT = .44, .54, .065
+def under(t, leg):
+    p, x, y, _ = body(t); q = p+x*(LEGS[leg][0]*(HIP+.01))+y*(LEGS[leg][1]*REACH); q.z = ground(q.x,q.y,p.z); return q
+BEATS = [0.0]
+for k in range(len(STEPS)-1):
+    BEATS.append(BEATS[-1]+max((under((k+1)*DT,n)-under(k*DT,n)).length for n in range(4))/ROUND)
+def beat(t): k = max(0,min(len(BEATS)-2,int(t/DT))); return BEATS[k]+min(1,max(0,t/DT-k))*(BEATS[k+1]-BEATS[k])
+def when(b):
+    k = max(1,min(len(BEATS)-1,bisect.bisect_left(BEATS,b))); a, c = BEATS[k-1], BEATS[k]
+    return DT*(k-1+(min(1,max(0,(b-a)/(c-a))) if c > a else 0))
+def feet(t):
+    brisk = min(1,(beat(t+.25)-beat(t-.25))/.25); out = []
+    for n, (sx,sy) in enumerate(LEGS):
+        b = beat(t)+(0 if sx == sy else .5); whole = math.floor(b); q = b-whole; off = b-beat(t)
+        stands = lambda i: under(when(i+CARRY/2-off), n)   # below the hip when half its time there is over
+        p = stands(whole)
+        if q > CARRY:
+            q = (q-CARRY)/(1-CARRY); p = p.lerp(stands(whole+1), q*q*(3-2*q)); p.z = max(p.z,ground(p.x,p.y,at(t)[0].z))+LIFT*brisk*math.sin(math.pi*q)
+        out.append(p)
+    return out
+def far_feet(t, film):
+    """Seen from far away and much faster than it is: only the look of a trot."""
+    p, x, y, _ = body(t); out = []
+    for n, (sx,sy) in enumerate(LEGS):
+        q = (2.4*film+(0 if sx == sy else .5))%1; f = under(t,n)
+        if q < CARRY: f = f+x*(.11-.22*q/CARRY)
+        else: q = (q-CARRY)/(1-CARRY); f = f+x*(.22*q-.11)+Vector((0,0,LIFT*math.sin(math.pi*q)))
+        out.append(f)
+    return out
+def hang(o, a, b, side):
+    """Put a limb there: from a to b, with its axle along `side`."""
+    down = (a-b).normalized(); x = side.cross(down).normalized(); y = down.cross(x)
+    o.matrix_world = Matrix.Translation(a) @ Matrix((x,y,down)).transposed().to_4x4()
+def place(t, wide=1, film=None):
+    p, x, y, n = body(t); k = at(t)[2]
+    p = p+n*.006*math.sin(4*math.pi*beat(t))
     ROBOT.matrix_world = Matrix.Translation(p) @ Matrix((x,y,n)).transposed().to_4x4()
+    for (sx,sy), foot, (thigh, shank) in zip(LEGS, feet(t) if film is None else far_feet(t,film), PARTS):
+        hip = p+x*(sx*HIP)+y*(sy*REACH)+n*STAND; foot = foot+Vector((0,0,FOOT)); d = foot-hip
+        long = min(d.length,1.995*BONE); d.normalize()
+        back = (-x-d*(-x).dot(d)).normalized(); knee = hip+d*long/2+back*math.sqrt(BONE**2-long**2/4)
+        hang(thigh, hip, knee, y); hang(shank, knee, hip+d*long, y)
     points = [w for s, w in WAYS if s <= k][-1]
     near = min(range(len(points)), key=lambda i: (points[i]-p).length)
     left = points[near+3:]
@@ -276,18 +338,18 @@ BACK = MOTION['ways'][1]['step']*DT   # when it turns back
 END = STEPS[-1][0]
 def ease(q): q = min(1, max(0, q)); return q*q*(3-2*q)
 # Seconds of film, the time of the drive from and to, and the camera: where, at what, lens.
-def climb(q, p): return p+Vector((2.15,.62,.72)), p+Vector((-4.2,.62,.72)), 23
-def stopped(q, p): return Vector((17.0-.12*q,2.85,1.52)), Vector((14.55,1.98,1.36)), 21
+def climb(q, p): return p+Vector((1.6-.15*q,.5,.52)), p+Vector((-4.2,.22,.4)), 22
+def stopped(q, p): return Vector((17.4-.12*q,2.8,1.42)), Vector((14.55,1.9,1.2)), 22
 def round_(q, p):
     e = ease(q); return Vector((24.4,11.55,5.6)), Vector((17.3-.9*e,5.2+.8*e,-.6+1.0*e)), 15.5
 def there(q, p): return Vector((5.45,7.35+.12*q,STOREY+.78)), Vector((10,8.15,STOREY-.12)), 18
-SHOTS = [(3.6,8.0,15.6,climb),(3.4,19.0,BACK+1.2,stopped),(4.4,BACK+1.2,END-9,round_),(2.4,END-7.2,END,there)]
+SHOTS = [(3.6,9.4,15.6,climb),(3.4,20.2,BACK+1.0,stopped),(4.4,BACK+1.0,END-9,round_),(2.6,END-6.2,END,there)]
 def frame(k):
     t = k/FPS
     for long, a, b, view in SHOTS:
         if t < long-1e-6: break
         t -= long
-    q = t/long; p = place(a+q*(b-a), 2 if view is round_ else 1); eye, to, lens = view(q, p)
+    q = t/long; p = place(a+q*(b-a), 2 if view is round_ else 1, k/FPS if view is round_ else None); eye, to, lens = view(q, p)
     for o in GAUGE: o.hide_render = view is not stopped or q < .12
     co.location = eye; co.rotation_euler = (to-eye).to_track_quat('-Z','Y').to_euler(); cam.lens = lens
     cam.dof.use_dof = view in (climb, stopped, there); cam.dof.aperture_fstop = 4; cam.dof.focus_distance = (p-eye).length

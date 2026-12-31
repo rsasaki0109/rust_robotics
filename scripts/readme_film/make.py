@@ -75,7 +75,7 @@ def captions(folder, out, motion):
     white, soft, red = (255, 255, 255), (205, 214, 224), (255, 128, 112)
     big, small, tiny = font("SemiBold", 33), font("Medium", 19), font("Medium", 14)
     says = [
-        [("Two ramps lead upstairs. It takes the nearer one.", big, white, 462)],
+        [("Two ramps go up. It takes the nearer one.", big, white, 34)],
         [
             (f"{room:.2f} m of room. The robot needs {needs:.2f} m.", big, red, 436),
             ("A sign hangs there that is not on its map.", small, soft, 484),
