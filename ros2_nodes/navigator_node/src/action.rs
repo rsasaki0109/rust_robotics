@@ -26,6 +26,7 @@ use safe_drive::{
 };
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     ffi::{c_void, CStr},
     ptr,
     rc::Rc,
@@ -64,6 +65,34 @@ impl From<NoWayKind> for Fault {
             NoWayKind::GoalBlocked => Self::GoalBlocked,
             _ => Self::NoWay,
         }
+    }
+}
+
+/// What to do about places that the robot cannot get to, by the map and the zones, and that is
+/// known before it sets off.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Unreachable {
+    /// Waypoints are left out, unless the robot is to stop at the first that fails. Through poses it
+    /// does not set off.
+    #[default]
+    LikeNav2,
+    /// It does not set off.
+    Refuse,
+    /// It goes to the others.
+    Skip,
+    /// Nobody asks before. It sets off and finds out.
+    Try,
+}
+
+impl Unreachable {
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "" => Self::LikeNav2,
+            "refuse" => Self::Refuse,
+            "skip" => Self::Skip,
+            "try" => Self::Try,
+            _ => return None,
+        })
     }
 }
 
@@ -678,6 +707,13 @@ struct Job {
     index: usize,
     rounds: u32,
     missed: Vec<(u32, Place, u16)>,
+    /// Which places are still to be looked at before it sets off, the next one last, and where the
+    /// way to the one before ended.
+    unseen: Vec<usize>,
+    from: Option<Pose2D>,
+    judged: bool,
+    /// Those that cannot be reached, and why.
+    shut: BTreeMap<usize, (Fault, String)>,
     /// For those who read: why each was missed.
     why: Vec<String>,
     /// How many it still had to go to.
@@ -707,6 +743,10 @@ impl Job {
             index: index as usize,
             rounds,
             missed: Vec::new(),
+            unseen: Vec::new(),
+            from: None,
+            judged: true,
+            shut: BTreeMap::new(),
             why: Vec::new(),
             left: 0,
             due: Some(f64::NEG_INFINITY),
@@ -720,6 +760,34 @@ impl Job {
 
     fn is_waypoints(&self) -> bool {
         matches!(self.asker, Asker::Waypoints(_))
+    }
+
+    /// All places are to be looked at, as from where the robot is, in the order that it goes.
+    fn look_again(&mut self) {
+        let (first, all) = match self.is_waypoints() {
+            true => (self.index, self.places.len()),
+            false => (0, self.places.len()),
+        };
+        let again = 0..if self.rounds > 0 { first.min(all) } else { 0 };
+        self.unseen = (first..all).chain(again).rev().collect();
+        self.from = None;
+        self.judged = false;
+        self.shut.clear();
+    }
+
+    /// A waypoint is given up.
+    fn miss(&mut self, fault: Fault, why: &str) {
+        let Some(place) = self.places.get(self.index).cloned() else {
+            return;
+        };
+        let code = self.asker.code(fault);
+        self.missed.push((self.index as u32, place, code));
+        let first = why.lines().next().unwrap_or("");
+        let said = format!("waypoint {} was not reached: {first}", self.index + 1);
+        // Going round for ever it may fail for ever.
+        if self.why.len() < 20 {
+            self.why.push(said);
+        }
     }
 }
 
@@ -735,13 +803,15 @@ pub struct Actions {
     /// cannot be reached.
     pause: f64,
     stop_on_failure: bool,
+    unreachable: Unreachable,
 }
 
 impl Actions {
-    pub fn new(pause: f64, stop_on_failure: bool) -> Self {
+    pub fn new(pause: f64, stop_on_failure: bool, unreachable: Unreachable) -> Self {
         Self {
             pause,
             stop_on_failure,
+            unreachable,
             ..Self::default()
         }
     }
@@ -758,7 +828,123 @@ impl Actions {
             self.replaced()?;
         }
         self.active = Some(last);
+        self.map_changed();
         Ok(true)
+    }
+
+    /// What was said about the places holds no longer.
+    pub fn map_changed(&mut self) {
+        if let Some(job) = self.active.as_mut() {
+            // Through poses the robot is not stopped once it is on its way.
+            if self.unreachable != Unreachable::Try && (job.is_waypoints() || job.due.is_some()) {
+                job.look_again();
+            }
+        }
+    }
+
+    /// Whether nobody asks before the robot sets off.
+    pub fn just_tries(&self) -> bool {
+        self.unreachable == Unreachable::Try
+    }
+
+    /// Before the robot sets off: whether this can be reached from there, or from where it is.
+    pub fn to_look_at(&self) -> Option<(Option<Pose2D>, Place)> {
+        let job = self.active.as_ref().filter(|job| job.due.is_some())?;
+        let next = *job.unseen.last()?;
+        let mut place = job.places.get(next)?.clone();
+        if !job.is_waypoints() && next + 1 < job.places.len() {
+            // It only passes.
+            place.goal.yaw = None;
+        }
+        Some((job.from, place))
+    }
+
+    /// What it is called, for those who read.
+    pub fn looks_at(&self) -> String {
+        let job = self.active.as_ref();
+        let next = job.and_then(|job| Some((job, job.unseen.last()? + 1)));
+        next.map_or(String::new(), |(job, k)| match job.places.len() {
+            1 => "the goal".to_string(),
+            all if job.is_waypoints() => format!("waypoint {k} of {all}"),
+            all => format!("pose {k} of {all}"),
+        })
+    }
+
+    /// The answer to that: where the way ends, nothing if that is not sure, or why there is none.
+    pub fn looked(&mut self, found: Result<Option<Pose2D>, (Fault, String)>) {
+        let Some(job) = &mut self.active else {
+            return;
+        };
+        let Some(place) = job.unseen.pop() else {
+            return;
+        };
+        match found {
+            Ok(end) => job.from = end.or(job.from),
+            Err(no) => {
+                job.shut.insert(place, no);
+            }
+        }
+    }
+
+    /// Nothing can be said about any, as if the robot itself is stuck.
+    pub fn cannot_look(&mut self) {
+        if let Some(job) = &mut self.active {
+            job.unseen.clear();
+        }
+    }
+
+    /// Once all were looked at: what follows from it, for those who read.
+    pub fn judge(&mut self) -> Result<Option<String>, DynError> {
+        let Some(job) = &mut self.active else {
+            return Ok(None);
+        };
+        if job.due.is_none() || !job.unseen.is_empty() || job.judged {
+            return Ok(None);
+        }
+        job.judged = true;
+        if job.shut.is_empty() {
+            job.why
+                .truncate(if job.is_waypoints() { usize::MAX } else { 0 });
+            return Ok(None);
+        }
+        let (waypoints, all) = (job.is_waypoints(), job.places.len());
+        let what = if waypoints { "waypoint" } else { "pose" };
+        let said = job.shut.iter().map(|(k, (_, why))| match all {
+            1 => why.clone(),
+            _ => format!("{what} {} of {all} cannot be reached: {why}", k + 1),
+        });
+        let said = said.collect::<Vec<_>>().join("\n");
+        let refuse = match self.unreachable {
+            Unreachable::Skip => false,
+            Unreachable::LikeNav2 => !waypoints || self.stop_on_failure,
+            _ => true,
+        };
+        if refuse || (!waypoints && job.shut.len() == all) {
+            let first = job.shut.values().next();
+            let code = first.map_or(0, |(fault, _)| job.asker.code(*fault));
+            if waypoints {
+                let places = &job.places;
+                let missed = job.shut.iter().filter_map(|(&k, (fault, _))| {
+                    let place = places.get(k)?.clone();
+                    Some((k as u32, place, job.asker.code(*fault)))
+                });
+                job.missed.extend(missed);
+            }
+            self.end(GoalStatus::Aborted, code, &said)?;
+            return Ok(Some(format!("The robot does not set off.\n{said}")));
+        }
+        if waypoints {
+            if job.shut.contains_key(&job.index) {
+                self.pass_over()?;
+            }
+        } else {
+            let left_out = job.shut.iter().map(|(k, (_, why))| {
+                let first = why.lines().next().unwrap_or("");
+                format!("pose {} was left out: {first}", k + 1)
+            });
+            job.why = left_out.collect();
+        }
+        Ok(Some(format!("The robot goes to the others.\n{said}")))
     }
 
     /// What somebody wants to know.
@@ -816,15 +1002,24 @@ impl Actions {
         if let Some(other) = &job.other {
             return Some(other.clone());
         }
+        let all = job.places.iter().enumerate();
         Some(Errand::Places(match job.is_waypoints() {
             true => job.places.get(job.index).cloned().into_iter().collect(),
-            false => job.places.clone(),
+            false => all
+                .filter(|(k, _)| !job.shut.contains_key(k))
+                .map(|(_, p)| p.clone())
+                .collect(),
         }))
     }
 
     /// Somebody has given the robot another goal.
     pub fn replaced(&mut self) -> Result<(), DynError> {
         self.end(GoalStatus::Aborted, 0, "another goal came")
+    }
+
+    /// Whether somebody waits for an end.
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
     }
 
     /// Whether the robot is on its way for somebody.
@@ -845,7 +1040,10 @@ impl Actions {
     pub fn reached(&mut self, time: f64) -> Result<(), DynError> {
         match &self.active {
             Some(job) if job.is_waypoints() => self.next(time + self.pause),
-            _ => self.end(GoalStatus::Succeeded, 0, ""),
+            job => {
+                let why = job.as_ref().map(|job| job.why.join("\n"));
+                self.end(GoalStatus::Succeeded, 0, &why.unwrap_or_default())
+            }
         }
     }
 
@@ -855,22 +1053,16 @@ impl Actions {
             return Ok(());
         };
         let code = job.asker.code(fault);
-        let place = job.places.get(job.index);
-        let Some(place) = place.filter(|_| job.is_waypoints()) else {
+        if !job.is_waypoints() || job.index >= job.places.len() {
             let (all, left) = (job.places.len(), job.left);
-            let which = match left > 0 && all > 1 {
-                true => format!("on the way to pose {} of {all}: ", all + 1 - left.min(all)),
-                false => String::new(),
-            };
+            let open = (0..all).rev().filter(|k| !job.shut.contains_key(k));
+            let on_way_to = open.take(left).last().filter(|_| all > 1);
+            let which = on_way_to.map_or(String::new(), |k| {
+                format!("on the way to pose {} of {all}: ", k + 1)
+            });
             return self.end(GoalStatus::Aborted, code, &(which + why));
-        };
-        job.missed.push((job.index as u32, place.clone(), code));
-        let first = why.lines().next().unwrap_or("");
-        let said = format!("waypoint {} was not reached: {first}", job.index + 1);
-        // Going round for ever it may fail for ever.
-        if job.why.len() < 20 {
-            job.why.push(said);
         }
+        job.miss(fault, why);
         if self.stop_on_failure {
             let why = job.why.join("\n");
             return self.end(GoalStatus::Aborted, code, &why);
@@ -885,7 +1077,8 @@ impl Actions {
         };
         job.index += 1;
         if job.index >= job.places.len() {
-            if job.rounds == 0 {
+            // Nor does anything come of going round if there is nowhere to go.
+            if job.rounds == 0 || job.shut.len() == job.places.len() {
                 // As with Nav2, it succeeds also if some were missed.
                 let why = job.why.join("\n");
                 return self.end(GoalStatus::Succeeded, 0, &why);
@@ -894,7 +1087,22 @@ impl Actions {
             job.index = 0;
         }
         job.due = Some(due);
+        if job.shut.contains_key(&job.index) {
+            return self.pass_over();
+        }
         Ok(())
+    }
+
+    /// Leaves out a waypoint that cannot be reached.
+    fn pass_over(&mut self) -> Result<(), DynError> {
+        let Some(job) = &mut self.active else {
+            return Ok(());
+        };
+        let due = job.due.unwrap_or(f64::NEG_INFINITY);
+        if let Some((fault, why)) = job.shut.get(&job.index).cloned() {
+            job.miss(fault, &why);
+        }
+        self.next(due)
     }
 
     /// Ends also those that were taken, but not begun.

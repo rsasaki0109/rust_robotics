@@ -84,6 +84,9 @@ pub struct NoWay {
     pub between: Option<(Pose2D, Goal)>,
     /// What is in the way, and what would help. It may be empty.
     pub explanation: Explanation,
+    /// By the map and the zones alone there is none either, so that waiting or going to look does
+    /// not help. Otherwise something that was seen is in the way, and may be gone by then.
+    pub for_good: bool,
 }
 
 impl fmt::Display for NoWay {
@@ -218,6 +221,34 @@ fn dense(path: &[Pose2D]) -> Vec<Pose2D> {
     poses
 }
 
+/// See [`Navigator::unreachable`]. `way` finds one; on a map of tiles only from near the robot.
+pub(super) fn unreachable_by(
+    from: Option<Pose2D>,
+    goals: &[Goal],
+    in_parts: bool,
+    mut way: impl FnMut(Option<Pose2D>, Goal) -> Result<Vec<Pose2D>, NoWay>,
+) -> Vec<NoWay> {
+    let (mut at, mut none, mut gone) = (from, Vec::new(), false);
+    for (k, goal) in goals.iter().enumerate() {
+        match way(at, *goal) {
+            Ok(poses) if !in_parts => {
+                at = poses.last().copied().or(at);
+                gone = true;
+            }
+            Ok(_) => {}
+            Err(no) => {
+                use NoWayKind::{NoPose, StartBlocked, StartOffMap};
+                let stuck = !gone && matches!(no.kind, NoPose | StartBlocked | StartOffMap);
+                none.push(NoWay { goal: k, ..no });
+                if stuck {
+                    break;
+                }
+            }
+        }
+    }
+    none
+}
+
 impl Navigator {
     /// The way from `from`, or from where the robot is, through `goals`. Nothing moves, and what the
     /// robot is doing goes on. It takes the map, the zones and what was seen into account, which
@@ -233,6 +264,7 @@ impl Navigator {
             explanation: Explanation {
                 problems: Vec::new(),
             },
+            for_good: kind == NoWayKind::GoalOffMap,
         };
         self.look_around(from);
         if goals.is_empty() {
@@ -272,8 +304,11 @@ impl Navigator {
                 } else {
                     NoWayKind::Shut
                 };
+                let for_good =
+                    kind != NoWayKind::StartBlocked && self.is_shut_for_good(start, *goal);
                 return Err(NoWay {
                     explanation,
+                    for_good,
                     ..why(kind)
                 });
             };
@@ -283,6 +318,29 @@ impl Navigator {
             way.extend(&poses[again..]);
         }
         Ok(way)
+    }
+
+    /// Where the way to `goal` ends, or `None` if there is none. Without saying why this takes a few
+    /// milliseconds on a map of a hall, and [`way`](Self::way) a quarter of a second: for a robot
+    /// that is driving.
+    pub fn end_of_way(&mut self, from: Option<Pose2D>, goal: Goal) -> Option<Pose2D> {
+        self.look_around(from);
+        let start = from.or(self.pose).filter(is_finite)?;
+        let on_map = self.global.costmap().cost_at_world(start.x, start.y);
+        on_map.filter(|_| self.is_on_map(&goal))?;
+        self.leg(start, goal)?.last().copied()
+    }
+
+    /// Which of `goals` cannot be reached, each from the one before that can, to find that out before
+    /// the robot sets off and not half way round. [`set_goals`](Self::set_goals) does not ask: it
+    /// drives to one after the other and gives up at the first that it cannot reach. What to do is
+    /// up to you; [`for_good`](NoWay::for_good) tells those that are not worth a try.
+    ///
+    /// Otherwise it is as [`way`](Self::way), with about the same time for each goal. If the robot
+    /// itself is stuck, or nobody knows where it is, that is the only answer.
+    pub fn unreachable(&mut self, from: Option<Pose2D>, goals: &[Goal]) -> Vec<NoWay> {
+        let in_parts = self.large.is_some();
+        unreachable_by(from, goals, in_parts, |from, goal| self.way(from, &[goal]))
     }
 
     /// Enter what was seen last into the costmap.

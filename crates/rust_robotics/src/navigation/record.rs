@@ -113,6 +113,18 @@ impl<W: Write> Recorder<W> {
         self.navigator.way(from, goals)
     }
 
+    /// See [`Navigator::end_of_way`].
+    pub fn end_of_way(&mut self, from: Option<Pose2D>, goal: Goal) -> Option<Pose2D> {
+        self.write(&Event::Way(from, vec![goal]));
+        self.navigator.end_of_way(from, goal)
+    }
+
+    /// See [`Navigator::unreachable`].
+    pub fn unreachable(&mut self, from: Option<Pose2D>, goals: &[Goal]) -> Vec<NoWay> {
+        let in_parts = self.navigator.large.is_some();
+        super::orders::unreachable_by(from, goals, in_parts, |from, goal| self.way(from, &[goal]))
+    }
+
     /// See [`Navigator::smoothed`].
     pub fn smoothed(&mut self, path: &[Pose2D]) -> RoboticsResult<Vec<Pose2D>> {
         self.write(&Event::Smoothed(path.to_vec()));

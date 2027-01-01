@@ -144,6 +144,9 @@ glass. Along a corridor it can check the turning only, and says so.
   - `/navigate_to_pose`
   - `/navigate_through_poses`: all but the last are passed within 0.5 m along the way, without a stop and in any heading
   - `/follow_waypoints`: stops at each, in its heading. One that cannot be reached is left out and comes back in `missed_waypoints`
+  - **Before it sets off** to a goal, through poses or to waypoints, the node looks whether the map and the zones leave a way to each.
+    If not, [it says at once which and why](nav2_parity.md#places-that-cannot-be-reached), in `error_msg` and on
+    `/navigation_explanation`. Where something that is not on the map is in the way, it goes to see, as that may be gone by then
   - `/follow_path`: along this path and no other, to the heading of its last pose. If it is closed the robot does not look for another
     way, but says where. Orientations on the way matter only for a robot with a `NAVIGATOR_FOOTPRINT`, which goes backwards where they
     look against the way, unless they are all left as they are
@@ -170,6 +173,9 @@ glass. Along a corridor it can check the turning only, and says so.
     and the services are there only if it ends like this
   - `NAVIGATOR_WAYPOINT_PAUSE` (0): seconds to stand at each waypoint. This and `stop_on_failure` are also taken from the
     `waypoint_follower` of the file below
+  - `NAVIGATOR_UNREACHABLE`: what to do about poses and waypoints that cannot be reached by the map. `refuse`: not set off.
+    `skip`: go to the others. `try`: do not ask before, set off and find out. Not set, as Nav2 ends: waypoints are left out, unless
+    `stop_on_failure` is set, and through poses the robot does not set off. A single goal is refused but for `try`
   - `NAVIGATOR_TELEOP_TOPIC` (`/cmd_vel_teleop`), also taken from the file below, and `NAVIGATOR_TELEOP_TIMEOUT` (0.5): for so many
     seconds the last from the stick is good
   - `NAVIGATOR_NAV2_PARAMS`: the `nav2_params.yaml` of the robot. Shape, limits, tolerances, zones

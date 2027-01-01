@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use action::{left_of, Actions, Errand, Fault, Place, Progress, Way};
+use action::{left_of, Actions, Errand, Fault, Place, Progress, Unreachable, Way};
 use localizer::{compose, Localizer, Odometry};
 use mount::{Frames, Mount};
 use recall::Recall;
@@ -37,6 +37,7 @@ use rust_robotics::navigation::{
     by_hand::{ByHand, Hindrance},
     explore::{Explorer, ExplorerConfig, ExplorerStatus},
     nav2::Nav2Params,
+    orders::NoWayKind,
     record::Recorder,
     tiles::TileFiles,
     zones::Zones,
@@ -55,6 +56,9 @@ use safe_drive::{
     qos::Profile,
     topic::publisher::Publisher,
 };
+
+/// Places that the robot is sent to are looked at for so long in one period \[s\].
+const LOOK_AHEAD: f64 = 0.02;
 
 /// Zero commands sent after the end of a drive, before falling silent so
 /// that others may use the base.
@@ -170,6 +174,8 @@ struct Node {
         Publisher<std_msgs::msg::String>,
     )>,
     places: Option<Publisher<visualization_msgs::msg::MarkerArray>>,
+    /// A goal that came by topic, and to which there was no way then.
+    doubtful: Option<Place>,
     /// Goals that came by the action of Nav2.
     actions: Rc<RefCell<Actions>>,
     /// If there is no AMCL: for where the robot is, and where it was last sent.
@@ -255,6 +261,7 @@ impl Node {
                 }
                 self.navigator = Some(new);
                 self.map_frame = frame;
+                self.actions.borrow_mut().map_changed();
                 pr_info!(self.logger, "map of {} x {} cells", map.width, map.height);
             }
             Err(e) => pr_warn!(self.logger, "ignoring a map: {}", e),
@@ -272,8 +279,19 @@ impl Node {
             pr_warn!(self.logger, "ignoring a goal: {}", why);
             return Ok(());
         }
-        match self.go_to(&[Place::of(msg)]) {
-            Ok(()) => self.actions.borrow_mut().replaced(),
+        let place = Place::of(msg);
+        self.doubtful = None;
+        match self.go_to(&[place.clone()]) {
+            Ok(()) => {
+                let actions = self.actions.clone();
+                let mut actions = actions.borrow_mut();
+                let navigator = self.navigator.as_mut().filter(|_| !actions.just_tries());
+                if navigator.is_some_and(|n| n.end_of_way(None, place.goal).is_none()) {
+                    self.stand_still();
+                    self.doubtful = Some(place);
+                }
+                actions.replaced()
+            }
             Err((_, why)) => {
                 pr_warn!(self.logger, "ignoring a goal: {}", why);
                 Ok(())
@@ -477,6 +495,88 @@ impl Node {
         }
     }
 
+    /// Whether the places that the robot was sent to can be reached, before it sets off. False as
+    /// long as that is not done.
+    fn look_ahead(&mut self, actions: &mut Actions) -> Result<bool, DynError> {
+        let began = Instant::now();
+        while let Some((from, place)) = actions.to_look_at() {
+            // Else a robot that drives would not be watched.
+            if began.elapsed().as_secs_f64() > LOOK_AHEAD {
+                self.stand_still();
+                return Ok(false);
+            }
+            if let Err(no) = self.is_on_map(&place.frame) {
+                actions.looked(Err(no));
+                continue;
+            }
+            let Some(navigator) = &mut self.navigator else {
+                actions.cannot_look();
+                break;
+            };
+            if let Some(end) = navigator.end_of_way(from, place.goal) {
+                actions.looked(Ok(Some(end)));
+                continue;
+            }
+            // To find out why takes longer.
+            if self.stand_still() {
+                return Ok(false);
+            }
+            let Some(navigator) = &mut self.navigator else {
+                break;
+            };
+            match navigator.way(from, &[place.goal]) {
+                Ok(way) => actions.looked(Ok(way.last().copied())),
+                Err(no) if no.for_good => actions.looked(Err((no.kind.into(), no.to_string()))),
+                Err(no) if no.kind == NoWayKind::Shut || no.kind == NoWayKind::GoalBlocked => {
+                    // That may be gone by the time that the robot is there.
+                    let what = actions.looks_at();
+                    let said = format!("The robot goes to look, but for now {what} is shut: {no}");
+                    pr_info!(self.logger, "{}", said);
+                    send_text(&self.explanations, &said)?;
+                    actions.looked(Ok(None));
+                }
+                Err(_) => actions.cannot_look(),
+            }
+        }
+        if let Some(said) = actions.judge()? {
+            pr_warn!(self.logger, "{}", said);
+            send_text(&self.explanations, &said)?;
+            if !actions.is_active() {
+                self.stand_still();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Says whether the robot was driving until now.
+    fn stand_still(&mut self) -> bool {
+        use NavigationStatus::{Failed, Idle, Reached};
+        let mut drove = false;
+        for navigator in self.blind.iter_mut().chain(&mut self.navigator) {
+            drove |= !matches!(navigator.status(), Idle | Reached | Failed);
+            navigator.cancel();
+        }
+        drove
+    }
+
+    /// There was no way to a goal that came by topic. If that is for good, the robot stays.
+    fn look_at_doubtful(&mut self) -> Result<(), DynError> {
+        let Some(place) = self.doubtful.take() else {
+            return Ok(());
+        };
+        let way = self.navigator.as_mut().map(|n| n.way(None, &[place.goal]));
+        let why = match way {
+            Some(Err(no)) if no.for_good => no.to_string(),
+            _ => match self.go_to(&[place]) {
+                Ok(()) => return Ok(()),
+                Err((_, why)) => why,
+            },
+        };
+        let said = format!("The robot does not set off.\n{why}");
+        pr_warn!(self.logger, "{}", said);
+        send_text(&self.explanations, &said)
+    }
+
     /// What was asked for by the action since the last period.
     fn heed_actions(&mut self, time: f64) -> Result<(), DynError> {
         let actions = self.actions.clone();
@@ -489,13 +589,17 @@ impl Node {
             }
             actions.answer(answer, began.elapsed().as_secs_f64())?;
         }
-        actions.take()?;
+        match actions.take()? {
+            true => self.doubtful = None,
+            false => self.look_at_doubtful()?,
+        }
         if actions.is_cancelled()? {
-            for navigator in self.blind.iter_mut().chain(&mut self.navigator) {
-                navigator.cancel();
-            }
+            self.stand_still();
             pr_info!(self.logger, "the goal was cancelled");
             actions.cancelled()?;
+        }
+        if !self.look_ahead(&mut actions)? {
+            return Ok(());
         }
         if let Some(errand) = actions.set_off(time) {
             let set = match errand {
@@ -509,9 +613,7 @@ impl Node {
             if let Err((fault, why)) = set {
                 pr_warn!(self.logger, "ignoring a goal: {}", why);
                 // Nor is it to go on to the one before, which this was to replace.
-                for navigator in self.blind.iter_mut().chain(&mut self.navigator) {
-                    navigator.cancel();
-                }
+                self.stand_still();
                 actions.failed(fault, &why, time)?;
             }
         }
@@ -1265,7 +1367,13 @@ fn main() -> Result<(), DynError> {
         return Err("NAVIGATOR_TELEOP_TIMEOUT has to be above 0".into());
     }
     let stop_on_failure = of_nav2.is_some_and(|p| p.stop_on_failure);
-    let actions = Rc::new(RefCell::new(Actions::new(pause, stop_on_failure)));
+    let unreachable = Unreachable::named(&text("NAVIGATOR_UNREACHABLE", ""))
+        .ok_or("NAVIGATOR_UNREACHABLE has to be refuse, skip or try")?;
+    let actions = Rc::new(RefCell::new(Actions::new(
+        pause,
+        stop_on_failure,
+        unreachable,
+    )));
     let name = text("NAVIGATOR_ACTION", "navigate_to_pose");
     // Next to a Nav2 that runs its own nodes answer.
     let like_nav2 = name.ends_with("navigate_to_pose");
@@ -1322,6 +1430,7 @@ fn main() -> Result<(), DynError> {
             true => Some(node.create_publisher("/thing_places", Some(latched()))?),
             false => None,
         },
+        doubtful: None,
         actions: actions.clone(),
         poses: match without_amcl {
             true => Some((node.create_publisher("/amcl_pose", Some(latched()))?, None)),
