@@ -161,8 +161,8 @@ glass. Along a corridor it can check the turning only, and says so.
   The `behavior_tree` of a goal is ignored, as are the names of planners, controllers, smoothers and checkers: there is one of each.
   Without `nav2_msgs` installed the node runs without the action and
   says so; it is not needed to build
-- **Services**: `/bt_navigator/get_state`, and the same of `waypoint_follower`, `planner_server`, `controller_server`,
-  `smoother_server`, say `active` once there is a map, and not
+- **Services**: `/bt_navigator/get_state`, and the same of `waypoint_follower`, `planner_server`, `controller_server`
+  and `smoother_server`, say `active` once there is a map, and not
   while it explores; `/amcl/get_state`, if it sends `/amcl_pose`, once the place is known too. So
   `waitUntilNav2Active()` waits for the right thing. [These programs](nav2_parity.md#programs-made-for-nav2) ran as they are
 - **Configuration** (environment variables):
