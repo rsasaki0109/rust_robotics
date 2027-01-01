@@ -209,7 +209,7 @@ impl ExploreLab {
     fn draw(&mut self, ui: &mut egui::Ui) {
         ui.heading("What should the robot explore next?");
         let step = self.step();
-        let status = match step.phase {
+        let status = |phase| match phase {
             FrontierNavPhase::Frontier => "Following a frontier plan",
             FrontierNavPhase::Goal => "Known route to the goal",
             FrontierNavPhase::Arrived => "Arrived at the goal",
@@ -218,21 +218,44 @@ impl ExploreLab {
             FrontierNavPhase::NoProgress => "Stopped: frontier choice made no progress",
             FrontierNavPhase::IterationLimit => "Stopped: decision limit reached",
         };
-        ui.label(status);
-        ui.small(format!(
-            "Robot {:?} · {} / {} cells observed · {:.1} cells travelled",
-            point(self.robot()),
-            self.coverage[self.cursor],
-            WIDTH * HEIGHT,
-            self.lengths[self.cursor]
-        ));
-        ui.small(format!(
-            "Last observation {:?} · sensor {:.0} cells · decision {} / {}",
-            point(step.robot),
-            self.range,
-            self.decision() + 1,
-            self.steps.len()
-        ));
+        // The longest text is the one of the farthest corner at the end.
+        let corner = (WIDTH as i32 - 1, HEIGHT as i32 - 1);
+        let travelled = |robot, seen: usize, length: f64| {
+            egui::RichText::new(format!(
+                "Robot {:?} · {seen} / {} cells observed · {length:.1} cells travelled",
+                point(robot),
+                WIDTH * HEIGHT,
+            ))
+            .small()
+        };
+        let observed = |robot, decision: usize| {
+            egui::RichText::new(format!(
+                "Last observation {:?} · sensor {:.0} cells · decision {decision} / {}",
+                point(robot),
+                self.range,
+                self.steps.len()
+            ))
+            .small()
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            status(step.phase).into(),
+            self.steps.iter().map(|s| status(s.phase).into()),
+        );
+        crate::ui_kit::steady_text(
+            ui,
+            travelled(
+                self.robot(),
+                self.coverage[self.cursor],
+                self.lengths[self.cursor],
+            ),
+            [travelled(corner, WIDTH * HEIGHT, self.lengths[self.last()])],
+        );
+        crate::ui_kit::steady_text(
+            ui,
+            observed(step.robot, self.decision() + 1),
+            [observed(corner, self.steps.len())],
+        );
         let side = (ui.available_width().min(744.) / WIDTH as f32)
             .floor()
             .max(1.);
@@ -428,10 +451,13 @@ impl ExploreLab {
         }
         ui.label("Frontier scores / tap an alternative");
         let n = self.step().candidates.len();
-        let (c, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), (n as f32 * 22.).clamp(44., 176.)),
-            Sense::click(),
-        );
+        let rows = |n: usize| (n as f32 * 22.).clamp(44., 176.);
+        let (c, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), rows(n)), Sense::click());
+        // Room for the decision with the most frontiers, so that what follows
+        // stays where it is during a replay.
+        let most = self.steps.iter().map(|s| s.candidates.len()).max();
+        ui.add_space(rows(most.unwrap_or(n)) - rows(n));
         self.candidates = Some(c);
         self.widget("candidates", &response);
         if response.clicked() && n > 0 {

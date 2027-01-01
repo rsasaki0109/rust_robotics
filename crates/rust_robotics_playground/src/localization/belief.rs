@@ -529,4 +529,13 @@ mod tests {
         assert_eq!(event.cursor % 4, 2);
         assert!(event.scan().parents.is_some());
     }
+
+    #[test]
+    fn buttons_stay_put_while_phases_replay_on_a_phone() {
+        let mut d = lab("belief_at=0");
+        crate::ui_kit::assert_steady_on_a_phone(0..=LAST, |ui, at| {
+            d.seek(at);
+            d.scene(ui);
+        });
+    }
 }

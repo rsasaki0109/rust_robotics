@@ -416,4 +416,38 @@ mod tests {
             assert_eq!(demo.loop_inspector.painted, None);
         }
     }
+
+    #[test]
+    fn buttons_stay_put_while_a_run_replays_on_a_phone() {
+        let mut demo = SlamDemo::default();
+        demo.apply_share_query("tab=slam&algorithm=loop&loop_view=compare&frame=0&playing=0");
+        demo.ensure_loop_inspector();
+        let last = demo.loop_runs[demo.loop_scenario.index()]
+            .as_ref()
+            .expect("recorded run")
+            .frames
+            .len()
+            - 1;
+        crate::ui_kit::assert_steady_on_a_phone((0..=last).step_by(7).chain([last]), |ui, at| {
+            demo.loop_seek(at);
+            let ctx = ui.ctx().clone();
+            demo.loop_scene(&ctx, ui);
+        });
+        // The page must not get shorter after the last loop either. An update
+        // with a loop has lines of its own.
+        let events: Vec<usize> = demo.loop_inspector.traces[demo.loop_scenario.index()]
+            .as_ref()
+            .expect("trace")
+            .events
+            .iter()
+            .map(|e| e.frame)
+            .collect();
+        let others = (0..=last).step_by(7).chain([last]);
+        let others = others.filter(|at| !events.contains(at));
+        crate::ui_kit::assert_steady_on_a_phone(others, |ui, at| {
+            demo.loop_seek(at);
+            let ctx = ui.ctx().clone();
+            demo.loop_controls(&ctx, ui);
+        });
+    }
 }

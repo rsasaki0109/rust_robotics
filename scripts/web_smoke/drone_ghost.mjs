@@ -53,10 +53,7 @@ export async function checkBestGhost(page, base, shots) {
   await changeRival(page, 'best');
 
   let moment, shared;
-  const faster = await flyManualCourse(page, async (progress) => {
-    if (progress.droneGates !== '2') return;
-    await page.keyboard.press('Space');
-    await waitDrone(page, () => document.querySelector('canvas')?.dataset.dronePlaying === '0');
+  const faster = await flyManualCourse(page, async () => {
     await page.keyboard.press('3');
     await waitDrone(page, () => document.querySelector('canvas')?.dataset.droneCamera === 'course');
     moment = await droneState(page);
@@ -102,10 +99,7 @@ export async function checkBestGhost(page, base, shots) {
       assert.deepEqual(errors, []);
     } finally { await receiverContext.close(); }
     await page.bringToFront();
-    await page.keyboard.press('Space');
-    await waitDrone(page, () => document.querySelector('canvas')?.dataset.dronePlaying === '1');
-    return true;
-  });
+  }, 2);
   assert(moment && shared, 'no checkpoint comparison was exercised');
   assert.equal(faster.droneNewBest, '1');
   assert(Number(faster.droneFrame) < Number(first.droneFrame));

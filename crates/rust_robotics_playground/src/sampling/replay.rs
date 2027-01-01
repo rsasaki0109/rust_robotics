@@ -476,14 +476,21 @@ impl SamplingDemo {
                 "Candidate rejected"
             }
         });
-        ui.label(format!(
-            "{event} · {} nodes · {}",
-            self.replay.nodes.len(),
-            length(path).map_or_else(
-                || "no path found yet".into(),
-                |c| format!("known path {c:.2} m")
-            )
-        ));
+        let known = |event: &str, nodes: usize, length: Option<f64>| {
+            egui::RichText::new(format!(
+                "{event} · {nodes} nodes · {}",
+                length.map_or_else(
+                    || "no path found yet".into(),
+                    |c| format!("known path {c:.2} m")
+                )
+            ))
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            known(event, self.replay.nodes.len(), length(path)),
+            [None, Some(888.88)]
+                .map(|length| known("Candidate rejected", STAR_ITERATIONS + 1, length)),
+        );
     }
 
     pub(super) fn finish_search(&mut self, ctx: &egui::Context) {
@@ -783,5 +790,16 @@ mod tests {
         assert_eq!(demo.replay.frame, 0);
         assert_eq!(demo.replay.rate, 100.0);
         assert!(demo.replay.playing);
+    }
+
+    #[test]
+    fn buttons_stay_put_while_a_search_replays_on_a_phone() {
+        let mut demo = SamplingDemo::default();
+        demo.replan();
+        crate::ui_kit::assert_steady_on_a_phone((0..=STAR_ITERATIONS).step_by(5), |ui, at| {
+            demo.seek_search(at);
+            let ctx = ui.ctx().clone();
+            demo.scene(&ctx, ui);
+        });
     }
 }

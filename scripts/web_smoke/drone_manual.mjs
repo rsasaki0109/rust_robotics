@@ -9,11 +9,46 @@ export async function waitDrone(page, predicate, timeout = 30000) {
   await page.waitForFunction(predicate, null, { timeout });
 }
 
-export async function flyManualCourse(page, onProgress = () => {}) {
+// Lets the page paint once at a time. The flight moves on by up to two physical
+// updates a paint, so that a pilot who decides between paints reacts in the
+// same flight time on any computer. Left alone, a slow one flew on for more
+// than a second while a few keys were on their way. Only the scheduling of
+// paints changes; the page, its clock, and the keys are the real ones.
+async function holdPaints(page) {
+  await page.evaluate(() => {
+    const request = window.requestAnimationFrame, cancel = window.cancelAnimationFrame;
+    const waiting = new Map();
+    let next = -1;
+    window.requestAnimationFrame = (callback) => { waiting.set(next, callback); return next--; };
+    window.cancelAnimationFrame = (id) => { if (!waiting.delete(id)) cancel.call(window, id); };
+    window.__paints = {
+      one: () => new Promise((resolve) => request.call(window, (time) => {
+        const batch = [...waiting];
+        for (const [id, callback] of batch) if (waiting.delete(id)) callback.call(window, time);
+        resolve();
+      })),
+      release: () => {
+        window.requestAnimationFrame = request;
+        window.cancelAnimationFrame = cancel;
+        for (const callback of waiting.values()) request.call(window, callback);
+        waiting.clear();
+        delete window.__paints;
+      },
+    };
+  });
+}
+const onePaint = (page) => page.evaluate(() => window.__paints.one());
+const releasePaints = (page) => page.evaluate(() => window.__paints?.release());
+
+// `onProgress` is called at every gate, or only at gate `pauseAt`, while the page
+// paints by itself. At `pauseAt` the race is paused for it, without a flight on
+// while the key is on its way, and goes on with the pilot's hands on the keys.
+export async function flyManualCourse(page, onProgress, pauseAt) {
   const centers = [[4, 0, 2.8], [8, 0, 4], [12, 0.8, 5.2], [16, -0.6, 5.6], [20, 0, 4]];
   const held = new Set();
-  let lastGate = -1;
+  let lastGate = -1, resume = false;
   const started = Date.now();
+  await holdPaints(page);
   try {
     while (Date.now() - started < 90000) {
       const d = await droneState(page);
@@ -26,13 +61,22 @@ export async function flyManualCourse(page, onProgress = () => {}) {
       assert.equal(d.droneReplay, '0');
       const gate = Number(d.droneGates);
       if (gate !== lastGate) {
-        // A callback that switches browser windows can ask us to reacquire
-        // held keys after focus loss clears the application's input state.
-        if (await onProgress(d)) {
-          for (const key of held) await page.keyboard.up(key);
-          held.clear();
-        }
         lastGate = gate;
+        if (onProgress && (pauseAt === undefined || gate === pauseAt)) {
+          const pause = gate === pauseAt;
+          if (pause) await page.keyboard.press('Space');
+          await releasePaints(page);
+          if (pause) await waitDrone(page, () => document.querySelector('canvas')?.dataset.dronePlaying === '0');
+          // A callback that switches browser windows can ask us to reacquire
+          // held keys after focus loss clears the application's input state.
+          if (await onProgress(d) || pause) {
+            for (const key of held) await page.keyboard.up(key);
+            held.clear();
+          }
+          await holdPaints(page);
+          resume = pause;
+          continue;
+        }
       }
       const position = d.dronePosition.split(',').map(Number);
       const velocity = d.droneVelocity.split(',').map(Number);
@@ -48,14 +92,12 @@ export async function flyManualCourse(page, onProgress = () => {}) {
       ].filter(Boolean));
       for (const key of held) if (!desired.has(key)) { await page.keyboard.up(key); held.delete(key); }
       for (const key of desired) if (!held.has(key)) { await page.keyboard.down(key); held.add(key); }
-      // Observe progress, rather than assuming a browser renders in real time.
-      await page.waitForFunction((frame) => {
-        const d = document.getElementById('rust_robotics_playground')?.dataset;
-        return Number(d?.droneFrame) >= frame + 2 || d?.droneStatus !== 'flying';
-      }, Number(d.droneFrame), { timeout: 15000 });
+      if (resume) { await page.keyboard.press('Space'); resume = false; }
+      await onePaint(page);
     }
     throw new Error('manual keyboard flight did not finish within 90 seconds');
   } finally {
+    await releasePaints(page);
     for (const key of held) await page.keyboard.up(key);
   }
 }

@@ -261,6 +261,9 @@ impl SlamDemo {
             }
         } else if let Some(next) = next {
             ui.label(format!("Next recorded loop: update {next}"));
+        } else {
+            // Keeps the line: a page that gets shorter moves its buttons.
+            ui.label("No later recorded loop");
         }
         crate::ui_kit::legend(
             ui,
@@ -339,10 +342,16 @@ impl SlamDemo {
             .iter()
             .filter(|e| e.frame <= self.frame_idx)
             .count();
-        ui.label(format!(
-            "Update {} · {events} accepted loops · same scans and world scale",
-            self.frame_idx
-        ));
+        let shown = |update: usize, events: usize| {
+            egui::RichText::new(format!(
+                "Update {update} · {events} accepted loops · same scans and world scale"
+            ))
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            shown(self.frame_idx, events),
+            [shown(run.frames.len() - 1, trace.events.len())],
+        );
         crate::ui_kit::hint(
             ui,
             "Full recorded run · tap the error graph or jump between loop events",
