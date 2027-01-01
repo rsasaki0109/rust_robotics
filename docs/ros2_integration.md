@@ -144,12 +144,21 @@ glass. Along a corridor it can check the turning only, and says so.
   - `/navigate_to_pose`
   - `/navigate_through_poses`: all but the last are passed within 0.5 m along the way, without a stop and in any heading
   - `/follow_waypoints`: stops at each, in its heading. One that cannot be reached is left out and comes back in `missed_waypoints`
+  - `/follow_path`: along this path and no other, to the heading of its last pose. If it is closed the robot does not look for another
+    way, but says where. Orientations on the way matter only for a robot with a `NAVIGATOR_FOOTPRINT`, which goes backwards where they
+    look against the way, unless they are all left as they are
+  - `/backup`, `/drive_on_heading`, `/spin`: as far as there is room. They stop for what is in the way and give up after 3 s
+  - `/compute_path_to_pose`, `/compute_path_through_poses`: is there a way, and how long is it? The robot does not move, and goes on with
+    what it is doing. If there is none, `error_msg` says what closes it
+  - `/smooth_path`: the same path with its corners rounded, or an error if it leads through something
 
   Feedback has the pose, the way left, the time and the recoveries; the time left is not estimated. A drive that
   fails ends with Nav2's error code and, in `error_msg`, [why and what would help](nav2_parity.md#when-a-drive-fails).
-  The `behavior_tree` of a goal is ignored. Without `nav2_msgs` installed the node runs without the action and
+  The `behavior_tree` of a goal is ignored, as are the names of planners, controllers, smoothers and checkers: there is one of each.
+  Without `nav2_msgs` installed the node runs without the action and
   says so; it is not needed to build
-- **Services**: `/bt_navigator/get_state` and `/waypoint_follower/get_state` say `active` once there is a map, and no longer
+- **Services**: `/bt_navigator/get_state`, and the same of `waypoint_follower`, `planner_server`, `controller_server`,
+  `smoother_server` and `behavior_server`, say `active` once there is a map, and no longer
   while it explores; `/amcl/get_state`, if it sends `/amcl_pose`, once the place is known too. So
   `waitUntilNav2Active()` waits for the right thing. [These programs](nav2_parity.md#programs-made-for-nav2) ran as they are
 - **Configuration** (environment variables):
@@ -194,7 +203,7 @@ glass. Along a corridor it can check the turning only, and says so.
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
-- **Not there**: Nav2's other actions (planning alone, `FollowPath`, `Spin`, `BackUp`, teleoperation, docking, GPS) and its services for
+- **Not there**: Nav2's other actions (teleoperation, docking, GPS) and its services for
   costmaps and maps, tasks at waypoints, parameters, reading moving transforms. `lifecycleStartup()` and `lifecycleShutdown()` of
   `nav2_simple_commander` find nothing to do and return
 

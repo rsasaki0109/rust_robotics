@@ -1693,3 +1693,408 @@ fn is_patient_with_someone_who_walked_to_the_goal() {
     let (_, end, status) = to_a_taken_goal(&mut world, None);
     assert_eq!(status, NavigationStatus::Reached, "after {end} s");
 }
+
+mod orders {
+    use super::super::orders::NoWayKind;
+    use super::*;
+
+    fn length(way: &[Pose2D]) -> f64 {
+        let steps = way.windows(2);
+        steps
+            .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+            .sum()
+    }
+
+    fn path(points: &[(f64, f64)]) -> Vec<Pose2D> {
+        points.iter().map(|p| Pose2D::new(p.0, p.1, 0.0)).collect()
+    }
+
+    /// A wall across with a door at the top.
+    const WALL: Block = [3.0, 0.0, 3.1, 2.8];
+
+    #[test]
+    fn tells_the_way_without_driving() {
+        let mut world = World::new(&[WALL], &[], 0);
+        world.run(0.2);
+        let goal = Goal::pose(Pose2D::new(5.0, 1.0, 1.0));
+        let way = world.navigator.way(None, &[goal]).unwrap();
+        assert!((5.0..7.0).contains(&length(&way)), "{}", length(&way));
+        assert!((way[0].x - 1.0).hypot(way[0].y - 2.0) < 0.1);
+        let last = way[way.len() - 1];
+        assert!((last.x - 5.0).hypot(last.y - 1.0) < 0.1 && last.yaw == 1.0);
+        // From somewhere else, and through several.
+        let from = Some(Pose2D::new(5.0, 3.0, 0.0));
+        let near = world.navigator.way(from, &[goal]).unwrap();
+        assert!((1.8..2.4).contains(&length(&near)), "{}", length(&near));
+        let goals = [Goal::position(1.0, 3.0), Goal::position(5.0, 3.0), goal];
+        let all = world.navigator.way(None, &goals).unwrap();
+        assert!((6.6..8.0).contains(&length(&all)), "{}", length(&all));
+        world.run(1.0);
+        assert_eq!(world.pose, Pose2D::new(1.0, 2.0, 0.0));
+        assert_eq!(world.navigator.status(), NavigationStatus::Idle);
+    }
+
+    #[test]
+    fn tells_why_there_is_no_way() {
+        let shut: Block = [3.0, 2.8, 3.1, 4.0];
+        let mut world = World::new(&[WALL], &[shut], 0);
+        world.pose = Pose2D::new(2.0, 2.8, 0.0);
+        world.run(0.5);
+        let mut why = |from: Option<(f64, f64)>, goals: &[(f64, f64)]| {
+            let from = from.map(|p| Pose2D::new(p.0, p.1, 0.0));
+            let goals: Vec<Goal> = goals.iter().map(|g| Goal::position(g.0, g.1)).collect();
+            world.navigator.way(from, &goals).unwrap_err()
+        };
+        // Shut by what was seen since.
+        let no = why(None, &[(1.0, 1.0), (5.0, 1.0)]);
+        assert_eq!((no.kind, no.goal), (NoWayKind::Shut, 1));
+        assert!(
+            no.to_string().contains("something that is not on the map"),
+            "{no}"
+        );
+        assert_eq!(why(None, &[(0.1, 0.1)]).kind, NoWayKind::GoalBlocked);
+        assert_eq!(why(None, &[(9.0, 1.0)]).kind, NoWayKind::GoalOffMap);
+        assert_eq!(
+            why(Some((-3.0, 1.0)), &[(1.0, 1.0)]).kind,
+            NoWayKind::StartOffMap
+        );
+        assert_eq!(
+            why(Some((0.02, 0.02)), &[(1.0, 1.0)]).kind,
+            NoWayKind::StartBlocked
+        );
+        assert_eq!(why(None, &[]).kind, NoWayKind::NoGoals);
+        let map = vec![0; W * H];
+        let map = OccupancyMap {
+            width: W,
+            height: H,
+            resolution: RES,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &map,
+        };
+        let mut new = Navigator::new(NavigatorConfig::default(), &map).unwrap();
+        let no = new.way(None, &[Goal::position(1.0, 1.0)]).unwrap_err();
+        assert_eq!(no.kind, NoWayKind::NoPose);
+    }
+
+    #[test]
+    fn a_question_does_not_disturb_a_drive() {
+        let mut world = World::new(&[WALL], &[[1.8, 1.8, 2.1, 2.1]], 2);
+        world.navigator.set_goal(Goal::position(5.0, 1.0)).unwrap();
+        world.run(2.0);
+        for _ in 0..40 {
+            world
+                .navigator
+                .way(None, &[Goal::position(1.0, 1.0)])
+                .unwrap();
+            world.run(0.25);
+        }
+        assert_eq!(world.run(20.0), NavigationStatus::Reached);
+        assert!(world.distance(5.0, 1.0) < 0.25);
+    }
+
+    #[test]
+    fn follows_a_path_and_no_other() {
+        let mut world = World::new(&[], &[], 2);
+        // Not the shortest way.
+        let way = path(&[(1.0, 2.0), (1.0, 3.2), (4.0, 3.2), (4.0, 1.0)]);
+        world.navigator.follow_path(&way).unwrap();
+        let (mut off, mut up) = (0.0_f64, 0.0_f64);
+        let mut left = f64::INFINITY;
+        while world.step < 800 && world.navigator.status() != NavigationStatus::Reached {
+            world.run(0.05);
+            let p = Point2D::new(world.pose.x, world.pose.y);
+            let to = |w: &[Pose2D]| {
+                let end = |p: &Pose2D| Point2D::new(p.x, p.y);
+                distance_to_segment(p, end(&w[0]), end(&w[1]))
+            };
+            off = off.max(way.windows(2).map(to).fold(f64::INFINITY, f64::min));
+            up = up.max(p.y);
+            if world.navigator.is_following() {
+                let now = length(world.navigator.path_left());
+                assert!(now <= left + 1e-9, "{now} after {left}");
+                left = now;
+            }
+        }
+        assert_eq!(world.navigator.status(), NavigationStatus::Reached);
+        assert!(off < 0.35 && up > 2.9, "{off} beside the path, up to {up}");
+        assert!(world.distance(4.0, 1.0) < 0.25 && world.pose.yaw.abs() < 0.3);
+        assert!(world.navigator.path_left().is_empty());
+    }
+
+    #[test]
+    fn follows_a_path_that_ends_where_it_begins_and_crosses_itself() {
+        let mut world = World::new(&[], &[], 0);
+        world.pose = Pose2D::new(3.0, 2.0, 0.0);
+        let eight = [
+            (3.0, 2.0),
+            (4.5, 3.0),
+            (4.5, 1.0),
+            (1.5, 3.0),
+            (1.5, 1.0),
+            (3.0, 2.0),
+        ];
+        world.navigator.follow_path(&path(&eight)).unwrap();
+        let mut came = [f64::INFINITY; 4];
+        while world.step < 1200 && world.navigator.status() != NavigationStatus::Reached {
+            world.run(0.05);
+            for (c, p) in came.iter_mut().zip(&eight[1..5]) {
+                *c = c.min(world.distance(p.0, p.1));
+            }
+        }
+        assert_eq!(world.navigator.status(), NavigationStatus::Reached);
+        assert!(came.iter().all(|&c| c < 0.5), "{came:?}");
+        assert!(world.distance(3.0, 2.0) < 0.25);
+    }
+
+    #[test]
+    fn gives_up_a_path_that_is_shut_and_says_where() {
+        let mut world = World::new(&[], &[[3.0, 0.0, 3.2, 3.0]], 0);
+        world
+            .navigator
+            .follow_path(&path(&[(1.0, 1.0), (5.0, 1.0)]))
+            .unwrap();
+        assert_eq!(world.run(40.0), NavigationStatus::Failed);
+        assert_eq!(world.navigator.recoveries(), 0);
+        let why = world.navigator.explain();
+        let Some(Reason::HeldBack { at, .. }) = why.problems.first().map(|p| &p.reason) else {
+            panic!("{why}");
+        };
+        assert!(
+            (at.x - 3.0).abs() < 0.15 && (at.y - 1.0).abs() < 0.5,
+            "{why}"
+        );
+        // There is another way, and it still takes goals.
+        world.navigator.set_goal(Goal::position(5.0, 1.0)).unwrap();
+        assert_eq!(world.run(40.0), NavigationStatus::Reached);
+        assert!(world
+            .navigator
+            .follow_path(&path(&[(1.0, 1.0), (9.0, 1.0)]))
+            .is_err());
+        assert!(world.navigator.follow_path(&[]).is_err());
+        assert_eq!(world.navigator.status(), NavigationStatus::Reached);
+    }
+
+    #[test]
+    fn does_not_go_to_and_fro_in_front_of_a_wall_for_ever() {
+        for wall in [[4.0, 0.0, 4.1, 4.0], [3.0, 0.0, 3.1, 2.8]] {
+            let mut world = World::new(&[wall], &[], 1);
+            world
+                .navigator
+                .follow_path(&path(&[(1.0, 1.5), (5.0, 1.5)]))
+                .unwrap();
+            assert_eq!(world.run(30.0), NavigationStatus::Failed, "{wall:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_robot_follows_its_own_way_backwards() {
+        let mut world = World::with_footprint(&[], &[], 0, long());
+        world.pose = Pose2D::new(2.0, 2.0, 0.0);
+        let back: Vec<Pose2D> = (0..=20)
+            .map(|k| Pose2D::new(3.0 - 0.1 * f64::from(k), 2.0, 1e-3))
+            .collect();
+        world.pose.x = 3.0;
+        world.navigator.follow_path(&back).unwrap();
+        let mut turned = 0.0_f64;
+        while world.step < 800 && world.navigator.status() != NavigationStatus::Reached {
+            world.run(0.05);
+            turned = turned.max(world.pose.yaw.abs());
+        }
+        assert_eq!(world.navigator.status(), NavigationStatus::Reached);
+        assert!(world.distance(1.0, 2.0) < 0.25 && turned < 0.6, "{turned}");
+        // And forwards with the heading left as it is.
+        let on = path(&[(1.0, 2.0), (4.0, 2.0)]);
+        world.navigator.follow_path(&on).unwrap();
+        assert_eq!(world.run(30.0), NavigationStatus::Reached);
+        assert!(world.distance(4.0, 2.0) < 0.25);
+    }
+
+    #[test]
+    fn makes_movements() {
+        let mut world = World::new(&[], &[], 2);
+        world.pose = Pose2D::new(3.0, 2.0, 0.5);
+        let go = |world: &mut World, m: Movement, speed: Option<f64>, time: Option<f64>| {
+            world.navigator.make_movement(m, speed, time).unwrap();
+            let status = world.run(30.0);
+            world.run(1.0);
+            (status, world.navigator.movement().unwrap())
+        };
+        let (status, (how, done)) = go(&mut world, Movement::Drive(-0.5), Some(0.3), Some(10.0));
+        assert_eq!(
+            (status, how),
+            (NavigationStatus::Reached, MotionStatus::Finished)
+        );
+        assert!((world.distance(3.0, 2.0) - 0.5).abs() < 0.04 && done > 0.49);
+        assert!(world.pose.x < 2.7 && (world.pose.yaw - 0.5).abs() < 0.02);
+        let (_, (_, done)) = go(&mut world, Movement::Drive(0.5), None, None);
+        assert!(world.distance(3.0, 2.0) < 0.05 && done > 0.49);
+        let (status, (_, done)) = go(&mut world, Movement::Spin(3.0), None, None);
+        assert_eq!(status, NavigationStatus::Reached);
+        assert!((normalize_angle(world.pose.yaw - 3.5)).abs() < 0.15 && done >= 3.0);
+        assert!(world.distance(3.0, 2.0) < 0.05);
+        let (status, (how, done)) = go(&mut world, Movement::Drive(1.0), Some(0.1), Some(2.0));
+        assert_eq!(
+            (status, how),
+            (NavigationStatus::Failed, MotionStatus::TimedOut)
+        );
+        assert!((0.1..0.25).contains(&done), "{done}");
+        assert!(world
+            .navigator
+            .make_movement(Movement::Drive(1.0), Some(0.0), None)
+            .is_err());
+        world
+            .navigator
+            .make_movement(Movement::Drive(1.0), None, None)
+            .unwrap();
+        world.run(0.5);
+        world.navigator.cancel();
+        world.run(1.0);
+        assert_eq!(world.speed, (0.0, 0.0));
+        world.navigator.set_goal(Goal::position(3.0, 2.0)).unwrap();
+        assert_eq!(world.run(20.0), NavigationStatus::Reached);
+        assert_eq!(world.navigator.movement(), None);
+    }
+
+    #[test]
+    fn a_movement_stops_for_what_is_in_the_way() {
+        let mut world = World::new(&[], &[[2.2, 1.5, 2.4, 2.5]], 2);
+        world.pose = Pose2D::new(3.2, 2.0, 0.0);
+        world
+            .navigator
+            .make_movement(Movement::Drive(-1.5), Some(0.3), None)
+            .unwrap();
+        assert_eq!(world.run(20.0), NavigationStatus::Failed);
+        assert_eq!(world.navigator.movement().unwrap().0, MotionStatus::Blocked);
+        assert!((2.6..2.9).contains(&world.pose.x), "{:?}", world.pose);
+        let why = world.navigator.explain();
+        let Some(Reason::HeldBack { at, .. }) = why.problems.first().map(|p| &p.reason) else {
+            panic!("{why}");
+        };
+        assert!((at.x - 2.4).abs() < 0.1, "{why}");
+        // Somebody is waited for.
+        world
+            .navigator
+            .make_movement(Movement::Drive(-0.3), None, None)
+            .unwrap();
+        world.run(1.0);
+        world.cells = cells(&[]);
+        assert_eq!(
+            world.run(20.0),
+            NavigationStatus::Reached,
+            "{:?}",
+            world.pose
+        );
+        world.cells = cells(&[[2.2, 1.5, 2.4, 2.5]]);
+        // Right in front of something, it may still back off.
+        world.pose = Pose2D::new(2.0 - 0.02, 2.0, 0.0);
+        world.speed = (0.0, 0.0);
+        world.run(0.5);
+        world
+            .navigator
+            .make_movement(Movement::Drive(-0.3), None, None)
+            .unwrap();
+        assert_eq!(
+            world.run(20.0),
+            NavigationStatus::Reached,
+            "{:?}",
+            world.pose
+        );
+    }
+
+    #[test]
+    fn what_was_asked_for_is_recorded() {
+        let occupancy: Vec<i8> = cells(&[WALL]).iter().map(|&o| 100 * i8::from(o)).collect();
+        let map = OccupancyMap {
+            width: W,
+            height: H,
+            resolution: RES,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &occupancy,
+        };
+        let mut world = World::new(&[WALL], &[[1.8, 1.8, 2.1, 2.1]], 0);
+        let config = world.navigator.config().clone();
+        let mut bytes = Vec::new();
+        let mut recorder = record::Recorder::new(config, &map, &mut bytes).unwrap();
+        let mut ends = 0;
+        for step in 0..900 {
+            world.step = step;
+            if step % 4 == 0 {
+                recorder.observe_scan(&world.scan());
+            }
+            match step {
+                40 => {
+                    let way = recorder.way(None, &[Goal::position(2.5, 1.0)]).unwrap();
+                    recorder.follow_path(&way).unwrap();
+                }
+                400 => recorder
+                    .make_movement(Movement::Drive(-0.3), Some(0.2), None)
+                    .unwrap(),
+                500 => recorder
+                    .make_movement(Movement::Spin(1.0), None, Some(9.0))
+                    .unwrap(),
+                600 => drop(recorder.way(None, &[Goal::position(3.0, 1.0)])),
+                620 => recorder.set_goal(Goal::position(1.0, 1.0)).unwrap(),
+                _ => {}
+            }
+            let before = recorder.status();
+            let update = recorder.update(&RobotState {
+                pose: world.pose,
+                linear: update_speed(&world).0,
+                angular: update_speed(&world).1,
+                time: f64::from(step as u32) * 0.05,
+            });
+            if update.status == NavigationStatus::Reached && before != update.status {
+                ends += 1;
+            }
+            world.speed = (update.linear, update.angular);
+            world.pose = unicycle_step(world.pose, update.linear, update.angular, 0.05);
+        }
+        assert_eq!(ends, 4);
+        recorder.flush();
+        assert!(recorder.error().is_none());
+        drop(recorder);
+        let mut replay = record::Replay::new(&bytes[..]).unwrap();
+        let mut steps = 0;
+        while let Some(step) = replay.step().unwrap() {
+            assert!(step.same, "step {steps}");
+            steps += 1;
+        }
+        assert_eq!(steps, 900);
+    }
+
+    fn update_speed(world: &World) -> (f64, f64) {
+        world.speed
+    }
+
+    #[test]
+    fn smooths_a_path_as_far_as_there_is_room() {
+        let mut world = World::new(&[WALL], &[], 0);
+        world.run(0.2);
+        let corner: Vec<Pose2D> = (0..40)
+            .map(|k| match k {
+                0..=20 => Pose2D::new(1.0 + 0.05 * f64::from(k), 1.0, 0.0),
+                _ => Pose2D::new(2.0, 1.0 + 0.05 * f64::from(k - 20), 0.0),
+            })
+            .collect();
+        let smooth = world.navigator.smoothed(&corner).unwrap();
+        let sharpest = |way: &[Pose2D]| {
+            let turns = way[..way.len() - 1].windows(2);
+            turns
+                .map(|w| normalize_angle(w[1].yaw - w[0].yaw).abs())
+                .fold(0.0, f64::max)
+        };
+        assert!(sharpest(&smooth) < 0.8, "{}", sharpest(&smooth));
+        assert_eq!(
+            (smooth.len(), smooth[0].x, smooth[39].y),
+            (40, 1.0, corner[39].y)
+        );
+        assert!(length(&smooth) < length(&corner));
+        // Through the wall it fails.
+        let through: Vec<Pose2D> = (0..40)
+            .map(|k| Pose2D::new(2.0 + 0.05 * f64::from(k), 1.0, 0.0))
+            .collect();
+        let why = world.navigator.smoothed(&through).unwrap_err().to_string();
+        assert!(why.contains("through something"), "{why}");
+        assert!(world.navigator.smoothed(&[]).is_err());
+    }
+}

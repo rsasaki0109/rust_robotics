@@ -34,6 +34,7 @@
 use std::io::{self, Read, Write};
 use std::ops::Deref;
 
+use super::orders::NoWay;
 use super::terrain::{SurfaceConfig, TerrainGoal, TerrainState};
 use super::zones::{Mask, Rule, SpeedUnit};
 use super::*;
@@ -103,6 +104,37 @@ impl<W: Write> Recorder<W> {
         let goals: Vec<Goal> = goals.into_iter().collect();
         self.navigator.set_goals(goals.iter().copied())?;
         self.write(&Event::Goals(goals));
+        Ok(())
+    }
+
+    /// See [`Navigator::way`].
+    pub fn way(&mut self, from: Option<Pose2D>, goals: &[Goal]) -> Result<Vec<Pose2D>, NoWay> {
+        self.write(&Event::Way(from, goals.to_vec()));
+        self.navigator.way(from, goals)
+    }
+
+    /// See [`Navigator::smoothed`].
+    pub fn smoothed(&mut self, path: &[Pose2D]) -> RoboticsResult<Vec<Pose2D>> {
+        self.write(&Event::Smoothed(path.to_vec()));
+        self.navigator.smoothed(path)
+    }
+
+    /// See [`Navigator::follow_path`].
+    pub fn follow_path(&mut self, path: &[Pose2D]) -> RoboticsResult<()> {
+        self.navigator.follow_path(path)?;
+        self.write(&Event::Path(path.to_vec()));
+        Ok(())
+    }
+
+    /// See [`Navigator::make_movement`].
+    pub fn make_movement(
+        &mut self,
+        movement: Movement,
+        speed: Option<f64>,
+        time: Option<f64>,
+    ) -> RoboticsResult<()> {
+        self.navigator.make_movement(movement, speed, time)?;
+        self.write(&Event::Movement(movement, (speed, time)));
         Ok(())
     }
 
@@ -269,6 +301,12 @@ impl<R: Read> Replay<R> {
             match event {
                 Event::Goals(goals) => self.navigator.set_goals(goals)?,
                 Event::Cancel => self.navigator.cancel(),
+                Event::Way(from, goals) => drop(self.navigator.way(from, &goals)),
+                Event::Smoothed(path) => drop(self.navigator.smoothed(&path)),
+                Event::Path(path) => self.navigator.follow_path(&path)?,
+                Event::Movement(movement, (speed, time)) => {
+                    self.navigator.make_movement(movement, speed, time)?;
+                }
                 Event::Zones(zones) => self.navigator.set_zones(zones)?,
                 Event::Doubts(doubts) => self.navigator.set_doubts(doubts),
                 Event::Scan(scan) => self.navigator.observe_scan(&scan),
@@ -312,6 +350,11 @@ enum Event {
     Zones(Zones),
     Doubts(Vec<Doubt>),
     Corrected,
+    Way(Option<Pose2D>, Vec<Goal>),
+    Path(Vec<Pose2D>),
+    Smoothed(Vec<Pose2D>),
+    /// With its speed and time.
+    Movement(Movement, (Option<f64>, Option<f64>)),
 }
 
 #[derive(Clone, Copy)]
@@ -621,6 +664,24 @@ impl Code for Event {
                 doubts.put(to);
             }
             Self::Corrected => to.push(7),
+            Self::Way(from, goals) => {
+                to.push(8);
+                from.put(to);
+                goals.put(to);
+            }
+            Self::Path(path) => {
+                to.push(9);
+                path.put(to);
+            }
+            Self::Smoothed(path) => {
+                to.push(11);
+                path.put(to);
+            }
+            Self::Movement(movement, limits) => {
+                to.push(10);
+                RecoveryAction::Move(*movement).put(to);
+                limits.put(to);
+            }
         }
     }
 
@@ -633,6 +694,13 @@ impl Code for Event {
             5 => Self::Zones(Code::get(from)?),
             6 => Self::Doubts(Code::get(from)?),
             7 => Self::Corrected,
+            8 => Self::Way(Code::get(from)?, Code::get(from)?),
+            9 => Self::Path(Code::get(from)?),
+            11 => Self::Smoothed(Code::get(from)?),
+            10 => match RecoveryAction::get(from)? {
+                RecoveryAction::Move(movement) => Self::Movement(movement, Code::get(from)?),
+                RecoveryAction::ClearCostmaps => return Err(broken()),
+            },
             _ => return Err(broken()),
         })
     }

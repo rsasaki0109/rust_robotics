@@ -12,19 +12,27 @@ mod stop;
 mod tf;
 
 use std::{
-    cell::RefCell, env, fs::File, io::BufWriter, path::Path, rc::Rc, sync::Arc, time::Duration,
+    cell::RefCell,
+    env,
+    fs::File,
+    io::BufWriter,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-use action::{left_of, Actions, Place, Progress};
+use action::{left_of, Actions, Errand, Fault, Place, Progress, Way};
 use localizer::{compose, Localizer, Odometry};
 use mount::{Frames, Mount};
 use recall::Recall;
 use ros::{
-    amcl_pose, latched, map_message, number, numbers, planar, seconds, send_text, sensor, stamp,
-    text, time_of_day, TF_AHEAD,
+    amcl_pose, latched, map_message, number, numbers, path_message, planar, seconds, send_text,
+    sensor, stamp, text, time_of_day, TF_AHEAD,
 };
 use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
-use rust_robotics::core::{Point2D, Pose2D};
+use rust_robotics::control::recovery::{MotionStatus, Movement};
+use rust_robotics::core::{Point2D, Pose2D, RoboticsError};
 use rust_robotics::navigation::{
     explore::{Explorer, ExplorerConfig, ExplorerStatus},
     nav2::Nav2Params,
@@ -216,7 +224,14 @@ impl Node {
                 new.set_doubts(self.doubts());
                 let goals = self.navigator.iter().flat_map(|n| n.goals().copied());
                 let goals: Vec<Goal> = goals.collect();
-                if !goals.is_empty() && new.set_goals(goals).is_err() {
+                let old = self.navigator.as_ref();
+                let path = old.map_or(Vec::new(), |n| n.path_left().to_vec());
+                let set = match (path.is_empty(), goals.is_empty()) {
+                    (false, _) => new.follow_path(&path),
+                    (_, false) => new.set_goals(goals),
+                    _ => Ok(()),
+                };
+                if set.is_err() {
                     pr_warn!(self.logger, "the goal is not on the new map");
                 }
                 self.navigator = Some(new);
@@ -256,10 +271,9 @@ impl Node {
     }
 
     /// Or why not, with the number that Nav2 has for it.
-    fn go_to(&mut self, places: &[Place]) -> Result<(), (u16, String)> {
-        if let Some(to) = places.iter().find(|p| p.frame != self.map_frame) {
-            let why = format!("it is in frame '{}', not '{}'", to.frame, self.map_frame);
-            return Err((action::WRONG_FRAME, why));
+    fn go_to(&mut self, places: &[Place]) -> Result<(), (Fault, String)> {
+        for place in places {
+            self.is_on_map(&place.frame)?;
         }
         let mut goals: Vec<Goal> = places.iter().map(|p| p.goal).collect();
         // The robot only passes the others.
@@ -267,21 +281,98 @@ impl Node {
             passed.iter_mut().for_each(|g| g.yaw = None);
         }
         let doubts = self.doubts();
-        let none = || (action::OUTSIDE_MAP, "no map yet".to_string());
+        let none = || (Fault::OffMap, "no map yet".to_string());
         let navigator = self.navigator.as_mut().ok_or_else(none)?;
         navigator.set_doubts(doubts);
         let said = goals.iter().map(|g| g.position);
         let said: Vec<String> = said.map(|p| format!("({:.2}, {:.2})", p.x, p.y)).collect();
         let set = navigator.set_goals(goals);
-        set.map_err(|e| (action::OUTSIDE_MAP, e.to_string()))?;
+        set.map_err(|e| (Fault::OffMap, e.to_string()))?;
         pr_info!(self.logger, "goal {}", said.join(", "));
         Ok(())
+    }
+
+    fn is_on_map(&self, frame: &str) -> Result<(), (Fault, String)> {
+        if frame == self.map_frame {
+            return Ok(());
+        }
+        let why = format!("it is in frame '{frame}', not '{}'", self.map_frame);
+        Err((Fault::Frame, why))
+    }
+
+    /// Likewise along a path that somebody gave.
+    fn go_along(&mut self, (frame, path): &Way) -> Result<(), (Fault, String)> {
+        if !path.is_empty() {
+            self.is_on_map(frame)?;
+        }
+        let none = || (Fault::OffMap, "no map yet".to_string());
+        let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        let set = navigator.follow_path(path);
+        set.map_err(|e| (Fault::Invalid, e.to_string()))?;
+        pr_info!(self.logger, "a path of {} poses", path.len());
+        Ok(())
+    }
+
+    fn make(
+        &mut self,
+        movement: Movement,
+        speed: Option<f64>,
+        time: Option<f64>,
+    ) -> Result<(), (Fault, String)> {
+        let none = || (Fault::Frame, "no map yet".to_string());
+        let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        let set = navigator.make_movement(movement, speed, time);
+        set.map_err(|e| (Fault::Invalid, e.to_string()))?;
+        pr_info!(self.logger, "{:?}", movement);
+        Ok(())
+    }
+
+    /// The way that somebody wants to know.
+    fn find(&mut self, errand: &Errand) -> Result<Way, (Fault, String)> {
+        let frame = self.map_frame.clone();
+        let none = || (Fault::OffMap, "no map yet".to_string());
+        match errand {
+            Errand::FindWay(from, goals) => {
+                for place in from.iter().chain(goals) {
+                    self.is_on_map(&place.frame)?;
+                }
+                let from = from.as_ref().map(|p| {
+                    let at = p.goal.position;
+                    Pose2D::new(at.x, at.y, p.goal.yaw.unwrap_or(0.0))
+                });
+                let goals: Vec<Goal> = goals.iter().map(|p| p.goal).collect();
+                let navigator = self.navigator.as_mut().ok_or_else(none)?;
+                let way = navigator.way(from, &goals);
+                way.map(|way| (frame, way))
+                    .map_err(|no| (no.kind.into(), no.to_string()))
+            }
+            Errand::Smooth((of, path)) => {
+                self.is_on_map(of)?;
+                let navigator = self.navigator.as_mut().ok_or_else(none)?;
+                match navigator.smoothed(path) {
+                    Ok(way) => Ok((frame, way)),
+                    Err(e @ RoboticsError::PlanningError(_)) => {
+                        Err((Fault::Blocked, e.to_string()))
+                    }
+                    Err(e) => Err((Fault::Invalid, e.to_string())),
+                }
+            }
+            _ => Err((Fault::Invalid, "that is no question".into())),
+        }
     }
 
     /// What was asked for by the action since the last period.
     fn heed_actions(&mut self, time: f64) -> Result<(), DynError> {
         let actions = self.actions.clone();
         let mut actions = actions.borrow_mut();
+        while let Some(errand) = actions.question() {
+            let began = Instant::now();
+            let answer = self.find(&errand);
+            if let Err((_, why)) = &answer {
+                pr_info!(self.logger, "asked for a way: {}", why);
+            }
+            actions.answer(answer, began.elapsed().as_secs_f64())?;
+        }
         actions.take()?;
         if actions.is_cancelled()? {
             if let Some(navigator) = &mut self.navigator {
@@ -290,14 +381,21 @@ impl Node {
             pr_info!(self.logger, "the goal was cancelled");
             actions.cancelled()?;
         }
-        if let Some(places) = actions.set_off(time) {
-            if let Err((code, why)) = self.go_to(&places) {
+        if let Some(errand) = actions.set_off(time) {
+            let set = match errand {
+                Errand::Path(way) => self.go_along(&way),
+                Errand::Movement(Ok((movement, speed, time))) => self.make(movement, speed, time),
+                Errand::Movement(Err(why)) => Err((Fault::Invalid, why.to_string())),
+                Errand::Places(places) | Errand::Waypoints(places, ..) => self.go_to(&places),
+                _ => Err((Fault::Invalid, "that is a question".into())),
+            };
+            if let Err((fault, why)) = set {
                 pr_warn!(self.logger, "ignoring a goal: {}", why);
                 // Nor is it to go on to the one before, which this was to replace.
                 if let Some(navigator) = &mut self.navigator {
                     navigator.cancel();
                 }
-                actions.failed(code, &why, time)?;
+                actions.failed(fault, &why, time)?;
             }
         }
         Ok(())
@@ -698,11 +796,21 @@ impl Node {
                 NavigationStatus::Reached => actions.reached(time)?,
                 NavigationStatus::Failed => {
                     let why = navigator.explain().to_string();
-                    actions.failed(action::NO_VALID_PATH, &why, time)?;
+                    let (fault, first) = match navigator.movement() {
+                        Some((MotionStatus::TimedOut, _)) => {
+                            (Fault::TimedOut, "It was not done in the time allowed.\n")
+                        }
+                        Some(_) => (Fault::Blocked, ""),
+                        None if actions.is_on_path() => {
+                            (Fault::Stuck, "The robot gets no farther on the path.\n")
+                        }
+                        None => (Fault::NoWay, ""),
+                    };
+                    actions.failed(fault, &(first.to_string() + &why), time)?;
                 }
                 NavigationStatus::Idle => {
                     let why = "the goal is not on the new map";
-                    actions.failed(action::OUTSIDE_MAP, why, time)?;
+                    actions.failed(Fault::OffMap, why, time)?;
                 }
                 status => {
                     let pose = navigator.pose().unwrap_or(unknown);
@@ -712,6 +820,8 @@ impl Node {
                         left: left_through(navigator, pose),
                         goals: navigator.goals().count(),
                         speed: self.config.controller.vx_max,
+                        drives: speed.0,
+                        done: navigator.movement().map_or(0.0, |m| m.1),
                         recovering: matches!(status, NavigationStatus::Recovering(_)),
                         time,
                     })?;
@@ -734,6 +844,13 @@ impl Node {
 
 /// How far it is still to the last goal, straight from each to the next \[m\].
 fn left_through(navigator: &Navigator, pose: Pose2D) -> f64 {
+    let path = navigator.path_left();
+    if !path.is_empty() {
+        let steps = path.windows(2);
+        return steps
+            .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
+            .sum();
+    }
     let goals: Vec<&Goal> = navigator.goals().collect();
     let between = |w: &[&Goal]| {
         let (a, b) = (w[0].position, w[1].position);
@@ -787,16 +904,8 @@ fn send_path(
     frame: &str,
     path: &[Point2D],
 ) -> Result<(), DynError> {
-    let mut msg = nav_msgs::msg::Path::new().ok_or("cannot allocate a Path")?;
-    msg.header.frame_id.assign(frame);
-    msg.poses =
-        geometry_msgs::msg::PoseStampedSeq::<0>::new(path.len()).ok_or("cannot allocate poses")?;
-    for (to, p) in msg.poses.as_slice_mut().iter_mut().zip(path) {
-        to.header.frame_id.assign(frame);
-        (to.pose.position.x, to.pose.position.y) = (p.x, p.y);
-        to.pose.orientation.w = 1.0;
-    }
-    publisher.send(&msg)
+    let poses = path.iter().map(|p| Pose2D::new(p.x, p.y, 0.0));
+    publisher.send(&path_message(frame, &poses.collect::<Vec<_>>())?)
 }
 
 fn main() -> Result<(), DynError> {
@@ -1092,7 +1201,15 @@ fn main() -> Result<(), DynError> {
         }
     }
     if let Some(before) = name.strip_suffix("navigate_to_pose") {
-        for who in ["bt_navigator", "waypoint_follower"] {
+        let nodes = [
+            "bt_navigator",
+            "waypoint_follower",
+            "planner_server",
+            "controller_server",
+            "smoother_server",
+            "behavior_server",
+        ];
+        for who in nodes {
             let state = state.clone();
             let ready = move || state.borrow().can_drive().is_ok();
             lifecycle::serve(&node, &mut selector, &format!("{before}{who}"), ready)?;

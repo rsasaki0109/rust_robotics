@@ -222,6 +222,20 @@ impl RecoveryMotion {
         !self.way_back.is_empty()
     }
 
+    /// How much of it is done, with the robot at `pose`: the angle turned
+    /// \[rad\], the distance from where it began \[m\], or for a wait the
+    /// time \[s\].
+    pub fn done(&self, pose: Pose2D) -> f64 {
+        match self.movement {
+            Movement::Spin(angle) => {
+                let turned = angle.signum() * normalize_angle(pose.yaw - self.last_yaw);
+                angle.abs() - self.left + turned
+            }
+            Movement::Wait(time) => time - self.left,
+            Movement::Drive(_) | Movement::Retrace(_) => distance(self.start, pose),
+        }
+    }
+
     /// The next command, `dt` seconds after the last one. `is_free` tells
     /// whether the robot fits at a pose. The present pose is not checked: a
     /// robot that touches something may still drive away from it.
