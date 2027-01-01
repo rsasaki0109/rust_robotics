@@ -66,7 +66,7 @@ or if the robot body comes closer to an obstacle than its radius.
 | `nav2_collision_monitor` | `control::collision_monitor` | "approach" action, round or with corners; runs on `no_std`. `EvasiveMonitor` adds moving obstacles; no direct Nav2 counterpart |
 | `nav2_velocity_smoother` | `control::velocity_smoother` (no_std); forward speed and yaw rate only | done |
 | `nav2_bt_navigator` (navigate to pose, through poses) | `rust_robotics::navigation::Navigator` | done for the default tree's behavior; the order is fixed in code except for the list of recovery actions, no XML trees. `control::behavior_tree` is generic and separate |
-| `nav2_waypoint_follower` | `Navigator::set_goals`; `ros2_nodes/waypoint_navigator_node` | visits goals in turn; no task to run at each, and it does not skip a goal it cannot reach |
+| `nav2_waypoint_follower` | `Navigator::set_goals`; `navigator_node` | visits goals in turn; no task to run at each. The node leaves out what it cannot reach, as Nav2, `Navigator` itself fails there |
 
 ## Where we already differ on purpose
 
@@ -593,7 +593,7 @@ with the robot. Click on the map for another goal. The file stays on your comput
 - **Taken:** footprint or radius with padding; limits of MPPI, DWB, Regulated Pure Pursuit,
   Graceful and what a Rotation Shim turns for, cut off by the velocity smoother; tolerances and the
   progress checker; inflation; ranges and topic of the scan; unknown space; speeds of the spin; the
-  approach polygon of the collision monitor; keepout and speed zones, if the servers of their masks are
+  approach polygon of the collision monitor; the pause at waypoints; keepout and speed zones, if the servers of their masks are
   in the file. The file that comes with Nav2 (Jazzy) gives our defaults, exactly.
 - **Said under "Mind":** what the robot will do differently (no driving sideways, no depth cameras, one
   scan, no stop and slowdown polygons, no behavior trees in XML), and what looks wrong: misspelt
@@ -1392,6 +1392,34 @@ other, as in a script that ends when one of them fails, and is then started from
 - **What is not fair about it:** a script that looks into its hand and at the box would do better. That is what the facts in the file are.
 - **What was made easy:** the place of the robot and of the box was exact, and the box stands upright after its fall. Nav2 did not
   start in some runs with three at a time on one computer; these were done anew, two of them with the computer to itself. **No real robot has done this.**
+
+### Programs made for Nav2
+
+Nine programs come with `nav2_simple_commander`, to copy from. We ran them as they are, on the `depot` map that they were made for,
+with `navigator_node` in place of Nav2 and with all of Nav2 (Jazzy, `bringup_launch.py`, AMCL;
+[how](../scripts/parity/README.md)). One run each with a simulated robot, seconds from setting off to the end of the program:
+
+| Program | Nav2 | `navigator_node` |
+|---|---|---|
+| `demo_security`, one round of five places | 136 s | 131 s |
+| `demo_inspection`, ten waypoints and back | 156 s | 155 s |
+| `demo_picking` | 55 s | 59 s |
+| `example_nav_to_pose` | done | done |
+| `example_nav_through_poses` | done | done |
+| `example_waypoint_follower` | done | done |
+| `demo_recoveries` | done | drives, then waits for `BackUp` |
+| `example_follow_path` | done | waits for `ComputePathToPose` |
+| `example_assisted_teleop` | done | waits for `AssistedTeleop` |
+
+- **Before**, all nine waited for ever in `waitUntilNav2Active()`.
+- **The three examples** give up their goal after a while and go back, 18 or 35 s after the start, so that their times say nothing.
+- **Through several poses** Nav2 drops a pose once the robot is within 0.7 m of it, also if there is a wall between. Here it is 0.5 m
+  along the way.
+- **It tells more:** which pose or waypoint could not be reached, and why, is in `error_msg`.
+- **What is different:** a goal by another action replaces the one before. If a pose in the middle cannot be reached, this is found out
+  when the robot sets off for it, not at the start.
+- **What was easy:** nobody in the way, exact odometry. In two runs of `demo_recoveries` with others on the same computer AMCL
+  took no first pose and Nav2 never set off; with the computer to itself it was done.
 
 ## What it remembers from one drive to the next
 

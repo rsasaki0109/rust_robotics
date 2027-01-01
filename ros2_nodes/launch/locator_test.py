@@ -108,6 +108,7 @@ def bytes_of(name):
 
 def run(case, folder):
     import rclpy
+    from lifecycle_msgs.srv import GetState
 
     map_file = os.path.join(folder, "flat.yaml")
     old, new = os.path.join(folder, "old"), os.path.join(folder, "new")
@@ -118,6 +119,7 @@ def run(case, folder):
     env = {k: v for k, v in os.environ.items() if not k.startswith("NAVIGATOR_")}
     rclpy.init()
     node = rclpy.create_node("made_up_robot")
+    asks = node.create_client(GetState, "/amcl/get_state")
     robot = Robot(node, made_up.START if case in ("map", "mend") else (6.6, 3.6, 2.0))
     log = open(os.path.join(folder, case + ".log"), "w+")
     command = [sys.executable, shutil.which("ros2"), "launch", LAUNCH]
@@ -134,6 +136,11 @@ def run(case, folder):
     def drive(ways):
         for p in ways:
             until(lambda: robot.go(*p), 30, f"arrival at {p}")
+
+    def is_active():
+        answer = asks.call_async(GetState.Request())
+        until(answer.done, 10, "answer in the place of AMCL")
+        return answer.result().current_state.label == "active"
 
     status = lambda: robot.heard.get("localization_status", "")
     try:
@@ -171,7 +178,8 @@ def run(case, folder):
             worst = max(worst, *robot.off)
             said = "found, and found again"
         else:
-            until(lambda: status() == "WaitingForMap", 20, "status")
+            until(lambda: status() == "WaitingForMap" and asks.service_is_ready(), 20, "status")
+            assert not is_active(), "it is ready without a map"
             made_up.publish_map(robot, map_file)
             until(lambda: "Searching" in status() or status() == "Found", 10, "search")
             p = robot.kinds[5]()
@@ -183,6 +191,8 @@ def run(case, folder):
             p.pose.pose.orientation.z, p.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
             robot.poses.publish(p)
             until(lambda: status() == "Found" and robot.tf is not None, 5, "place that was told")
+            until(lambda: robot.reports, 5, "/amcl_pose")
+            assert is_active(), "it is not ready"
             end = robot.steps + 20
             until(lambda: robot.steps > end, 5, "step")
             robot.off.clear()

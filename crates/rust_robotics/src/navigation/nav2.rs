@@ -80,6 +80,10 @@ pub struct Nav2Params {
     /// The file has such filters, but not what they need, so that
     /// [`zones`](Self::zones) lacks them.
     pub zones_missing: bool,
+    /// How long to stand still at each waypoint \[s\].
+    pub waypoint_pause: f64,
+    /// Whether to leave out the other waypoints if one cannot be reached.
+    pub stop_on_failure: bool,
     pub taken: Vec<Taken>,
     pub cautions: Vec<Caution>,
     pub left: Vec<Left>,
@@ -115,6 +119,8 @@ impl Nav2Params {
             odom_topic: file.get("bt_navigator", "odom_topic").map(String::from),
             zones: Zones::new(),
             zones_missing: false,
+            waypoint_pause: 0.0,
+            stop_on_failure: false,
             taken: Vec::new(),
             cautions: Vec::new(),
             left: Vec::new(),
@@ -128,6 +134,7 @@ impl Nav2Params {
         params.costmaps(&file, path)?;
         params.behaviors(&file)?;
         params.collision_monitor(&file)?;
+        params.waypoints(&file)?;
         params.others(&file);
         params.misspelt(&file);
         params.leave(&file);
@@ -160,6 +167,34 @@ impl Nav2Params {
         if let Some(value) = file.number(node, name)? {
             to(&mut self.config, value);
             self.took(&format!("{node} {name}"), &show(value), becomes);
+        }
+        Ok(())
+    }
+
+    /// What to do at each of several goals.
+    fn waypoints(&mut self, file: &File) -> RoboticsResult<()> {
+        let node = "waypoint_follower";
+        if let Some(value) = file.get(node, "stop_on_failure") {
+            self.stop_on_failure = file.is(node, "stop_on_failure");
+            self.took(&format!("{node} stop_on_failure"), value, "stop_on_failure");
+        }
+        let id = file.get(node, "waypoint_task_executor_plugin");
+        let id = id.unwrap_or("wait_at_waypoint").to_string();
+        let plugin = file.get(node, &format!("{id}.plugin")).unwrap_or("");
+        if !(plugin.is_empty() || plugin.ends_with("WaitAtWaypoint")) {
+            self.mind(
+                &format!("{node} {id}.plugin"),
+                format!("'{plugin}' is not run; the robot only comes to each waypoint"),
+            );
+            return Ok(());
+        }
+        let name = format!("{id}.waypoint_pause_duration");
+        let pause = file.number(node, &name)?;
+        let enabled = file.get(node, &format!("{id}.enabled")).is_none()
+            || file.is(node, &format!("{id}.enabled"));
+        if let Some(pause) = pause.filter(|_| enabled) {
+            self.waypoint_pause = 1e-3 * pause.max(0.0);
+            self.took(&format!("{node} {name}"), &show(pause), "waypoint_pause");
         }
         Ok(())
     }
@@ -921,7 +956,7 @@ const COSTMAPS: [&str; 2] = ["local_costmap", "global_costmap"];
 const NODES: [&str; 3] = ["controller_server", "local_costmap", "global_costmap"];
 
 /// Why settings of nodes whose names begin like this are not used.
-const REASONS: [(&[&str], &str); 7] = [
+const REASONS: [(&[&str], &str); 8] = [
     (
         &["amcl", "map_server", "map_saver", "lifecycle_manager"],
         "it goes on as before, beside Navigator",
@@ -947,8 +982,12 @@ const REASONS: [(&[&str], &str); 7] = [
         "every command is checked already, against the scan",
     ),
     (
-        &["waypoint_follower", "docking_server", "route_server"],
-        "there is nothing like it here; Navigator takes a list of goals",
+        &["waypoint_follower"],
+        "Navigator takes a list of goals and needs none of these",
+    ),
+    (
+        &["docking_server", "route_server"],
+        "there is nothing like it here",
     ),
 ];
 
@@ -1360,6 +1399,25 @@ collision_monitor:
         ] {
             assert!(warned(&params, setting, why), "{setting}\n{params}");
         }
+    }
+
+    #[test]
+    fn what_to_do_at_waypoints() {
+        let none = parse(SHIPPED);
+        assert_eq!((none.waypoint_pause, none.stop_on_failure), (0.0, false));
+        let of = |more: &str| {
+            parse(&format!(
+                "{SHIPPED}waypoint_follower:\n  ros__parameters:\n    loop_rate: 20\n    stop_on_failure: true\n    waypoint_task_executor_plugin: \"here\"\n    here:\n      plugin: \"{more}\n      waypoint_pause_duration: 200\n"
+            ))
+        };
+        let params = of("nav2_waypoint_follower::WaitAtWaypoint\"\n      enabled: True");
+        assert_eq!((params.waypoint_pause, params.stop_on_failure), (0.2, true));
+        let left = params.left.iter().find(|l| l.node == "waypoint_follower");
+        assert!(left.is_some(), "{params}");
+        let params = of("nav2_waypoint_follower::WaitAtWaypoint\"\n      enabled: False");
+        assert_eq!(params.waypoint_pause, 0.0);
+        let params = of("nav2_waypoint_follower::PhotoAtWaypoint\"");
+        assert!(warned(&params, "here.plugin", "is not run"), "{params}");
     }
 
     #[test]

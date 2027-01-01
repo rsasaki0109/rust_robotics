@@ -2,18 +2,25 @@
 //! drives, in place of SLAM Toolbox. Drives nothing itself. See
 //! docs/ros2_integration.md for topics and settings.
 
+mod lifecycle;
 mod localizer;
 mod mount;
 mod ros;
 mod tf;
 
-use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use localizer::{compose, Localizer, Odometry};
 use mount::{Frames, Mount};
 use ros::{
-    latched, map_message, number, planar, seconds, send_text, sensor, stamp, text, time_of_day,
-    TF_AHEAD,
+    amcl_pose, latched, map_message, number, planar, seconds, send_text, sensor, stamp, text,
+    time_of_day, TF_AHEAD,
 };
 use rust_robotics::core::{Point2D, Pose2D};
 use rust_robotics::navigation::{
@@ -45,9 +52,6 @@ const WAIT: f64 = 0.5;
 const LONG: f64 = 3.0;
 /// A jump of the pose that is worth a warning \[m\].
 const ELSEWHERE: f64 = 0.7;
-/// Standard deviations that `/amcl_pose` claims \[m\], \[rad\]: about what it is off by on
-/// records of real robots.
-const SPREAD: (f64, f64) = (0.05, 0.02);
 
 enum Way {
     /// No map yet: one is to come on the topic.
@@ -86,6 +90,8 @@ struct Node {
     transforms: Publisher<tf::TFMessage>,
     maps: Option<Publisher<nav_msgs::msg::OccupancyGrid>>,
     poses: Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>,
+    /// Whether it has said where the robot is.
+    found: Cell<bool>,
     statuses: Publisher<std_msgs::msg::String>,
     logger: Logger,
 }
@@ -277,20 +283,9 @@ impl Node {
     }
 
     fn send_pose(&self, pose: Pose2D, time: f64) -> Result<(), DynError> {
-        let mut msg =
-            geometry_msgs::msg::PoseWithCovarianceStamped::new().ok_or("cannot allocate a pose")?;
-        msg.header.stamp = stamp(time);
-        msg.header.frame_id.assign(&self.frames.0);
-        let to = &mut msg.pose.pose;
-        (to.position.x, to.position.y) = (pose.x, pose.y);
-        (to.orientation.z, to.orientation.w) = (0.5 * pose.yaw).sin_cos();
-        let c = &mut msg.pose.covariance;
-        (c[0], c[7], c[35]) = (
-            SPREAD.0 * SPREAD.0,
-            SPREAD.0 * SPREAD.0,
-            SPREAD.1 * SPREAD.1,
-        );
-        self.poses.send(&msg)
+        self.poses.send(&amcl_pose(pose, &self.frames.0, time)?)?;
+        self.found.set(true);
+        Ok(())
     }
 
     fn step(&mut self, now: f64) -> Result<(), DynError> {
@@ -535,6 +530,7 @@ fn main() -> Result<(), DynError> {
             false => Some(node.create_publisher(&map_topic, Some(latched()))?),
         },
         poses: node.create_publisher("/amcl_pose", Some(latched()))?,
+        found: Cell::new(false),
         statuses: node.create_publisher("/localization_status", Some(latched()))?,
         logger,
     }));
@@ -616,6 +612,12 @@ fn main() -> Result<(), DynError> {
             |node, msg| node.clock = Some(seconds(&msg.clock))
         );
     }
+
+    // It is in the place of AMCL for those who wait for that, too.
+    let found = state.clone();
+    lifecycle::serve(&node, &mut selector, "amcl", move || {
+        found.borrow().found.get()
+    })?;
 
     // Ctrl-C is how it is meant to end, also in the middle of a step. safe_drive keeps the type of
     // this to itself.

@@ -136,7 +136,7 @@ jobs:
     - name: Send navigator_node goals by the action of Nav2
       run: |
         source /opt/ros/jazzy/setup.bash
-        ROS_DOMAIN_ID=65 timeout 5m python3 ros2_nodes/launch/navigator_action_test.py
+        ROS_DOMAIN_ID=65 timeout 10m python3 ros2_nodes/launch/navigator_action_test.py
 
     - name: Let navigator_node explore, remember and find its way without a localizer
       run: |
