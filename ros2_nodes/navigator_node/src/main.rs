@@ -34,6 +34,7 @@ use rust_robotics::control::diff_drive_mppi::DiffDriveMppiConfig;
 use rust_robotics::control::recovery::{MotionStatus, Movement};
 use rust_robotics::core::{Point2D, Pose2D, RoboticsError};
 use rust_robotics::navigation::{
+    by_hand::{ByHand, Hindrance},
     explore::{Explorer, ExplorerConfig, ExplorerStatus},
     nav2::Nav2Params,
     record::Recorder,
@@ -118,6 +119,8 @@ struct Exploring {
     written: f64,
 }
 
+type Drive = Recorder<BufWriter<File>>;
+
 struct Node {
     config: NavigatorConfig,
     zones: Zones,
@@ -129,7 +132,10 @@ struct Node {
     /// was said.
     lost: (Option<f64>, bool),
     localizer: Localizer,
-    navigator: Option<Recorder<BufWriter<File>>>,
+    navigator: Option<Drive>,
+    /// In its place while somebody steers, or a movement is made, and it is not known where
+    /// the robot is on a map: this one goes by the odometry.
+    blind: Option<Drive>,
     exploring: Option<Exploring>,
     /// There is no other localizer: the scans correct the odometry.
     alone: bool,
@@ -283,6 +289,29 @@ impl Node {
         }
     }
 
+    /// What is to drive by hand or make a movement.
+    fn at_hand(&mut self) -> Result<&mut Drive, (Fault, String)> {
+        let lost = self.localizer.map_to_odom().is_none();
+        if self.exploring.is_none() && !lost && self.navigator.is_some() {
+            self.blind = None;
+        } else {
+            if let Some(navigator) = &mut self.navigator {
+                navigator.cancel();
+            }
+            let new = Navigator::without_map(self.config.clone());
+            let new = new.map_err(|e| (Fault::Invalid, e.to_string()))?;
+            if !self.zones.is_empty() {
+                pr_warn!(
+                    self.logger,
+                    "it is not known where the robot is on a map, so that zones do not keep it out"
+                );
+            }
+            self.blind = Some(Recorder::off(new));
+        }
+        let drive = self.blind.as_mut().or(self.navigator.as_mut());
+        drive.ok_or_else(|| (Fault::Frame, "no map yet".to_string()))
+    }
+
     /// Or why not, with the number that Nav2 has for it.
     fn go_to(&mut self, places: &[Place]) -> Result<(), (Fault, String)> {
         for place in places {
@@ -296,6 +325,7 @@ impl Node {
         let doubts = self.doubts();
         let none = || (Fault::OffMap, "no map yet".to_string());
         let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        self.blind = None;
         navigator.set_doubts(doubts);
         let said = goals.iter().map(|g| g.position);
         let said: Vec<String> = said.map(|p| format!("({:.2}, {:.2})", p.x, p.y)).collect();
@@ -320,6 +350,7 @@ impl Node {
         }
         let none = || (Fault::OffMap, "no map yet".to_string());
         let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        self.blind = None;
         let set = navigator.follow_path(path);
         set.map_err(|e| (Fault::Invalid, e.to_string()))?;
         pr_info!(self.logger, "a path of {} poses", path.len());
@@ -332,8 +363,7 @@ impl Node {
         speed: Option<f64>,
         time: Option<f64>,
     ) -> Result<(), (Fault, String)> {
-        let none = || (Fault::Frame, "no map yet".to_string());
-        let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        let navigator = self.at_hand()?;
         let set = navigator.make_movement(movement, speed, time);
         set.map_err(|e| (Fault::Invalid, e.to_string()))?;
         pr_info!(self.logger, "{:?}", movement);
@@ -342,19 +372,21 @@ impl Node {
 
     /// Somebody takes over.
     fn take_over(&mut self, time: Option<f64>) -> Result<(), (Fault, String)> {
-        let none = || (Fault::Frame, "no map yet".to_string());
-        let navigator = self.navigator.as_mut().ok_or_else(none)?;
-        let set = navigator.drive_by_hand(time, self.stick_time);
+        let stick_time = self.stick_time;
+        let set = self.at_hand()?.drive_by_hand(time, stick_time);
         set.map_err(|e| (Fault::Invalid, e.to_string()))?;
         self.held_back = (None, None);
-        pr_info!(self.logger, "driven by hand");
+        let how = self.blind.is_some();
+        let how = if how { ", by the odometry" } else { "" };
+        pr_info!(self.logger, "driven by hand{}", how);
         Ok(())
     }
 
     /// What the stick says counts only while somebody steers.
     fn on_stick(&mut self, twist: &geometry_msgs::msg::Twist) {
         let by_hand = |n: &&mut Recorder<_>| n.by_hand().is_some();
-        let Some(navigator) = self.navigator.as_mut().filter(by_hand) else {
+        let drive = self.blind.as_mut().or(self.navigator.as_mut());
+        let Some(navigator) = drive.filter(by_hand) else {
             return;
         };
         if let Err(e) = navigator.steer(twist.linear.x, twist.angular.z) {
@@ -364,7 +396,7 @@ impl Node {
 
     /// Whoever steered is done.
     fn on_let_go(&mut self) -> Result<(), DynError> {
-        let Some(navigator) = self.navigator.as_mut() else {
+        let Some(navigator) = self.blind.as_mut().or(self.navigator.as_mut()) else {
             return Ok(());
         };
         if navigator.by_hand().is_none() {
@@ -379,8 +411,12 @@ impl Node {
     }
 
     /// Tells whoever steers why the robot does not do as it is told.
-    fn tell_what_holds_it(&mut self, time: f64) -> Result<(), DynError> {
-        let now = self.navigator.as_ref().and_then(|n| n.by_hand());
+    fn tell_what_holds_it(
+        &mut self,
+        now: Option<ByHand>,
+        blind: bool,
+        time: f64,
+    ) -> Result<(), DynError> {
         let Some(hindrance) = now.and_then(|h| h.hindrance) else {
             // The same place is worth telling again once the robot was free.
             if self.held_back.0.take().is_none() {
@@ -395,7 +431,14 @@ impl Node {
             return Ok(());
         }
         self.held_back.1 = Some(at);
-        let why = format!("Driven by hand, {hindrance}.");
+        let why = match (blind, self.localizer.map_to_odom()) {
+            (false, _) => format!("Driven by hand, {hindrance}."),
+            // While a map is being made that is where others look.
+            (true, Some(frame)) => format!("Driven by hand, {}.", seen_from(hindrance, frame)),
+            (true, None) => {
+                format!("Driven by hand, {hindrance}. That is by the odometry, without a map.")
+            }
+        };
         pr_info!(self.logger, "{}", why);
         send_text(&self.explanations, &why)
     }
@@ -448,7 +491,7 @@ impl Node {
         }
         actions.take()?;
         if actions.is_cancelled()? {
-            if let Some(navigator) = &mut self.navigator {
+            for navigator in self.blind.iter_mut().chain(&mut self.navigator) {
                 navigator.cancel();
             }
             pr_info!(self.logger, "the goal was cancelled");
@@ -466,7 +509,7 @@ impl Node {
             if let Err((fault, why)) = set {
                 pr_warn!(self.logger, "ignoring a goal: {}", why);
                 // Nor is it to go on to the one before, which this was to replace.
-                if let Some(navigator) = &mut self.navigator {
+                for navigator in self.blind.iter_mut().chain(&mut self.navigator) {
                     navigator.cancel();
                 }
                 actions.failed(fault, &why, time)?;
@@ -528,12 +571,12 @@ impl Node {
         let Some(laser) = self.laser.or_else(|| self.find_laser(msg)) else {
             return;
         };
-        if self.navigator.is_none() && self.exploring.is_none() {
+        if self.navigator.is_none() && self.exploring.is_none() && self.blind.is_none() {
             return;
         }
-        // The explorer wants all by the odometry.
-        let exploring = self.exploring.is_some();
-        let pose_at = |time| match exploring {
+        // These want all by the odometry.
+        let by_odometry = self.exploring.is_some() || self.blind.is_some();
+        let pose_at = |time| match by_odometry {
             true => self.localizer.odometry_at(time),
             false => self.localizer.pose_at(time),
         };
@@ -573,8 +616,13 @@ impl Node {
             &ranges,
             (f64::from(msg.range_min), f64::from(msg.range_max)),
         );
-        if let Some(e) = &mut self.exploring {
-            e.explorer.observe_scan(&scan);
+        if by_odometry {
+            if let Some(blind) = &mut self.blind {
+                blind.observe_scan(&scan);
+            }
+            if let Some(e) = &mut self.exploring {
+                e.explorer.observe_scan(&scan);
+            }
         } else if let Some(navigator) = &mut self.navigator {
             navigator.observe_scan(&scan);
             if let Some(by) = navigator.take_correction().filter(|_| self.alone) {
@@ -702,18 +750,29 @@ impl Node {
             .map_or((0.0, 0.0), |o| (o.linear, o.angular));
         let odometry = self.localizer.odometry_at(time);
         let explorer = &mut exploring.explorer;
-        let update = explorer.update(&RobotState {
+        let state = RobotState {
             pose: odometry.unwrap_or(Pose2D::new(f64::NAN, f64::NAN, f64::NAN)),
             linear: speed.0,
             angular: speed.1,
             time,
-        });
-        self.commands.send(update.linear, update.angular, time)?;
+        };
+        let planned = match self.blind {
+            // It only looks on, and goes on from where the robot is then.
+            Some(_) => {
+                explorer.look_on(&state);
+                false
+            }
+            None => {
+                let update = explorer.update(&state);
+                self.commands.send(update.linear, update.angular, time)?;
+                update.planned
+            }
+        };
         if let (Some(pose), Some(odometry)) = (explorer.pose(), odometry) {
             self.localizer.place(pose, odometry);
         }
         self.send_transform()?;
-        if update.planned {
+        if planned {
             send_path(&self.paths, &self.map_frame, explorer.path())?;
         }
         let status = explorer.status();
@@ -798,32 +857,52 @@ impl Node {
 
     /// One control period.
     fn step(&mut self, time: f64) -> Result<(), DynError> {
-        if let Some(exploring) = self.exploring.take() {
-            return self.explore(exploring, time);
-        }
-        self.send_transform()?;
         self.heed_actions(time)?;
-        self.send_pose(time)?;
-        let Some(navigator) = &mut self.navigator else {
+        if let Some(exploring) = self.exploring.take() {
+            self.explore(exploring, time)?;
+        } else {
+            self.send_transform()?;
+            self.send_pose(time)?;
+        }
+        if let Some(mut blind) = self.blind.take() {
+            let ended = self.drive(&mut blind, true, time)?;
+            // Until the robot was told often enough to stand still.
+            let done = ended && (self.stops_left == 0 || self.exploring.is_some());
+            self.blind = (!done).then_some(blind);
             return Ok(());
-        };
+        }
+        if self.exploring.is_some() {
+            return Ok(());
+        }
+        if let Some(mut navigator) = self.navigator.take() {
+            let result = self.drive(&mut navigator, false, time);
+            self.navigator = Some(navigator);
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Likewise, by what drives at present: without a map that goes by the odometry. Whether the
+    /// robot is done.
+    fn drive(&mut self, navigator: &mut Drive, blind: bool, time: f64) -> Result<bool, DynError> {
         let speed = self
             .localizer
             .latest()
             .map_or((0.0, 0.0), |o| (o.linear, o.angular));
         // An unknown pose makes the navigator stop and wait.
         let unknown = Pose2D::new(f64::NAN, f64::NAN, f64::NAN);
+        let pose = match blind {
+            true => self.localizer.odometry_at(time),
+            false => self.localizer.pose_at(time),
+        };
         let update = navigator.update(&RobotState {
-            pose: self.localizer.pose_at(time).unwrap_or(unknown),
+            pose: pose.unwrap_or(unknown),
             linear: speed.0,
             angular: speed.1,
             time,
         });
         pass(navigator)?;
-        self.tell_what_holds_it(time)?;
-        let Some(navigator) = &mut self.navigator else {
-            return Ok(());
-        };
+        self.tell_what_holds_it(navigator.by_hand(), blind, time)?;
         let ended = matches!(
             update.status,
             NavigationStatus::Idle | NavigationStatus::Reached | NavigationStatus::Failed
@@ -899,7 +978,11 @@ impl Node {
                     let pose = navigator.pose().unwrap_or(unknown);
                     actions.tell(&Progress {
                         pose,
-                        frame: &self.map_frame,
+                        frame: if blind {
+                            &self.frames.0
+                        } else {
+                            &self.map_frame
+                        },
                         left: left_through(navigator, pose),
                         goals: navigator.goals().count(),
                         speed: self.config.controller.vx_max,
@@ -921,7 +1004,7 @@ impl Node {
             pr_warn!(self.logger, "no longer recording: {}", e);
             self.record.0.clear();
         }
-        Ok(())
+        Ok(ended)
     }
 }
 
@@ -952,8 +1035,28 @@ fn left_through(navigator: &Navigator, pose: Pose2D) -> f64 {
         + goals.windows(2).map(between).sum::<f64>()
 }
 
+/// The same where `frame` has it, in which the odometry's origin is there.
+fn seen_from(hindrance: Hindrance, frame: Pose2D) -> Hindrance {
+    let to = |p: Point2D| {
+        let p = compose(frame, Pose2D::new(p.x, p.y, 0.0));
+        Point2D::new(p.x, p.y)
+    };
+    match hindrance {
+        Hindrance::Something { at, distance } => Hindrance::Something {
+            at: to(at),
+            distance,
+        },
+        Hindrance::SomethingMoving { at, distance } => Hindrance::SomethingMoving {
+            at: to(at),
+            distance,
+        },
+        // Without a map there are no zones.
+        other => other,
+    }
+}
+
 /// On to the next goal, if there is one, without stopping at this.
-fn pass(navigator: &mut Recorder<BufWriter<File>>) -> Result<(), DynError> {
+fn pass(navigator: &mut Drive) -> Result<(), DynError> {
     let Some(pose) = navigator.pose() else {
         return Ok(());
     };
@@ -1178,6 +1281,7 @@ fn main() -> Result<(), DynError> {
             false => Localizer::default(),
         },
         navigator,
+        blind: None,
         exploring,
         alone,
         recall,
@@ -1285,12 +1389,15 @@ fn main() -> Result<(), DynError> {
     );
     if !name.is_empty() {
         let state = state.clone();
-        let ready = move || {
+        // Some things need no map.
+        let ready = move |needs_map: bool| {
             let node = state.borrow();
-            let stopping = stop::asked().then_some("the node is being stopped");
-            stopping
-                .map_or_else(|| node.can_drive(), Err)
-                .inspect_err(|why| pr_warn!(node.logger, "refusing a goal: {}", why))
+            let why = match stop::asked() {
+                true => Err("the node is being stopped"),
+                false if needs_map => node.can_drive(),
+                false => Ok(()),
+            };
+            why.inspect_err(|why| pr_warn!(node.logger, "refusing a goal: {}", why))
                 .is_ok()
         };
         if !action::serve_all(&node, &mut selector, &name, &actions, ready)? {
@@ -1337,7 +1444,9 @@ fn main() -> Result<(), DynError> {
         ];
         for who in nodes {
             let state = state.clone();
-            let ready = move || state.borrow().can_drive().is_ok();
+            // That one drives without a map too.
+            let always = who == "behavior_server";
+            let ready = move || always || state.borrow().can_drive().is_ok();
             lifecycle::serve(&node, &mut selector, &format!("{before}{who}"), ready)?;
         }
     }

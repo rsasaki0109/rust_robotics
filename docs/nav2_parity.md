@@ -1436,10 +1436,10 @@ velocity smoother and collision monitor; the stick says 0.5 m/s:
 | | Nav2 | `navigator_node` |
 |---|---|---|
 | At a wall for 12 s | stops 9 to 10 cm before it | stops 6 cm before it |
-| Full speed back from there, 2 s | 0.89 m | 0.94 m |
+| Full speed back from there, 2 s | 0.89 m | 0.91 to 0.94 m |
 | At a wall, aslant, and then turned while still pushed forward | does not move in 4 s, 3 of 3 | turns and drives off, 3 of 3 |
-| Nothing comes from the stick any more | still drives 10 s later, 3 of 3 | stops after 0.26 to 0.29 m, 3 of 3 |
-| Somebody crosses ahead at 0.6 m/s | touched at 0.25 to 0.38 m/s, 3 of 3 | waits, 15 to 18 cm of room, 0 of 3 touched |
+| Nothing comes from the stick any more | still drives 10 s later, 3 of 3 | stops after 0.29 m, 3 of 3 |
+| Somebody crosses ahead at 0.6 m/s | touched at 0.25 to 0.38 m/s, 3 of 3 | waits, 18 to 19 cm of room, 0 of 3 touched |
 | Through a door of 0.8 m, 5 cm off its middle | 7.2 s | 7.2 s |
 
 - One more start of Nav2 was not ready within 90 s, and was repeated.
@@ -1448,8 +1448,14 @@ velocity smoother and collision monitor; the stick says 0.5 m/s:
 - **It says what is in the way,** once for each place, on `/navigation_explanation`: "Driven by hand, held back by something at
   (4.50, 2.96), 0.68 m from the robot's centre."
 - **It never moves by itself,** also if somebody walks up to it. Zones that are closed or slow hold for whoever steers, too.
-- **What Nav2 does and this does not:** it needs no map and no place on it, only odometry; here the robot waits for both.
-  Programs that send the stick's speed only when it changes have to repeat it, or set `NAVIGATOR_TELEOP_TIMEOUT`.
+- **Without a map,** or if nobody knows where on it the robot is, `navigator_node` goes by odometry and laser
+  (`Navigator::without_map`). We steered again so, three times each: the same came out for both, from a gap of 6 cm at the wall to
+  0 of 3 touched. As Nav2 is launched, it does not get that far: its planner waits for the map, and after a minute
+  `navigation_launch.py` gives up. We made only its controller, behavior server, velocity smoother and collision monitor work.
+- **While the robot [explores](#without-a-map)** somebody can take over and let go again. What is seen in the meantime goes on the
+  map, and the robot goes on by itself from where it is then.
+- **What to mind:** programs that send the stick's speed only when it changes have to repeat it, or set
+  `NAVIGATOR_TELEOP_TIMEOUT`. Without a place on the map, zones do not hold; the log says so.
 
 ## What it remembers from one drive to the next
 

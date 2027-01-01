@@ -366,6 +366,9 @@ impl Navigator {
         if path.is_empty() || !path.iter().all(is_finite) {
             return Err(invalid("a path needs poses, and all have to be finite"));
         }
+        if self.no_map {
+            return Err(invalid("there is no map to smooth the path on"));
+        }
         self.look_around(path.first().copied());
         let map = self.global.costmap();
         let free = |p: Point2D| {

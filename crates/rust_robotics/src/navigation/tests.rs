@@ -22,6 +22,8 @@ struct World {
     snag: Option<Block>,
     /// The centre of a post of 0.1 m radius, by time.
     post: Option<fn(f64) -> Point2D>,
+    /// What the robot is told is in this frame.
+    frame: Pose2D,
 }
 
 type Block = [f64; 4];
@@ -76,6 +78,7 @@ impl World {
             scanning: true,
             snag: None,
             post: None,
+            frame: Pose2D::origin(),
         }
     }
 
@@ -98,6 +101,17 @@ impl World {
         }
     }
 
+    /// As whoever localizes it has it.
+    fn told(&self) -> Pose2D {
+        let (sin, cos) = self.frame.yaw.sin_cos();
+        let p = self.pose;
+        Pose2D::new(
+            self.frame.x + cos * p.x - sin * p.y,
+            self.frame.y + sin * p.x + cos * p.y,
+            self.frame.yaw + p.yaw,
+        )
+    }
+
     fn scan(&self) -> Scan {
         let ranges: Vec<f64> = (0..180)
             .map(|i| {
@@ -109,7 +123,7 @@ impl World {
             })
             .collect();
         let time = self.step as f64 * 0.05;
-        Scan::from_ranges(self.pose, time, 0.0, 0.0349, &ranges, (0.02, 3.5))
+        Scan::from_ranges(self.told(), time, 0.0, 0.0349, &ranges, (0.02, 3.5))
     }
 
     fn tick(&mut self) -> NavigationUpdate {
@@ -118,7 +132,7 @@ impl World {
             self.navigator.observe_scan(&scan);
         }
         let update = self.navigator.update(&RobotState {
-            pose: self.pose,
+            pose: self.told(),
             linear: self.speed.0,
             angular: self.speed.1,
             time: self.step as f64 * 0.05,
@@ -2205,6 +2219,8 @@ mod by_hand {
             world.navigator.status(),
             NavigationStatus::WaitingForSensors
         );
+        let why = world.navigator.explain().to_string();
+        assert!(why.to_lowercase().contains("scan"), "{why}");
         let left = world.navigator.by_hand().unwrap().left.unwrap();
         assert!((0.4..0.7).contains(&left), "{left}");
         assert_eq!(world.run(1.0), NavigationStatus::Failed);
@@ -2241,6 +2257,121 @@ mod by_hand {
         world.post = Some(|t| Point2D::new((4.0 - 0.5 * t).max(1.5), 2.0));
         world.run(8.0);
         assert_eq!(world.pose, Pose2D::new(1.0, 2.0, 0.0));
+    }
+
+    /// By an odometry that began elsewhere.
+    fn without_map(hidden: &[Block], frame: Pose2D) -> World {
+        let mut world = by_hand(&[], hidden, 1);
+        let config = world.navigator.config().clone();
+        world.navigator = Navigator::without_map(config).unwrap();
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world.frame = frame;
+        world
+    }
+
+    #[test]
+    fn needs_no_map() {
+        for frame in [Pose2D::new(-700.0, 30.0, 2.0), Pose2D::new(-1.0, -2.0, 0.0)] {
+            let mut world = without_map(&[[3.0, 0.0, 3.1, 4.0]], frame);
+            world.pose.yaw = 0.2;
+            world.hold(0.5, 0.0, 8.0);
+            let gap = 3.0 - world.pose.x - RADIUS;
+            assert!((0.0..0.12).contains(&gap), "{gap}");
+            let now = world.navigator.by_hand().unwrap().hindrance;
+            assert!(matches!(now, Some(Hindrance::Something { .. })), "{now:?}");
+            let before = world.pose;
+            world.hold(0.5, 0.6, 3.0);
+            assert!(world.pose.y > before.y + 0.15 && world.pose.yaw > 1.5);
+
+            let mut world = without_map(&[[3.0, 0.0, 3.1, 1.6], [3.0, 2.4, 3.1, 4.0]], frame);
+            world.hold(0.5, 0.0, 7.0);
+            assert!(world.pose.x > 4.2, "{:?}", world.pose);
+
+            let mut world = without_map(&[], frame);
+            world.post = Some(|t| Point2D::new(2.5, 0.5 + 0.5 * t));
+            world.hold(0.5, 0.0, 7.0);
+            assert!(world.pose.x > 3.0, "{:?}", world.pose);
+        }
+    }
+
+    #[test]
+    fn tells_who_walks_from_walls_that_only_seem_to() {
+        // Across, towards the robot and away from it.
+        let ways: [fn(f64) -> Point2D; 3] = [
+            |t| Point2D::new(2.2, 1.0 + 0.5 * t),
+            |t| Point2D::new(3.5 - 0.5 * t, 2.1),
+            |t| Point2D::new(1.6 + 0.5 * t, 1.9),
+        ];
+        for (k, way) in ways.into_iter().enumerate() {
+            let mut world = without_map(&[], Pose2D::new(3.0, 3.0, 0.7));
+            world.post = Some(way);
+            world.run(1.8);
+            let moving = world.navigator.moving_obstacles(1.8);
+            assert!(moving.len() == 1, "{k}: {moving:?}");
+        }
+        for k in 0..8 {
+            let frame = Pose2D::new(0.3, -0.4, 0.4 * f64::from(k));
+            let mut world = without_map(&[[3.0, 0.0, 3.1, 1.6], [3.0, 2.4, 3.1, 4.0]], frame);
+            world.hold(0.5, 0.0, 7.0);
+            assert!(world.pose.x > 4.4, "{k}: {:?}", world.pose);
+        }
+    }
+
+    #[test]
+    fn makes_movements_without_a_map_and_takes_no_goals() {
+        let mut world = without_map(&[[2.4, 0.0, 2.5, 4.0]], Pose2D::new(40.0, -3.0, 1.0));
+        let go = Movement::Drive(0.5);
+        world.navigator.make_movement(go, None, None).unwrap();
+        assert_eq!(world.run(15.0), NavigationStatus::Reached);
+        assert!((1.45..1.6).contains(&world.pose.x), "{:?}", world.pose);
+        let go = Movement::Drive(2.0);
+        world.navigator.make_movement(go, None, None).unwrap();
+        assert_eq!(world.run(30.0), NavigationStatus::Failed);
+        assert!(world.pose.x < 2.4 - RADIUS);
+        let why = world.navigator.explain().to_string();
+        assert!(!why.contains("map") && why.contains("held back"), "{why}");
+        // Also where the cells are that it has for a map.
+        let goal = Goal::position(0.05, 0.05);
+        let why = world.navigator.set_goal(goal).unwrap_err().to_string();
+        assert!(why.contains("needs a map"), "{why}");
+        let path = [Pose2D::origin(), Pose2D::new(0.05, 0.0, 0.0)];
+        assert!(world.navigator.follow_path(&path).is_err());
+        assert!(world.navigator.smoothed(&path).is_err());
+        assert!(world.navigator.way(Some(path[0]), &[goal]).is_err());
+    }
+
+    #[test]
+    fn does_not_mind_if_the_localizer_changes_its_mind() {
+        for (by, at) in [(2.0, 30), (-1.5, 60), (0.8, 70), (0.3, 80)] {
+            for align_to_map in [false, true] {
+                let mut world = by_hand(&[], &[[3.0, 0.0, 3.1, 4.0]], 1);
+                let map = OccupancyMap {
+                    width: W,
+                    height: H,
+                    resolution: RES,
+                    origin: Point2D::new(0.0, 0.0),
+                    cells: &[0; W * H],
+                };
+                let config = NavigatorConfig {
+                    align_to_map,
+                    ..world.navigator.config().clone()
+                };
+                world.navigator = Navigator::new(config, &map).unwrap();
+                world.navigator.drive_by_hand(None, 0.5).unwrap();
+                for k in 0..200 {
+                    if k == at {
+                        world.frame = Pose2D::new(by, -0.5 * by, 0.5 * by);
+                    }
+                    world.hold(0.5, 0.0, 0.05);
+                }
+                let gap = 3.0 - world.pose.x - RADIUS;
+                assert!((0.0..0.12).contains(&gap), "{gap} after {by} at {at}");
+                let before = world.pose;
+                world.hold(0.0, 0.0, 0.5);
+                world.hold(-0.5, 0.0, 2.0);
+                assert!(world.pose.x < before.x - 0.6, "{:?}", world.pose);
+            }
+        }
     }
 
     #[test]

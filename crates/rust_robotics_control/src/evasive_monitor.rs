@@ -299,6 +299,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tells_how_much_room_there_is() {
+        let (m, r) = (monitor(), monitor().config().fixed.robot_radius);
+        let points = [Point2D::new(1.0, 0.0), Point2D::new(0.0, -2.0)];
+        assert!((m.clearance(Pose2D::origin(), &points) - (1.0 - r)).abs() < 1e-9);
+        assert!(m.clearance(Pose2D::new(1.0, 0.1, 0.0), &points) < 0.0);
+        assert_eq!(m.clearance(Pose2D::origin(), &[]), f64::INFINITY);
+    }
+
+    #[test]
+    fn allows_what_is_no_worse_than_standing() {
+        let (m, state) = (monitor(), at(Pose2D::origin(), 0.0));
+        let ahead = [walker(0.9, 0.0, 0.0, 0.0)];
+        assert!(!m.allows(&state, (0.5, 0.0), &ahead));
+        assert!(m.allows(&state, (-0.5, 0.0), &ahead));
+        assert!(m.allows(&state, (0.0, 1.0), &ahead));
+        assert!(m.allows(&state, (0.5, 0.0), &[]));
+    }
+
     /// Smallest gap when the monitor limits a constant command for 3 s.
     fn closest(command: (f64, f64), mut o: MovingObstacle, wall: &[Point2D]) -> f64 {
         let monitor = monitor();

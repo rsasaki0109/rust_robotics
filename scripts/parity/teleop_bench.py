@@ -2,7 +2,7 @@
 """Somebody steers a robot carelessly, with AssistedTeleop of Nav2 or of navigator_node.
 
     source /opt/ros/jazzy/setup.bash          # with nav2_bringup
-    python3 scripts/parity/teleop_bench.py CASE FOLDER [--driver nav2|ours] [--seed N]
+    python3 scripts/parity/teleop_bench.py CASE FOLDER [--driver nav2|ours] [--seed N] [--without-map]
 
 CASE is one of
   wall      full speed at a wall for 12 s, then full speed back for 2 s
@@ -12,7 +12,9 @@ CASE is one of
   door      full speed through a door 0.8 m wide, which is hit 5 cm off its middle
 
 Nav2 runs all of its `bringup_launch.py` with its own parameters, so its velocity smoother and collision
-monitor as well. The robot is made up: exact odometry, and a laser of 360 beams with 1 cm of noise.
+monitor as well. With --without-map nobody gives either a map or the robot's place: all of
+Nav2's `navigation_launch.py` does not get ready then, since its planner waits for the map, so that only
+the parts that steering needs are made to work. The robot is made up: exact odometry, and a laser of 360 beams with 1 cm of noise.
 Prints one line of JSON: `gap` is the least room to anything [m], negative inside it,
 and `hit_at` how fast the robot was when it first touched something [m/s].
 """
@@ -58,7 +60,7 @@ def write_map(real, folder):
     return name
 
 
-def run(case, folder, driver, seed):
+def run(case, folder, driver, seed, without_map):
     import rclpy
     from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
     from lifecycle_msgs.srv import GetState
@@ -71,7 +73,7 @@ def run(case, folder, driver, seed):
     from std_msgs.msg import String
     from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-    folder = os.path.join(folder, f"{case}_{driver}_{seed}")
+    folder = os.path.join(folder, f"{case}_{driver}_{seed}" + "_without_map" * without_map)
     os.makedirs(folder, exist_ok=True)
     random = np.random.default_rng(seed)
     real = world(case)
@@ -178,16 +180,29 @@ def run(case, folder, driver, seed):
     log = open(os.path.join(folder, "log.txt"), "w")
     env, file = dict(os.environ), write_map(real, folder)
     if driver == "ours":
-        env.update(NAVIGATOR_MAP=file)
+        if not without_map:
+            env.update(NAVIGATOR_MAP=file)
         command = [OURS]
+    elif without_map:
+        text = open("/opt/ros/jazzy/share/nav2_bringup/launch/navigation_launch.py").read()
+        for needs_map in ("smoother", "planner", "route", "docking"):
+            assert f"        '{needs_map}_server',\n" in text
+            text = text.replace(f"        '{needs_map}_server',\n", "")
+        for needs_map in ("bt_navigator", "waypoint_follower"):
+            text = text.replace(f"        '{needs_map}',\n", "")
+        name = os.path.join(folder, "steering_launch.py")
+        with open(name, "w") as f:
+            f.write(text)
+        command = [sys.executable, "/opt/ros/jazzy/bin/ros2", "launch", name, "use_sim_time:=False",
+                   "use_composition:=False"]
     else:
         command = [sys.executable, "/opt/ros/jazzy/bin/ros2", "launch", "nav2_bringup", "bringup_launch.py",
                    f"map:={file}", "use_sim_time:=False", "use_composition:=False"]
     process = subprocess.Popen(command, stdout=log, stderr=log, env=env, start_new_session=True)
     result = {"case": case, "driver": driver, "seed": seed}
     try:
-        asks = [node.create_client(GetState, f"/{n}/get_state") for n in ("amcl", "behavior_server")]
-        answers = [None, None]
+        asks = [node.create_client(GetState, f"/{n}/get_state") for n in ("behavior_server", "amcl")[:1 if without_map else 2]]
+        answers = [None] * len(asks)
 
         def ready():
             """Asks both once in a second, and says where the robot is for as long as they are not."""
@@ -196,7 +211,8 @@ def run(case, folder, driver, seed):
                 p.header.frame_id, p.header.stamp = "map", node.get_clock().now().to_msg()
                 p.pose.pose.position.x, p.pose.pose.position.y = begin[:2]
                 p.pose.pose.orientation.z, p.pose.pose.orientation.w = math.sin(begin[2] / 2), math.cos(begin[2] / 2)
-                first.publish(p)
+                if not without_map:
+                    first.publish(p)
                 for k, ask in enumerate(asks):
                     if ask.service_is_ready():
                         answers[k] = ask.call_async(GetState.Request())
@@ -260,7 +276,8 @@ if __name__ == "__main__":
     a.add_argument("folder")
     a.add_argument("--driver", choices=["nav2", "ours"], default="nav2")
     a.add_argument("--seed", type=int, default=1)
+    a.add_argument("--without-map", action="store_true")
     a = a.parse_args()
-    run(a.case, os.path.abspath(a.folder), a.driver, a.seed)
+    run(a.case, os.path.abspath(a.folder), a.driver, a.seed, a.without_map)
     # As in nav2_programs.py: rclpy does not always find its end.
     os._exit(0)

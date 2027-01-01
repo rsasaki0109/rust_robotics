@@ -75,6 +75,7 @@ pub mod orders;
 pub mod record;
 mod shape;
 pub mod terrain;
+mod vacated;
 pub mod zones;
 
 pub use files::MapFile;
@@ -187,6 +188,8 @@ const LONGEST_WAIT: f64 = 60.0;
 const MOVING_MARGIN: f64 = 0.1;
 /// Side of the tiles a large map is cut into \[m\].
 const TILE: f64 = 10.0;
+/// Cells around a robot without a map \[m\].
+const NO_MAP_CELL: f64 = 0.05;
 /// The window on a large map follows once the robot is this part of its side
 /// away from the middle.
 const WINDOW_SLACK: f64 = 0.15;
@@ -550,6 +553,9 @@ pub struct Navigator {
     edges: Option<terrain::Edges>,
     orders: orders::Orders,
     hand: Option<by_hand::Hand>,
+    /// It was made [`without_map`](Navigator::without_map).
+    no_map: bool,
+    views: vacated::Views,
 }
 
 /// What is in the way at a goal.
@@ -593,6 +599,27 @@ impl Navigator {
         let mut global = LayeredCostmap::new(blank);
         global.add_layer(layer()?)?;
         Self::assemble(config, global, None, &known)
+    }
+
+    /// For a robot that has no map, or does not know where it is on it: poses and scans are by the
+    /// odometry. It takes no goals and no paths, but somebody can [drive it by
+    /// hand](Self::drive_by_hand) and it can [make a movement](Self::make_movement), without
+    /// running into what it sees.
+    pub fn without_map(config: NavigatorConfig) -> RoboticsResult<Self> {
+        let map = OccupancyMap {
+            width: 2,
+            height: 2,
+            resolution: NO_MAP_CELL,
+            origin: Point2D::new(0.0, 0.0),
+            cells: &[-1; 4],
+        };
+        let config = NavigatorConfig {
+            align_to_map: false,
+            ..config
+        };
+        let mut navigator = Self::new(config, &map)?;
+        navigator.no_map = true;
+        Ok(navigator)
     }
 
     /// Drive on a map cut into tiles, of which only those near the robot are
@@ -774,6 +801,8 @@ impl Navigator {
             edges: None,
             orders: orders::Orders::default(),
             hand: None,
+            no_map: false,
+            views: vacated::Views::default(),
             config,
         })
     }
@@ -791,6 +820,9 @@ impl Navigator {
         let on_map = |g: &Goal| self.is_on_map(g);
         if goals.is_empty() {
             return Err(invalid("there is no goal"));
+        }
+        if self.no_map {
+            return Err(invalid("a goal needs a map, and there is none"));
         }
         if let Some(g) = goals.iter().find(|g| !on_map(g)) {
             let (cells, resolution, x, y) = match &self.large {
@@ -833,7 +865,7 @@ impl Navigator {
             }
             None => self.global.costmap().cost_at_world(x, y).is_some(),
         };
-        inside && g.yaw.map_or(true, f64::is_finite)
+        inside && !self.no_map && g.yaw.map_or(true, f64::is_finite)
     }
 
     /// For a robot without a localizer: by how much the odometry has gone wrong since
@@ -891,7 +923,10 @@ impl Navigator {
         self.tracker
             .set_robot(Point2D::new(s.x, s.y), self.config.robot_radius);
         self.tracker.update_scan(&hits, scan.time);
-        let moving = self.tracker.obstacles(scan.time);
+        if self.hand.is_some() || self.no_map {
+            self.views.add(s, scan.time, &hits, &misses);
+        }
+        let moving = self.moving_obstacles(scan.time);
         // What goes up and down will be elsewhere when the robot gets there.
         let mut shuttling = moving.clone();
         shuttling.retain(|o| o.turns.is_some());
@@ -1028,7 +1063,12 @@ impl Navigator {
 
     /// Obstacles that are on the move at `time`.
     pub fn moving_obstacles(&self, time: f64) -> Vec<MovingObstacle> {
-        self.tracker.obstacles(time)
+        let mut moving = self.tracker.obstacles(time);
+        if self.hand.is_some() || self.no_map {
+            // Whoever steers is not to be stopped for a wall that only seems to come.
+            moving.retain(|o| self.views.has_moved(o, time));
+        }
+        moving
     }
 
     /// Map and observed obstacles, used for planning. Of a large map only the
@@ -2002,7 +2042,7 @@ impl Navigator {
     fn limit(&mut self, command: (f64, f64), state: &RobotState) -> (f64, f64) {
         let retracing = matches!(self.motion, Some((Movement::Retrace(_), _)));
         let escaping = retracing || self.is_moving_as_told();
-        let moving = self.tracker.obstacles(state.time);
+        let moving = self.moving_obstacles(state.time);
         let motion = MotionState {
             pose: state.pose,
             linear: state.linear,

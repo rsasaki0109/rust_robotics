@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   They are recorded and replayed like goals; earlier versions cannot read a recording that has one.
 - `navigation::by_hand`, and `AssistedTeleop` in `navigator_node`: somebody steers, and the robot does not run into things, says what
   holds it back, and stops if nothing comes from the stick any more. `scripts/parity/teleop_bench.py` compares it with Nav2.
+- `Navigator::without_map`: somebody can steer, and the robot can back up, turn and go straight, by odometry and laser alone.
+  `navigator_node` does so while there is no map, its place on that is not known, or it explores, and then goes on exploring.
 - `EvasiveMonitor::clearance` and `allows`; `Nav2Params::teleop_topic`.
 - `RecoveryMotion::done`: how much of it is done.
 - `Nav2Params`: `waypoint_pause` and `stop_on_failure`.

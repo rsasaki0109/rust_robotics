@@ -1284,6 +1284,9 @@ collision_monitor:
         assert_eq!(params.scan_topic.as_deref(), Some("/scan"));
         assert_eq!(params.odom_topic.as_deref(), Some("/odom"));
         assert_eq!(params.teleop_topic, None);
+        let other = "behavior_server:\n  ros__parameters:\n    cmd_vel_teleop: /stick\n\
+            controller_server:\n  ros__parameters:\n    controller_frequency: 20.0\n";
+        assert_eq!(parse(other).teleop_topic.as_deref(), Some("/stick"));
     }
 
     #[test]

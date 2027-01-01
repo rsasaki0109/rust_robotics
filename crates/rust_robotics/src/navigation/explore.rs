@@ -539,9 +539,12 @@ impl Explorer {
     }
 
     /// In place of [`update`](Self::update) while someone else drives, by hand or in a
-    /// record: only the map is made. To be called as often as that. `false` if there is
-    /// no scan yet, or the state is not finite.
+    /// record: only the map is made. To be called as often as that. Once `update` is called
+    /// again it goes on from where the robot is by then. `false` if there is no scan yet, or
+    /// the state is not finite.
     pub fn look_on(&mut self, state: &RobotState) -> bool {
+        // It may be elsewhere by the time that this one drives again.
+        self.leg = None;
         let sound = self.take_in(state) && self.matched.is_some();
         if sound {
             self.work_on_map();
