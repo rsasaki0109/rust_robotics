@@ -92,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between two places, and what is in it where there is none.
 
 ### Changed
+- `Navigator` gives up sooner if something stands at the goal: after one wait of 5 s, where it also turned and went back for 14 s
+  in all, and at once if the map is in the way. Someone seen to walk there gets as much time as before.
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
