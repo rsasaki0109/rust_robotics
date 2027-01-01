@@ -60,6 +60,7 @@ pub mod tiles {
 }
 
 mod alignment;
+pub mod by_hand;
 pub mod explain;
 #[cfg(feature = "slam")]
 pub mod explore;
@@ -545,6 +546,7 @@ pub struct Navigator {
     /// On ground in 3D, where that ends.
     edges: Option<terrain::Edges>,
     orders: orders::Orders,
+    hand: Option<by_hand::Hand>,
 }
 
 /// What is in the way at a goal.
@@ -768,6 +770,7 @@ impl Navigator {
             watch: explain::Watch::default(),
             edges: None,
             orders: orders::Orders::default(),
+            hand: None,
             config,
         })
     }
@@ -924,7 +927,10 @@ impl Navigator {
             self.delay.observe(state.linear, state.angular, state.time);
             self.pending = self.delay.pending().collect();
         }
-        let command = if self.goals.is_empty() && !self.is_moving_as_told() {
+        let by_hand = self.hand.is_some();
+        let command = if self.goals.is_empty() && !self.is_moving_as_told() && !by_hand {
+            (0.0, 0.0)
+        } else if !self.may_go_on_by_hand(state.time) {
             (0.0, 0.0)
         } else if !self.sensors_ready(state) {
             self.status = NavigationStatus::WaitingForSensors;
@@ -932,6 +938,9 @@ impl Navigator {
                 self.restart_progress(state.pose, state.time);
             }
             (0.0, 0.0)
+        } else if by_hand {
+            self.slow_down(state.pose);
+            self.go_by_hand(state)
         } else if self.is_moving_as_told() {
             self.slow_down(state.pose);
             let wanted = self.move_as_told(state);
@@ -1071,6 +1080,7 @@ impl Navigator {
 
     fn begin_goal(&mut self) {
         self.orders = orders::Orders::default();
+        self.hand = None;
         self.watch.begin(self.goals.front().copied());
         self.recovery.reset();
         self.nearest = (f64::INFINITY, 0);
@@ -1130,6 +1140,7 @@ impl Navigator {
     fn finish(&mut self, status: NavigationStatus) {
         self.goals.clear();
         self.orders.drop_all();
+        self.hand = None;
         self.path.clear();
         self.forget_stretches();
         self.motion = None;

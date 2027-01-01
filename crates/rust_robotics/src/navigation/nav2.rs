@@ -74,6 +74,8 @@ pub struct Nav2Params {
     /// Where the laser scans of the costmaps come from.
     pub scan_topic: Option<String>,
     pub odom_topic: Option<String>,
+    /// Where the stick is heard while somebody [drives by hand](Navigator::drive_by_hand).
+    pub teleop_topic: Option<String>,
     /// From the filters in the file, if it was read with [`read`](Self::read)
     /// and their masks are there; for [`Navigator::set_zones`].
     pub zones: Zones,
@@ -117,6 +119,7 @@ impl Nav2Params {
             config: NavigatorConfig::default(),
             scan_topic: None,
             odom_topic: file.get("bt_navigator", "odom_topic").map(String::from),
+            teleop_topic: None,
             zones: Zones::new(),
             zones_missing: false,
             waypoint_pause: 0.0,
@@ -799,6 +802,11 @@ impl Nav2Params {
                 }
             })?;
         }
+        let name = "cmd_vel_teleop";
+        if let Some(topic) = file.get(node, name).filter(|t| !t.is_empty()) {
+            self.teleop_topic = Some(topic.to_string());
+            self.took(&format!("{node} {name}"), topic, "teleop_topic");
+        }
         // Getting free is not to be faster than the base can go.
         let (c, motion) = (&self.config.controller, &mut self.config.recovery_motion);
         motion.drive_speed = motion.drive_speed.min(c.vx_max);
@@ -1275,6 +1283,7 @@ collision_monitor:
         assert_eq!(params.cautions, []);
         assert_eq!(params.scan_topic.as_deref(), Some("/scan"));
         assert_eq!(params.odom_topic.as_deref(), Some("/odom"));
+        assert_eq!(params.teleop_topic, None);
     }
 
     #[test]

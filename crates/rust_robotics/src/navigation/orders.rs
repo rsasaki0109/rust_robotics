@@ -7,6 +7,8 @@
 //! - [`Navigator::make_movement`]: back up, go straight on or turn, as far as there is room.
 //! - [`Navigator::smoothed`]: the same path with its corners rounded.
 //!
+//! To let somebody steer, see [`by_hand`](super::by_hand).
+//!
 //! Like a goal, the second and third replace whatever the robot was doing.
 //!
 //! ```

@@ -138,6 +138,26 @@ impl<W: Write> Recorder<W> {
         Ok(())
     }
 
+    /// See [`Navigator::drive_by_hand`].
+    pub fn drive_by_hand(&mut self, time: Option<f64>, good_for: f64) -> RoboticsResult<()> {
+        self.navigator.drive_by_hand(time, good_for)?;
+        self.write(&Event::ByHand(time, good_for));
+        Ok(())
+    }
+
+    /// See [`Navigator::steer`].
+    pub fn steer(&mut self, linear: f64, angular: f64) -> RoboticsResult<()> {
+        self.navigator.steer(linear, angular)?;
+        self.write(&Event::Steer(linear, angular));
+        Ok(())
+    }
+
+    /// See [`Navigator::let_go`].
+    pub fn let_go(&mut self) {
+        self.navigator.let_go();
+        self.write(&Event::LetGo);
+    }
+
     /// See [`Navigator::cancel`].
     pub fn cancel(&mut self) {
         self.navigator.cancel();
@@ -307,6 +327,9 @@ impl<R: Read> Replay<R> {
                 Event::Movement(movement, (speed, time)) => {
                     self.navigator.make_movement(movement, speed, time)?;
                 }
+                Event::ByHand(time, good_for) => self.navigator.drive_by_hand(time, good_for)?,
+                Event::Steer(v, w) => self.navigator.steer(v, w)?,
+                Event::LetGo => self.navigator.let_go(),
                 Event::Zones(zones) => self.navigator.set_zones(zones)?,
                 Event::Doubts(doubts) => self.navigator.set_doubts(doubts),
                 Event::Scan(scan) => self.navigator.observe_scan(&scan),
@@ -355,6 +378,9 @@ enum Event {
     Smoothed(Vec<Pose2D>),
     /// With its speed and time.
     Movement(Movement, (Option<f64>, Option<f64>)),
+    ByHand(Option<f64>, f64),
+    Steer(f64, f64),
+    LetGo,
 }
 
 #[derive(Clone, Copy)]
@@ -682,6 +708,16 @@ impl Code for Event {
                 RecoveryAction::Move(*movement).put(to);
                 limits.put(to);
             }
+            Self::ByHand(time, good_for) => {
+                to.push(12);
+                time.put(to);
+                good_for.put(to);
+            }
+            Self::Steer(linear, angular) => {
+                to.push(13);
+                (*linear, *angular).put(to);
+            }
+            Self::LetGo => to.push(14),
         }
     }
 
@@ -697,6 +733,9 @@ impl Code for Event {
             8 => Self::Way(Code::get(from)?, Code::get(from)?),
             9 => Self::Path(Code::get(from)?),
             11 => Self::Smoothed(Code::get(from)?),
+            12 => Self::ByHand(Code::get(from)?, Code::get(from)?),
+            13 => Self::Steer(Code::get(from)?, Code::get(from)?),
+            14 => Self::LetGo,
             10 => match RecoveryAction::get(from)? {
                 RecoveryAction::Move(movement) => Self::Movement(movement, Code::get(from)?),
                 RecoveryAction::ClearCostmaps => return Err(broken()),
