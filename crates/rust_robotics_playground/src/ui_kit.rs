@@ -152,6 +152,41 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).weak());
 }
 
+/// A line of text that changes during a replay, in the room the tallest of
+/// `longest` (and the text itself) needs at this width. On a phone such a line
+/// sits above the buttons: if it wrapped now and then, they would jump away
+/// from under the finger.
+pub fn steady_text(
+    ui: &mut egui::Ui,
+    text: egui::RichText,
+    longest: impl IntoIterator<Item = egui::RichText>,
+) {
+    let width = ui.available_width();
+    let height = longest
+        .into_iter()
+        .chain([text.clone()])
+        .map(|t| {
+            egui::WidgetText::from(t)
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Wrap),
+                    width,
+                    egui::TextStyle::Body,
+                )
+                .size()
+                .y
+        })
+        .fold(0.0, f32::max);
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_min_height(height);
+            ui.label(text);
+        },
+    );
+}
+
 /// A collapsed "How it works" block for longer explanations.
 pub fn how_it_works(ui: &mut egui::Ui, id: &str, text: &str) {
     ui.add_space(4.0);
@@ -221,6 +256,43 @@ pub fn every(ctx: &egui::Context, last: &mut f64, period: f64) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Checks that what `draw` shows takes the same height in each of `frames` on
+/// a small phone: the buttons below it then stay put during a replay.
+#[cfg(test)]
+pub fn assert_steady_on_a_phone(
+    frames: impl IntoIterator<Item = usize>,
+    mut draw: impl FnMut(&mut egui::Ui, usize),
+) {
+    let ctx = egui::Context::default();
+    apply_style(&ctx);
+    set_touch_sized(&ctx, true);
+    let mut first = None;
+    for frame in frames {
+        let mut height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(320.0, 740.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    draw(ui, frame);
+                    height = ui.min_rect().height();
+                });
+            });
+        });
+        let first = *first.get_or_insert(height);
+        assert!(height > 100.0, "nothing was drawn");
+        assert!(
+            (height - first).abs() < 0.1,
+            "frame {frame}: {height} high, {first} before"
+        );
     }
 }
 

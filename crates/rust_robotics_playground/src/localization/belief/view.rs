@@ -297,35 +297,39 @@ impl BeliefLab {
         ));
         self.witnesses = format!("[{}]", witnesses.join(","));
         self.painted = Some((self.generation, self.cursor, self.selected, self.ranges));
-        ui.label(format!(
-            "Scan {}/24 · {} · ESS {:.1} / 96",
-            self.cursor / 4 + 1,
-            PHASES[phase],
-            ess(self.cloud())
-        ));
-        if phase >= 2 {
-            let parents = &self.scan().parents;
-            ui.colored_label(
-                GOLD,
-                if let Some(a) = parents {
+        let scan = |scan: usize, phase: &str, ess: f64| {
+            egui::RichText::new(format!("Scan {scan}/24 · {phase} · ESS {ess:.1} / 96"))
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            scan(self.cursor / 4 + 1, PHASES[phase], ess(self.cloud())),
+            PHASES.map(|phase| scan(24, phase, 96.)),
+        );
+        let copied = |ess: f64, parents: usize| {
+            egui::RichText::new(format!(
+                "Weighted ESS {ess:.1} < 52.8 / {parents} distinct parents"
+            ))
+            .color(GOLD)
+        };
+        let kept = |ess: f64| {
+            egui::RichText::new(format!("Weighted ESS {ess:.1} >= 52.8 / keep population"))
+                .color(GOLD)
+        };
+        let key = || egui::RichText::new("White ring: weighted mean · green: true robot").small();
+        crate::ui_kit::steady_text(
+            ui,
+            match &self.scan().parents {
+                _ if phase < 2 => key(),
+                Some(a) => {
                     let mut unique = a.clone();
                     unique.sort_unstable();
                     unique.dedup();
-                    format!(
-                        "Weighted ESS {:.1} < 52.8 / {} distinct parents",
-                        self.scan().ess,
-                        unique.len()
-                    )
-                } else {
-                    format!(
-                        "Weighted ESS {:.1} >= 52.8 / keep population",
-                        self.scan().ess
-                    )
-                },
-            );
-        } else {
-            ui.small("White ring: weighted mean · green: true robot");
-        }
+                    copied(self.scan().ess, unique.len())
+                }
+                None => kept(self.scan().ess),
+            },
+            [key(), copied(52.8, N), kept(96.)],
+        );
         ui.small("Tap or drag the weight bars to inspect a hypothesis.");
     }
 

@@ -129,3 +129,20 @@ fn replay_is_clock_independent_and_drops_background_time() {
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[0], outputs[2]);
 }
+
+#[test]
+fn buttons_stay_put_while_a_run_replays_on_a_phone() {
+    for case in Case::ALL {
+        let mut lab = DwaLab {
+            case,
+            probe: case.probe(),
+            ..DwaLab::default()
+        };
+        lab.enter();
+        let last = lab.last();
+        crate::ui_kit::assert_steady_on_a_phone(0..=last, |ui, at| {
+            lab.seek(at);
+            lab.scene(ui);
+        });
+    }
+}

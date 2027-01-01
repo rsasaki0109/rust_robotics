@@ -201,18 +201,20 @@ impl DwaLab {
     }
     fn draw(&mut self, ui: &mut egui::Ui) {
         ui.heading("Which way should the robot turn?");
-        let title = match self.status() {
+        let title = |status: &str| match status {
             "arrived" => "Arrived at the goal",
             "blocked" => "No collision-free sampled arc: zero-command fallback",
             "limit" => "Stopped at the 120-decision limit",
             _ => "Choose, move for 0.2 s, then observe and plan again",
         };
-        ui.label(
-            egui::RichText::new(title).color(if self.status() == "blocked" {
+        crate::ui_kit::steady_text(
+            ui,
+            egui::RichText::new(title(self.status())).color(if self.status() == "blocked" {
                 RED
             } else {
                 CYAN
             }),
+            ["arrived", "blocked", "limit", ""].map(|s| title(s).into()),
         );
         let t = self.trace();
         let rejected = t
@@ -220,12 +222,17 @@ impl DwaLab {
             .iter()
             .filter(|c| c.obstacle_cost.is_none())
             .count();
-        ui.small(format!(
-            "{} samples · {} rejected · decision {}",
-            t.candidates.len(),
-            rejected,
-            self.cursor
-        ));
+        let counts = |samples: usize, rejected: usize, decision: usize| {
+            egui::RichText::new(format!(
+                "{samples} samples · {rejected} rejected · decision {decision}"
+            ))
+            .small()
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            counts(t.candidates.len(), rejected, self.cursor),
+            [counts(888, 888, 888)],
+        );
         let width = ui.available_width().max(160.);
         let (map, r) = ui.allocate_exact_size(egui::vec2(width, width * 2. / 3.), Sense::click());
         self.map = Some(map);
@@ -386,21 +393,29 @@ impl DwaLab {
             ));
         }
         let u = trace.applied_control;
-        ui.small(format!(
-            "{}v {:.2} m/s · turn {:+.2} rad/s{}",
-            if self.cursor == self.last() {
-                "Preview only: "
-            } else {
-                "Applied: "
-            },
-            u[0],
-            u[1],
-            if trace.stuck_override {
-                " · stuck-rule override"
-            } else {
-                ""
-            }
-        ));
+        let command = |preview: bool, u: [f64; 2], stuck: bool| {
+            egui::RichText::new(format!(
+                "{}v {:.2} m/s · turn {:+.2} rad/s{}",
+                if preview {
+                    "Preview only: "
+                } else {
+                    "Applied: "
+                },
+                u[0],
+                u[1],
+                if stuck { " · stuck-rule override" } else { "" }
+            ))
+            .small()
+        };
+        crate::ui_kit::steady_text(
+            ui,
+            command(
+                self.cursor == self.last(),
+                [u[0], u[1]],
+                trace.stuck_override,
+            ),
+            [command(true, [-8.88, 8.88], true)],
+        );
         let (timeline, r) = ui.allocate_exact_size(egui::vec2(width, 26.), Sense::click());
         self.timeline = Some(timeline);
         self.widget("timeline", &r);
@@ -513,11 +528,15 @@ impl DwaLab {
                 .circle_filled(p, if chosen || selected { 4.5 } else { 2.5 }, color);
             ws.push(format!("{{\"kind\":\"sample\",\"index\":{i},\"pixel\":{:?},\"chosen\":{chosen},\"selected\":{selected}}}",pixel(p)));
         }
-        ui.small(if valid {
-            "Cyan rectangle: acceleration window · red points: rejected"
-        } else {
-            "Empty acceleration window: no samples; zero-command fallback"
-        });
+        let window = |valid: bool| {
+            egui::RichText::new(if valid {
+                "Cyan rectangle: acceleration window · red points: rejected"
+            } else {
+                "Empty acceleration window: no samples; zero-command fallback"
+            })
+            .small()
+        };
+        crate::ui_kit::steady_text(ui, window(valid), [window(true), window(false)]);
         ui.add_space(6.);
         ui.strong("Inspected cost · smaller is better");
         let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 72.), Sense::hover());

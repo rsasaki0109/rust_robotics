@@ -371,3 +371,15 @@ fn exploration_replay_uses_elapsed_time_and_keeps_observations_at_actual_boundar
         );
     }
 }
+
+#[test]
+fn buttons_stay_put_while_a_run_replays_on_a_phone() {
+    for case in ["doors", "sealed", "hall", "corner"] {
+        let mut s = lab(&format!("explore_case={case}&explore_at=0"));
+        let last = s.last();
+        crate::ui_kit::assert_steady_on_a_phone(0..=last, |ui, at| {
+            s.seek(at);
+            s.scene(ui);
+        });
+    }
+}

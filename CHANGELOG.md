@@ -111,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
+- Playground on a phone: in five labs (exploration, belief update, DWA, loop closure, RRT*) the lines above the buttons grew
+  and shrank during a replay, and the buttons moved by up to 58 points, so that a tap on Pause could hit End. They stay put.
 - `Locator` and `locator_node`: a robot that was carried to a place that looks a little like the one where it was taken to
   be went on in the wrong place for good, in 68 of 200 simulated tries, now in none. After many scans that do not fit it
   now says `Unsure` until others have made up for them.
