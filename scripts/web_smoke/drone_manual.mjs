@@ -40,10 +40,13 @@ async function holdPaints(page) {
 const onePaint = (page) => page.evaluate(() => window.__paints.one());
 const releasePaints = (page) => page.evaluate(() => window.__paints?.release());
 
-export async function flyManualCourse(page, onProgress) {
+// `onProgress` is called at every gate, or only at gate `pauseAt`, while the page
+// paints by itself. At `pauseAt` the race is paused for it, without a flight on
+// while the key is on its way, and goes on with the pilot's hands on the keys.
+export async function flyManualCourse(page, onProgress, pauseAt) {
   const centers = [[4, 0, 2.8], [8, 0, 4], [12, 0.8, 5.2], [16, -0.6, 5.6], [20, 0, 4]];
   const held = new Set();
-  let lastGate = -1;
+  let lastGate = -1, resume = false;
   const started = Date.now();
   await holdPaints(page);
   try {
@@ -59,16 +62,19 @@ export async function flyManualCourse(page, onProgress) {
       const gate = Number(d.droneGates);
       if (gate !== lastGate) {
         lastGate = gate;
-        if (onProgress) {
-          // The callback sees the page paint by itself.
+        if (onProgress && (pauseAt === undefined || gate === pauseAt)) {
+          const pause = gate === pauseAt;
+          if (pause) await page.keyboard.press('Space');
           await releasePaints(page);
+          if (pause) await waitDrone(page, () => document.querySelector('canvas')?.dataset.dronePlaying === '0');
           // A callback that switches browser windows can ask us to reacquire
           // held keys after focus loss clears the application's input state.
-          if (await onProgress(d)) {
+          if (await onProgress(d) || pause) {
             for (const key of held) await page.keyboard.up(key);
             held.clear();
           }
           await holdPaints(page);
+          resume = pause;
           continue;
         }
       }
@@ -86,6 +92,7 @@ export async function flyManualCourse(page, onProgress) {
       ].filter(Boolean));
       for (const key of held) if (!desired.has(key)) { await page.keyboard.up(key); held.delete(key); }
       for (const key of desired) if (!held.has(key)) { await page.keyboard.down(key); held.add(key); }
+      if (resume) { await page.keyboard.press('Space'); resume = false; }
       await onePaint(page);
     }
     throw new Error('manual keyboard flight did not finish within 90 seconds');
