@@ -1791,6 +1791,53 @@ mod orders {
     }
 
     #[test]
+    fn finds_what_cannot_be_reached_before_it_sets_off() {
+        // A room without a door on the map, and a way that something else shuts for now.
+        let room: [Block; 2] = [[4.8, 2.4, 5.9, 2.5], [4.8, 2.4, 4.9, 4.0]];
+        let shut: Block = [3.0, 2.8, 3.1, 4.0];
+        let known = [WALL, room[0], room[1]];
+        let goals = |all: &[(f64, f64)]| -> Vec<Goal> {
+            all.iter().map(|g| Goal::position(g.0, g.1)).collect()
+        };
+        let all = goals(&[(1.0, 1.0), (5.4, 3.2), (9.0, 1.0), (5.0, 1.0), (1.0, 3.0)]);
+        let found = |world: &mut World| -> Vec<(usize, NoWayKind, bool)> {
+            let none = world.navigator.unreachable(None, &all);
+            none.iter().map(|n| (n.goal, n.kind, n.for_good)).collect()
+        };
+        use NoWayKind::{GoalOffMap, Shut};
+        let mut open = World::new(&known, &[], 0);
+        open.pose = Pose2D::new(2.0, 2.8, 0.0);
+        open.run(0.5);
+        let inside = found(&mut open)[0];
+        assert_eq!((inside.0, inside.2), (1, true));
+        assert_eq!(found(&mut open)[1..], [(2, GoalOffMap, true)]);
+        assert_eq!(open.navigator.status(), NavigationStatus::Idle);
+        let end = |k: usize| all[k];
+        assert!(open.navigator.end_of_way(None, end(1)).is_none());
+        assert!(open.navigator.end_of_way(None, end(2)).is_none());
+        let there = open.navigator.end_of_way(None, end(3)).unwrap();
+        assert!((there.x - 5.0).hypot(there.y - 1.0) < 0.1, "{there:?}");
+        // The others are still judged from the last that can be reached.
+        let mut world = World::new(&known, &[shut], 0);
+        world.pose = Pose2D::new(2.0, 2.8, 0.0);
+        world.run(0.5);
+        let none = found(&mut world);
+        assert_eq!(none.len(), 3, "{none:?}");
+        assert!(none[0].2 && none[1].2, "{none:?}");
+        assert_eq!(none[2], (3, Shut, false));
+        // A zone is for good as well.
+        let mut world = World::new(&known, &[], 0);
+        let zones = closed(&[[2.5, 2.0, 3.5, 4.0]]);
+        world.navigator.set_zones(zones).unwrap();
+        world.pose = Pose2D::new(1.0, 2.8, 0.0);
+        world.run(0.5);
+        assert_eq!(found(&mut world)[2], (3, Shut, true));
+        // Nobody knows where it is: there is nothing to say about any of them.
+        let mut new = World::new(&known, &[], 0);
+        assert_eq!(found(&mut new), [(0, NoWayKind::NoPose, false)]);
+    }
+
+    #[test]
     fn a_question_does_not_disturb_a_drive() {
         let mut world = World::new(&[WALL], &[[1.8, 1.8, 2.1, 2.1]], 2);
         world.navigator.set_goal(Goal::position(5.0, 1.0)).unwrap();

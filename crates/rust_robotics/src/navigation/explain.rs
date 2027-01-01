@@ -517,18 +517,64 @@ impl Navigator {
 
     /// Why there is no way from `from` to `goal`, by all that is known.
     pub(super) fn explain_way(&self, from: Pose2D, goal: Goal) -> Explanation {
-        let mut problems = Vec::new();
         let seen = self.global.layer::<ObstacleLayer>().and_then(|l| l.costs());
-        let here = Point2D::new(from.x, from.y);
-        self.look_at_map(goal.position, here, seen, true, &mut problems);
-        if problems.is_empty() {
-            self.look_at_corners(goal, from, seen, &mut problems);
-        }
+        let mut problems = Vec::new();
+        self.look_at_way(from, goal, seen, &mut problems);
         let problems = problems
             .into_iter()
             .map(|(reason, fixes)| Problem { reason, fixes });
         Explanation {
             problems: problems.collect(),
+        }
+    }
+
+    /// Whether there is none by the map and the zones alone.
+    pub(super) fn is_shut_for_good(&self, from: Pose2D, goal: Goal) -> bool {
+        let of_robot = |r: &Reason| {
+            matches!(
+                r,
+                Reason::RobotBlocked { .. } | Reason::CornerBlocked { .. }
+            )
+        };
+        let mut problems = Vec::new();
+        match self.is_connected(from, goal.position) {
+            Some(false) => return true,
+            Some(true) => self.look_at_corners(goal, from, None, &mut problems),
+            None => self.look_at_way(from, goal, None, &mut problems),
+        }
+        problems.iter().any(|(reason, _)| !of_robot(reason))
+    }
+
+    /// Whether the map and the zones leave a round robot a way, if that is easily said.
+    fn is_connected(&self, from: Pose2D, goal: Point2D) -> Option<bool> {
+        if self.large.is_some() {
+            return None;
+        }
+        let (known, planner) = (self.known(), &self.config.planner);
+        let blocks =
+            |c: u8| c == LETHAL_OBSTACLE || (c == NO_INFORMATION && !planner.allow_unknown);
+        let cells = known.data().iter().zip(self.closed(&known));
+        let fixed: Vec<bool> = cells.map(|(&c, zone)| blocks(c) || zone).collect();
+        let ways = Ways::new(&known, self.config.robot_radius);
+        let room = ways.room(&fixed);
+        let (start, end) = (ways.cell(Point2D::new(from.x, from.y))?, ways.cell(goal)?);
+        let first = ways.nearest(&room, start, planner.start_tolerance, |_| true)?;
+        let reached = ways.reachable(&room, first);
+        let there = ways.nearest(&room, end, planner.tolerance, |c| reached[c]);
+        Some(there.is_some())
+    }
+
+    fn look_at_way(
+        &self,
+        from: Pose2D,
+        goal: Goal,
+        seen: Option<&[u8]>,
+        problems: &mut Vec<(Reason, Vec<Fix>)>,
+    ) {
+        let here = Point2D::new(from.x, from.y);
+        self.look_at_map(goal.position, here, seen, true, problems);
+        if problems.is_empty() {
+            self.look_at_corners(goal, from, seen, problems);
         }
     }
 

@@ -1421,10 +1421,48 @@ with `navigator_node` in place of Nav2 and with all of Nav2 (Jazzy, `bringup_lau
   closes the path it gives up after 10 s without getting on and says where; it does not look for another way, as Nav2 does not.
 - **`BackUp`, `DriveOnHeading` and `Spin`** go as far as there is room, wait 3 s for what is in the way, and then give up. Nav2 gives
   up as soon as something is within the next two seconds. Here they also end a drive that is under way, and the other way round.
-- **What is different:** a goal by another action replaces the one before. If a pose in the middle cannot be reached, this is found out
-  when the robot sets off for it, not at the start.
+- **What is different:** a goal by another action replaces the one before.
 - **What was easy:** nobody in the way, exact odometry. In two runs of `demo_recoveries` with others on the same computer AMCL
   took no first pose and Nav2 never set off; with the computer to itself it was done.
+
+### Places that cannot be reached
+
+One of five places is in a room without a door. Before it sets off, `navigator_node` looks at the way to each, and says which
+cannot be reached, why, and what would help:
+
+```text
+The robot goes to the others.
+waypoint 3 of 5 cannot be reached: From (2.50, 1.50) to (7.50, 1.50): There is no way to the goal: it is closed by something on the map at (3.98, 2.98).
+```
+
+`NAVIGATOR_UNREACHABLE` [chooses](ros2_integration.md): not set off (`refuse`), go to the others (`skip`), or go and see (`try`). If it is not
+set, it ends as with Nav2: waypoints are left out, and through poses the robot does not set off. In Rust it is
+`Navigator::unreachable`, and what to do with the answer is up to you.
+
+We sent a simulated robot round five rooms, with Nav2 (Jazzy, `bringup_launch.py`, its own parameters) and with `navigator_node`
+([how](../scripts/parity/README.md)). Two runs each, seconds until whoever asked can know that it is the third place:
+
+| The third place is | Nav2, waypoints | here | Nav2, through poses | here |
+|---|---|---|---|---|
+| in a room without a door | 122 to 123 s | **0.2 s** | gives up after 17 s, does not say which | **0.2 s**, and which |
+| inside a block | 120 to 133 s | **0.1 s** | gives up after 18 s, does not say which | **0.1 s**, and which |
+| off the map | 104 to 105 s | **0.1 s** | 0.1 s, does not say which | 0.1 s, and which |
+| behind a door that is shut, but open on the map | 123 to 128 s | 106 to 108 s | gives up after 106 and 196 s, does not say which | after 57 to 58 s, and which |
+
+- **The whole round** with the room without a door, to waypoints: 88 s here, 122 to 123 s with Nav2, which
+  spends 15 to 18 s on trying, and is slower on the way too.
+  Neither drove for nothing: through poses 0.3 m with Nav2 and 0 m here. What is saved is time.
+- **Set to `try`,** as it was before, `navigator_node` took 99 to 100 s for that round, and through poses it drove 9 m before it gave up.
+- **A door that is shut for now** does not count as unreachable: the robot goes there, as it may be open by then. With one that opened
+  after 15 s it went to all five places, 4 of 4. Nav2 did so 3 of 4 times.
+- **With nothing in the way** Nav2 failed in one of two runs through the poses, and took 183 s in the other (89 s here): its controller
+  got stuck several times where the robot has to turn round in a room. To waypoints both arrived, in 124 to 125 s and 102 s.
+- **What it cannot know:** a door that is shut, and not on the map, is found out only there. What was seen counts within 2.5 m, as with
+  Nav2. And the map has to be right: a door that was shut when the map was made is a wall. Then set `try`, or
+  [go on with the map](#a-map-that-is-no-longer-right).
+- **How long it takes:** 50 places on Nav2's `depot` map (30 m x 15 m) take 0.06 s, or 0.3 s with a robot that is not round. To find out
+  why takes 0.3 s for each that cannot be reached. A robot that is driving stops for that, and the questions are spread over several periods.
+- Nav2 did not get ready in one start, which was repeated.
 
 ### Driven by hand
 

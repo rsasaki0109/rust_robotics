@@ -6,7 +6,7 @@
     python3 ros2_nodes/launch/navigator_action_test.py
 
 One robot is sent about: round, back and by hand before there is a map, to a goal, off the map, into a room without a door,
-in a frame that is not there, to a goal that is cancelled, to one that another replaces, by the
+in a frame that is not there, also on the way to another goal, to a goal that is cancelled, to one that another replaces, by the
 action and by /goal_pose, through several poses, to waypoints one of which cannot be reached, along a
 path, backwards, straight on and round on the spot, and by nav2_simple_commander if that is
 installed, and by hand. It is asked for ways, also while it drives. The node is stopped while it drives. In the
@@ -228,7 +228,10 @@ def main():
 
         ends(send(to(30.0, 2.0)), ABORTED, 5, 204, "not", "off the map")
         ends(send(to(2.0, 2.0, frame="nowhere")), ABORTED, 5, 202, "nowhere", "in another frame")
-        ends(send(to(7.0, 2.0)), ABORTED, 60, 208, "", "to a room without a door")
+        at = list(pose)
+        ends(send(to(7.0, 2.0)), ABORTED, 5, 208, "", "to a room without a door")
+        assert math.dist(at[:2], pose[:2]) < 0.05, "it set off all the same"
+        assert "does not set off" in explained[-1], explained
 
         handle = send(to(1.0, 1.0))
         until(lambda: abs(speed[0]) > 0.2, 10, "driving")
@@ -250,6 +253,22 @@ def main():
         goals.publish(to(2.5, 1.0))
         ends(second, ABORTED, 5, said="another goal", what="replaced by /goal_pose")
         until(lambda: math.dist(pose[:2], (2.5, 1.0)) < 0.3 and speed == [0.0, 0.0], 30, "to /goal_pose")
+
+        # Nor to where nothing leads, while it drives and by topic: it stops.
+        for x, by_topic in ((1.0, False), (5.0, True)):
+            del explained[:]
+            first = send(to(x, 1.0))
+            until(lambda: abs(speed[0]) > 0.3, 10, "driving")
+            at = list(pose)
+            if by_topic:
+                goals.publish(to(7.0, 2.0))
+            else:
+                ends(send(to(7.0, 2.0)), ABORTED, 5, 208, "", "to a room without a door, from a drive")
+            ends(first, ABORTED, 5, said="another goal", what="replaced by one without a way")
+            until(lambda: speed == [0.0, 0.0], 3, "standing still")
+            assert math.dist(at[:2], pose[:2]) < 0.4, (at, pose)
+            until(lambda: explained, 3, "an explanation")
+            assert "does not set off" in explained[-1], explained
 
         # Many at once: only the last one counts.
         sent = [client.send_goal_async(NavigateToPose.Goal(pose=to(1.0 + 0.4 * k, 1.0))) for k in range(8)]
@@ -287,21 +306,31 @@ def main():
         ends(send(NavigateThroughPoses.Goal(), by=through), ABORTED, 5, 204, "no goal", "through none")
         assert math.dist(at, pose) < 0.05, "it set off all the same"
         handle = send(NavigateThroughPoses.Goal(poses=[to(2.5, 1.0), to(7.0, 2.0), to(1.0, 1.0)]), by=through)
-        ends(handle, ABORTED, 60, 208, "pose 2 of 3", "through a room without a door")
+        ends(handle, ABORTED, 5, 208, "pose 2 of 3", "through a room without a door")
+        assert math.dist(at, pose) < 0.05, "it set off all the same"
 
-        # One that cannot be reached is left out.
+        # One that cannot be reached is left out, and that is said before the robot sets off.
+        del explained[:]
         goal = FollowWaypoints.Goal(poses=[to(3.0, 1.0), to(7.0, 2.0), to(30.0, 2.0), to(1.5, 1.0)])
         missed = ends(send(goal, by=waypoints), SUCCEEDED, 90, said="waypoint 2", what="waypoints").missed_waypoints
         assert [(m.index, m.error_code) for m in missed] == [(1, 208), (2, 204)], missed
         assert missed[0].goal.pose.position.x == 7.0 and missed[0].goal.header.frame_id == "map", missed
         assert math.dist(pose[:2], (1.5, 1.0)) < 0.3, pose
-        assert sorted({f.current_waypoint for f in told}) == [0, 1, 3], told
+        assert any("goes to the others" in e and "waypoint 3 of 4" in e for e in explained), explained
+        assert sorted({f.current_waypoint for f in told}) == [0, 3], told
         # Once more round, and not from the first one.
         goal = FollowWaypoints.Goal(poses=[to(1.5, 1.0), to(2.2, 1.0)], goal_index=1, number_of_loops=1)
         ends(send(goal, by=waypoints), SUCCEEDED, 60, what="waypoints twice")
         order = [f.current_waypoint for f in told]
         assert [a for a, b in zip(order, order[1:] + [None]) if a != b] == [1, 0, 1], order
         ends(send(FollowWaypoints.Goal(), by=waypoints), ABORTED, 5, 204, "no goal", "no waypoints")
+        # Three times round, and never to the first. Then nowhere to go at all.
+        goal = FollowWaypoints.Goal(poses=[to(7.0, 1.0), to(1.6, 1.0), to(2.2, 1.0)], number_of_loops=2)
+        missed = ends(send(goal, by=waypoints), SUCCEEDED, 60, said="waypoint 1", what="round without the first")
+        assert [m.index for m in missed.missed_waypoints] == [0, 0, 0], missed
+        goal = FollowWaypoints.Goal(poses=[to(7.0, 1.0), to(7.0, 2.0)], number_of_loops=4000000000)
+        missed = ends(send(goal, by=waypoints), SUCCEEDED, 5, said="waypoint 1", what="round to none").missed_waypoints
+        assert [m.index for m in missed] == [0, 1], missed
         first = send(FollowWaypoints.Goal(poses=[to(4.0, 1.0), to(1.0, 1.0)]), by=waypoints)
         until(lambda: abs(speed[0]) > 0.2, 10, "driving")
         second = send(to(1.0, 3.0))
@@ -486,6 +515,7 @@ def main():
                 while client.server_is_ready():
                     assert time.monotonic() < end, "the old action is still there"
                     rclpy.spin_once(node, timeout_sec=0.05)
+                env["NAVIGATOR_UNREACHABLE"] = "skip"
                 process = subprocess.Popen([NODE], env=env, stdout=log, stderr=subprocess.STDOUT)
                 until(client.server_is_ready, 10, "the action")
                 end = time.monotonic() + 10
@@ -493,12 +523,33 @@ def main():
                     assert time.monotonic() < end, "it never took a goal"
                     time.sleep(0.1)
                 ends(handle, SUCCEEDED, 30, what="started again")
+                until(lambda: through.server_is_ready() and waypoints.server_is_ready(), 10, "the other actions")
+                handle = send(NavigateThroughPoses.Goal(poses=[to(2.5, 1.0), to(7.0, 2.0), to(1.0, 1.0)]), by=through)
+                ends(handle, SUCCEEDED, 60, said="pose 2 was left out", what="through those that can be reached")
+                assert math.dist(pose[:2], (1.0, 1.0)) < 0.3, pose
+                handle = send(NavigateThroughPoses.Goal(poses=[to(7.0, 1.0), to(7.0, 2.0)]), by=through)
+                ends(handle, ABORTED, 5, 208, "pose 1 of 2", "through none that can be reached")
+                # Something that is not on the map may be gone by then, so that place is not left out.
+                # Like Nav2 the node marks what is seen within 2.5 m.
+                ends(send(to(1.2, 2.0)), SUCCEEDED, 30, what="to near there")
+                hidden = np.zeros_like(walls)
+                hidden[:, 50:52] = ~walls[:, 50:52]
+                walls |= hidden
+                end = time.time() + 1.0
+                until(lambda: time.time() > end, 3, "a moment")
+                del explained[:]
+                handle = send(FollowWaypoints.Goal(poses=[to(5.2, 2.0), to(3.0, 2.0)]), by=waypoints)
+                until(lambda: any("waypoint 1 of 2 is shut" in e for e in explained), 5, "to hear that it is shut for now")
+                walls &= ~hidden
+                missed = ends(handle, SUCCEEDED, 60, what="to where something stood in the way")
+                assert not missed.missed_waypoints, missed
         # There is a map, but no localizer says where the robot is on it.
         end = time.monotonic() + 20
         while client.server_is_ready():
             assert time.monotonic() < end, "the old action is still there"
             rclpy.spin_once(node, timeout_sec=0.05)
         del env["NAVIGATOR_POSE_TOPIC"]
+        env["NAVIGATOR_UNREACHABLE"] = "refuse"
         pose[:] = [3.0, 2.0, 0.0]
         process = subprocess.Popen([NODE], env=env, stdout=log, stderr=subprocess.STDOUT)
         until(lambda: teleop.server_is_ready() and client.server_is_ready(), 10, "the actions")
@@ -516,6 +567,12 @@ def main():
         here.pose.pose.orientation.z, here.pose.pose.orientation.w = math.sin(pose[2] / 2), math.cos(pose[2] / 2)
         localizer.publish(here)
         ends(send(to(4.0, 2.0)), SUCCEEDED, 30, what="to a goal, told where it is")
+        until(lambda: waypoints.server_is_ready(), 10, "the other action")
+        at = list(pose)
+        goal = FollowWaypoints.Goal(poses=[to(3.0, 1.0), to(7.0, 2.0), to(30.0, 2.0), to(1.5, 1.0)])
+        missed = ends(send(goal, by=waypoints), ABORTED, 5, 208, "waypoint 2 of 4", "waypoints, all or none")
+        assert [m.index for m in missed.missed_waypoints] == [1, 2], missed
+        assert math.dist(at[:2], pose[:2]) < 0.05, "it set off all the same"
         assert not touched, f"it touched a wall at {touched[0]}"
     except BaseException:
         log.seek(0)
