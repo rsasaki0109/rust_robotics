@@ -433,5 +433,21 @@ mod tests {
             let ctx = ui.ctx().clone();
             demo.loop_scene(&ctx, ui);
         });
+        // The page must not get shorter after the last loop either. An update
+        // with a loop has lines of its own.
+        let events: Vec<usize> = demo.loop_inspector.traces[demo.loop_scenario.index()]
+            .as_ref()
+            .expect("trace")
+            .events
+            .iter()
+            .map(|e| e.frame)
+            .collect();
+        let others = (0..=last).step_by(7).chain([last]);
+        let others = others.filter(|at| !events.contains(at));
+        crate::ui_kit::assert_steady_on_a_phone(others, |ui, at| {
+            demo.loop_seek(at);
+            let ctx = ui.ctx().clone();
+            demo.loop_controls(&ctx, ui);
+        });
     }
 }
