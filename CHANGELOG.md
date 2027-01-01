@@ -31,7 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `navigator_node` takes goals by Nav2's action `NavigateToPose` as well, so that `nav2_simple_commander`, `routine.py` and other
   clients of Nav2 work with it. A drive that fails says why in `error_msg`.
 - `navigator_node`: Nav2's actions `NavigateThroughPoses` and `FollowWaypoints`, and answers for `waitUntilNav2Active()`, so that
-  programs made with `nav2_simple_commander` run as they are (six of the nine that come with it). `locator_node` answers for AMCL.
+  programs made with `nav2_simple_commander` run as they are (eight of the nine that come with it). `locator_node` answers for AMCL.
+- `navigator_node`: Nav2's actions `ComputePathToPose`, `ComputePathThroughPoses`, `SmoothPath`, `FollowPath`, `BackUp`, `DriveOnHeading`
+  and `Spin`.
+- `navigation::orders`: the same for programs in Rust. `Navigator::way` tells the way without driving, or why there is none;
+  `follow_path` drives along a path, `make_movement` a little back, on or round, and `smoothed` rounds the corners of a path.
+  They are recorded and replayed like goals; earlier versions cannot read a recording that has one.
+- `RecoveryMotion::done`: how much of it is done.
 - `Nav2Params`: `waypoint_pause` and `stop_on_failure`.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and

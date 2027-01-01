@@ -69,6 +69,19 @@ pub fn planar(pose: &geometry_msgs::msg::Pose) -> Option<Pose2D> {
     (p.x.is_finite() && p.y.is_finite()).then(|| Pose2D::new(p.x, p.y, yaw))
 }
 
+pub fn path_message(frame: &str, path: &[Pose2D]) -> Result<nav_msgs::msg::Path, DynError> {
+    let mut msg = nav_msgs::msg::Path::new().ok_or("cannot allocate a Path")?;
+    msg.header.frame_id.assign(frame);
+    msg.poses =
+        geometry_msgs::msg::PoseStampedSeq::<0>::new(path.len()).ok_or("cannot allocate poses")?;
+    for (to, p) in msg.poses.as_slice_mut().iter_mut().zip(path) {
+        to.header.frame_id.assign(frame);
+        (to.pose.position.x, to.pose.position.y) = (p.x, p.y);
+        (to.pose.orientation.z, to.pose.orientation.w) = (0.5 * p.yaw).sin_cos();
+    }
+    Ok(msg)
+}
+
 /// Standard deviations that `/amcl_pose` claims \[m\], \[rad\]: about what it is off by on
 /// records of real robots.
 const SPREAD: (f64, f64) = (0.05, 0.02);

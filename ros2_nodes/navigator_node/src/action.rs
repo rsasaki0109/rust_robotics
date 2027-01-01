@@ -1,15 +1,22 @@
-//! The actions of Nav2 that send a robot somewhere, so that what was written for Nav2 can send
-//! this node goals: `navigate_to_pose`, `navigate_through_poses` and `follow_waypoints`. The
-//! messages are found when the node starts, as `nav2_msgs` need not be there.
+//! The actions of Nav2, so that what was written for Nav2 works with this node: those that send a
+//! robot somewhere (`navigate_to_pose`, `navigate_through_poses`, `follow_waypoints`, `follow_path`),
+//! those that move it a little (`spin`, `backup`, `drive_on_heading`), and those that only ask
+//! (`compute_path_to_pose`, `compute_path_through_poses`, `smooth_path`). The messages are found when
+//! the node starts, as `nav2_msgs` need not be there.
 
+use rust_robotics::control::recovery::Movement;
 use rust_robotics::core::{Point2D, Pose2D};
+use rust_robotics::navigation::orders::NoWayKind;
 use rust_robotics::navigation::Goal;
 use safe_drive::{
     action::{handle::GoalHandle, server::Server, GoalStatus, SendGoalServiceRequest},
     error::DynError,
     msg::{
         builtin_interfaces::UnsafeTime,
-        common_interfaces::geometry_msgs::msg::{PoseStamped, PoseStampedSeq},
+        common_interfaces::{
+            geometry_msgs::msg::{Point, PoseStamped, PoseStampedSeq},
+            nav_msgs::msg::Path,
+        },
         ActionGoal, ActionMsg, ActionResult, GetUUID, GoalResponse, ResultResponse, RosString,
         TypeSupport,
     },
@@ -25,12 +32,40 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::ros::planar;
+use crate::ros::{path_message, planar, seconds, stamp};
 
-/// Of Nav2, for those who look at the number.
-pub const OUTSIDE_MAP: u16 = 204;
-pub const NO_VALID_PATH: u16 = 208;
-pub const WRONG_FRAME: u16 = 202;
+/// What went wrong. Each action of Nav2 has numbers of its own for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// It is in another frame, or it is not known where the robot is.
+    Frame,
+    StartOffMap,
+    OffMap,
+    StartBlocked,
+    GoalBlocked,
+    NoWay,
+    /// Nothing that could be done.
+    Invalid,
+    /// Something is in the way.
+    Blocked,
+    /// The robot gets no farther on its path.
+    Stuck,
+    TimedOut,
+}
+
+impl From<NoWayKind> for Fault {
+    fn from(kind: NoWayKind) -> Self {
+        match kind {
+            NoWayKind::NoPose => Self::Frame,
+            NoWayKind::NoGoals => Self::Invalid,
+            NoWayKind::StartOffMap => Self::StartOffMap,
+            NoWayKind::GoalOffMap => Self::OffMap,
+            NoWayKind::StartBlocked => Self::StartBlocked,
+            NoWayKind::GoalBlocked => Self::GoalBlocked,
+            _ => Self::NoWay,
+        }
+    }
+}
 
 /// Feedback is sent this often \[s\].
 const FEEDBACK: f64 = 0.25;
@@ -93,12 +128,24 @@ pub struct Ending {
     why: String,
     /// Waypoints that were not reached, and the number for why.
     missed: Vec<(u32, Place, u16)>,
+    /// The answer to a question, and its frame.
+    path: (String, Vec<Pose2D>),
+    /// How long it took \[s\].
+    took: f64,
 }
 
 impl Ending {
     fn why(&self) -> RosString<0> {
         // It cannot hold a zero byte.
         RosString::new(&self.why.replace('\0', " ")).unwrap_or(RosString::null())
+    }
+
+    fn path(&self) -> Path {
+        path_message(&self.path.0, &self.path.1).expect("cannot allocate a path")
+    }
+
+    fn took(&self) -> UnsafeTime {
+        stamp(self.took.max(0.0))
     }
 }
 
@@ -348,14 +395,155 @@ action!(waypoints, FollowWaypoints,
             error_msg: ending.why(),
         },
     feedback { current_waypoint: u32 });
+action!(along_path, FollowPath,
+goal {
+    path: Path,
+    controller_id: RosString<0>,
+    goal_checker_id: RosString<0>,
+    progress_checker_id: RosString<0>,
+},
+result { result: u8, error_code: u16, error_msg: RosString<0> }
+    of |ending| { result: 0, error_code: ending.code, error_msg: ending.why() },
+feedback { distance_to_goal: f32, speed: f32 });
+action!(spin, Spin,
+goal { target_yaw: f32, time_allowance: UnsafeTime },
+result { total_elapsed_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        total_elapsed_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { done: f32 });
+action!(back_up, BackUp,
+goal { target: Point, speed: f32, time_allowance: UnsafeTime },
+result { total_elapsed_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        total_elapsed_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { done: f32 });
+action!(straight_on, DriveOnHeading,
+goal { target: Point, speed: f32, time_allowance: UnsafeTime },
+result { total_elapsed_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        total_elapsed_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { done: f32 });
+action!(way_to, ComputePathToPose,
+goal { goal: PoseStamped, start: PoseStamped, planner_id: RosString<0>, use_start: bool },
+result { path: Path, planning_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        path: ending.path(),
+        planning_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { nothing: u8 });
+action!(way_through, ComputePathThroughPoses,
+goal { goals: PoseStampedSeq<0>, start: PoseStamped, planner_id: RosString<0>, use_start: bool },
+result { path: Path, planning_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        path: ending.path(),
+        planning_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { nothing: u8 });
+action!(smooth, SmoothPath,
+goal {
+    path: Path,
+    smoother_id: RosString<0>,
+    max_smoothing_duration: UnsafeTime,
+    check_for_collisions: bool,
+},
+result {
+    path: Path,
+    smoothing_duration: UnsafeTime,
+    was_completed: bool,
+    error_code: u16,
+    error_msg: RosString<0>,
+}
+    of |ending| {
+        path: ending.path(),
+        smoothing_duration: ending.took(),
+        was_completed: ending.code == 0,
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { nothing: u8 });
+
+/// A path in a frame.
+pub type Way = (String, Vec<Pose2D>);
+
+/// What somebody asked for.
+#[derive(Debug, Clone)]
+pub enum Errand {
+    Places(Vec<Place>),
+    /// Which one to begin with, and how often to go round again.
+    Waypoints(Vec<Place>, u32, u32),
+    Path(Way),
+    /// Its speed \[m/s\] and the time that it may take \[s\], or what is wrong with it.
+    Movement(Result<(Movement, Option<f64>, Option<f64>), &'static str>),
+    /// From where, if not from where the robot is, and through what.
+    FindWay(Option<Place>, Vec<Place>),
+    Smooth(Way),
+}
+
+impl Errand {
+    fn is_question(&self) -> bool {
+        matches!(self, Self::FindWay(..) | Self::Smooth(_))
+    }
+
+    fn places(poses: &PoseStampedSeq<0>) -> Vec<Place> {
+        poses.iter().map(Place::of).collect()
+    }
+
+    fn way(msg: &Path) -> Way {
+        // Without a valid orientation it says nothing, as one that was left as it is.
+        let poses = msg.poses.iter().map(|p| {
+            let at = &p.pose.position;
+            planar(&p.pose).unwrap_or(Pose2D::new(at.x, at.y, 0.0))
+        });
+        let frame = msg.header.frame_id.get_string();
+        let first = msg.poses.iter().next().filter(|_| frame.is_empty());
+        let frame = first.map_or(frame, |p| p.header.frame_id.get_string());
+        (frame, poses.collect())
+    }
+
+    /// Nav2 takes none for as long as it likes.
+    fn time(t: &UnsafeTime) -> Option<f64> {
+        Some(seconds(t)).filter(|t| *t > 0.0)
+    }
+
+    fn straight(target: &Point, speed: f32, time: &UnsafeTime, back: bool) -> Self {
+        let (way, speed) = (target.x, f64::from(speed));
+        let length = if back { -way.abs() } else { way };
+        Self::Movement(if target.y != 0.0 || target.z != 0.0 {
+            Err("it can only go straight: y and z of the target have to be 0")
+        } else if !back && way * speed < 0.0 {
+            Err("target and speed have to have the same sign")
+        } else if speed == 0.0 || !speed.is_finite() || !way.is_finite() {
+            Err("it needs a speed and a target")
+        } else {
+            let time = Self::time(time);
+            Ok((Movement::Drive(length), Some(speed.abs()), time))
+        })
+    }
+}
 
 /// How far the robot is.
 pub struct Progress<'a> {
     pub pose: Pose2D,
     pub frame: &'a str,
-    /// Left of the way \[m\], and how fast it may drive \[m/s\].
+    /// Left of the way \[m\], and how fast it may drive and does \[m/s\].
     pub left: f64,
     pub speed: f64,
+    pub drives: f64,
+    /// Of a movement \[m\] or \[rad\].
+    pub done: f64,
     /// Goals that are left, with the one it is on its way to.
     pub goals: usize,
     pub recovering: bool,
@@ -368,6 +556,13 @@ enum Asker {
     ToPose(GoalHandle<to_pose::NavigateToPose>),
     ThroughPoses(GoalHandle<through_poses::NavigateThroughPoses>),
     Waypoints(GoalHandle<waypoints::FollowWaypoints>),
+    Path(GoalHandle<along_path::FollowPath>),
+    Spin(GoalHandle<spin::Spin>),
+    BackUp(GoalHandle<back_up::BackUp>),
+    StraightOn(GoalHandle<straight_on::DriveOnHeading>),
+    WayTo(GoalHandle<way_to::ComputePathToPose>),
+    WayThrough(GoalHandle<way_through::ComputePathThroughPoses>),
+    Smooth(GoalHandle<smooth::SmoothPath>),
 }
 
 macro_rules! each {
@@ -376,6 +571,13 @@ macro_rules! each {
             Asker::ToPose($handle) => $do,
             Asker::ThroughPoses($handle) => $do,
             Asker::Waypoints($handle) => $do,
+            Asker::Path($handle) => $do,
+            Asker::Spin($handle) => $do,
+            Asker::BackUp($handle) => $do,
+            Asker::StraightOn($handle) => $do,
+            Asker::WayTo($handle) => $do,
+            Asker::WayThrough($handle) => $do,
+            Asker::Smooth($handle) => $do,
         }
     };
 }
@@ -394,6 +596,55 @@ impl Asker {
         })
     }
 
+    /// As it is numbered in the action.
+    fn code(&self, fault: Fault) -> u16 {
+        use Fault::*;
+        let planning = match fault {
+            Frame => 2,
+            StartOffMap => 3,
+            OffMap | Invalid => 4,
+            StartBlocked => 5,
+            GoalBlocked => 6,
+            _ => 8,
+        };
+        match self {
+            Self::ToPose(_) | Self::ThroughPoses(_) | Self::Waypoints(_) => 200 + planning,
+            Self::WayTo(_) => 200 + planning,
+            Self::WayThrough(_) if fault == Invalid => 309,
+            Self::WayThrough(_) => 300 + planning,
+            Self::Path(_) => match fault {
+                Frame => 102,
+                Invalid | OffMap => 103,
+                Stuck => 105,
+                _ => 100,
+            },
+            Self::Smooth(_) => match fault {
+                Blocked => 503,
+                _ => 505,
+            },
+            Self::Spin(_) => match fault {
+                TimedOut => 701,
+                Frame => 702,
+                Blocked => 703,
+                _ => 700,
+            },
+            Self::BackUp(_) => match fault {
+                TimedOut => 711,
+                Frame => 712,
+                Invalid => 713,
+                Blocked => 714,
+                _ => 710,
+            },
+            Self::StraightOn(_) => match fault {
+                TimedOut => 721,
+                Frame => 722,
+                Blocked => 723,
+                Invalid => 724,
+                _ => 720,
+            },
+        }
+    }
+
     fn is_canceling(&self) -> Result<bool, DynError> {
         each!(self, handle => handle.is_canceling())
     }
@@ -402,7 +653,9 @@ impl Asker {
 /// Something that the robot was asked to do.
 struct Job {
     asker: Asker,
+    /// Nothing for a path and a movement.
     places: Vec<Place>,
+    other: Option<Errand>,
     /// Which of the waypoints is next, and how often to go round again.
     index: usize,
     rounds: u32,
@@ -413,18 +666,26 @@ struct Job {
     left: usize,
     /// The robot is to set off at this time by its clock, \[s\], if it is not on its way.
     due: Option<f64>,
-    /// When it began by the robot's clock, once that is known, and when feedback was sent last.
+    /// When it began by the robot's clock, once that is known, how long that is ago, and when
+    /// feedback was sent last.
     began: Option<f64>,
+    took: f64,
     told: f64,
     recovering: bool,
     recoveries: i16,
 }
 
 impl Job {
-    fn new(asker: Asker, places: Vec<Place>, index: u32, rounds: u32) -> Self {
+    fn new(asker: Asker, errand: Errand) -> Self {
+        let (places, index, rounds, other) = match errand {
+            Errand::Places(places) => (places, 0, 0, None),
+            Errand::Waypoints(places, index, rounds) => (places, index, rounds, None),
+            other => (Vec::new(), 0, 0, Some(other)),
+        };
         Self {
             asker,
             places,
+            other,
             index: index as usize,
             rounds,
             missed: Vec::new(),
@@ -432,6 +693,7 @@ impl Job {
             left: 0,
             due: Some(f64::NEG_INFINITY),
             began: None,
+            took: 0.0,
             told: f64::NEG_INFINITY,
             recovering: false,
             recoveries: 0,
@@ -448,6 +710,8 @@ impl Job {
 pub struct Actions {
     /// Taken, but not begun, as the answer has to go out first.
     waiting: Vec<Job>,
+    /// To be answered, whatever the robot does.
+    questions: Vec<(Asker, Errand)>,
     active: Option<Job>,
     /// At waypoints: how long to stand there \[s\], and whether to leave out the others if one
     /// cannot be reached.
@@ -479,16 +743,59 @@ impl Actions {
         Ok(true)
     }
 
-    /// Where to go now, if the robot is to set off.
-    pub fn set_off(&mut self, time: f64) -> Option<Vec<Place>> {
+    /// What somebody wants to know.
+    pub fn question(&mut self) -> Option<Errand> {
+        self.questions.first().map(|(_, what)| what.clone())
+    }
+
+    /// The answer to that, or why there is none. It took so long \[s\].
+    pub fn answer(
+        &mut self,
+        answer: Result<Way, (Fault, String)>,
+        took: f64,
+    ) -> Result<(), DynError> {
+        if self.questions.is_empty() {
+            return Ok(());
+        }
+        let (asker, _) = self.questions.remove(0);
+        let status = match (asker.is_canceling()?, &answer) {
+            (true, _) => GoalStatus::Canceled,
+            (_, Ok(_)) => GoalStatus::Succeeded,
+            _ => GoalStatus::Aborted,
+        };
+        let (path, code, why) = match answer {
+            Ok(path) => (path, 0, String::new()),
+            Err((fault, why)) => (Default::default(), asker.code(fault), why),
+        };
+        asker.end(Ending {
+            status,
+            code,
+            why,
+            missed: Vec::new(),
+            path,
+            took,
+        })
+    }
+
+    /// Whether the robot is on a path that somebody gave.
+    pub fn is_on_path(&self) -> bool {
+        let job = self.active.as_ref();
+        job.is_some_and(|job| matches!(job.asker, Asker::Path(_)))
+    }
+
+    /// What to do now, if the robot is to set off.
+    pub fn set_off(&mut self, time: f64) -> Option<Errand> {
         let job = self.active.as_mut()?;
         // The clock may have been set back.
         let soon = |due: f64| due <= time || due > time + self.pause;
         job.due.take_if(|due| soon(*due))?;
-        Some(match job.is_waypoints() {
+        if let Some(other) = &job.other {
+            return Some(other.clone());
+        }
+        Some(Errand::Places(match job.is_waypoints() {
             true => job.places.get(job.index).cloned().into_iter().collect(),
             false => job.places.clone(),
-        })
+        }))
     }
 
     /// Somebody has given the robot another goal.
@@ -519,10 +826,11 @@ impl Actions {
     }
 
     /// Goes on with the other waypoints, if it was one.
-    pub fn failed(&mut self, code: u16, why: &str, time: f64) -> Result<(), DynError> {
+    pub fn failed(&mut self, fault: Fault, why: &str, time: f64) -> Result<(), DynError> {
         let Some(job) = &mut self.active else {
             return Ok(());
         };
+        let code = job.asker.code(fault);
         let place = job.places.get(job.index);
         let Some(place) = place.filter(|_| job.is_waypoints()) else {
             let (all, left) = (job.places.len(), job.left);
@@ -567,6 +875,9 @@ impl Actions {
 
     /// Ends also those that were taken, but not begun.
     pub fn stopped(&mut self) -> Result<(), DynError> {
+        while !self.questions.is_empty() {
+            self.answer(Err((Fault::NoWay, "the node was stopped".into())), 0.0)?;
+        }
         self.take()?;
         self.end(GoalStatus::Aborted, 0, "the node was stopped")
     }
@@ -585,6 +896,8 @@ impl Actions {
             code,
             why: why.to_string(),
             missed: job.missed,
+            path: Default::default(),
+            took: job.took,
         })
     }
 
@@ -598,6 +911,7 @@ impl Actions {
         job.recovering = now.recovering;
         job.left = now.goals;
         let began = *job.began.get_or_insert(now.time);
+        job.took = now.time - began;
         let known = now.pose.x.is_finite() && now.pose.y.is_finite() && now.pose.yaw.is_finite();
         if !known || (now.time - job.told).abs() < FEEDBACK {
             return Ok(());
@@ -632,6 +946,21 @@ impl Actions {
             Asker::Waypoints(handle) => handle.feedback(waypoints::FeedbackContent {
                 current_waypoint: job.index as u32,
             }),
+            Asker::Path(handle) => handle.feedback(along_path::FeedbackContent {
+                distance_to_goal: distance_remaining,
+                speed: now.drives as f32,
+            }),
+            Asker::Spin(handle) => handle.feedback(spin::FeedbackContent {
+                done: now.done as f32,
+            }),
+            Asker::BackUp(handle) => handle.feedback(back_up::FeedbackContent {
+                done: now.done as f32,
+            }),
+            Asker::StraightOn(handle) => handle.feedback(straight_on::FeedbackContent {
+                done: now.done as f32,
+            }),
+            // These are not under way for long.
+            Asker::WayTo(_) | Asker::WayThrough(_) | Asker::Smooth(_) => Ok(()),
         }
     }
 }
@@ -643,7 +972,7 @@ fn serve<T: ActionMsg + 'static>(
     name: &str,
     actions: &Rc<RefCell<Actions>>,
     ready: impl Fn() -> bool + 'static,
-    read: impl Fn(&SendGoalServiceRequest<T>) -> (Vec<Place>, u32, u32) + 'static,
+    read: impl Fn(&SendGoalServiceRequest<T>) -> Errand + 'static,
     asker: impl Fn(GoalHandle<T>) -> Asker + 'static,
 ) -> Result<bool, DynError> {
     if T::type_support().is_null() {
@@ -662,9 +991,12 @@ fn serve<T: ActionMsg + 'static>(
     };
     let actions = actions.clone();
     let accept = move |handle| {
-        if let Some((places, index, rounds)) = taken.borrow_mut().take() {
-            let job = Job::new(asker(handle), places, index, rounds);
-            actions.borrow_mut().waiting.push(job);
+        if let Some(errand) = taken.borrow_mut().take() {
+            let (mut actions, asker) = (actions.borrow_mut(), asker(handle));
+            match errand.is_question() {
+                true => actions.questions.push((asker, errand)),
+                false => actions.waiting.push(Job::new(asker, errand)),
+            }
         }
     };
     Ok(selector.add_action_server(server, goal, accept, |_| true))
@@ -685,38 +1017,56 @@ pub fn serve_all(
         name,
         actions,
         ready.clone(),
-        |r| (vec![Place::of(&r.goal.pose)], 0, 0),
+        |r| Errand::Places(vec![Place::of(&r.goal.pose)]),
         Asker::ToPose,
     )?;
     let Some(before) = name.strip_suffix("navigate_to_pose").filter(|_| to_pose) else {
         return Ok(to_pose);
     };
-    let all = |poses: &PoseStampedSeq<0>| poses.iter().map(Place::of).collect();
-    let through = serve::<through_poses::NavigateThroughPoses>(
-        node,
-        selector,
-        &format!("{before}navigate_through_poses"),
-        actions,
-        ready.clone(),
-        move |r| (all(&r.goal.poses), 0, 0),
-        Asker::ThroughPoses,
-    )?;
-    let waypoints = serve::<waypoints::FollowWaypoints>(
-        node,
-        selector,
-        &format!("{before}follow_waypoints"),
-        actions,
-        ready,
-        move |r| {
-            (
-                all(&r.goal.poses),
-                r.goal.goal_index,
-                r.goal.number_of_loops,
-            )
-        },
-        Asker::Waypoints,
-    )?;
-    Ok(through && waypoints)
+    macro_rules! also {
+        ($($name:literal by $asker:ident: $type:ty => |$r:ident| $read:expr;)*) => {
+            true $(&& serve::<$type>(
+                node,
+                selector,
+                &format!("{before}{}", $name),
+                actions,
+                ready.clone(),
+                |$r| $read,
+                Asker::$asker,
+            )?)*
+        };
+    }
+    Ok(also! {
+        "navigate_through_poses" by ThroughPoses: through_poses::NavigateThroughPoses =>
+            |r| Errand::Places(Errand::places(&r.goal.poses));
+        "follow_waypoints" by Waypoints: waypoints::FollowWaypoints => |r| Errand::Waypoints(
+            Errand::places(&r.goal.poses),
+            r.goal.goal_index,
+            r.goal.number_of_loops,
+        );
+        "follow_path" by Path: along_path::FollowPath =>
+            |r| Errand::Path(Errand::way(&r.goal.path));
+        "spin" by Spin: spin::Spin => |r| Errand::Movement(Ok((
+            Movement::Spin(f64::from(r.goal.target_yaw)),
+            None,
+            Errand::time(&r.goal.time_allowance),
+        )));
+        "backup" by BackUp: back_up::BackUp =>
+            |r| Errand::straight(&r.goal.target, r.goal.speed, &r.goal.time_allowance, true);
+        "drive_on_heading" by StraightOn: straight_on::DriveOnHeading =>
+            |r| Errand::straight(&r.goal.target, r.goal.speed, &r.goal.time_allowance, false);
+        "compute_path_to_pose" by WayTo: way_to::ComputePathToPose => |r| Errand::FindWay(
+            r.goal.use_start.then(|| Place::of(&r.goal.start)),
+            vec![Place::of(&r.goal.goal)],
+        );
+        "compute_path_through_poses" by WayThrough: way_through::ComputePathThroughPoses =>
+            |r| Errand::FindWay(
+                r.goal.use_start.then(|| Place::of(&r.goal.start)),
+                Errand::places(&r.goal.goals),
+            );
+        "smooth_path" by Smooth: smooth::SmoothPath =>
+            |r| Errand::Smooth(Errand::way(&r.goal.path));
+    })
 }
 
 /// How far it is still along the way, or straight to the goal while there is none \[m\].

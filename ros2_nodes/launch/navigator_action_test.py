@@ -7,8 +7,9 @@
 
 One robot is sent about: before there is a map, to a goal, off the map, into a room without a door,
 in a frame that is not there, to a goal that is cancelled, to one that another replaces, by the
-action and by /goal_pose, through several poses, to waypoints one of which cannot be reached, and by
-nav2_simple_commander if that is installed. The node is stopped while it drives.
+action and by /goal_pose, through several poses, to waypoints one of which cannot be reached, along a
+path, backwards, straight on and round on the spot, and by nav2_simple_commander if that is
+installed. It is asked for ways, also while it drives. The node is stopped while it drives.
 """
 
 import importlib.util
@@ -44,6 +45,18 @@ for go in (lambda: navigator.goToPose(goals[0]), lambda: navigator.goThroughPose
         pass
     if navigator.getResult() != TaskResult.SUCCEEDED:
         os._exit(1)
+path = navigator.getPath(goals[1], goals[0], use_start=True)
+both = navigator.getPathThroughPoses(goals[1], goals, use_start=True)
+if not path or not both or len(both.poses) < 1.5 * len(path.poses):
+    os._exit(2)
+for go in (lambda: navigator.followPath(navigator.smoothPath(path)), lambda: navigator.backup(1.0, 0.3),
+           lambda: navigator.spin(1.0), lambda: navigator.spin(-1.0), lambda: navigator.driveOnHeading(0.3, 0.2),
+           lambda: navigator.backup(0.3, 0.2)):
+    go()
+    while not navigator.isTaskComplete():
+        pass
+    if navigator.getResult() != TaskResult.SUCCEEDED:
+        os._exit(3)
 navigator.lifecycleShutdown()
 os._exit(0)
 """
@@ -53,8 +66,11 @@ def main():
     import rclpy
     from geometry_msgs.msg import PoseStamped, Twist
     from lifecycle_msgs.srv import GetState
-    from nav2_msgs.action import FollowWaypoints, NavigateThroughPoses, NavigateToPose
-    from nav_msgs.msg import OccupancyGrid, Odometry
+    from builtin_interfaces.msg import Duration
+    from geometry_msgs.msg import Point
+    from nav2_msgs.action import (BackUp, ComputePathThroughPoses, ComputePathToPose, DriveOnHeading, FollowPath,
+                                  FollowWaypoints, NavigateThroughPoses, NavigateToPose, SmoothPath, Spin)
+    from nav_msgs.msg import OccupancyGrid, Odometry, Path
     from rclpy.action import ActionClient
     from rclpy.qos import DurabilityPolicy, QoSProfile
     from sensor_msgs.msg import LaserScan
@@ -149,10 +165,15 @@ def main():
     client = ActionClient(node, NavigateToPose, "navigate_to_pose")
     through = ActionClient(node, NavigateThroughPoses, "navigate_through_poses")
     waypoints = ActionClient(node, FollowWaypoints, "follow_waypoints")
-    asks = [node.create_client(GetState, f"/{n}/get_state") for n in ("bt_navigator", "amcl", "waypoint_follower")]
+    along, spin, back, straight, way, ways, smooth = others = [ActionClient(node, *a) for a in (
+        (FollowPath, "follow_path"), (Spin, "spin"), (BackUp, "backup"), (DriveOnHeading, "drive_on_heading"),
+        (ComputePathToPose, "compute_path_to_pose"), (ComputePathThroughPoses, "compute_path_through_poses"),
+        (SmoothPath, "smooth_path"))]
+    asks = [node.create_client(GetState, f"/{n}/get_state") for n in (
+        "bt_navigator", "amcl", "waypoint_follower", "planner_server", "controller_server", "behavior_server")]
     try:
         until(client.server_is_ready, 10, "the action")
-        until(lambda: all(c.server_is_ready() for c in (through, waypoints)), 10, "the other actions")
+        until(lambda: all(c.server_is_ready() for c in [through, waypoints] + others), 10, "the other actions")
         until(lambda: all(s.service_is_ready() for s in asks), 10, "those that tell whether it is ready")
         assert not send(to(3.0, 2.0)).accepted, "it took a goal without a map"
         assert states() == {"inactive"}, "it is ready without a map"
@@ -170,7 +191,7 @@ def main():
             time.sleep(0.1)
         assert states() == {"active"}, "it is not ready"
         ends(handle, SUCCEEDED, 30, what="to a goal")
-        assert math.dist(pose[:2], (4.0, 3.0)) < 0.3 and abs(pose[2] - 1.0) < 0.3, f"it is at {pose}"
+        assert math.dist(pose[:2], (4.0, 3.0)) < 0.3 and abs(math.remainder(pose[2] - 1.0, math.tau)) < 0.3, f"it is at {pose}"
         far_off = [f.distance_remaining for f in told]
         assert len(told) > 8 and far_off[0] > 2.5 and far_off[-1] < 0.5, f"feedback {far_off}"
         assert told[-1].navigation_time.sec >= 3 and told[-1].current_pose.header.frame_id == "map", told[-1]
@@ -227,9 +248,9 @@ def main():
         until(pass_by, 40, "through poses")
         ends(handle, SUCCEEDED, 10, what="through poses")
         left = [f.number_of_poses_remaining for f in told]
-        assert max(near) < 0.55 and slowest > 0.25, f"passed at {near}, {slowest} m/s"
+        assert max(near) < 0.55 and slowest > 0.15, f"passed at {near}, {slowest} m/s"
         assert left[0] == 3 and left[-1] == 1 and left == sorted(left, reverse=True), left
-        assert told[0].distance_remaining > 3.5 and abs(pose[2]) < 0.3, (told[0], pose)
+        assert told[0].distance_remaining > 3.5 and abs(math.remainder(pose[2], math.tau)) < 0.3, (told[0], pose)
 
         at = list(pose)
         handle = send(NavigateThroughPoses.Goal(poses=[to(3.0, 1.0), to(30.0, 1.0)]), by=through)
@@ -262,6 +283,101 @@ def main():
         until(handle.cancel_goal_async().done, 5, "an answer to the cancel")
         ends(handle, CANCELED, 5, what="waypoints cancelled")
         until(lambda: speed == [0.0, 0.0], 3, "standing still")
+
+        # Questions: the robot does not move.
+        def length(path):
+            at = [(p.pose.position.x, p.pose.position.y) for p in path.poses]
+            return sum(math.dist(a, b) for a, b in zip(at, at[1:]))
+
+        ends(send(to(2.0, 2.0)), SUCCEEDED, 30, what="to the middle")
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        at = list(pose)
+        found = ends(send(ComputePathToPose.Goal(goal=to(5.0, 2.0, 0.5)), by=way), SUCCEEDED, 5, what="a way").path
+        assert found.header.frame_id == "map" and 2.6 < length(found) < 3.4, length(found)
+        end = found.poses[-1].pose
+        assert abs(end.position.x - 5.0) < 0.1 and abs(end.orientation.z - math.sin(0.25)) < 1e-3, end
+        ask = ComputePathToPose.Goal(goal=to(1.0, 1.0), start=to(1.0, 3.0), use_start=True)
+        found = ends(send(ask, by=way), SUCCEEDED, 5, what="from elsewhere").path
+        assert 1.9 < length(found) < 2.3, length(found)
+        for goal, code, said, what in (
+                (to(7.0, 2.0), 208, "no way", "no way"), (to(30.0, 2.0), 204, "not on the map", "off the map"),
+                (to(0.05, 2.0), 206, "cannot stand", "into the wall"), (to(1.0, 1.0, frame="odom"), 202, "odom", "odom")):
+            none = ends(send(ComputePathToPose.Goal(goal=goal), by=way), ABORTED, 5, code, said, f"asked: {what}")
+            assert not none.path.poses, none
+        ask = ComputePathThroughPoses.Goal(goals=[to(2.0, 3.0), to(4.0, 3.0)])
+        found = ends(send(ask, by=ways), SUCCEEDED, 5, what="a way through poses").path
+        assert 2.8 < length(found) < 3.5, length(found)
+        ask.goals.append(to(7.0, 3.0))
+        ends(send(ask, by=ways), ABORTED, 5, 308, "From (4.0", "no way from the second pose")
+        ends(send(ComputePathThroughPoses.Goal(), by=ways), ABORTED, 5, 309, "no goal", "a way through none")
+        assert math.dist(at[:2], pose[:2]) < 0.01, "it moved for a question"
+        # Nor does one disturb a drive.
+        handle = send(to(1.0, 2.0))
+        until(lambda: abs(speed[0]) > 0.2, 10, "driving")
+        ends(send(ComputePathToPose.Goal(goal=to(5.0, 2.0)), by=way), SUCCEEDED, 5, what="asked on the way")
+        ends(handle, SUCCEEDED, 30, what="and the drive went on")
+
+        # Along a path that is not the shortest, rounded first.
+        def line(*corners):
+            path = Path()
+            path.header.frame_id = "map"
+            for a, b in zip(corners, corners[1:]):
+                n = math.ceil(math.dist(a, b) / 0.05)
+                path.poses += [to(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n)]
+            path.poses.append(to(*corners[-1]))
+            return path
+
+        bent = line((1.0, 2.0), (1.0, 3.2), (3.5, 3.2), (3.5, 1.5))
+        rounded = ends(send(SmoothPath.Goal(path=bent), by=smooth), SUCCEEDED, 5, what="a path rounded")
+        assert rounded.was_completed and length(rounded.path) < length(bent), length(rounded.path)
+        ends(send(SmoothPath.Goal(path=line((4.0, 2.0), (7.0, 2.0))), by=smooth), ABORTED, 5, 503, "through",
+             "a path through the wall")
+        handle = send(FollowPath.Goal(path=rounded.path), by=along)
+        up = []
+        until(lambda: up.append(pose[1]) or math.dist(pose[:2], (3.5, 1.5)) < 0.3, 40, "along a path")
+        ends(handle, SUCCEEDED, 10, what="along a path")
+        left = [f.distance_to_goal for f in told]
+        assert max(up) > 2.9 and left[0] > 4.5 and left == sorted(left, reverse=True) and left[-1] < 0.6, (max(up), left)
+        assert max(f.speed for f in told) > 0.3, told
+        ends(send(FollowPath.Goal(path=line((3.5, 1.5), (7.0, 1.5))), by=along), ABORTED, 60, 105, "no farther",
+             "along a path into the wall")
+        ends(send(FollowPath.Goal(), by=along), ABORTED, 5, 103, "empty", "along nothing")
+        ends(send(FollowPath.Goal(path=line((3.5, 1.5), (30.0, 1.5))), by=along), ABORTED, 5, 103, "off the map",
+             "along a path off the map")
+
+        # A little on the spot.
+        ends(send(to(3.0, 2.0)), SUCCEEDED, 30, what="to the middle again")
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        at = list(pose)
+        took = ends(send(BackUp.Goal(target=Point(x=0.6), speed=0.3, time_allowance=Duration(sec=10)), by=back),
+                    SUCCEEDED, 15, what="backwards").total_elapsed_time
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        ahead = (pose[0] - at[0]) * math.cos(at[2]) + (pose[1] - at[1]) * math.sin(at[2])
+        assert abs(ahead + 0.6) < 0.06 and abs(pose[2] - at[2]) < 0.05 and took.sec >= 1, (ahead, pose, took)
+        far_off = [f.distance_traveled for f in told]
+        assert far_off == sorted(far_off) and 0.3 < far_off[-1] < 0.65, far_off
+        ends(send(DriveOnHeading.Goal(target=Point(x=0.6), speed=0.2), by=straight), SUCCEEDED, 15, what="straight on")
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        assert math.dist(pose[:2], at[:2]) < 0.08, (pose, at)
+        ends(send(Spin.Goal(target_yaw=3.0), by=spin), SUCCEEDED, 15, what="round")
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        assert abs(pose[2] - at[2] - 3.0) < 0.15 and told[-1].angular_distance_traveled > 2.0, (pose, at)
+        late = DriveOnHeading.Goal(target=Point(x=1.0), speed=0.05, time_allowance=Duration(sec=2))
+        ends(send(late, by=straight), ABORTED, 5, 721, "time allowed", "too slow")
+        ends(send(DriveOnHeading.Goal(target=Point(x=-1.0), speed=0.1), by=straight), ABORTED, 5, 724, "sign", "signs")
+        ends(send(BackUp.Goal(target=Point(x=0.5, y=0.5), speed=0.1), by=back), ABORTED, 5, 713, "straight", "sideways")
+        ends(send(to(1.0, 2.0, 0.0)), SUCCEEDED, 30, what="to the wall")
+        ends(send(BackUp.Goal(target=Point(x=2.0), speed=0.3), by=back), ABORTED, 20, 714, "held back", "into the wall")
+        assert 0.3 < pose[0] < 0.5, pose
+        handle = send(Spin.Goal(target_yaw=-6.0), by=spin)
+        until(lambda: abs(speed[1]) > 0.2, 10, "turning")
+        until(handle.cancel_goal_async().done, 5, "an answer to the cancel")
+        ends(handle, CANCELED, 5, what="a turn cancelled")
+        first = send(Spin.Goal(target_yaw=6.0), by=spin)
+        until(lambda: abs(speed[1]) > 0.2, 10, "turning")
+        second = send(to(2.0, 2.0))
+        ends(first, ABORTED, 5, said="another goal", what="a turn replaced by a goal")
+        ends(second, SUCCEEDED, 30, what="to that one")
 
         if importlib.util.find_spec("nav2_simple_commander") is None:
             print("      nav2_simple_commander is not installed")

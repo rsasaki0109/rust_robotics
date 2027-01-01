@@ -384,60 +384,15 @@ impl Navigator {
         let near = |p: &Point2D| (p.x - pose.x).hypot(p.y - pose.y) < STUCK.0;
         shape.stuck = shape.stuck.filter(near);
         let stuck = shape.stuck.is_some();
-        let map = self.global.costmap();
         let start = out.map_or(pose, |p| {
             Pose2D::new(p.x, p.y, (p.y - pose.y).atan2(p.x - pose.x))
         });
         let here = Point2D::new(start.x, start.y);
-        let rough = match &mut self.large {
-            None => shape.rough.plan(map, here, goal),
-            Some(large) => {
-                if large.routes.as_ref().map_or(true, |r| r.goal() != goal) {
-                    large.routes = large.graph.routes_to(goal).ok();
-                }
-                let routes = large.routes.as_ref();
-                let routes = routes.ok_or_else(|| invalid("there is no route"))?;
-                let margin = self.config.inflation.inflation_radius + 2.0 * map.resolution();
-                let exits = large.graph.exits(routes, map, margin);
-                let plan = shape.rough.plan_beyond(map, here, goal, &exits);
-                plan.map(|(mut path, _, exit)| {
-                    if let Some(exit) = exit {
-                        path.points.extend(large.graph.beyond(routes, &exits[exit]));
-                    }
-                    path
-                })
-            }
+        let plan = self.poses_with_corners(start, goal, yaw, stuck);
+        let map = self.global.costmap();
+        let Some(shape) = &mut self.shape else {
+            return Err(invalid("the robot is round"));
         };
-        let plan =
-            rough.and_then(|rough| {
-                // The goal's heading matters at the goal only.
-                let yaw = yaw.filter(|_| cell_of(map, goal.x, goal.y).is_some());
-                let poses = follow(map, &shape.global, start, &rough.points, yaw);
-                if let Some(poses) = poses.filter(|_| !stuck) {
-                    return Ok(poses);
-                }
-                // As far as it is known.
-                let inside = |p: &Point2D| cell_of(map, p.x, p.y).is_some();
-                let known = rough.points.iter().take_while(|p| inside(p)).count();
-                let whole = known == rough.points.len();
-                let to = if whole {
-                    goal
-                } else {
-                    rough.points[known.max(1) - 1]
-                };
-                let mut poses = shape.planner.plan(map, &shape.global, start, to, yaw)?;
-                // Not first to the middle of the cell it is in.
-                let cell = cell_of(map, start.x, start.y);
-                if poses.len() > 2 {
-                    poses.retain(|p| *p == start || cell_of(map, p.x, p.y) != cell);
-                }
-                // Turns are told by the headings before and after.
-                poses.dedup_by(|b, a| (a.x, a.y) == (b.x, b.y));
-                poses.extend(rough.points[known..].windows(2).map(|w| {
-                    Pose2D::new(w[1].x, w[1].y, (w[1].y - w[0].y).atan2(w[1].x - w[0].x))
-                }));
-                Ok(poses)
-            });
         if plan.is_err() {
             // Things may have moved since.
             shape.seen.clear();
@@ -465,6 +420,72 @@ impl Navigator {
             None => stretches(pose.yaw, &shape.poses, tight, LINE_UP.0),
         };
         Ok(kept)
+    }
+
+    /// Poses from `start` to `goal`, without regard to where the robot is and what it does. The
+    /// corners have been looked at.
+    pub(super) fn poses_with_corners(
+        &mut self,
+        start: Pose2D,
+        goal: Point2D,
+        yaw: Option<f64>,
+        stuck: bool,
+    ) -> RoboticsResult<Vec<Pose2D>> {
+        let map = self.global.costmap();
+        let Some(shape) = &mut self.shape else {
+            return Err(invalid("the robot is round"));
+        };
+        let here = Point2D::new(start.x, start.y);
+        let rough = match &mut self.large {
+            None => shape.rough.plan(map, here, goal),
+            Some(large) => {
+                if large.routes.as_ref().map_or(true, |r| r.goal() != goal) {
+                    large.routes = large.graph.routes_to(goal).ok();
+                }
+                let routes = large.routes.as_ref();
+                let routes = routes.ok_or_else(|| invalid("there is no route"))?;
+                let margin = self.config.inflation.inflation_radius + 2.0 * map.resolution();
+                let exits = large.graph.exits(routes, map, margin);
+                let plan = shape.rough.plan_beyond(map, here, goal, &exits);
+                plan.map(|(mut path, _, exit)| {
+                    if let Some(exit) = exit {
+                        path.points.extend(large.graph.beyond(routes, &exits[exit]));
+                    }
+                    path
+                })
+            }
+        };
+        rough.and_then(|rough| {
+            // The goal's heading matters at the goal only.
+            let yaw = yaw.filter(|_| cell_of(map, goal.x, goal.y).is_some());
+            let poses = follow(map, &shape.global, start, &rough.points, yaw);
+            if let Some(poses) = poses.filter(|_| !stuck) {
+                return Ok(poses);
+            }
+            // As far as it is known.
+            let inside = |p: &Point2D| cell_of(map, p.x, p.y).is_some();
+            let known = rough.points.iter().take_while(|p| inside(p)).count();
+            let whole = known == rough.points.len();
+            let to = if whole {
+                goal
+            } else {
+                rough.points[known.max(1) - 1]
+            };
+            let mut poses = shape.planner.plan(map, &shape.global, start, to, yaw)?;
+            // Not first to the middle of the cell it is in.
+            let cell = cell_of(map, start.x, start.y);
+            if poses.len() > 2 {
+                poses.retain(|p| *p == start || cell_of(map, p.x, p.y) != cell);
+            }
+            // Turns are told by the headings before and after.
+            poses.dedup_by(|b, a| (a.x, a.y) == (b.x, b.y));
+            poses.extend(
+                rough.points[known..]
+                    .windows(2)
+                    .map(|w| Pose2D::new(w[1].x, w[1].y, (w[1].y - w[0].y).atan2(w[1].x - w[0].x))),
+            );
+            Ok(poses)
+        })
     }
 
     /// Whether what is left of the path is still free, so that it can go on with
@@ -495,6 +516,56 @@ impl Navigator {
             });
             free || away(p) < ON_THE_WAY
         })
+    }
+
+    /// What to follow of a path that was given, `near` being the next stretch of the `rest`, and
+    /// whether that is all of it. Where it changes direction the robot keeps to how it was cut.
+    pub(super) fn along_given(
+        &mut self,
+        near: &[Pose2D],
+        rest: &[Pose2D],
+        pose: Pose2D,
+    ) -> (Vec<Point2D>, bool) {
+        let points = |poses: &[Pose2D]| -> Vec<Point2D> {
+            poses.iter().map(|p| Point2D::new(p.x, p.y)).collect()
+        };
+        if self.shape.is_none() {
+            return (points(near), false);
+        }
+        let on_the_way = !self.is_plain();
+        if !on_the_way {
+            self.see_corners_afar(pose);
+        }
+        let map = self.global.costmap();
+        let Some(shape) = &mut self.shape else {
+            return (points(near), false);
+        };
+        if on_the_way {
+            if let Some(first) = shape.stretches.front_mut() {
+                let away = |p: &Pose2D| (p.x - pose.x).hypot(p.y - pose.y);
+                let nearest = (0..first.poses.len())
+                    .min_by(|&a, &b| away(&first.poses[a]).total_cmp(&away(&first.poses[b])))
+                    .unwrap_or(0);
+                // Two are needed for a path.
+                first.poses.drain(..nearest.min(first.poses.len() - 2));
+            }
+        } else {
+            let tight = cell_of(map, pose.x, pose.y).is_some_and(|c| shape.global.close()[c] != 0);
+            let plain = |s: &VecDeque<Stretch>| {
+                s.len() < 2 && !s.iter().any(|s| s.backward || s.yaw.is_some())
+            };
+            shape.stretches = stretches(pose.yaw, near, tight, LINE_UP.0);
+            if plain(&shape.stretches) {
+                return (points(near), false);
+            }
+            shape.stretches = stretches(pose.yaw, rest, tight, LINE_UP.0);
+        }
+        let left: Vec<Pose2D> = shape
+            .stretches
+            .iter()
+            .flat_map(|s| s.poses.clone())
+            .collect();
+        (points(&left), true)
     }
 
     /// The path is none any more.

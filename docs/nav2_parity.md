@@ -1407,15 +1407,20 @@ with `navigator_node` in place of Nav2 and with all of Nav2 (Jazzy, `bringup_lau
 | `example_nav_to_pose` | done | done |
 | `example_nav_through_poses` | done | done |
 | `example_waypoint_follower` | done | done |
-| `demo_recoveries` | done | drives, then waits for `BackUp` |
-| `example_follow_path` | done | waits for `ComputePathToPose` |
+| `demo_recoveries`, there, backwards, round and back | 47 s | 49 s |
+| `example_follow_path` | done | done |
 | `example_assisted_teleop` | done | waits for `AssistedTeleop` |
 
 - **Before**, all nine waited for ever in `waitUntilNav2Active()`.
 - **The three examples** give up their goal after a while and go back, 18 or 35 s after the start, so that their times say nothing.
 - **Through several poses** Nav2 drops a pose once the robot is within 0.7 m of it, also if there is a wall between. Here it is 0.5 m
   along the way.
-- **It tells more:** which pose or waypoint could not be reached, and why, is in `error_msg`.
+- **It tells more:** which pose or waypoint could not be reached, and why, is in `error_msg`. So it is for a way that is only asked
+  for (`ComputePathToPose`, `ComputePathThroughPoses`): what closes it, where, and the nearest goal that can be reached.
+- **Along a given path** (`FollowPath`) it drives to the end also if the path ends where it begins or crosses itself. If something
+  closes the path it gives up after 10 s without getting on and says where; it does not look for another way, as Nav2 does not.
+- **`BackUp`, `DriveOnHeading` and `Spin`** go as far as there is room, wait 3 s for what is in the way, and then give up. Nav2 gives
+  up as soon as something is within the next two seconds. Here they also end a drive that is under way, and the other way round.
 - **What is different:** a goal by another action replaces the one before. If a pose in the middle cannot be reached, this is found out
   when the robot sets off for it, not at the start.
 - **What was easy:** nobody in the way, exact odometry. In two runs of `demo_recoveries` with others on the same computer AMCL

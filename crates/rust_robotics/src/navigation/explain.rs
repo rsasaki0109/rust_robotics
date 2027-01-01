@@ -515,8 +515,31 @@ impl Navigator {
         }
     }
 
+    /// Why there is no way from `from` to `goal`, by all that is known.
+    pub(super) fn explain_way(&self, from: Pose2D, goal: Goal) -> Explanation {
+        let mut problems = Vec::new();
+        let seen = self.global.layer::<ObstacleLayer>().and_then(|l| l.costs());
+        let here = Point2D::new(from.x, from.y);
+        self.look_at_map(goal.position, here, seen, true, &mut problems);
+        if problems.is_empty() {
+            self.look_at_corners(goal, from, seen, &mut problems);
+        }
+        let problems = problems
+            .into_iter()
+            .map(|(reason, fixes)| Problem { reason, fixes });
+        Explanation {
+            problems: problems.collect(),
+        }
+    }
+
     fn look_for(&self, problems: &mut Vec<(Reason, Vec<Fix>)>) {
         let watch = &self.watch;
+        if watch.goal.is_none() && self.status == NavigationStatus::Failed {
+            // It was to make a movement.
+            problems.extend(watch.base().map(|reason| (reason, vec![])));
+            problems.extend(self.held_back_at());
+            return;
+        }
         let Some(goal) = watch.goal else { return };
         let ended = self.goals.is_empty();
         if ended && self.status != NavigationStatus::Failed {
@@ -611,6 +634,10 @@ impl Navigator {
                 self.nearest_hit(pose)
                     .map(|(at, distance)| (Reason::HeldBack { at, distance }, vec![])),
             );
+        }
+        if ended && problems.is_empty() {
+            // Of no use if the path leads through something all the same.
+            problems.extend(self.held_back_at());
         }
         if ended && problems.is_empty() {
             let recoveries = self.recoveries();

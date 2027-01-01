@@ -67,6 +67,7 @@ mod files;
 pub mod locate;
 pub mod memory;
 pub mod nav2;
+pub mod orders;
 pub mod record;
 mod shape;
 pub mod terrain;
@@ -419,9 +420,10 @@ pub enum NavigationStatus {
     Driving,
     /// At the goal, turning to its heading.
     Turning,
-    /// Stuck and trying this.
+    /// Stuck and trying this, or asked to by
+    /// [`make_movement`](Navigator::make_movement).
     Recovering(Movement),
-    /// It has reached the last goal.
+    /// It has reached the last goal, or done the movement.
     Reached,
     /// It has given up; [`Navigator::explain`] says why. A new goal starts
     /// afresh.
@@ -542,6 +544,7 @@ pub struct Navigator {
     watch: explain::Watch,
     /// On ground in 3D, where that ends.
     edges: Option<terrain::Edges>,
+    orders: orders::Orders,
 }
 
 /// What is in the way at a goal.
@@ -764,6 +767,7 @@ impl Navigator {
             slowed: 0.0,
             watch: explain::Watch::default(),
             edges: None,
+            orders: orders::Orders::default(),
             config,
         })
     }
@@ -778,20 +782,7 @@ impl Navigator {
     /// there are none or one is not on the map.
     pub fn set_goals(&mut self, goals: impl IntoIterator<Item = Goal>) -> RoboticsResult<()> {
         let goals: VecDeque<Goal> = goals.into_iter().collect();
-        let on_map = |g: &Goal| {
-            let (x, y) = (g.position.x, g.position.y);
-            let inside = match &self.large {
-                Some(large) => {
-                    let l = large.source.layout();
-                    let within = |v: f64, from: f64, cells: usize| {
-                        v >= from && v < from + cells as f64 * l.resolution
-                    };
-                    within(x, l.origin_x, l.width) && within(y, l.origin_y, l.height)
-                }
-                None => self.global.costmap().cost_at_world(x, y).is_some(),
-            };
-            inside && g.yaw.map_or(true, f64::is_finite)
-        };
+        let on_map = |g: &Goal| self.is_on_map(g);
         if goals.is_empty() {
             return Err(invalid("there is no goal"));
         }
@@ -822,6 +813,21 @@ impl Navigator {
         self.goals = goals;
         self.begin_goal();
         Ok(())
+    }
+
+    fn is_on_map(&self, g: &Goal) -> bool {
+        let (x, y) = (g.position.x, g.position.y);
+        let inside = match &self.large {
+            Some(large) => {
+                let l = large.source.layout();
+                let within = |v: f64, from: f64, cells: usize| {
+                    v >= from && v < from + cells as f64 * l.resolution
+                };
+                within(x, l.origin_x, l.width) && within(y, l.origin_y, l.height)
+            }
+            None => self.global.costmap().cost_at_world(x, y).is_some(),
+        };
+        inside && g.yaw.map_or(true, f64::is_finite)
     }
 
     /// For a robot without a localizer: by how much the odometry has gone wrong since
@@ -918,7 +924,7 @@ impl Navigator {
             self.delay.observe(state.linear, state.angular, state.time);
             self.pending = self.delay.pending().collect();
         }
-        let command = if self.goals.is_empty() {
+        let command = if self.goals.is_empty() && !self.is_moving_as_told() {
             (0.0, 0.0)
         } else if !self.sensors_ready(state) {
             self.status = NavigationStatus::WaitingForSensors;
@@ -926,6 +932,13 @@ impl Navigator {
                 self.restart_progress(state.pose, state.time);
             }
             (0.0, 0.0)
+        } else if self.is_moving_as_told() {
+            self.slow_down(state.pose);
+            let wanted = self.move_as_told(state);
+            let wanted = self.keep_to_limit(wanted);
+            let command = self.limit(wanted, state);
+            self.watch.command(wanted, command);
+            command
         } else {
             self.arrive(state);
             match self.goals.front().copied() {
@@ -1057,6 +1070,7 @@ impl Navigator {
     }
 
     fn begin_goal(&mut self) {
+        self.orders = orders::Orders::default();
         self.watch.begin(self.goals.front().copied());
         self.recovery.reset();
         self.nearest = (f64::INFINITY, 0);
@@ -1115,6 +1129,7 @@ impl Navigator {
 
     fn finish(&mut self, status: NavigationStatus) {
         self.goals.clear();
+        self.orders.drop_all();
         self.path.clear();
         self.forget_stretches();
         self.motion = None;
@@ -1126,6 +1141,9 @@ impl Navigator {
 
     /// Tick off the goals the robot is at.
     fn arrive(&mut self, state: &RobotState) {
+        if !self.is_on_last_stretch(state.pose) {
+            return;
+        }
         while let Some(goal) = self.goals.front().copied() {
             let distance = (state.pose.x - goal.position.x).hypot(state.pose.y - goal.position.y);
             // Once there, a turn on the spot must not be broken off.
@@ -1217,7 +1235,7 @@ impl Navigator {
         if self.replan && self.motion.is_none() {
             self.replan = false;
             *planned = true;
-            if !self.doubts.1 {
+            if !self.doubts.1 && !self.is_following() {
                 self.doubts.1 = true;
                 self.weigh_doubts(goal.position, pose);
             }
@@ -1268,31 +1286,7 @@ impl Navigator {
         let mut command = (0.0, 0.0);
         let mut hemmed_in = false;
         if let Some((movement, mut motion)) = self.motion.take() {
-            let map = self.local.costmap();
-            let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
-            let touching = self.monitor.is_touching(pose, fixed);
-            // Without a trail it is as any other drive back, unless it is in a tight
-            // place already.
-            let here = map.cost_at_world(pose.x, pose.y);
-            let tight = touching || here.is_some_and(|c| c >= INSCRIBED_INFLATED_OBSTACLE);
-            let retracing =
-                matches!(movement, Movement::Retrace(_)) && (motion.knows_the_way() || tight);
-            let status = motion.update(pose, self.config.controller.model_dt, |p| {
-                if !retracing && !self.corners_fit(p) {
-                    return false;
-                }
-                // Turning on the spot is safe for a round robot with room.
-                let turning = (p.x, p.y) == (pose.x, pose.y);
-                // It got here this way, however tight the map says it is;
-                // the monitor keeps it from coming closer to anything.
-                let limit = if retracing {
-                    LETHAL_OBSTACLE
-                } else {
-                    INSCRIBED_INFLATED_OBSTACLE
-                };
-                (turning && (retracing || !touching))
-                    || (!turning && map.cost_at_world(p.x, p.y).is_some_and(|c| c < limit))
-            });
+            let status = self.step_motion(movement, &mut motion, pose);
             if let MotionStatus::Running(linear, angular) = status {
                 command = (linear, angular);
                 self.motion = Some((movement, motion));
@@ -1312,7 +1306,10 @@ impl Navigator {
                 command = turn;
                 self.failing = 0.0;
             } else if let Some(c) = self.control(state) {
-                command = self.approach(c, goal.position, state);
+                command = match self.is_last_stretch() {
+                    true => self.approach(c, goal.position, state),
+                    false => c,
+                };
                 self.failing = 0.0;
             } else {
                 self.failing += self.period();
@@ -1341,7 +1338,13 @@ impl Navigator {
             hemmed_in = !in_its_way && self.standing > HEMMED_IN.0 && self.is_hemmed_in(pose);
         }
 
-        if failed || hemmed_in {
+        if self.is_following() {
+            // Whoever gave the path is to decide what to do if it does not work.
+            if !self.gets_on(pose, time) {
+                self.give_up_path(pose);
+                return (0.0, 0.0);
+            }
+        } else if failed || hemmed_in {
             command = (0.0, 0.0);
             if !self.recover(state, hemmed_in) {
                 return command;
@@ -1355,6 +1358,43 @@ impl Navigator {
             None => NavigationStatus::Driving,
         };
         command
+    }
+
+    /// The next command of a movement, as far as there is room for it.
+    fn step_motion(
+        &self,
+        movement: Movement,
+        motion: &mut RecoveryMotion,
+        pose: Pose2D,
+    ) -> MotionStatus {
+        let map = self.local.costmap();
+        let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
+        let touching = self.monitor.is_touching(pose, fixed);
+        // Without a trail it is as any other drive back, unless it is in a tight
+        // place already.
+        let here = map.cost_at_world(pose.x, pose.y);
+        let tight = touching || here.is_some_and(|c| c >= INSCRIBED_INFLATED_OBSTACLE);
+        let retracing = match movement {
+            Movement::Retrace(_) => motion.knows_the_way() || tight,
+            // Away from something is what others ask for, too.
+            _ => tight && self.is_moving_as_told(),
+        };
+        motion.update(pose, self.config.controller.model_dt, |p| {
+            if !retracing && !self.corners_fit(p) {
+                return false;
+            }
+            // Turning on the spot is safe for a round robot with room.
+            let turning = (p.x, p.y) == (pose.x, pose.y);
+            // It got here this way, however tight the map says it is;
+            // the monitor keeps it from coming closer to anything.
+            let limit = if retracing {
+                LETHAL_OBSTACLE
+            } else {
+                INSCRIBED_INFLATED_OBSTACLE
+            };
+            (turning && (retracing || !touching))
+                || (!turning && map.cost_at_world(p.x, p.y).is_some_and(|c| c < limit))
+        })
     }
 
     /// Enter the last scan into the global costmap.
@@ -1386,6 +1426,9 @@ impl Navigator {
 
     /// Find a path; false if there is none.
     fn plan(&mut self, goal: Point2D, pose: Pose2D, time: f64) -> bool {
+        if self.is_following() {
+            return self.follow_given(pose);
+        }
         let here = Point2D::new(pose.x, pose.y);
         let out = self.way_out(here);
         let start = out.unwrap_or(here);
@@ -1944,6 +1987,8 @@ impl Navigator {
 
     /// Keep a command from causing a collision.
     fn limit(&mut self, command: (f64, f64), state: &RobotState) -> (f64, f64) {
+        let retracing = matches!(self.motion, Some((Movement::Retrace(_), _)));
+        let escaping = retracing || self.is_moving_as_told();
         let moving = self.tracker.obstacles(state.time);
         let motion = MotionState {
             pose: state.pose,
@@ -1952,7 +1997,7 @@ impl Navigator {
             pending: self.pending.make_contiguous(),
         };
         let fixed = self.scan.as_ref().map_or(&[][..], |s| &s.fixed);
-        if matches!(self.motion, Some((Movement::Retrace(_), _))) {
+        if escaping {
             self.monitor.limit_escape(&motion, command, fixed, &moving)
         } else {
             self.monitor.limit(&motion, command, fixed, &moving)
