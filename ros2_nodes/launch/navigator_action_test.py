@@ -5,11 +5,12 @@
     cargo build --release --manifest-path ros2_nodes/navigator_node/Cargo.toml
     python3 ros2_nodes/launch/navigator_action_test.py
 
-One robot is sent about: before there is a map, to a goal, off the map, into a room without a door,
+One robot is sent about: round, back and by hand before there is a map, to a goal, off the map, into a room without a door,
 in a frame that is not there, to a goal that is cancelled, to one that another replaces, by the
 action and by /goal_pose, through several poses, to waypoints one of which cannot be reached, along a
 path, backwards, straight on and round on the spot, and by nav2_simple_commander if that is
-installed, and by hand. It is asked for ways, also while it drives. The node is stopped while it drives.
+installed, and by hand. It is asked for ways, also while it drives. The node is stopped while it drives. In the
+end nobody says where the robot is on the map, and it is driven by hand all the same.
 """
 
 import importlib.util
@@ -64,7 +65,7 @@ os._exit(0)
 
 def main():
     import rclpy
-    from geometry_msgs.msg import PoseStamped, Twist
+    from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
     from lifecycle_msgs.srv import GetState
     from builtin_interfaces.msg import Duration
     from geometry_msgs.msg import Point
@@ -157,7 +158,7 @@ def main():
     def states():
         asked = [s.call_async(GetState.Request()) for s in asks]
         until(lambda: all(a.done() for a in asked), 5, "whether it is ready")
-        return {a.result().current_state.label for a in asked}
+        return [a.result().current_state.label for a in asked]
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("NAVIGATOR_")}
     env.update(NAVIGATOR_LASER_X="0", NAVIGATOR_POSE_TOPIC="")
@@ -172,6 +173,7 @@ def main():
         (SmoothPath, "smooth_path"), (AssistedTeleop, "assisted_teleop"))]
     stick = node.create_publisher(Twist, "/cmd_vel_teleop", 1)
     let_go = node.create_publisher(Empty, "/preempt_teleop", 1)
+    localizer = node.create_publisher(PoseWithCovarianceStamped, "/amcl_pose", latched)
     explained = []
     node.create_subscription(String, "/navigation_explanation", lambda m: explained.append(m.data), 10)
     asks = [node.create_client(GetState, f"/{n}/get_state") for n in (
@@ -181,7 +183,29 @@ def main():
         until(lambda: all(c.server_is_ready() for c in [through, waypoints] + others), 10, "the other actions")
         until(lambda: all(s.service_is_ready() for s in asks), 10, "those that tell whether it is ready")
         assert not send(to(3.0, 2.0)).accepted, "it took a goal without a map"
-        assert states() == {"inactive"}, "it is ready without a map"
+        # But for the one that needs none.
+        assert states() == ["inactive"] * 5 + ["active"], states()
+        ends(send(Spin.Goal(target_yaw=0.5), by=spin), SUCCEEDED, 15, what="round without a map")
+        at = list(pose)
+        ends(send(BackUp.Goal(target=Point(x=0.2), speed=0.1), by=back), SUCCEEDED, 15, what="backwards without a map")
+        assert 0.15 < math.dist(at[:2], pose[:2]) < 0.3, (at, pose)
+        handle = send(AssistedTeleop.Goal(), by=teleop)
+        end = time.time() + 8.0
+        while time.time() < end:
+            # To the wall in the south.
+            off = math.remainder(-math.pi / 2 - pose[2], math.tau)
+            t = Twist()
+            t.linear.x, t.angular.z = 0.4 if abs(off) < 0.3 else 0.0, max(-1.0, min(1.0, 2.0 * off))
+            stick.publish(t)
+            again = time.time() + 0.1
+            until(lambda: time.time() > again, 1, "a moment")
+        gap = pose[1] - 0.1 - RADIUS
+        assert 0.0 < gap < 0.15 and abs(speed[0]) < 0.05, (pose, speed)
+        assert any("held back by something at" in e for e in explained), explained
+        let_go.publish(Empty())
+        ends(handle, SUCCEEDED, 5, what="by hand without a map")
+        assert not send(to(3.0, 2.0)).accepted, "it took a goal without a map"
+        pose[:] = [1.0, 2.0, 0.0]
         print("ok    without a map")
 
         m = OccupancyGrid()
@@ -194,7 +218,7 @@ def main():
         while not (handle := send(to(4.0, 3.0, 1.0))).accepted:
             assert time.monotonic() < end, "it never took a goal"
             time.sleep(0.1)
-        assert states() == {"active"}, "it is not ready"
+        assert set(states()) == {"active"}, "it is not ready"
         ends(handle, SUCCEEDED, 30, what="to a goal")
         assert math.dist(pose[:2], (4.0, 3.0)) < 0.3 and abs(math.remainder(pose[2] - 1.0, math.tau)) < 0.3, f"it is at {pose}"
         far_off = [f.distance_remaining for f in told]
@@ -469,6 +493,29 @@ def main():
                     assert time.monotonic() < end, "it never took a goal"
                     time.sleep(0.1)
                 ends(handle, SUCCEEDED, 30, what="started again")
+        # There is a map, but no localizer says where the robot is on it.
+        end = time.monotonic() + 20
+        while client.server_is_ready():
+            assert time.monotonic() < end, "the old action is still there"
+            rclpy.spin_once(node, timeout_sec=0.05)
+        del env["NAVIGATOR_POSE_TOPIC"]
+        pose[:] = [3.0, 2.0, 0.0]
+        process = subprocess.Popen([NODE], env=env, stdout=log, stderr=subprocess.STDOUT)
+        until(lambda: teleop.server_is_ready() and client.server_is_ready(), 10, "the actions")
+        handle = send(AssistedTeleop.Goal(), by=teleop)
+        hold(-0.5, 0.0, 8.0)
+        gap = pose[0] - 0.1 - RADIUS
+        assert 0.0 < gap < 0.15 and abs(speed[0]) < 0.05, (pose, speed)
+        assert "by the odometry, without a map" in explained[-1], explained
+        let_go.publish(Empty())
+        ends(handle, SUCCEEDED, 5, what="by hand, lost on the map")
+        ends(send(DriveOnHeading.Goal(target=Point(x=0.5), speed=0.2), by=straight), SUCCEEDED, 15, what="straight on, lost")
+        here = PoseWithCovarianceStamped()
+        here.header.frame_id, here.header.stamp = "map", node.get_clock().now().to_msg()
+        here.pose.pose.position.x, here.pose.pose.position.y = pose[:2]
+        here.pose.pose.orientation.z, here.pose.pose.orientation.w = math.sin(pose[2] / 2), math.cos(pose[2] / 2)
+        localizer.publish(here)
+        ends(send(to(4.0, 2.0)), SUCCEEDED, 30, what="to a goal, told where it is")
         assert not touched, f"it touched a wall at {touched[0]}"
     except BaseException:
         log.seek(0)

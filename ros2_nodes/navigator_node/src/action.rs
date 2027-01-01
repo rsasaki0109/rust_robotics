@@ -1029,21 +1029,25 @@ fn serve<T: ActionMsg + 'static>(
     Ok(selector.add_action_server(server, goal, accept, |_| true))
 }
 
-/// Takes goals by the action `name` if `ready`, and by the others of Nav2 if it has the name that
+/// Takes goals by the action `name` if `ready`, which is told whether that needs a map, and by the others of Nav2 if it has the name that
 /// it has there. `false` if `nav2_msgs` is not installed.
 pub fn serve_all(
     node: &Arc<Node>,
     selector: &mut Selector,
     name: &str,
     actions: &Rc<RefCell<Actions>>,
-    ready: impl Fn() -> bool + Clone + 'static,
+    ready: impl Fn(bool) -> bool + Clone + 'static,
 ) -> Result<bool, DynError> {
+    let with_map = |needed: bool| {
+        let ready = ready.clone();
+        move || ready(needed)
+    };
     let to_pose = serve::<to_pose::NavigateToPose>(
         node,
         selector,
         name,
         actions,
-        ready.clone(),
+        with_map(true),
         |r| Errand::Places(vec![Place::of(&r.goal.pose)]),
         Asker::ToPose,
     )?;
@@ -1057,7 +1061,7 @@ pub fn serve_all(
                 selector,
                 &format!("{before}{}", $name),
                 actions,
-                ready.clone(),
+                with_map(!matches!($name, "spin" | "backup" | "drive_on_heading" | "assisted_teleop")),
                 |$r| $read,
                 Asker::$asker,
             )?)*

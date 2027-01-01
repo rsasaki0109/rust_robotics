@@ -8,7 +8,8 @@
 One after the other, as on two days, in about two minutes:
 
 - explore: the robot, whose wheels slip, goes through three rooms and comes back. Its map
-  shows them, and `map -> odom` follows the true pose. Then it drives to a goal with no
+  shows them, and `map -> odom` follows the true pose. On the way somebody drives it by
+  hand for a while, and it goes on from there. Then it drives to a goal with no
   other localizer. Its camera sees a cup on the way
 - again: a new start with that map and that memory. It says where the cup was, is wrong
   about its pose until told, and drives there; the cup is gone, which it remembers
@@ -199,6 +200,50 @@ class Robot:
         return [(m.pose.position.x + START[0], m.pose.position.y + START[1], m.scale.x, m.text) for m in self.places]
 
 
+def by_hand(node, robot, until):
+    """Somebody takes over while it explores, drives at a wall, and lets it go on."""
+    from geometry_msgs.msg import TwistStamped
+    from nav2_msgs.action import AssistedTeleop
+    from rclpy.action import ActionClient
+    from std_msgs.msg import Empty
+
+    stick = node.create_publisher(TwistStamped, "/cmd_vel_teleop", 1)
+    let_go = node.create_publisher(Empty, "/preempt_teleop", 1)
+    teleop = ActionClient(node, AssistedTeleop, "assisted_teleop")
+    until(lambda: teleop.server_is_ready() and robot.speed[0] > 0.1, 30, "setting off")
+    goal = teleop.send_goal_async(AssistedTeleop.Goal())
+    until(goal.done, 5, "answer")
+    assert goal.result().accepted
+    result = goal.result().get_result_async()
+    # Nobody touches the stick: it stands still.
+    end = robot.steps + 30
+    until(lambda: robot.steps > end, 5, "step")
+    assert robot.speed == [0.0, 0.0], robot.speed
+    end, last = robot.steps + 160, [0]
+
+    def steered():
+        if robot.steps != last[0]:
+            last[0] = robot.steps
+            off = math.remainder(-math.pi / 2 - robot.true[2], math.tau)
+            t = TwistStamped()
+            t.twist.linear.x = 0.4 if abs(off) < 0.3 else 0.0
+            t.twist.angular.z = max(-1.0, min(1.0, 2.0 * off))
+            stick.publish(t)
+        return robot.steps > end
+
+    until(steered, 20, "wall")
+    gap = robot.true[1] - 0.1 - RADIUS
+    assert 0.0 < gap < 0.15 and abs(robot.speed[0]) < 0.05, (robot.true, robot.speed)
+    why = robot.heard.get("navigation_explanation", "")
+    assert "held back by something at" in why, robot.heard
+    assert robot.heard.get("exploration_status") == "Exploring", robot.heard
+    let_go.publish(Empty())
+    until(result.done, 5, "end")
+    assert result.result().status == 4, result.result()
+    until(lambda: abs(robot.speed[0]) > 0.1, 10, "going on by itself")
+    return f"driven by hand to {gap:.2f} m before a wall"
+
+
 def day(node_path, folder, number):
     import rclpy
 
@@ -222,6 +267,7 @@ def day(node_path, folder, number):
 
     try:
         if number == 1:
+            took_over = by_hand(node, robot, until)
             until(lambda: robot.heard.get("exploration_status") == "Finished", 150, "map")
             until(lambda: "exploration_report" in robot.heard, 5, "report")
             back = math.hypot(robot.true[0] - START[0], robot.true[1] - START[1])
@@ -231,7 +277,7 @@ def day(node_path, folder, number):
             robot.drive_to((1.2, 4.3), until)
             found = robot.ask("cup", until)
             assert len(found) == 1 and math.hypot(found[0][0] - CUP[0], found[0][1] - CUP[1]) < 0.3, found
-            said = f"back {back:.2f} m from the start, where the odometry says {told:.2f} m; {found[0][3]}; " \
+            said = f"{took_over}; back {back:.2f} m from the start, where the odometry says {told:.2f} m; {found[0][3]}; " \
                    + robot.heard["exploration_report"].splitlines()[0]
         else:
             publish_map(robot, map_file)

@@ -5,7 +5,7 @@
 //! [`Navigator::steer`] says what the stick says. The robot turns as it is told and drives as fast
 //! as there is room for, never of its own accord: pushed at a wall it stops in front of it and can
 //! still be turned away. [`Navigator::by_hand`] says what holds it back. If nothing comes from the
-//! stick any more, the robot stops.
+//! stick any more, the robot stops. That needs no map: see [`Navigator::without_map`].
 //!
 //! ```
 //! use rust_robotics::core::{Point2D, Pose2D};
@@ -208,7 +208,7 @@ impl Navigator {
             wanted.0.clamp(self.last.0 - dv, self.last.0 + dv),
             wanted.1.clamp(self.last.1 - dw, self.last.1 + dw),
         ));
-        let moving = self.tracker.obstacles(state.time);
+        let moving = self.moving_obstacles(state.time);
         let pending: Vec<(f64, f64)> = self.pending.iter().copied().collect();
         let motion = MotionState {
             pose: state.pose,

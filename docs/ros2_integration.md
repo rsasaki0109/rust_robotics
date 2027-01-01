@@ -150,7 +150,8 @@ glass. Along a corridor it can check the turning only, and says so.
   - `/backup`, `/drive_on_heading`, `/spin`: as far as there is room. They stop for what is in the way and give up after 3 s
   - `/assisted_teleop`: somebody steers by `/cmd_vel_teleop` (`Twist`, or `TwistStamped` with `NAVIGATOR_CMD_STAMPED`), and the
     robot [does not run into things](nav2_parity.md#driven-by-hand). It stops 0.5 s after the last that came. `/preempt_teleop`
-    (`std_msgs/Empty`) ends it, as does any new goal
+    (`std_msgs/Empty`) ends it, as does any new goal. This one, `/backup`, `/drive_on_heading` and `/spin` need neither a map
+    nor the robot's place on it, and `/behavior_server/get_state` says `active` from the start
   - `/compute_path_to_pose`, `/compute_path_through_poses`: is there a way, and how long is it? The robot does not move, and goes on with
     what it is doing. If there is none, `error_msg` says what closes it
   - `/smooth_path`: the same path with its corners rounded, or an error if it leads through something
@@ -161,7 +162,7 @@ glass. Along a corridor it can check the turning only, and says so.
   Without `nav2_msgs` installed the node runs without the action and
   says so; it is not needed to build
 - **Services**: `/bt_navigator/get_state`, and the same of `waypoint_follower`, `planner_server`, `controller_server`,
-  `smoother_server` and `behavior_server`, say `active` once there is a map, and no longer
+  `smoother_server`, say `active` once there is a map, and not
   while it explores; `/amcl/get_state`, if it sends `/amcl_pose`, once the place is known too. So
   `waitUntilNav2Active()` waits for the right thing. [These programs](nav2_parity.md#programs-made-for-nav2) ran as they are
 - **Configuration** (environment variables):
@@ -248,6 +249,8 @@ NAVIGATOR_EXPLORE=my_map.yaml ros2_nodes/navigator_node/target/release/navigator
 - `NAVIGATOR_EXPLORE_AREA="x0,y0,x1,y1"`: do not leave this area, in metres from the start.
   `NAVIGATOR_EXPLORE_RANGE` (8): how far to rely on the laser; less if it sees less far.
 - It does not start if the file is there already, or together with tiles or zones.
+- Somebody can [take over](nav2_parity.md#driven-by-hand) with `/assisted_teleop` meanwhile. The map is made all the same. **After
+  that the robot drives on by itself,** also if the time was over or the action was cancelled.
 
 On the next day it goes on with that map, and still without AMCL:
 

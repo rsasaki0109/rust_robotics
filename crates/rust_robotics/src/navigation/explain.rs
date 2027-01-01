@@ -540,9 +540,10 @@ impl Navigator {
             problems.extend(self.held_back_at());
             return;
         }
-        let Some(goal) = watch.goal else { return };
         let ended = self.goals.is_empty();
-        if ended && self.status != NavigationStatus::Failed {
+        let waits = self.hand.is_some() || self.is_moving_as_told();
+        let waits = waits && self.status == NavigationStatus::WaitingForSensors;
+        if ended && self.status != NavigationStatus::Failed && !waits {
             return;
         }
         let Some(state) = &watch.state else { return };
@@ -577,6 +578,8 @@ impl Navigator {
         } else if let Some(by) = watch.lateness() {
             problems.push((Reason::ScansLate { by }, vec![Fix::ShiftScanTimes(-by)]));
         }
+        // Whoever steers knows where to.
+        let Some(goal) = watch.goal else { return };
         let mut pose = self.pose.unwrap_or(p);
         let off = self.scan_off_map(scan);
         let is_off = off.is_some();
