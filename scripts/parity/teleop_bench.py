@@ -13,7 +13,8 @@ CASE is one of
 
 Nav2 runs all of its `bringup_launch.py` with its own parameters, so its velocity smoother and collision
 monitor as well. The robot is made up: exact odometry, and a laser of 360 beams with 1 cm of noise.
-Prints one line of JSON: `gap` is the least room to anything [m], negative inside it.
+Prints one line of JSON: `gap` is the least room to anything [m], negative inside it,
+and `hit_at` how fast the robot was when it first touched something [m/s].
 """
 
 import argparse
@@ -93,7 +94,7 @@ def run(case, folder, driver, seed):
     yaw = 0.35 if case == "turn" else 0.0
     begin = (x, y, yaw)
     v = w = 0.0
-    steps, gap, person, hold = 0, math.inf, None, None
+    steps, gap, person, hold, hit = 0, math.inf, None, None, None
 
     def transform(parent, child, stamp, x=0.0, y=0.0, yaw=0.0):
         t = TransformStamped()
@@ -120,7 +121,7 @@ def run(case, folder, driver, seed):
         return seen + random.normal(0.0, 0.01, BEAMS)
 
     def step():
-        nonlocal x, y, yaw, v, w, steps, gap, person
+        nonlocal x, y, yaw, v, w, steps, gap, person, hit
         if person:
             person = (person[0], person[1] + 0.6 * DT)
         v += float(np.clip(told[0] - v, -2.5 * DT, 2.5 * DT))
@@ -134,6 +135,8 @@ def run(case, folder, driver, seed):
 
         least = room(nx, ny)
         gap = min(gap, least)
+        if least <= 0 and hit is None:
+            hit = abs(v)
         if least > 0 or least > room(x, y):
             x, y = nx, ny
         stamp = node.get_clock().now().to_msg()
@@ -206,7 +209,7 @@ def run(case, folder, driver, seed):
         goal = teleop.send_goal_async(AssistedTeleop.Goal())
         assert go_on(5.0, goal.done) and goal.result().accepted, "refused"
         go_on(0.5)
-        gap, t0 = math.inf, steps
+        gap, hit, t0 = math.inf, None, steps
         hold = (0.5, 0.0)
         if case == "wall":
             go_on(12.0)
@@ -238,6 +241,7 @@ def run(case, folder, driver, seed):
             through = go_on(25.0, lambda: x > WALL + 0.5)
             result["through"] = round((steps - t0) * DT, 1) if through else None
         result["gap"] = round(float(gap), 3)
+        result["hit_at"] = None if hit is None else round(hit, 2)
         if driver == "ours":
             result["said"] = said[:2]
     finally:
