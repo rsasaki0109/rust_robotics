@@ -931,9 +931,8 @@ impl Navigator {
             self.pending = self.delay.pending().collect();
         }
         let by_hand = self.hand.is_some();
-        let command = if self.goals.is_empty() && !self.is_moving_as_told() && !by_hand {
-            (0.0, 0.0)
-        } else if !self.may_go_on_by_hand(state.time) {
+        let idle = self.goals.is_empty() && !self.is_moving_as_told() && !by_hand;
+        let command = if idle || !self.may_go_on_by_hand(state.time) {
             (0.0, 0.0)
         } else if !self.sensors_ready(state) {
             self.status = NavigationStatus::WaitingForSensors;
