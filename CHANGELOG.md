@@ -92,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between two places, and what is in it where there is none.
 
 ### Changed
+- `Navigator` gives up sooner if something stands at the goal: after one wait of 5 s, where it also turned and went back for 14 s
+  in all, and at once if the map is in the way. Someone seen to walk there gets as much time as before.
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
@@ -101,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `core::routine::Routine` and `routine.py` went to and fro between two steps until all tries were used up. If no way of
   the step before helps, they now go back further.
 - `routine.py` could leave the robot driving if Ctrl-C came at a bad moment. It now stops it however it ends.
-- `navigator_node` left the robot driving if it was stopped with Ctrl-C on the way: the last command never went out.
+- `navigator_node` left the robot driving if it was stopped with Ctrl-C on the way: the last command never went out. Whoever sent the goal is
+  told that the drive is over, also if it had not begun.
 - `Navigator`: near a table or a wall the robot could stop some 20 cm before the goal and turn to and fro for up to
   10 s. It now goes straight there.
 - `navigator_node` and `locator_node` ended with an error if Ctrl-C came in the middle of a step.

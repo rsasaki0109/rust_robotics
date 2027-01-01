@@ -1635,3 +1635,61 @@ fn stops_beside_a_table_without_dithering() {
     let worst = took.iter().copied().fold(0.0, f64::max);
     assert!(worst < 3.2, "the last 0.5 m took {took:.1?} s");
 }
+
+/// When it stopped for the first time without a way, and when and how it ended \[s\].
+fn to_a_taken_goal(world: &mut World, leaves: Option<f64>) -> (f64, f64, NavigationStatus) {
+    world.navigator.set_goal(Goal::position(4.5, 2.0)).unwrap();
+    let mut stopped = None;
+    loop {
+        let status = world.tick().status;
+        let now = world.step as f64 * 0.05;
+        if matches!(status, NavigationStatus::Recovering(_)) {
+            stopped.get_or_insert(now);
+        }
+        if stopped.is_some_and(|s| leaves.is_some_and(|l| now > s + l)) {
+            world.cells = cells(&[]);
+        }
+        if matches!(status, NavigationStatus::Reached | NavigationStatus::Failed) {
+            return (stopped.unwrap_or(now), now, status);
+        }
+        assert!(now < 90.0, "too slow");
+    }
+}
+
+#[test]
+fn gives_up_soon_if_the_goal_is_taken() {
+    // Something stands there: one wait, in case it leaves.
+    let taken = [4.4, 1.9, 4.6, 2.1];
+    let mut world = World::new(&[], &[taken], 0);
+    let (stopped, end, status) = to_a_taken_goal(&mut world, None);
+    assert_eq!(status, NavigationStatus::Failed);
+    assert!((4.9..7.0).contains(&(end - stopped)), "{}", end - stopped);
+
+    // It leaves, and the robot goes on at once.
+    let mut world = World::new(&[], &[taken], 0);
+    let (stopped, end, status) = to_a_taken_goal(&mut world, Some(2.0));
+    assert_eq!(status, NavigationStatus::Reached);
+    assert!(end - stopped < 11.0, "{}", end - stopped);
+
+    // What is on the map does not.
+    let mut world = World::new(&[taken], &[], 0);
+    let (_, end, status) = to_a_taken_goal(&mut world, None);
+    assert_eq!(status, NavigationStatus::Failed);
+    assert!(end < 2.0, "{end}");
+}
+
+#[test]
+fn is_patient_with_someone_who_walked_to_the_goal() {
+    // Comes as the robot does, stands there for ten seconds and goes on.
+    let mut world = World::new(&[], &[], 0);
+    world.post = Some(|t| {
+        let y = match t {
+            t if t < 5.0 => 3.7 - 0.34 * t,
+            t if t < 17.0 => 2.0,
+            t => (2.0 - 0.5 * (t - 17.0)).max(0.3),
+        };
+        Point2D::new(4.5, y)
+    });
+    let (_, end, status) = to_a_taken_goal(&mut world, None);
+    assert_eq!(status, NavigationStatus::Reached, "after {end} s");
+}

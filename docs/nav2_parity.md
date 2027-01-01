@@ -872,6 +872,11 @@ seed not used before, 120 s at most:
 - **Driving is the same.** On 90 runs over three maps every state is identical to
   before. The one change concerns goals under an unmapped box: the navigator used to go
   round it for ever, since it cleared its costmap each time it had seen all sides. It now gives up.
+- **Giving up soon.** Turning and going back do not help if something stands at the goal. If the laser sees it there, the
+  robot waits once, as long as the longest `Wait` of its recovery (5 s), and goes on as soon as it is gone. Then it gives up
+  and tells why: after 5 s where it took 14. If only the map is in the way it gives up at once. Someone who was seen to walk there is given as much time as before.
+  What is worse now: someone who already stood still when the robot came and leaves after 6 to 10 s was waited for, and is
+  not any more. A longer `Wait` gives more time.
 
 ### When two things are wrong at once
 
@@ -1371,12 +1376,13 @@ other, as in a script that ends when one of them fails, and is then started from
 | The box is moved by a hand's breadth as the hand comes near | none, and says "done" | 6 of 6, 66 s | 6 of 6, **55 s** |
 | The box falls on the floor on the way | none, and says "done" | 6 of 6, 92 s | 6 of 6, **74 s** |
 | Something stands on the desk where the box has to go | none | 6 of 6, 68 s | 6 of 6, **58 s** |
-| Something stands where the robot has to be at the table | none | 4 of 6, 128 s | **6 of 6**, **73 s** |
+| Something stands where the robot has to be at the table | none | 4 of 6, 128 s | **6 of 6**, **63 s** |
 | Box on the desk | 6 of 18 | 34 of 36 | **36 of 36** |
 
 - **The two failures:** the robot drove into the gap of 35 cm between table and obstacle, and Nav2's controller did not get it out again
   ("Failed to make progress"). The routine sent it to the other sides of the box in vain, gave up after four minutes, and said so.
-  `navigator_node` says after half a minute that something stands at the goal, and the routine takes the next side.
+  `navigator_node` waits there for 5 s, says that something stands at the goal, and the routine takes the next side. In the first runs it
+  also turned and went back before it said so, and took 73 s; the last row was measured anew in the same six rooms.
 - **Tuned before:** three earlier runs of each kind showed that places beside the obstacle were too close to it, and that Nav2's
   goal tolerance of 0.25 m is too much for the arm. It is 0.1 in all columns.
 - **Where ours was slower at first:** in its first run without trouble `navigator_node` took 76 s. It stopped some 20 cm short of the table

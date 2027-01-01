@@ -126,6 +126,9 @@ const SHUT: (f64, usize) = (0.5, 3);
 /// Standing still for this long \[s\] with something within this distance of
 /// the robot's radius \[m\], it is hemmed in and goes back at once.
 const HEMMED_IN: (f64, f64) = (1.0, 0.03);
+/// Something on the move this close to a taken goal \[m\], up to this long ago \[s\], may
+/// be what took it, and may go on, if it moved for so long \[s\].
+const MAY_GO_ON: (f64, f64, f64) = (1.5, 15.0, 0.6);
 /// Having come less far than this \[m\] on the way back, it was held there.
 const HELD: f64 = 0.1;
 /// Commands below these count as standing still \[m/s\], \[rad/s\].
@@ -514,6 +517,9 @@ pub struct Navigator {
     /// how long so far \[s\].
     holding: Option<f64>,
     held_for: f64,
+    /// Whether it has waited for something to leave the goal, when something last
+    /// moved near there.
+    goal_taken: GoalTaken,
     /// How long the controller has been failing \[s\].
     failing: f64,
     /// How long the robot has been standing although it has a path \[s\].
@@ -536,6 +542,20 @@ pub struct Navigator {
     watch: explain::Watch,
     /// On ground in 3D, where that ends.
     edges: Option<terrain::Edges>,
+}
+
+/// What is in the way at a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    OnMap,
+    Seen,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GoalTaken {
+    waited: bool,
+    moved: Option<f64>,
+    moving_for: f64,
 }
 
 impl Navigator {
@@ -733,6 +753,7 @@ impl Navigator {
             kept: None,
             holding: None,
             held_for: 0.0,
+            goal_taken: GoalTaken::default(),
             failing: 0.0,
             standing: 0.0,
             turning_since: None,
@@ -1053,6 +1074,7 @@ impl Navigator {
         self.holding = None;
         self.kept = None;
         self.held_for = 0.0;
+        self.goal_taken = GoalTaken::default();
         self.failing = 0.0;
         self.standing = 0.0;
         self.path.clear();
@@ -1223,6 +1245,26 @@ impl Navigator {
             self.restart_progress(pose, time);
         }
 
+        let near_goal = |o: &MovingObstacle| distance(o.at(0.0), goal.position) < MAY_GO_ON.0;
+        if self.tracker.obstacles(time).iter().any(near_goal) {
+            // For a moment that may be another side of something coming into view.
+            self.goal_taken.moving_for += self.period();
+            if self.goal_taken.moving_for > MAY_GO_ON.2 {
+                self.goal_taken.moved = Some(time);
+            }
+        } else {
+            self.goal_taken.moving_for = 0.0;
+        }
+        let waiting = matches!(self.motion, Some((Movement::Wait(_), _)));
+        if waiting && self.goal_taken.waited && self.last_plan == Some(time) {
+            // No longer than it takes.
+            if self.what_takes(goal.position).is_none() {
+                self.motion = None;
+                self.replan = true;
+                self.restart_progress(pose, time);
+            }
+        }
+
         let mut command = (0.0, 0.0);
         let mut hemmed_in = false;
         if let Some((movement, mut motion)) = self.motion.take() {
@@ -1281,6 +1323,7 @@ impl Navigator {
                     // Seen from the other side, what shuts the way may look
                     // open again. Do not go round it for ever.
                     if self.nearest.1 < SHUT.1 {
+                        self.goal_taken.waited = false;
                         self.recovery.progressed();
                     }
                     self.held_for = 0.0;
@@ -1688,6 +1731,38 @@ impl Navigator {
         })
     }
 
+    /// What keeps the robot from standing at `goal` or as near as the planner
+    /// may end. `None` if nothing does, or if it is beyond the map.
+    fn what_takes(&self, goal: Point2D) -> Option<Taken> {
+        let map = self.global.costmap();
+        let size = map.resolution();
+        let cells = |reach: f64| {
+            let n = (reach / size).ceil() as i32;
+            let steps = (-n..=n).flat_map(move |i| (-n..=n).map(move |j| (i, j)));
+            steps
+                .map(move |(i, j)| (f64::from(i) * size, f64::from(j) * size))
+                .filter(move |(x, y)| x.hypot(*y) <= reach)
+                .filter_map(move |(x, y)| map.world_to_map(goal.x + x, goal.y + y))
+        };
+        map.world_to_map(goal.x, goal.y)?;
+        let free = |(x, y): (usize, usize)| {
+            let cost = map.cost(x, y);
+            cost < INSCRIBED_INFLATED_OBSTACLE
+                || (cost == NO_INFORMATION && self.config.planner.allow_unknown)
+        };
+        if cells(self.config.planner.tolerance).any(free) {
+            return None;
+        }
+        let seen = self.global.layer::<ObstacleLayer>()?.costs()?;
+        let around = self.reach() + self.config.planner.tolerance + size;
+        let by_what_was_seen =
+            cells(around).any(|(x, y)| seen[y * map.width() + x] == LETHAL_OBSTACLE);
+        Some(match by_what_was_seen {
+            true => Taken::Seen,
+            false => Taken::OnMap,
+        })
+    }
+
     /// Start the next recovery action, or the next one that goes back; false
     /// when there is nothing left to try.
     fn recover(&mut self, state: &RobotState, go_back: bool) -> bool {
@@ -1711,6 +1786,28 @@ impl Navigator {
             self.recovery.next_retrace()
         } else {
             self.recovery.next_action()
+        };
+        // Turning and going back do not help if the goal is taken. What was seen there may
+        // leave; what is on the map does not.
+        let action = match (action, self.goals.front().map(|g| g.position)) {
+            (Some(RecoveryAction::Move(_)), Some(goal)) if !go_back && !held => {
+                let since = self.goal_taken.moved.map(|t| state.time - t);
+                match self.what_takes(goal) {
+                    Some(_) if since.is_some_and(|s| s < MAY_GO_ON.1) => action,
+                    Some(Taken::Seen) if !self.goal_taken.waited => {
+                        self.goal_taken.waited = true;
+                        let waits = self.recovery.actions().iter().filter_map(|a| match a {
+                            RecoveryAction::Move(Movement::Wait(s)) => Some(*s),
+                            _ => None,
+                        });
+                        let longest = waits.fold(0.0, f64::max);
+                        (longest > 0.0).then_some(RecoveryAction::Move(Movement::Wait(longest)))
+                    }
+                    Some(_) => None,
+                    None => action,
+                }
+            }
+            _ => action,
         };
         match action {
             Some(RecoveryAction::ClearCostmaps) => {

@@ -569,11 +569,13 @@ impl Node {
     /// What there is to do before the end.
     fn close(&mut self) {
         let time = self.localizer.latest().map_or(0.0, |o| o.time);
-        // Nobody is to wait for it in vain.
-        let _ = self.actions.borrow_mut().failed(0, "the node was stopped");
-        for _ in 0..3 {
+        for k in 0..3 {
             if let Err(e) = self.commands.send(0.0, 0.0, time) {
                 pr_warn!(self.logger, "cannot tell the robot to stand still: {}", e);
+            }
+            if k == 0 {
+                // Nobody is to wait for it in vain.
+                let _ = self.actions.borrow_mut().stopped();
             }
             // What is sent right before the end may not go out.
             std::thread::sleep(Duration::from_millis(30));
@@ -1006,7 +1008,9 @@ fn main() -> Result<(), DynError> {
         let state = state.clone();
         let ready = move || {
             let node = state.borrow();
-            node.can_drive()
+            let stopping = stop::asked().then_some("the node is being stopped");
+            stopping
+                .map_or_else(|| node.can_drive(), Err)
                 .inspect_err(|why| pr_warn!(node.logger, "refusing a goal: {}", why))
                 .is_ok()
         };
@@ -1066,6 +1070,10 @@ fn main() -> Result<(), DynError> {
     loop {
         if stop::asked() {
             state.borrow_mut().close();
+            // Whoever sent a goal just now has yet to ask how it ended.
+            for _ in 0..20 {
+                let _ = selector.wait_timeout(Duration::from_millis(5));
+            }
             return Ok(());
         }
         // Sleep until a message comes or the next step is due.
