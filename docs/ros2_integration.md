@@ -148,6 +148,9 @@ glass. Along a corridor it can check the turning only, and says so.
     way, but says where. Orientations on the way matter only for a robot with a `NAVIGATOR_FOOTPRINT`, which goes backwards where they
     look against the way, unless they are all left as they are
   - `/backup`, `/drive_on_heading`, `/spin`: as far as there is room. They stop for what is in the way and give up after 3 s
+  - `/assisted_teleop`: somebody steers by `/cmd_vel_teleop` (`Twist`, or `TwistStamped` with `NAVIGATOR_CMD_STAMPED`), and the
+    robot [does not run into things](nav2_parity.md#driven-by-hand). It stops 0.5 s after the last that came. `/preempt_teleop`
+    (`std_msgs/Empty`) ends it, as does any new goal
   - `/compute_path_to_pose`, `/compute_path_through_poses`: is there a way, and how long is it? The robot does not move, and goes on with
     what it is doing. If there is none, `error_msg` says what closes it
   - `/smooth_path`: the same path with its corners rounded, or an error if it leads through something
@@ -166,6 +169,8 @@ glass. Along a corridor it can check the turning only, and says so.
     and the services are there only if it ends like this
   - `NAVIGATOR_WAYPOINT_PAUSE` (0): seconds to stand at each waypoint. This and `stop_on_failure` are also taken from the
     `waypoint_follower` of the file below
+  - `NAVIGATOR_TELEOP_TOPIC` (`/cmd_vel_teleop`), also taken from the file below, and `NAVIGATOR_TELEOP_TIMEOUT` (0.5): for so many
+    seconds the last from the stick is good
   - `NAVIGATOR_NAV2_PARAMS`: the `nav2_params.yaml` of the robot. Shape, limits, tolerances, zones
     and the topics of scan and odometry [come from there](nav2_parity.md#with-the-parameters-of-nav2);
     the log says what was taken and what works differently. Whatever is set below goes before it. The
@@ -203,7 +208,7 @@ glass. Along a corridor it can check the turning only, and says so.
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
-- **Not there**: Nav2's other actions (teleoperation, docking, GPS) and its services for
+- **Not there**: Nav2's other actions (docking, GPS) and its services for
   costmaps and maps, tasks at waypoints, parameters, reading moving transforms. `lifecycleStartup()` and `lifecycleShutdown()` of
   `nav2_simple_commander` find nothing to do and return
 

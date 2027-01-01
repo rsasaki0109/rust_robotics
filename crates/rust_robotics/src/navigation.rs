@@ -42,6 +42,9 @@
 //! When it does not get to its goal, [`Navigator::explain`] says why, and
 //! [`record`] keeps a drive so that it can be gone through again.
 //!
+//! It can also be asked for a way, be given a path, or be told to back up: see [`orders`]. And
+//! somebody may steer while it looks out: see [`by_hand`].
+//!
 //! With ramps, bridges and storeys above one another, use a
 //! [`TerrainNavigator`](terrain::TerrainNavigator).
 //!
