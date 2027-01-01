@@ -196,20 +196,36 @@ def main():
             assert other.returncode == 0 and math.dist(pose[:2], (1.5, 2.5)) < 0.3, (other.returncode, pose)
             print("ok    nav2_simple_commander")
 
-        handle = send(to(5.0, 2.0))
-        got = handle.get_result_async()
-        until(lambda: abs(speed[0]) > 0.2, 10, "driving")
-        process.send_signal(signal.SIGINT)
-        end = time.monotonic() + 5
-        while process.poll() is None:
-            assert time.monotonic() < end, "it does not end"
-            rclpy.spin_once(node, timeout_sec=0.05)
-        for _ in range(20):
-            rclpy.spin_once(node, timeout_sec=0.05)
-        assert process.returncode == 0, f"it ended with {process.returncode}"
-        assert speed == [0.0, 0.0], "the robot still drives"
-        assert got.done() and got.result().status == ABORTED, "nobody was told that the drive is over"
-        print("ok    stopped on the way")
+        for when in ("on the way", "just after a goal came"):
+            until(lambda: speed == [0.0, 0.0], 10, "standing still")
+            goal = to(5.0, 2.0) if pose[0] < 3.5 else to(1.5, 2.0)
+            handle = send(goal)
+            got = handle.get_result_async()
+            if when == "on the way":
+                until(lambda: abs(speed[0]) > 0.2, 10, "driving")
+            process.send_signal(signal.SIGINT)
+            end = time.monotonic() + 5
+            while process.poll() is None:
+                assert time.monotonic() < end, "it does not end"
+                rclpy.spin_once(node, timeout_sec=0.05)
+            for _ in range(20):
+                rclpy.spin_once(node, timeout_sec=0.05)
+            assert process.returncode == 0, f"it ended with {process.returncode}"
+            assert speed == [0.0, 0.0], "the robot still drives"
+            assert got.done() and got.result().status == ABORTED, "nobody was told that the drive is over"
+            print("ok    stopped " + when)
+            if when == "on the way":
+                end = time.monotonic() + 20
+                while client.server_is_ready():
+                    assert time.monotonic() < end, "the old action is still there"
+                    rclpy.spin_once(node, timeout_sec=0.05)
+                process = subprocess.Popen([NODE], env=env, stdout=log, stderr=subprocess.STDOUT)
+                until(client.server_is_ready, 10, "the action")
+                end = time.monotonic() + 10
+                while not (handle := send(to(pose[0], pose[1]))).accepted:
+                    assert time.monotonic() < end, "it never took a goal"
+                    time.sleep(0.1)
+                ends(handle, SUCCEEDED, 30, what="started again")
         assert not touched, f"it touched a wall at {touched[0]}"
     except BaseException:
         log.seek(0)

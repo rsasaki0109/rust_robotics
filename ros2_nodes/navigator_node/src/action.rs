@@ -308,6 +308,12 @@ impl Actions {
         self.end(GoalStatus::Aborted, code, why)
     }
 
+    /// Ends also those that were taken, but not begun.
+    pub fn stopped(&mut self) -> Result<(), DynError> {
+        self.take()?;
+        self.failed(0, "the node was stopped")
+    }
+
     fn end(&mut self, status: GoalStatus, code: u16, why: &str) -> Result<(), DynError> {
         let Some(active) = self.active.take() else {
             return Ok(());
