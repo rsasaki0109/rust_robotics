@@ -119,7 +119,20 @@ fn times(errand: &Errand, what: &str) -> usize {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow without optimization")]
 fn looks_again_if_the_box_is_moved_under_its_eyes() {
-    let errand = troubled(12.0, &[(86.0, Trouble::Moves)]);
+    // As it reaches for the box, whenever that is.
+    let mut calm = Errand::new(errand::Settings {
+        wait: 12.0,
+        ..errand::settings()
+    })
+    .unwrap();
+    let reaches = loop {
+        assert!(calm.go_on().unwrap());
+        let first = calm.moments.iter().find(|m| m.what == "takes the box");
+        if let Some(m) = first {
+            break m.time;
+        }
+    };
+    let errand = troubled(12.0, &[(reaches + 0.5, Trouble::Moves)]);
     assert_eq!(times(&errand, "sees that the box is gone"), 1);
 }
 

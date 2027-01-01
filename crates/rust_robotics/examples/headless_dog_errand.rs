@@ -11,7 +11,7 @@
 //! With four numbers after ` -- ` the box and the button are elsewhere: the box along the table
 //! \[m\] and turned \[rad\], the button along the wall and up \[m\], such as `0.4 1.2 -0.1 0.15`.
 //!
-//! With `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` something goes wrong at that time
+//! With `moves@83`, `drops@100`, `sticks@0` or `no-lift@0` something goes wrong at that time
 //! \[s\]: someone moves the box, it slips out of the hand, the door gets stuck, the lift does
 //! not come. The robot is not told, it notices and helps itself.
 

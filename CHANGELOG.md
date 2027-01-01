@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients of Nav2 work with it. A drive that fails says why in `error_msg`.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
-  `moves@86`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.
+  `moves@83`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.
 - `rust_robotics_planning::walker::Walker`: where a robot on two, four, six or any other number of legs puts its feet,
   on stairs too.
 - `rust_robotics_planning::storeys::route`: between storeys on foot or by lift, whichever is sooner.
