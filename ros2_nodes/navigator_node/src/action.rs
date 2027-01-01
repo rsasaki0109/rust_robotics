@@ -1,7 +1,7 @@
 //! The actions of Nav2, so that what was written for Nav2 works with this node: those that send a
 //! robot somewhere (`navigate_to_pose`, `navigate_through_poses`, `follow_waypoints`, `follow_path`),
-//! those that move it a little (`spin`, `backup`, `drive_on_heading`), and those that only ask
-//! (`compute_path_to_pose`, `compute_path_through_poses`, `smooth_path`). The messages are found when
+//! those that move it a little (`spin`, `backup`, `drive_on_heading`), the one that lets somebody
+//! steer (`assisted_teleop`), and those that only ask (`compute_path_to_pose`, `compute_path_through_poses`, `smooth_path`). The messages are found when
 //! the node starts, as `nav2_msgs` need not be there.
 
 use rust_robotics::control::recovery::Movement;
@@ -432,6 +432,15 @@ result { total_elapsed_time: UnsafeTime, error_code: u16, error_msg: RosString<0
         error_msg: ending.why(),
     },
 feedback { done: f32 });
+action!(by_hand, AssistedTeleop,
+goal { time_allowance: UnsafeTime },
+result { total_elapsed_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
+    of |ending| {
+        total_elapsed_time: ending.took(),
+        error_code: ending.code,
+        error_msg: ending.why(),
+    },
+feedback { current_teleop_duration: UnsafeTime });
 action!(way_to, ComputePathToPose,
 goal { goal: PoseStamped, start: PoseStamped, planner_id: RosString<0>, use_start: bool },
 result { path: Path, planning_time: UnsafeTime, error_code: u16, error_msg: RosString<0> }
@@ -487,6 +496,8 @@ pub enum Errand {
     Path(Way),
     /// Its speed \[m/s\] and the time that it may take \[s\], or what is wrong with it.
     Movement(Result<(Movement, Option<f64>, Option<f64>), &'static str>),
+    /// Somebody steers, for this long at most \[s\].
+    ByHand(Option<f64>),
     /// From where, if not from where the robot is, and through what.
     FindWay(Option<Place>, Vec<Place>),
     Smooth(Way),
@@ -560,6 +571,7 @@ enum Asker {
     Spin(GoalHandle<spin::Spin>),
     BackUp(GoalHandle<back_up::BackUp>),
     StraightOn(GoalHandle<straight_on::DriveOnHeading>),
+    ByHand(GoalHandle<by_hand::AssistedTeleop>),
     WayTo(GoalHandle<way_to::ComputePathToPose>),
     WayThrough(GoalHandle<way_through::ComputePathThroughPoses>),
     Smooth(GoalHandle<smooth::SmoothPath>),
@@ -575,6 +587,7 @@ macro_rules! each {
             Asker::Spin($handle) => $do,
             Asker::BackUp($handle) => $do,
             Asker::StraightOn($handle) => $do,
+            Asker::ByHand($handle) => $do,
             Asker::WayTo($handle) => $do,
             Asker::WayThrough($handle) => $do,
             Asker::Smooth($handle) => $do,
@@ -642,6 +655,11 @@ impl Asker {
                 Invalid => 724,
                 _ => 720,
             },
+            Self::ByHand(_) => match fault {
+                TimedOut => 731,
+                Frame => 732,
+                _ => 730,
+            },
         }
     }
 
@@ -653,7 +671,7 @@ impl Asker {
 /// Something that the robot was asked to do.
 struct Job {
     asker: Asker,
-    /// Nothing for a path and a movement.
+    /// Nothing for a path, a movement and somebody who steers.
     places: Vec<Place>,
     other: Option<Errand>,
     /// Which of the waypoints is next, and how often to go round again.
@@ -781,6 +799,12 @@ impl Actions {
     pub fn is_on_path(&self) -> bool {
         let job = self.active.as_ref();
         job.is_some_and(|job| matches!(job.asker, Asker::Path(_)))
+    }
+
+    /// Whether somebody steers.
+    pub fn is_by_hand(&self) -> bool {
+        let job = self.active.as_ref();
+        job.is_some_and(|job| matches!(job.asker, Asker::ByHand(_)))
     }
 
     /// What to do now, if the robot is to set off.
@@ -959,6 +983,9 @@ impl Actions {
             Asker::StraightOn(handle) => handle.feedback(straight_on::FeedbackContent {
                 done: now.done as f32,
             }),
+            Asker::ByHand(handle) => handle.feedback(by_hand::FeedbackContent {
+                current_teleop_duration: navigation_time,
+            }),
             // These are not under way for long.
             Asker::WayTo(_) | Asker::WayThrough(_) | Asker::Smooth(_) => Ok(()),
         }
@@ -1055,6 +1082,8 @@ pub fn serve_all(
             |r| Errand::straight(&r.goal.target, r.goal.speed, &r.goal.time_allowance, true);
         "drive_on_heading" by StraightOn: straight_on::DriveOnHeading =>
             |r| Errand::straight(&r.goal.target, r.goal.speed, &r.goal.time_allowance, false);
+        "assisted_teleop" by ByHand: by_hand::AssistedTeleop =>
+            |r| Errand::ByHand(Errand::time(&r.goal.time_allowance));
         "compute_path_to_pose" by WayTo: way_to::ComputePathToPose => |r| Errand::FindWay(
             r.goal.use_start.then(|| Place::of(&r.goal.start)),
             vec![Place::of(&r.goal.goal)],

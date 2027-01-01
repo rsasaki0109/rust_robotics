@@ -9,7 +9,7 @@ One robot is sent about: before there is a map, to a goal, off the map, into a r
 in a frame that is not there, to a goal that is cancelled, to one that another replaces, by the
 action and by /goal_pose, through several poses, to waypoints one of which cannot be reached, along a
 path, backwards, straight on and round on the spot, and by nav2_simple_commander if that is
-installed. It is asked for ways, also while it drives. The node is stopped while it drives.
+installed, and by hand. It is asked for ways, also while it drives. The node is stopped while it drives.
 """
 
 import importlib.util
@@ -68,7 +68,8 @@ def main():
     from lifecycle_msgs.srv import GetState
     from builtin_interfaces.msg import Duration
     from geometry_msgs.msg import Point
-    from nav2_msgs.action import (BackUp, ComputePathThroughPoses, ComputePathToPose, DriveOnHeading, FollowPath,
+    from std_msgs.msg import Empty, String
+    from nav2_msgs.action import (AssistedTeleop, BackUp, ComputePathThroughPoses, ComputePathToPose, DriveOnHeading, FollowPath,
                                   FollowWaypoints, NavigateThroughPoses, NavigateToPose, SmoothPath, Spin)
     from nav_msgs.msg import OccupancyGrid, Odometry, Path
     from rclpy.action import ActionClient
@@ -165,10 +166,14 @@ def main():
     client = ActionClient(node, NavigateToPose, "navigate_to_pose")
     through = ActionClient(node, NavigateThroughPoses, "navigate_through_poses")
     waypoints = ActionClient(node, FollowWaypoints, "follow_waypoints")
-    along, spin, back, straight, way, ways, smooth = others = [ActionClient(node, *a) for a in (
+    along, spin, back, straight, way, ways, smooth, teleop = others = [ActionClient(node, *a) for a in (
         (FollowPath, "follow_path"), (Spin, "spin"), (BackUp, "backup"), (DriveOnHeading, "drive_on_heading"),
         (ComputePathToPose, "compute_path_to_pose"), (ComputePathThroughPoses, "compute_path_through_poses"),
-        (SmoothPath, "smooth_path"))]
+        (SmoothPath, "smooth_path"), (AssistedTeleop, "assisted_teleop"))]
+    stick = node.create_publisher(Twist, "/cmd_vel_teleop", 1)
+    let_go = node.create_publisher(Empty, "/preempt_teleop", 1)
+    explained = []
+    node.create_subscription(String, "/navigation_explanation", lambda m: explained.append(m.data), 10)
     asks = [node.create_client(GetState, f"/{n}/get_state") for n in (
         "bt_navigator", "amcl", "waypoint_follower", "planner_server", "controller_server", "behavior_server")]
     try:
@@ -378,6 +383,53 @@ def main():
         second = send(to(2.0, 2.0))
         ends(first, ABORTED, 5, said="another goal", what="a turn replaced by a goal")
         ends(second, SUCCEEDED, 30, what="to that one")
+
+        # Somebody steers.
+        def hold(v, w, seconds):
+            most = 0.0
+            for _ in range(int(seconds * 10)):
+                m = Twist()
+                m.linear.x, m.angular.z = float(v), float(w)
+                stick.publish(m)
+                end = time.time() + 0.1
+                until(lambda: time.time() > end, 1, "a moment")
+                most = max(most, abs(speed[0]))
+            return most
+
+        ends(send(to(3.0, 2.0, 0.0)), SUCCEEDED, 30, what="to where somebody takes over")
+        until(lambda: speed == [0.0, 0.0], 3, "standing still")
+        at = list(pose)
+        hold(0.5, 0.0, 0.5)
+        assert math.dist(at[:2], pose[:2]) < 0.01, "it heeds the stick without having been asked to"
+        handle = send(AssistedTeleop.Goal(), by=teleop)
+        del explained[:]
+        assert hold(0.5, 0.0, 8.0) > 0.45
+        # The wall is at 5.9.
+        gap = 5.9 - 0.22 - pose[0]
+        assert 0.0 < gap < 0.15 and abs(speed[0]) < 0.05, (pose, speed)
+        assert any("held back by something at (5.9" in e for e in explained), explained
+        assert len(explained) < 4, explained
+        assert told[-1].current_teleop_duration.sec >= 6, told[-1]
+        hold(0.0, 1.0, 1.0)
+        assert abs(math.remainder(pose[2] - at[2], math.tau)) > 0.6, pose
+        hold(-0.4, 0.0, 1.0)
+        # Nothing comes any more, as when the radio fails.
+        end = time.time() + 1.5
+        until(lambda: time.time() > end, 3, "a moment")
+        assert speed == [0.0, 0.0], speed
+        let_go.publish(Empty())
+        took = ends(handle, SUCCEEDED, 5, what="by hand, and let go").total_elapsed_time
+        assert took.sec >= 11, took
+        ends(send(AssistedTeleop.Goal(time_allowance=Duration(sec=1)), by=teleop), ABORTED, 3, 731, "is over", "by hand, too long")
+        handle = send(AssistedTeleop.Goal(), by=teleop)
+        hold(-0.3, 0.0, 0.5)
+        until(handle.cancel_goal_async().done, 5, "an answer to the cancel")
+        ends(handle, CANCELED, 5, what="by hand, cancelled")
+        first = send(AssistedTeleop.Goal(), by=teleop)
+        hold(0.0, 0.5, 0.5)
+        second = send(to(2.0, 2.0))
+        ends(first, ABORTED, 5, said="another goal", what="by hand, and then a goal")
+        ends(second, SUCCEEDED, 30, what="to that goal")
 
         if importlib.util.find_spec("nav2_simple_commander") is None:
             print("      nav2_simple_commander is not installed")

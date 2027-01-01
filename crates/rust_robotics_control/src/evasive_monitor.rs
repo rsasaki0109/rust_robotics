@@ -152,6 +152,25 @@ impl EvasiveMonitor {
         self.limit_with(state, command, points, moving, true)
     }
 
+    /// From the robot to the nearest of `points` on the map \[m\]: negative if that is inside, and
+    /// infinite without any.
+    pub fn clearance(&self, pose: Pose2D, points: &[Point2D]) -> f64 {
+        let away = points.iter().map(|&p| self.fixed.distance_from(pose, p));
+        away.fold(f64::INFINITY, f64::min) - self.config.fixed.robot_radius
+    }
+
+    /// Whether `command` leads into nothing that moves any sooner than standing would. For a robot
+    /// that somebody else steers, and that is not to step aside by itself.
+    pub fn allows(
+        &self,
+        state: &MotionState<'_>,
+        command: (f64, f64),
+        moving: &[MovingObstacle],
+    ) -> bool {
+        let first = |command| self.outcome(state, command, moving).0;
+        command.0 == 0.0 || first(command) >= first((0.0, command.1))
+    }
+
     fn limit_with(
         &self,
         state: &MotionState<'_>,

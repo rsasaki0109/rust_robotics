@@ -69,6 +69,10 @@ const PASS: f64 = 0.5;
 /// `/amcl_pose` is sent when the robot has moved by this, as AMCL does \[m\], \[rad\].
 const MOVED: (f64, f64) = (0.25, 0.2);
 
+/// What holds back a robot that is driven by hand is told after so long \[s\], and again if it is
+/// so far from there \[m\].
+const HELD_BACK: (f64, f64) = (0.3, 0.5);
+
 /// While exploring, the map is sent and written this often \[s\].
 const SEND_MAP: f64 = 2.0;
 const WRITE_MAP: f64 = 30.0;
@@ -145,6 +149,10 @@ struct Node {
     /// Time of the last scan that was used, and how many in a row were not.
     scans: (f64, usize),
     stops_left: usize,
+    /// What the stick says is good for so long \[s\].
+    stick_time: f64,
+    /// Since when the robot is held back while somebody steers, and where that was told last.
+    held_back: (Option<f64>, Option<Point2D>),
     commands: Commands,
     paths: Publisher<nav_msgs::msg::Path>,
     statuses: Publisher<std_msgs::msg::String>,
@@ -226,7 +234,12 @@ impl Node {
                 let goals: Vec<Goal> = goals.collect();
                 let old = self.navigator.as_ref();
                 let path = old.map_or(Vec::new(), |n| n.path_left().to_vec());
+                let by_hand = old.and_then(|n| n.by_hand());
                 let set = match (path.is_empty(), goals.is_empty()) {
+                    _ if by_hand.is_some() => {
+                        let left = by_hand.and_then(|h| h.left).map(|t| t.max(0.01));
+                        new.drive_by_hand(left, self.stick_time)
+                    }
                     (false, _) => new.follow_path(&path),
                     (_, false) => new.set_goals(goals),
                     _ => Ok(()),
@@ -327,6 +340,66 @@ impl Node {
         Ok(())
     }
 
+    /// Somebody takes over.
+    fn take_over(&mut self, time: Option<f64>) -> Result<(), (Fault, String)> {
+        let none = || (Fault::Frame, "no map yet".to_string());
+        let navigator = self.navigator.as_mut().ok_or_else(none)?;
+        let set = navigator.drive_by_hand(time, self.stick_time);
+        set.map_err(|e| (Fault::Invalid, e.to_string()))?;
+        self.held_back = (None, None);
+        pr_info!(self.logger, "driven by hand");
+        Ok(())
+    }
+
+    /// What the stick says counts only while somebody steers.
+    fn on_stick(&mut self, twist: &geometry_msgs::msg::Twist) {
+        let by_hand = |n: &&mut Recorder<_>| n.by_hand().is_some();
+        let Some(navigator) = self.navigator.as_mut().filter(by_hand) else {
+            return;
+        };
+        if let Err(e) = navigator.steer(twist.linear.x, twist.angular.z) {
+            pr_warn!(self.logger, "ignoring the stick: {}", e);
+        }
+    }
+
+    /// Whoever steered is done.
+    fn on_let_go(&mut self) -> Result<(), DynError> {
+        let Some(navigator) = self.navigator.as_mut() else {
+            return Ok(());
+        };
+        if navigator.by_hand().is_none() {
+            return Ok(());
+        }
+        navigator.let_go();
+        let mut actions = self.actions.borrow_mut();
+        match actions.is_by_hand() {
+            true => actions.reached(0.0),
+            false => Ok(()),
+        }
+    }
+
+    /// Tells whoever steers why the robot does not do as it is told.
+    fn tell_what_holds_it(&mut self, time: f64) -> Result<(), DynError> {
+        let now = self.navigator.as_ref().and_then(|n| n.by_hand());
+        let Some(hindrance) = now.and_then(|h| h.hindrance) else {
+            // The same place is worth telling again once the robot was free.
+            if self.held_back.0.take().is_none() {
+                self.held_back.1 = None;
+            }
+            return Ok(());
+        };
+        let since = *self.held_back.0.get_or_insert(time);
+        let at = hindrance.at();
+        let same = |p: Point2D| (p.x - at.x).hypot(p.y - at.y) < HELD_BACK.1;
+        if time - since < HELD_BACK.0 || self.held_back.1.is_some_and(same) {
+            return Ok(());
+        }
+        self.held_back.1 = Some(at);
+        let why = format!("Driven by hand, {hindrance}.");
+        pr_info!(self.logger, "{}", why);
+        send_text(&self.explanations, &why)
+    }
+
     /// The way that somebody wants to know.
     fn find(&mut self, errand: &Errand) -> Result<Way, (Fault, String)> {
         let frame = self.map_frame.clone();
@@ -385,6 +458,7 @@ impl Node {
             let set = match errand {
                 Errand::Path(way) => self.go_along(&way),
                 Errand::Movement(Ok((movement, speed, time))) => self.make(movement, speed, time),
+                Errand::ByHand(time) => self.take_over(time),
                 Errand::Movement(Err(why)) => Err((Fault::Invalid, why.to_string())),
                 Errand::Places(places) | Errand::Waypoints(places, ..) => self.go_to(&places),
                 _ => Err((Fault::Invalid, "that is a question".into())),
@@ -746,6 +820,10 @@ impl Node {
             time,
         });
         pass(navigator)?;
+        self.tell_what_holds_it(time)?;
+        let Some(navigator) = &mut self.navigator else {
+            return Ok(());
+        };
         let ended = matches!(
             update.status,
             NavigationStatus::Idle | NavigationStatus::Reached | NavigationStatus::Failed
@@ -786,17 +864,22 @@ impl Node {
         };
         if explain && !self.since.1 {
             self.since.1 = true;
-            let why = navigator.explain().to_string();
-            pr_warn!(self.logger, "{}", why);
-            send_text(&self.explanations, &why)?;
+            let why = why_failed(navigator);
+            if !why.is_empty() {
+                pr_warn!(self.logger, "{}", why);
+                send_text(&self.explanations, &why)?;
+            }
         }
         let mut actions = self.actions.borrow_mut();
         if actions.is_driving() {
             match update.status {
                 NavigationStatus::Reached => actions.reached(time)?,
                 NavigationStatus::Failed => {
-                    let why = navigator.explain().to_string();
+                    let why = why_failed(navigator);
                     let (fault, first) = match navigator.movement() {
+                        _ if actions.is_by_hand() => {
+                            (Fault::TimedOut, "The time for driving by hand is over.\n")
+                        }
                         Some((MotionStatus::TimedOut, _)) => {
                             (Fault::TimedOut, "It was not done in the time allowed.\n")
                         }
@@ -806,7 +889,7 @@ impl Node {
                         }
                         None => (Fault::NoWay, ""),
                     };
-                    actions.failed(fault, &(first.to_string() + &why), time)?;
+                    actions.failed(fault, (first.to_string() + &why).trim_end(), time)?;
                 }
                 NavigationStatus::Idle => {
                     let why = "the goal is not on the new map";
@@ -839,6 +922,15 @@ impl Node {
             self.record.0.clear();
         }
         Ok(())
+    }
+}
+
+/// Nothing if there is nothing to say, as after a time limit.
+fn why_failed(navigator: &Navigator) -> String {
+    let why = navigator.explain();
+    match why.problems.is_empty() {
+        true => String::new(),
+        false => why.to_string(),
     }
 }
 
@@ -1062,6 +1154,13 @@ fn main() -> Result<(), DynError> {
     let of_nav2 = nav2.as_ref();
     let pause = of_nav2.map_or(0.0, |p| p.waypoint_pause);
     let pause = number("NAVIGATOR_WAYPOINT_PAUSE", pause)?;
+    let stick_topic = of_nav2.and_then(|p| p.teleop_topic.clone());
+    let stick_topic = stick_topic.unwrap_or("/cmd_vel_teleop".into());
+    let stick_topic = text("NAVIGATOR_TELEOP_TOPIC", &stick_topic);
+    let stick_time = number("NAVIGATOR_TELEOP_TIMEOUT", 0.5)?;
+    if stick_time.is_nan() || stick_time <= 0.0 {
+        return Err("NAVIGATOR_TELEOP_TIMEOUT has to be above 0".into());
+    }
     let stop_on_failure = of_nav2.is_some_and(|p| p.stop_on_failure);
     let actions = Rc::new(RefCell::new(Actions::new(pause, stop_on_failure)));
     let name = text("NAVIGATOR_ACTION", "navigate_to_pose");
@@ -1091,6 +1190,8 @@ fn main() -> Result<(), DynError> {
         since: (0.0, false),
         scans: (f64::NEG_INFINITY, 0),
         stops_left: 0,
+        stick_time,
+        held_back: (None, None),
         commands: match text("NAVIGATOR_CMD_STAMPED", "false") == "true" {
             true => Commands::Stamped(node.create_publisher(&cmd_topic, None)?),
             false => Commands::Plain(node.create_publisher(&cmd_topic, None)?),
@@ -1199,6 +1300,31 @@ fn main() -> Result<(), DynError> {
                 "nav2_msgs is not installed, so goals come on /goal_pose only"
             );
         }
+    }
+    if like_nav2 {
+        // As the base takes it.
+        match text("NAVIGATOR_CMD_STAMPED", "false") == "true" {
+            true => subscribe!(
+                geometry_msgs::msg::TwistStamped,
+                &stick_topic,
+                None,
+                |node, msg| node.on_stick(&msg.twist)
+            ),
+            false => subscribe!(
+                geometry_msgs::msg::Twist,
+                &stick_topic,
+                None,
+                |node, msg| node.on_stick(&msg)
+            ),
+        }
+        subscribe!(
+            std_msgs::msg::Empty,
+            "/preempt_teleop",
+            None,
+            |node, _msg| if let Err(e) = node.on_let_go() {
+                pr_warn!(node.logger, "{}", e);
+            }
+        );
     }
     if let Some(before) = name.strip_suffix("navigate_to_pose") {
         let nodes = [

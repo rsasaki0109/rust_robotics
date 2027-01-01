@@ -2016,7 +2016,7 @@ mod orders {
         let mut bytes = Vec::new();
         let mut recorder = record::Recorder::new(config, &map, &mut bytes).unwrap();
         let mut ends = 0;
-        for step in 0..900 {
+        for step in 0..1000 {
             world.step = step;
             if step % 4 == 0 {
                 recorder.observe_scan(&world.scan());
@@ -2034,13 +2034,16 @@ mod orders {
                     .unwrap(),
                 600 => drop(recorder.way(None, &[Goal::position(3.0, 1.0)])),
                 620 => recorder.set_goal(Goal::position(1.0, 1.0)).unwrap(),
+                900 => recorder.drive_by_hand(Some(20.0), 0.3).unwrap(),
+                905..=940 => recorder.steer(0.4, 0.2).unwrap(),
+                960 => recorder.let_go(),
                 _ => {}
             }
             let before = recorder.status();
             let update = recorder.update(&RobotState {
                 pose: world.pose,
-                linear: update_speed(&world).0,
-                angular: update_speed(&world).1,
+                linear: world.speed.0,
+                angular: world.speed.1,
                 time: f64::from(step as u32) * 0.05,
             });
             if update.status == NavigationStatus::Reached && before != update.status {
@@ -2049,6 +2052,7 @@ mod orders {
             world.speed = (update.linear, update.angular);
             world.pose = unicycle_step(world.pose, update.linear, update.angular, 0.05);
         }
+        // Letting go ends at once, not with an update.
         assert_eq!(ends, 4);
         recorder.flush();
         assert!(recorder.error().is_none());
@@ -2059,11 +2063,7 @@ mod orders {
             assert!(step.same, "step {steps}");
             steps += 1;
         }
-        assert_eq!(steps, 900);
-    }
-
-    fn update_speed(world: &World) -> (f64, f64) {
-        world.speed
+        assert_eq!(steps, 1000);
     }
 
     #[test]
@@ -2096,5 +2096,186 @@ mod orders {
         let why = world.navigator.smoothed(&through).unwrap_err().to_string();
         assert!(why.contains("through something"), "{why}");
         assert!(world.navigator.smoothed(&[]).is_err());
+    }
+}
+
+mod by_hand {
+    use super::super::by_hand::Hindrance;
+    use super::*;
+
+    impl World {
+        /// Somebody holds the stick like this for so long. How fast it was at most.
+        fn hold(&mut self, v: f64, w: f64, seconds: f64) -> f64 {
+            let mut fastest = 0.0_f64;
+            for _ in 0..(seconds / 0.05) as usize {
+                self.navigator.steer(v, w).unwrap();
+                self.tick();
+                fastest = fastest.max(self.speed.0.abs());
+            }
+            fastest
+        }
+    }
+
+    fn by_hand(known: &[Block], hidden: &[Block], delay: usize) -> World {
+        let mut world = World::new(known, hidden, delay);
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world
+    }
+
+    #[test]
+    fn stops_in_front_of_a_wall_and_says_so() {
+        for (delay, v, wall) in [
+            (0, 0.5, [3.0, 0.0, 3.1, 4.0]),
+            (4, 0.5, [3.0, 0.0, 3.1, 4.0]),
+            (0, -0.5, [0.0, 0.0, 0.3, 4.0]),
+        ] {
+            let mut world = by_hand(&[], &[wall], delay);
+            world.pose.x = 1.9;
+            assert!(world.hold(v, 0.0, 12.0) > 0.45);
+            let gap = match v > 0.0 {
+                true => wall[0] - world.pose.x,
+                false => world.pose.x - wall[2],
+            } - RADIUS;
+            assert!((0.0..0.12).contains(&gap), "{gap} m, {delay} late, {v} m/s");
+            let now = world.navigator.by_hand().unwrap();
+            let Some(Hindrance::Something { at, distance }) = now.hindrance else {
+                panic!("{now:?}");
+            };
+            assert!((at.y - 2.0).abs() < 0.3 && distance < 0.35, "{now:?}");
+            assert_eq!(world.navigator.status(), NavigationStatus::Driving);
+            // And away from there at once.
+            world.hold(-v, 0.0, 1.5);
+            assert!(world.navigator.by_hand().unwrap().hindrance.is_none());
+            assert!(world.speed.0.abs() > 0.45);
+        }
+    }
+
+    #[test]
+    fn can_be_turned_away_while_it_is_pushed_at_a_wall() {
+        let mut world = by_hand(&[], &[[3.0, 0.0, 3.1, 4.0]], 1);
+        world.pose.yaw = 0.2;
+        world.hold(0.5, 0.0, 8.0);
+        let before = world.pose;
+        world.hold(0.5, 0.6, 3.0);
+        assert!(
+            world.pose.y > before.y + 0.15,
+            "{before:?} {:?}",
+            world.pose
+        );
+        assert!(world.pose.yaw > 1.5);
+    }
+
+    #[test]
+    fn goes_through_a_door_as_it_is_told() {
+        let mut world = by_hand(&[], &[[3.0, 0.0, 3.1, 1.6], [3.0, 2.4, 3.1, 4.0]], 0);
+        world.hold(0.5, 0.0, 7.0);
+        assert!(world.pose.x > 4.2, "{:?}", world.pose);
+    }
+
+    #[test]
+    fn stops_if_nothing_comes_from_the_stick() {
+        let mut world = by_hand(&[], &[], 0);
+        world.run(1.0);
+        assert_eq!(world.pose, Pose2D::new(1.0, 2.0, 0.0));
+        world.hold(0.5, 0.0, 1.0);
+        let at = world.pose.x;
+        world.run(3.0);
+        assert!(world.pose.x - at < 0.4 && world.speed.0 == 0.0);
+        assert_eq!(world.navigator.status(), NavigationStatus::Driving);
+        assert_eq!(world.navigator.by_hand().unwrap().wanted, (0.0, 0.0));
+        world.navigator.let_go();
+        assert_eq!(world.navigator.status(), NavigationStatus::Reached);
+        assert!(world.navigator.by_hand().is_none());
+        // It says nothing any more.
+        world.hold(0.5, 0.0, 0.5);
+        assert_eq!(world.speed.0, 0.0);
+    }
+
+    #[test]
+    fn ends_when_the_time_is_over_or_something_else_is_asked_for() {
+        let mut world = World::new(&[], &[], 0);
+        world.navigator.set_goal(Goal::position(5.0, 2.0)).unwrap();
+        world.run(1.0);
+        world.navigator.drive_by_hand(Some(2.0), 0.5).unwrap();
+        assert!(world.navigator.goals().next().is_none());
+        // Time passes without sensors too.
+        world.scanning = false;
+        world.run(1.5);
+        assert_eq!(
+            world.navigator.status(),
+            NavigationStatus::WaitingForSensors
+        );
+        let left = world.navigator.by_hand().unwrap().left.unwrap();
+        assert!((0.4..0.7).contains(&left), "{left}");
+        assert_eq!(world.run(1.0), NavigationStatus::Failed);
+        world.scanning = true;
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world.hold(-0.3, 0.0, 0.5);
+        world.navigator.set_goal(Goal::position(3.0, 2.0)).unwrap();
+        assert!(world.navigator.by_hand().is_none());
+        assert_eq!(world.run(20.0), NavigationStatus::Reached);
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world.navigator.cancel();
+        assert_eq!(world.navigator.status(), NavigationStatus::Idle);
+        for (time, good_for) in [(Some(0.0), 0.5), (None, 0.0), (Some(f64::NAN), 0.5)] {
+            assert!(world.navigator.drive_by_hand(time, good_for).is_err());
+        }
+        assert!(world.navigator.steer(f64::NAN, 0.0).is_err());
+    }
+
+    #[test]
+    fn lets_somebody_pass_and_never_moves_by_itself() {
+        // Crosses 1.5 m ahead.
+        let mut world = by_hand(&[], &[], 0);
+        world.post = Some(|t| Point2D::new(2.5, 0.5 + 0.5 * t));
+        let mut held = false;
+        for _ in 0..140 {
+            world.hold(0.5, 0.0, 0.05);
+            let now = world.navigator.by_hand().unwrap().hindrance;
+            held |= matches!(now, Some(Hindrance::SomethingMoving { .. }));
+            assert!(world.speed.0 >= 0.0 && world.speed.1 == 0.0);
+        }
+        assert!(held && world.pose.x > 3.0, "{held} {:?}", world.pose);
+        // Somebody comes close, and the stick says nothing.
+        let mut world = by_hand(&[], &[], 0);
+        world.post = Some(|t| Point2D::new((4.0 - 0.5 * t).max(1.5), 2.0));
+        world.run(8.0);
+        assert_eq!(world.pose, Pose2D::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn keeps_out_of_zones_and_to_their_speed() {
+        let mut world = World::new(&[], &[], 0);
+        let area = |x: f64, to: f64| {
+            [(x, 0.0), (to, 0.0), (to, 4.0), (x, 4.0)].map(|p| Point2D::new(p.0, p.1))
+        };
+        let mut zones = Zones::new();
+        zones.add_keep_out_area(&area(4.0, 5.0)).unwrap();
+        zones.add_slow_area(&area(2.0, 4.0), 0.2).unwrap();
+        world.navigator.set_zones(zones).unwrap();
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world.hold(0.5, 0.0, 5.0);
+        assert!(world.pose.x > 2.2 && world.speed.0 < 0.21);
+        world.hold(0.5, 0.0, 15.0);
+        assert!((3.7..4.0).contains(&world.pose.x), "{:?}", world.pose);
+        let now = world.navigator.by_hand().unwrap().hindrance;
+        assert!(matches!(now, Some(Hindrance::Zone { .. })), "{now:?}");
+    }
+
+    #[test]
+    fn keeps_the_corners_of_a_long_robot_off() {
+        let long = Footprint::rectangle(0.4, 0.4, 0.4).unwrap();
+        let mut world = World::with_footprint(&[], &[[0.0, 2.6, 6.0, 2.7]], 0, Some(long));
+        world.pose.y = 2.25;
+        world.navigator.drive_by_hand(None, 0.5).unwrap();
+        world.hold(0.0, 0.0, 0.3);
+        // Along the wall is fine, turning is not.
+        world.hold(0.0, 1.0, 6.0);
+        assert!((0.2..1.57).contains(&world.pose.yaw), "{:?}", world.pose);
+        assert!(world.navigator.by_hand().unwrap().hindrance.is_some());
+        world.hold(0.0, -1.0, 1.0);
+        world.pose = Pose2D::new(1.0, 2.2, 0.0);
+        world.hold(0.4, 0.0, 4.0);
+        assert!(world.pose.x > 2.2, "{:?}", world.pose);
     }
 }

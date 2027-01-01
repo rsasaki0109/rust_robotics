@@ -1409,7 +1409,7 @@ with `navigator_node` in place of Nav2 and with all of Nav2 (Jazzy, `bringup_lau
 | `example_waypoint_follower` | done | done |
 | `demo_recoveries`, there, backwards, round and back | 47 s | 49 s |
 | `example_follow_path` | done | done |
-| `example_assisted_teleop` | done | waits for `AssistedTeleop` |
+| `example_assisted_teleop`, 20 s | done | done |
 
 - **Before**, all nine waited for ever in `waitUntilNav2Active()`.
 - **The three examples** give up their goal after a while and go back, 18 or 35 s after the start, so that their times say nothing.
@@ -1425,6 +1425,31 @@ with `navigator_node` in place of Nav2 and with all of Nav2 (Jazzy, `bringup_lau
   when the robot sets off for it, not at the start.
 - **What was easy:** nobody in the way, exact odometry. In two runs of `demo_recoveries` with others on the same computer AMCL
   took no first pose and Nav2 never set off; with the computer to itself it was done.
+
+### Driven by hand
+
+`AssistedTeleop` lets somebody steer and keeps the robot from running into things. `navigator_node` has it too, and
+`Navigator::drive_by_hand` for programs in Rust. We steered both carelessly, in simulation and three times each, the robot with
+exact odometry and a laser with 1 cm of noise ([how](../scripts/parity/README.md)). Nav2 is that of Jazzy as it is shipped, with its
+velocity smoother and collision monitor; the stick says 0.5 m/s:
+
+| | Nav2 | `navigator_node` |
+|---|---|---|
+| At a wall for 12 s | stops 9 to 10 cm before it | stops 6 cm before it |
+| Full speed back from there, 2 s | 0.89 m | 0.94 m |
+| At a wall, aslant, and then turned while still pushed forward | does not move in 4 s, 3 of 3 | turns and drives off, 3 of 3 |
+| Nothing comes from the stick any more | still drives 10 s later, 3 of 3 | stops after 0.26 to 0.29 m, 3 of 3 |
+| Somebody crosses ahead at 0.6 m/s | touched at 0.25 to 0.38 m/s, 3 of 3 | waits, 15 to 18 cm of room, 0 of 3 touched |
+| Through a door of 0.8 m, 5 cm off its middle | 7.2 s | 7.2 s |
+
+- One more start of Nav2 was not ready within 90 s, and was repeated.
+- **Why:** Nav2 slows speed and turn by the same share, down to nothing, so that the way out is shut as well. It keeps the
+  last that came from the stick for as long as the action runs. And it takes people for walls that stand still.
+- **It says what is in the way,** once for each place, on `/navigation_explanation`: "Driven by hand, held back by something at
+  (4.50, 2.96), 0.68 m from the robot's centre."
+- **It never moves by itself,** also if somebody walks up to it. Zones that are closed or slow hold for whoever steers, too.
+- **What Nav2 does and this does not:** it needs no map and no place on it, only odometry; here the robot waits for both.
+  Programs that send the stick's speed only when it changes have to repeat it, or set `NAVIGATOR_TELEOP_TIMEOUT`.
 
 ## What it remembers from one drive to the next
 
