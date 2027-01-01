@@ -2,16 +2,19 @@
 //! of Nav2's servers between a localizer and the base. See
 //! docs/ros2_integration.md for topics and settings.
 
+mod action;
 mod localizer;
 mod mount;
 mod recall;
 mod ros;
+mod stop;
 mod tf;
 
 use std::{
     cell::RefCell, env, fs::File, io::BufWriter, path::Path, rc::Rc, sync::Arc, time::Duration,
 };
 
+use action::{left_of, Actions, Progress};
 use localizer::{compose, Localizer, Odometry};
 use mount::{Frames, Mount};
 use recall::Recall;
@@ -138,6 +141,8 @@ struct Node {
         Publisher<std_msgs::msg::String>,
     )>,
     places: Option<Publisher<visualization_msgs::msg::MarkerArray>>,
+    /// Goals that came by the action of Nav2.
+    actions: Rc<RefCell<Actions>>,
     logger: Logger,
 }
 
@@ -215,36 +220,74 @@ impl Node {
         doubts.and_then(Result::ok).unwrap_or_default()
     }
 
-    fn on_goal(&mut self, msg: &geometry_msgs::msg::PoseStamped) {
-        let frame = msg.header.frame_id.get_string();
-        if self.exploring.is_some() {
-            pr_warn!(self.logger, "ignoring a goal: still exploring");
-            return;
+    /// A goal by topic.
+    fn on_goal(&mut self, msg: &geometry_msgs::msg::PoseStamped) -> Result<(), DynError> {
+        if let Err(why) = self.can_drive() {
+            pr_warn!(self.logger, "ignoring a goal: {}", why);
+            return Ok(());
         }
-        let doubts = self.doubts();
-        let Some(navigator) = &mut self.navigator else {
-            pr_warn!(self.logger, "ignoring a goal: no map yet");
-            return;
-        };
+        match self.go_to(msg) {
+            Ok(()) => self.actions.borrow_mut().replaced(),
+            Err((_, why)) => {
+                pr_warn!(self.logger, "ignoring a goal: {}", why);
+                Ok(())
+            }
+        }
+    }
+
+    fn can_drive(&self) -> Result<(), &'static str> {
+        match (&self.exploring, &self.navigator) {
+            (Some(_), _) => Err("still exploring"),
+            (None, None) => Err("no map yet"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Or why not, with the number that Nav2 has for it.
+    fn go_to(&mut self, to: &geometry_msgs::msg::PoseStamped) -> Result<(), (u16, String)> {
+        let frame = to.header.frame_id.get_string();
         if frame != self.map_frame {
-            pr_warn!(self.logger, "ignoring a goal in frame '{}'", frame);
-            return;
+            let why = format!("it is in frame '{frame}', not '{}'", self.map_frame);
+            return Err((action::WRONG_FRAME, why));
         }
         let goal = Goal {
-            position: Point2D::new(msg.pose.position.x, msg.pose.position.y),
+            position: Point2D::new(to.pose.position.x, to.pose.position.y),
             // Without a valid orientation any heading will do.
-            yaw: planar(&msg.pose).map(|p| p.yaw),
+            yaw: planar(&to.pose).map(|p| p.yaw),
         };
+        let doubts = self.doubts();
+        let none = || (action::OUTSIDE_MAP, "no map yet".to_string());
+        let navigator = self.navigator.as_mut().ok_or_else(none)?;
         navigator.set_doubts(doubts);
-        match navigator.set_goal(goal) {
-            Ok(()) => pr_info!(
-                self.logger,
-                "goal ({:.2}, {:.2})",
-                goal.position.x,
-                goal.position.y
-            ),
-            Err(e) => pr_warn!(self.logger, "ignoring a goal: {}", e),
+        let set = navigator.set_goal(goal);
+        set.map_err(|e| (action::OUTSIDE_MAP, e.to_string()))?;
+        let (x, y) = (goal.position.x, goal.position.y);
+        pr_info!(self.logger, "goal ({:.2}, {:.2})", x, y);
+        Ok(())
+    }
+
+    /// What was asked for by the action since the last period.
+    fn heed_actions(&mut self) -> Result<(), DynError> {
+        let actions = self.actions.clone();
+        let mut actions = actions.borrow_mut();
+        if let Some(to) = actions.take()? {
+            if let Err((code, why)) = self.go_to(&to) {
+                pr_warn!(self.logger, "ignoring a goal: {}", why);
+                // Nor is it to go on to the one before, which this was to replace.
+                if let Some(navigator) = &mut self.navigator {
+                    navigator.cancel();
+                }
+                actions.failed(code, &why)?;
+            }
         }
+        if actions.is_cancelled()? {
+            if let Some(navigator) = &mut self.navigator {
+                navigator.cancel();
+            }
+            pr_info!(self.logger, "the goal was cancelled");
+            actions.cancelled()?;
+        }
+        Ok(())
     }
 
     /// Where this scan comes from, if the fixed transforms say it by now.
@@ -526,7 +569,15 @@ impl Node {
     /// What there is to do before the end.
     fn close(&mut self) {
         let time = self.localizer.latest().map_or(0.0, |o| o.time);
-        let _ = self.commands.send(0.0, 0.0, time);
+        // Nobody is to wait for it in vain.
+        let _ = self.actions.borrow_mut().failed(0, "the node was stopped");
+        for _ in 0..3 {
+            if let Err(e) = self.commands.send(0.0, 0.0, time) {
+                pr_warn!(self.logger, "cannot tell the robot to stand still: {}", e);
+            }
+            // What is sent right before the end may not go out.
+            std::thread::sleep(Duration::from_millis(30));
+        }
         if let Some(e) = self
             .exploring
             .take()
@@ -548,6 +599,7 @@ impl Node {
             return self.explore(exploring, time);
         }
         self.send_transform()?;
+        self.heed_actions()?;
         let Some(navigator) = &mut self.navigator else {
             return Ok(());
         };
@@ -607,6 +659,30 @@ impl Node {
             pr_warn!(self.logger, "{}", why);
             send_text(&self.explanations, &why)?;
         }
+        let mut actions = self.actions.borrow_mut();
+        if actions.is_active() {
+            match update.status {
+                NavigationStatus::Reached => actions.reached()?,
+                NavigationStatus::Failed => {
+                    let why = navigator.explain().to_string();
+                    actions.failed(action::NO_VALID_PATH, &why)?;
+                }
+                NavigationStatus::Idle => {
+                    actions.failed(action::OUTSIDE_MAP, "the goal is not on the new map")?;
+                }
+                status => {
+                    let pose = navigator.pose().unwrap_or(unknown);
+                    actions.tell(&Progress {
+                        pose,
+                        frame: &self.map_frame,
+                        left: left_of(navigator.path(), navigator.goals().last(), pose),
+                        speed: self.config.controller.vx_max,
+                        recovering: matches!(status, NavigationStatus::Recovering(_)),
+                        time,
+                    })?;
+                }
+            }
+        }
         if ended && self.stops_left == 1 {
             navigator.flush();
             if let Some(Err(e)) = self.recall.as_mut().map(|r| r.save(true)) {
@@ -664,6 +740,7 @@ fn send_path(
 }
 
 fn main() -> Result<(), DynError> {
+    stop::listen();
     // What the robot had for Nav2 comes first, the environment after it.
     let nav2 = match text("NAVIGATOR_NAV2_PARAMS", "") {
         file if file.is_empty() => None,
@@ -813,6 +890,7 @@ fn main() -> Result<(), DynError> {
     }
     let map_topic = text("NAVIGATOR_MAP_TOPIC", "/map");
     let cmd_topic = text("NAVIGATOR_CMD_TOPIC", "/cmd_vel");
+    let actions = Rc::new(RefCell::new(Actions::default()));
     let state = Rc::new(RefCell::new(Node {
         config,
         zones,
@@ -862,6 +940,7 @@ fn main() -> Result<(), DynError> {
             true => Some(node.create_publisher("/thing_places", Some(latched()))?),
             false => None,
         },
+        actions: actions.clone(),
         logger,
     }));
 
@@ -918,8 +997,27 @@ fn main() -> Result<(), DynError> {
         geometry_msgs::msg::PoseStamped,
         "/goal_pose",
         None,
-        |node, msg| node.on_goal(&msg)
+        |node, msg| if let Err(e) = node.on_goal(&msg) {
+            pr_warn!(node.logger, "{}", e);
+        }
     );
+    let name = text("NAVIGATOR_ACTION", "navigate_to_pose");
+    if !name.is_empty() {
+        let state = state.clone();
+        let ready = move || {
+            let node = state.borrow();
+            node.can_drive()
+                .inspect_err(|why| pr_warn!(node.logger, "refusing a goal: {}", why))
+                .is_ok()
+        };
+        if !action::serve(node.clone(), &mut selector, &name, actions, ready)? {
+            let logger = Logger::new("navigator_node");
+            pr_info!(
+                logger,
+                "nav2_msgs is not installed, so goals come on /goal_pose only"
+            );
+        }
+    }
     if !pose_topic.is_empty() {
         subscribe!(
             geometry_msgs::msg::PoseWithCovarianceStamped,
@@ -966,6 +1064,10 @@ fn main() -> Result<(), DynError> {
     let mut last = f64::NEG_INFINITY;
     let mut wait = Duration::from_secs_f64(period);
     loop {
+        if stop::asked() {
+            state.borrow_mut().close();
+            return Ok(());
+        }
         // Sleep until a message comes or the next step is due.
         if let Err(e) = selector.wait_timeout(wait) {
             // Shutting down: do not leave the base driving.

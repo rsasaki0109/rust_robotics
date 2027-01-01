@@ -1358,28 +1358,34 @@ behavior tree. There is a second shelf with boxes. Mean seconds of two drives ea
 
 ### With an arm on it
 
-A Panda on a round base takes a box from a table to a desk. The real Nav2 drives and the real MoveIt 2.12 moves the arm, both told by
-[one file](../ros2_nodes/launch/routine_mobile_example.yaml). Next to it the same calls one after the other, as
-in a script that ends when one of them fails, and is then started from the beginning until 400 s are over. Three runs each
-([how](../scripts/parity/README.md)), with the mean seconds of those that ended with the box on the desk:
+A Panda on a round base takes a box from a table to a desk, told by
+[one file](../ros2_nodes/launch/routine_mobile_example.yaml). The real MoveIt 2.12 moves the arm. The real Nav2 drives, or
+[`navigator_node`](ros2_integration.md#navigator_node) in its place with the same `nav2_params.yaml`. Next to it the same calls to Nav2 one after the
+other, as in a script that ends when one of them fails, and is then started from the beginning until 400 s are over
+([how](../scripts/parity/README.md)). Mean seconds of the runs that ended with the box on the desk:
 
-| What goes wrong | Script, again if it fails | `routine.py` |
-|---|---|---|
-| Nothing | 3 of 3, 63 s | 3 of 3, 63 s |
-| The box is put on another table as the robot comes near | 3 of 3, 86 s | 3 of 3, **77 s** |
-| The box is moved by a hand's breadth as the hand comes near | none, and says "done" | **3 of 3**, 66 s |
-| The box falls on the floor on the way | none, and says "done" | **3 of 3**, 85 s |
-| Something stands on the desk where the box has to go | none | **3 of 3**, 68 s |
-| Something stands where the robot has to be at the table | none | 1 of 3, 119 s |
-| Box on the desk | 6 of 18 | **16 of 18** |
+| What goes wrong | Script, again if it fails, Nav2 | `routine.py`, Nav2 | `routine.py`, `navigator_node` |
+|---|---|---|---|
+| Nothing | 3 of 3, 63 s | 6 of 6, 63 s | 6 of 6, **52 s** |
+| The box is put on another table as the robot comes near | 3 of 3, 86 s | 6 of 6, 78 s | 6 of 6, **73 s** |
+| The box is moved by a hand's breadth as the hand comes near | none, and says "done" | 6 of 6, 66 s | 6 of 6, **55 s** |
+| The box falls on the floor on the way | none, and says "done" | 6 of 6, 92 s | 6 of 6, **74 s** |
+| Something stands on the desk where the box has to go | none | 6 of 6, 68 s | 6 of 6, **58 s** |
+| Something stands where the robot has to be at the table | none | 4 of 6, 128 s | **6 of 6**, **73 s** |
+| Box on the desk | 6 of 18 | 34 of 36 | **36 of 36** |
 
 - **The two failures:** the robot drove into the gap of 35 cm between table and obstacle, and Nav2's controller did not get it out again
   ("Failed to make progress"). The routine sent it to the other sides of the box in vain, gave up after four minutes, and said so.
+  `navigator_node` says after half a minute that something stands at the goal, and the routine takes the next side.
 - **Tuned before:** three earlier runs of each kind showed that places beside the obstacle were too close to it, and that Nav2's
-  goal tolerance of 0.25 m is too much for the arm. It is 0.1 in both columns. The table is of new runs with other places of box and robot.
+  goal tolerance of 0.25 m is too much for the arm. It is 0.1 in all columns.
+- **Where ours was slower at first:** in its first run without trouble `navigator_node` took 76 s. It stopped some 20 cm short of the table
+  and turned to and fro there. That was mended with runs in two of the six rooms. Three of the rooms were used only after that, for both: 18 of 18
+  with `navigator_node` and 18 of 18 with Nav2, 52 s and 64 s if nothing goes wrong.
+- **The script does no better with `navigator_node`:** 6 of 18. It does not look whether the box is still there.
 - **What is not fair about it:** a script that looks into its hand and at the box would do better. That is what the facts in the file are.
 - **What was made easy:** the place of the robot and of the box was exact, and the box stands upright after its fall. Nav2 did not
-  start in some runs with three at a time on one computer; these were done anew. **No real robot has done this.**
+  start in some runs with three at a time on one computer; these were done anew, two of them with the computer to itself. **No real robot has done this.**
 
 ## What it remembers from one drive to the next
 

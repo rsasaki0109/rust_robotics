@@ -418,6 +418,8 @@ const PATH_STRIDE: usize = 4;
 /// Time over which angular acceleration is measured \[s\]. Between single
 /// steps the sampling noise would drown the turns it is meant to soften.
 const SMOOTHNESS_SPAN: f64 = 0.5;
+/// The end of the path is near when no more than this is left of it \[m\].
+const NEAR_END: f64 = 0.5;
 /// Deceleration before tight places \[m/s^2\].
 const TIGHT_DECEL: f64 = 0.5;
 /// Past commands the smoothing filter looks at.
@@ -810,7 +812,7 @@ impl DiffDriveMppi {
         let keep = c.noise_correlation as f32;
         let fresh = (1.0 - keep * keep).sqrt();
         let to_cells = dt / grid.resolution as f32;
-        let cell_cost = self.cell_costs(escaping);
+        let cell_cost = self.cell_costs(escaping, self.cost_of_end(grid));
         let gain = c.obstacle_weight as f32 / c.time_steps as f32;
         let heading_cost = match touching {
             true => (gain * ESCAPE_FACTOR, gain * CLOSE_FACTOR),
@@ -966,8 +968,24 @@ impl DiffDriveMppi {
         limit.max(speed - TIGHT_DECEL * c.model_dt).min(c.vx_max)
     }
 
-    /// What crossing a cell of each cost adds to a rollout.
-    fn cell_costs(&self, escaping: bool) -> [f32; 256] {
+    /// Cost of the cell the path ends in, once the robot is near it. It has to
+    /// go there, so being in such a cell is not held against a rollout; where
+    /// the end is close to something, stopping short of it would look best.
+    fn cost_of_end(&self, grid: &CostGrid<'_>) -> u8 {
+        let left = (self.path.len() - 1 - self.closest) as f64 * self.spacing;
+        let end = &self.path[self.path.len() - 1];
+        let cost = grid.cost(
+            ((end.x - grid.origin.x) / grid.resolution) as f32,
+            ((end.y - grid.origin.y) / grid.resolution) as f32,
+        );
+        match left <= NEAR_END && cost < BLOCKED_COST {
+            true => cost,
+            false => 0,
+        }
+    }
+
+    /// What crossing a cell of each cost above `needed` adds to a rollout.
+    fn cell_costs(&self, escaping: bool, needed: u8) -> [f32; 256] {
         let c = &self.config;
         let gain = c.obstacle_weight as f32 / c.time_steps as f32;
         let mut costs = [0.0; 256];
@@ -976,7 +994,7 @@ impl DiffDriveMppi {
                 UNKNOWN_COST if c.allow_unknown => gain,
                 BLOCKED_COST if escaping => gain * ESCAPE_FACTOR,
                 BLOCKED_COST..=u8::MAX => f32::INFINITY,
-                free => gain * f32::from(free) / f32::from(BLOCKED_COST - 1),
+                free => gain * f32::from(free.saturating_sub(needed)) / f32::from(BLOCKED_COST - 1),
             };
         }
         costs
@@ -1374,6 +1392,35 @@ mod tests {
             poses.push(pose);
         }
         (poses, false)
+    }
+
+    #[test]
+    fn goes_to_an_end_beside_something() {
+        // The end is as near to the wall as the robot may stand. From here a
+        // rollout gains less by getting there than being so near it costs.
+        let data: Vec<u8> = (0..N * N)
+            .map(|i| match (2.8 - ((i % N) as f64 + 0.5) * RES).max(0.0) {
+                room if room <= 0.0 => 253,
+                room => (252.0 * (-6.0 * room).exp()) as u8,
+            })
+            .collect();
+        let grid = CostGrid::new(&data, N, N, RES, Point2D::new(0.0, 0.0)).unwrap();
+        for (y, yaw) in [(3.0, 0.0), (3.08, 0.8), (2.95, -0.8)] {
+            let mut mppi = DiffDriveMppi::new(DiffDriveMppiConfig::default()).unwrap();
+            let goal = Point2D::new(2.75, 3.0);
+            let (mut pose, mut v, mut w) = (Pose2D::new(2.56, y, yaw), 0.0, 0.0);
+            mppi.set_path(&[Point2D::new(pose.x, pose.y), goal])
+                .unwrap();
+            let away = |p: Pose2D| (p.x - goal.x).hypot(p.y - goal.y);
+            let mut steps = 0;
+            while away(pose) > 0.08 {
+                let command = mppi.compute_velocity_commands(pose, v, w, &grid).unwrap();
+                (v, w) = (command.linear, command.angular);
+                pose = unicycle_step(pose, v, w, 0.05);
+                steps += 1;
+                assert!(steps < 100, "stays {:.2} m away", away(pose));
+            }
+        }
     }
 
     #[test]

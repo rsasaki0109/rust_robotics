@@ -17,6 +17,8 @@ TROUBLE is one of
     blocked   something stands where the robot has to be at the table
     taken     something stands where the box has to go on the desk
 
+With `--driver ours` navigator_node drives instead of Nav2, with the same parameter file.
+
 Prints one line of JSON.
 """
 
@@ -35,6 +37,7 @@ from routine_arm_bench import ARM, READY, SIZE, Chain, moveit_files, placed, tur
 from routine_bench import BEAMS, DT, HEIGHT, PARAMS, RANGE, RES, ROUTINE, WALLS, WIDTH, fill, scan
 
 EXAMPLE = os.path.join(os.path.dirname(ROUTINE), "routine_mobile_example.yaml")
+NODE = os.path.join(os.path.dirname(ROUTINE), "../navigator_node/target/release/navigator_node")
 RADIUS = 0.3
 MOUNT = 0.3  # height of the foot of the arm
 TOP = 0.5  # of the tables
@@ -76,7 +79,7 @@ def with_base(name):
     return given["robot_description"]
 
 
-def run(who, trouble, seed, folder):
+def run(who, trouble, seed, folder, driver):
     import rclpy
     import yaml
     from control_msgs.action import FollowJointTrajectory, GripperCommand
@@ -94,7 +97,7 @@ def run(who, trouble, seed, folder):
     from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
     os.makedirs(folder, exist_ok=True)
-    name = os.path.join(folder, f"{who}_{trouble}_{seed}")
+    name = os.path.join(folder, f"{who}_{trouble}_{seed}" + ("_ours" if driver == "ours" else ""))
     dice = np.random.default_rng([seed, 11])
     known = np.zeros((HEIGHT, WIDTH), bool)
     known[[0, 1, -1, -2]] = known[:, [0, 1, -1, -2]] = True
@@ -308,27 +311,35 @@ def run(who, trouble, seed, folder):
         return done()
 
     log = open(name + ".ros.txt", "w")
-    result = {"who": who, "trouble": trouble, "seed": seed}
+    result = {"driver": driver, "who": who, "trouble": trouble, "seed": seed}
 
-    def start(command, out=log):
-        return subprocess.Popen(command, stdout=out, stderr=out, start_new_session=True)
+    def start(command, out=log, **more):
+        return subprocess.Popen(command, stdout=out, stderr=out, start_new_session=True, env={**os.environ, **more})
 
     given = ["--ros-args", "--params-file", name + ".moveit.yaml"]
     groups = [start(["/opt/ros/jazzy/lib/robot_state_publisher/robot_state_publisher", *given]),
-              start(["/opt/ros/jazzy/lib/moveit_ros_move_group/move_group", *given]),
-              start([sys.executable, "/opt/ros/jazzy/bin/ros2", "launch", "nav2_bringup", "navigation_launch.py",
-                     "use_sim_time:=False", "use_composition:=False", f"params_file:={name}.nav2.yaml"])]
+              start(["/opt/ros/jazzy/lib/moveit_ros_move_group/move_group", *given])]
+    if driver == "ours":
+        # Odometry is exact here, as is the transform that Nav2 gets.
+        groups.append(start([NODE], NAVIGATOR_NAV2_PARAMS=name + ".nav2.yaml", NAVIGATOR_POSE_TOPIC=""))
+    else:
+        groups.append(start([sys.executable, "/opt/ros/jazzy/bin/ros2", "launch", "nav2_bringup", "navigation_launch.py",
+                             "use_sim_time:=False", "use_composition:=False", f"params_file:={name}.nav2.yaml"]))
     asked = []
 
     def up():
+        with open(name + ".ros.txt", errors="replace") as f:
+            text = f.read()
+        if "Aborting bringup" in text:
+            raise RuntimeError("Nav2 did not come up, as it sometimes does on a busy computer; start this anew")
+        if "You can start planning now" not in text:
+            return False
+        if driver == "ours":
+            return "map of " in text
         if asked and asked[-1].done():
             if asked[-1].result().current_state.label == "active":
-                with open(name + ".ros.txt", errors="replace") as f:
-                    return "You can start planning now" in f.read()
+                return True
             asked.clear()
-        with open(name + ".ros.txt", errors="replace") as f:
-            if "Aborting bringup" in f.read():
-                raise RuntimeError("Nav2 did not come up, as it sometimes does on a busy computer; start this anew")
         if not asked and states[0].service_is_ready():
             asked.append(states[0].call_async(GetState.Request()))
         return False
@@ -368,5 +379,6 @@ if __name__ == "__main__":
     a.add_argument("trouble", choices=["none", "moved", "nudged", "drops", "blocked", "taken"])
     a.add_argument("seed", type=int)
     a.add_argument("folder")
+    a.add_argument("--driver", choices=["nav2", "ours"], default="nav2")
     a = a.parse_args()
-    run(a.who, a.trouble, a.seed, os.path.abspath(a.folder))
+    run(a.who, a.trouble, a.seed, os.path.abspath(a.folder), a.driver)

@@ -138,7 +138,14 @@ glass. Along a corridor it can check the turning only, and says so.
     waited 3 s for sensors, and what would help; also in the log
   - `/tf` (`tf2_msgs/TFMessage`), `map -> odom`, only if it localizes by itself
   - `/map`, `/exploration_status` and `/exploration_report` while [exploring](#exploring)
+- **Action**: `/navigate_to_pose` (`nav2_msgs/NavigateToPose`), as Nav2's, for `nav2_simple_commander`,
+  [`routine.py`](#errands-that-go-on-by-themselves) and your own clients. A new goal, here or on `/goal_pose`, ends the one before.
+  Feedback has the pose, the way left, the time and the recoveries; the time left is not estimated. A drive that
+  fails ends with Nav2's error code and, in `error_msg`, [why and what would help](nav2_parity.md#when-a-drive-fails).
+  The `behavior_tree` of a goal is ignored. Without `nav2_msgs` installed the node runs without the action and
+  says so; it is not needed to build
 - **Configuration** (environment variables):
+  - `NAVIGATOR_ACTION` (`navigate_to_pose`): name of the action; empty for none, as next to a Nav2 that runs
   - `NAVIGATOR_NAV2_PARAMS`: the `nav2_params.yaml` of the robot. Shape, limits, tolerances, zones
     and the topics of scan and odometry [come from there](nav2_parity.md#with-the-parameters-of-nav2);
     the log says what was taken and what works differently. Whatever is set below goes before it. The
@@ -176,7 +183,8 @@ glass. Along a corridor it can check the turning only, and says so.
   - `NAVIGATOR_MAP_TOPIC`, `_ODOM_TOPIC`, `_SCAN_TOPIC`, `_POSE_TOPIC`,
     `_CMD_TOPIC`. With `NAVIGATOR_POSE_TOPIC=` (empty) the odometry is taken
     to be in the map frame already, as `/slam_odom` is.
-- **Not there**: actions, lifecycle, parameters, reading moving transforms
+- **Not there**: `NavigateThroughPoses` and Nav2's other actions, lifecycle, parameters, reading moving transforms. `waitUntilNav2Active()` of
+  `nav2_simple_commander` would wait for ever, as it asks the lifecycle of Nav2's nodes; leave that call out
 
 It needs a map and a localizer, for example Nav2's, or [neither](#exploring). It corrects the localizer's
 pose by laying each scan over the map; the corrected pose is only in its log,
@@ -189,6 +197,8 @@ ros2_nodes/navigator_node/target/release/navigator_node
 
 [`navigator_zones_test.py`](../ros2_nodes/launch/navigator_zones_test.py) runs the node
 with zones, a footprint and parameters of Nav2 on a made-up robot, in half a minute and without Gazebo; CI does so too.
+[`navigator_action_test.py`](../ros2_nodes/launch/navigator_action_test.py) sends it goals by the action, also ones that
+cannot be reached, are cancelled or replaced.
 [`scripts/parity/gazebo/drive.py`](../scripts/parity/gazebo/drive.py) does
 this with a simulated TurtleBot3 and scores the drives, or those of Nav2; see
 [its instructions](../scripts/parity/README.md#gazebo).
