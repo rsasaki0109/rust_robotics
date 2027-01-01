@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build. `go_to` takes a `frame`, such as the box, and `routine_mobile_example.yaml` is for an arm on wheels.
 - `navigator_node` takes goals by Nav2's action `NavigateToPose` as well, so that `nav2_simple_commander`, `routine.py` and other
   clients of Nav2 work with it. A drive that fails says why in `error_msg`.
+- `navigator_node`: Nav2's actions `NavigateThroughPoses` and `FollowWaypoints`, and answers for `waitUntilNav2Active()`, so that
+  programs made with `nav2_simple_commander` run as they are (six of the nine that come with it). `locator_node` answers for AMCL.
+- `Nav2Params`: `waypoint_pause` and `stop_on_failure`.
 - In `headless_dog_errand` and the Fetch tab the robot helps itself: it picks up what it dropped, looks again for a box
   that was moved, frees a door that got stuck, and takes the stairs if the lift does not come. Buttons in the tab, and
   `moves@83`, `drops@100`, `sticks@0` or `no-lift@0` for the example, make these things happen.

@@ -22,6 +22,7 @@ every result with the same code.
 | 2n. Errands | same as 2a, with `nav2_bringup` | `routine_bench.py WHO TROUBLE SEED FOLDER`: Nav2 fetches a box while something goes wrong, told by `routine.py` or by its own waypoint follower |
 | 2o. Errands of an arm | same as 2d, with `moveit-resources-panda-moveit-config` and `moveit-task-constructor-capabilities` | `routine_arm_bench.py WHO TROUBLE SEED FOLDER`: MoveIt puts a box somewhere else while something goes wrong, told by `routine.py` or by the Task Constructor |
 | 2p. Errands on wheels with an arm | 2n and 2o together | `routine_mobile_bench.py WHO TROUBLE SEED FOLDER`: Nav2 drives and MoveIt takes a box to a desk, told by one file for `routine.py`, or step by step and from the beginning if one fails. `--driver ours`: `navigator_node` drives, with the same parameter file |
+| 2q. Programs for Nav2 | same as 2a, with `nav2_bringup` and `nav2_simple_commander` | `nav2_programs.py PROGRAM FOLDER [--driver nav2\|ours]`: a program that comes with `nav2_simple_commander`, as it is, with Nav2 or `navigator_node` |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if

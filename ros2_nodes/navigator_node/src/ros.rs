@@ -69,6 +69,29 @@ pub fn planar(pose: &geometry_msgs::msg::Pose) -> Option<Pose2D> {
     (p.x.is_finite() && p.y.is_finite()).then(|| Pose2D::new(p.x, p.y, yaw))
 }
 
+/// Standard deviations that `/amcl_pose` claims \[m\], \[rad\]: about what it is off by on
+/// records of real robots.
+const SPREAD: (f64, f64) = (0.05, 0.02);
+
+/// Where the robot is, as AMCL says it.
+pub fn amcl_pose(
+    pose: Pose2D,
+    frame: &str,
+    time: f64,
+) -> Result<geometry_msgs::msg::PoseWithCovarianceStamped, DynError> {
+    let mut msg =
+        geometry_msgs::msg::PoseWithCovarianceStamped::new().ok_or("cannot allocate a pose")?;
+    msg.header.stamp = stamp(time);
+    msg.header.frame_id.assign(frame);
+    let to = &mut msg.pose.pose;
+    (to.position.x, to.position.y) = (pose.x, pose.y);
+    (to.orientation.z, to.orientation.w) = (0.5 * pose.yaw).sin_cos();
+    let c = &mut msg.pose.covariance;
+    let (place, turn) = (SPREAD.0 * SPREAD.0, SPREAD.1 * SPREAD.1);
+    (c[0], c[7], c[35]) = (place, place, turn);
+    Ok(msg)
+}
+
 /// For what is sent once and is to be had later, too.
 pub fn latched() -> Profile {
     Profile {
