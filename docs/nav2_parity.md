@@ -1464,6 +1464,25 @@ We sent a simulated robot round five rooms, with Nav2 (Jazzy, `bringup_launch.py
   why takes 0.3 s for each that cannot be reached. A robot that is driving stops for that, and the questions are spread over several periods.
 - Nav2 did not get ready in one start, which was repeated.
 
+#### With Nav2 as it is
+
+[`round_check.py`](ros2_integration.md#which-places-can-be-reached-before-the-robot-sets-off) asks the planner of a Nav2 that is left as
+it is, and then sends its waypoint follower only to the places that can be reached. The same five rooms, two runs each:
+
+| The third place is | Nav2: which one it is, known after | the round | with `round_check.py`: known after | the round |
+|---|---|---|---|---|
+| in a room without a door | 122 to 123 s | 122 to 123 s | **0.7 to 1.6 s** | **101 to 109 s** |
+| inside a block | 120 to 133 s | 120 to 133 s | **0.4 to 1.4 s** | **106 to 107 s** |
+| off the map | 104 to 105 s | 104 to 105 s | **1.4 to 1.5 s** | 106 s |
+| behind a door that is shut, but open on the map | 123 to 128 s | 123 to 128 s | no sooner: 127 to 132 s | 127 to 132 s |
+| like the others | | 124 to 125 s | | 123 to 124 s |
+
+- **It also says why,** and the nearest place that can be reached; Nav2 gives the number 208.
+- **The door that is shut** could not be seen from where the robot set off, so that Nav2's planner answered that there is a way. Once Nav2
+  has seen it, it is told as shut for now, which we tried only with a made-up Nav2.
+- **A door that opened after 15 s** did no harm: the robot went to all five places, 2 of 2.
+- A real robot has not been tried. Nav2 did not get ready in one start here either, which was repeated.
+
 ### Driven by hand
 
 `AssistedTeleop` lets somebody steer and keeps the robot from running into things. `navigator_node` has it too, and

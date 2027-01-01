@@ -5,6 +5,7 @@ the other, and goes on by itself if one of them fails or its result does not las
     source /opt/ros/jazzy/setup.bash
     python3 routine.py errand.yaml           # does it, once Nav2 is running
     python3 routine.py errand.yaml --check   # only looks over the file, without ROS
+    python3 routine.py errand.yaml --look-ahead   # asks Nav2 for all ways before it begins
 
 Nothing has to be built: this one file, rclpy and PyYAML are all it takes. In the file are
 facts, with how to tell whether they are true, and steps, with which of them each needs and
@@ -67,6 +68,9 @@ sees it. A fact is one of these:
         (and newer_than: SECONDS, or a sensor that has died is still believed)
     near: [x, y], within: METRES                 # where /tf says that the robot is; or [[x, y], ...]
         (with `robot` and `frame` for something else than base_link and map, and [x, y, z] in 3D)
+
+With --look-ahead, which needs round_check.py beside this file, a `go_to` on the map that cannot be
+reached is not tried: that step goes straight on to its next way, or to what its failure means.
 
 What goes on is printed and said on /routine/status. Exit code: 0 if all is done, 1 if it gave
 up, 2 if it could not begin. The rules are those of `rust_robotics_core::routine`.
@@ -493,6 +497,8 @@ class Doer:
         self.heard, self.listens, self.buffer = {}, {}, None
         self.does, self.sent, self.goal, self.got, self.ended = [], None, None, None, None
         self.work = self.arm = None
+        # Ways that drive to where nothing leads, by their id, and why.
+        self.shut = {}
 
         def of_type(get, name, where):
             try:
@@ -661,6 +667,8 @@ class Doer:
         elif kind == "go_to":
             from nav2_msgs.action import NavigateToPose
 
+            if id(what) in self.shut:
+                return "failed", self.shut[id(what)]
             x, y, yaw = map(float, what["go_to"])
             frame, (x, y, _), (a, b, c, d) = self.seen_from("map", what.get("frame", "map"), (x, y, 0.0),
                                                             of_rpy(0.0, 0.0, yaw))
@@ -681,6 +689,27 @@ class Doer:
                 more = getattr(answer, "message", "")
                 return "failed", f"{client.srv_name} said no" + (f": {more}" if more else "")
         return DONE
+
+    def look_ahead(self, spin):
+        """Asks Nav2 whether it can get to each place on the map. Gives the names of those to which it
+        cannot, and why."""
+        try:
+            from round_check import CannotAsk, Round
+        except ImportError as e:
+            raise Wrong(f"--look-ahead needs round_check.py beside routine.py ({e})") from None
+        drives = [(step.ways[k], what) for step, made in zip(self.steps, self.does)
+                  for k, (kind, _, what) in enumerate(made)
+                  if kind == "go_to" and what.get("frame", "map") == "map"]
+        if not drives:
+            return []
+        try:
+            found = Round(self.node, spin).look([what["go_to"] for _, what in drives], in_turn=False)
+        except CannotAsk as e:
+            return [("Nav2", f"was not asked for the ways: {e}")]
+        for (_, what), f in zip(drives, found):
+            if not f.worth_a_try:
+                self.shut[id(what)] = str(f)
+        return [(name, str(f)) for (name, _), f in zip(drives, found) if not f.reached]
 
     def seen_from(self, base, frame, at, turn):
         """A place and a turn in `frame`, as they are now in `base`; or as they were, if /tf does not know."""
@@ -980,7 +1009,7 @@ def of_rpy(roll, pitch, yaw):
     return times(z, times(y, x))
 
 
-def run(steps, facts, tries, arm, args, out=print):
+def run(steps, facts, tries, arm, args, out=print, look_ahead=False):
     import signal
 
     import rclpy
@@ -1030,6 +1059,10 @@ def run(steps, facts, tries, arm, args, out=print):
         learning = doer.arm.learn() if doer.arm else iter(())
         for _ in learning:
             spin(0.05)
+        if look_ahead:
+            for name, why in doer.look_ahead(once):
+                out(f"    0.0 s  {name}: {why}", flush=True)
+                tell(0.0, "looking ahead: " + name, why=why)
         start = doer.now()
         while True:
             doer.find_topics()
@@ -1069,6 +1102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("file")
     parser.add_argument("--check", action="store_true", help="only look over the file")
+    parser.add_argument("--look-ahead", action="store_true", help="ask Nav2 for all ways before it begins")
     args, ros = parser.parse_known_args()
     import yaml
 
@@ -1079,7 +1113,7 @@ def main():
             print(f"{args.file}: {len(steps)} steps, {len(facts)} facts, nothing wrong")
             return 0
 
-        return run(steps, facts, tries, arm, [sys.argv[0], *ros])
+        return run(steps, facts, tries, arm, [sys.argv[0], *ros], look_ahead=args.look_ahead)
     except (Wrong, OSError, yaml.YAMLError) as e:
         print(f"{args.file}: {e}" if not isinstance(e, Wrong) else
               "\n".join(f"{args.file}: {line}" for line in str(e).split("\n")), file=sys.stderr)
