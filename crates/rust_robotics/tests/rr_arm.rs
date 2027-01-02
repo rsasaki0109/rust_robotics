@@ -508,3 +508,62 @@ arm:  # ours
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Two robots of one package have the same file for OMPL: what is written has to be good for both.
+#[test]
+fn robots_that_share_a_file_are_tuned_together() {
+    let folder = std::env::temp_dir().join(format!("rr_arm_shared_{}", std::process::id()));
+    let write = |name: &str, text: &str| {
+        let file = folder.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write(
+        "arms_description/package.xml",
+        "<package><name>arms_description</name></package>",
+    );
+    write(
+        "arms_moveit_config/package.xml",
+        "<package><name>arms_moveit_config</name><exec_depend>arms_description</exec_depend></package>",
+    );
+    // The one that needs the finer value comes first.
+    for (name, most) in [("a_wide", 2.5), ("b_narrow", 1.0)] {
+        let links: String = (0..7).map(|k| format!("<link name=\"l{k}\"/>")).collect();
+        let joints: String = (0..6)
+            .map(|k| {
+                let axis = if k % 2 == 0 { "0 0 1" } else { "0 1 0" };
+                format!("<joint name=\"j{k}\" type=\"revolute\"><parent link=\"l{k}\"/><child link=\"l{}\"/><origin xyz=\"0 0 0.2\"/><axis xyz=\"{axis}\"/><limit lower=\"-{most}\" upper=\"{most}\" velocity=\"1.5\" effort=\"9\"/></joint>", k + 1)
+            })
+            .collect();
+        write(
+            &format!("arms_description/urdf/{name}.urdf"),
+            &format!("<robot name=\"{name}\">{links}{joints}</robot>"),
+        );
+        write(
+            &format!("arms_moveit_config/config/{name}.srdf"),
+            &format!("<robot name=\"{name}\"><group name=\"arm\"><chain base_link=\"l0\" tip_link=\"l6\"/></group></robot>"),
+        );
+    }
+    write(
+        "arms_moveit_config/config/ompl_planning.yaml",
+        "planning_plugins: [ompl_interface/OMPLPlanner]\nresponse_adapters: [default_planning_response_adapters/AddTimeOptimalParameterization]\n",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+    command.args(["arms_moveit_config", "--check", "--tune", "tuned"]);
+    for name in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+        command.env_remove(name);
+    }
+    let output = command.current_dir(&folder).output().unwrap();
+    let said = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    for value in ["0.001", "0.002"] {
+        let better = format!("better: arm.longest_valid_segment_fraction: {value}");
+        assert!(said.contains(&better), "{said}");
+    }
+    let tuned = folder.join("tuned/arms_moveit_config/config/ompl_planning.yaml");
+    let tuned = std::fs::read_to_string(tuned).unwrap();
+    assert!(
+        tuned.ends_with("arm:\n  longest_valid_segment_fraction: 0.001\n"),
+        "{tuned}"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
