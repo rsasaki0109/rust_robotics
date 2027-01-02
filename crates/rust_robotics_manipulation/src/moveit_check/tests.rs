@@ -786,3 +786,142 @@ fn without_plugins_nothing_starts() {
         "is missing",
     );
 }
+
+fn advised(config: &Config, setting: &str) -> Option<Advice> {
+    let all = config.check().advice;
+    all.into_iter().find(|a| a.setting.contains(setting))
+}
+
+fn ompl_of(config: &Config) -> String {
+    let now = config.take_advice();
+    now.files.get(Part::Ompl).unwrap().text.clone()
+}
+
+#[test]
+fn the_planner_is_to_look_more_often() {
+    const NAME: &str = "longest_valid_segment_fraction";
+    let config = self::config(Part::Ompl, "", "");
+    let one = advised(&config, NAME).unwrap();
+    assert!(one.better().unwrap().contains(NAME), "{one}");
+    // It is no mistake, and is only set if asked for.
+    assert_eq!(config.check().findings, []);
+    assert_eq!(config.correct().changes, []);
+    let to = one.changes[0].1.clone();
+    let text = ompl_of(&config);
+    let expected = OMPL.replace("arm:\n", &format!("arm:\n  {NAME}: {to}\n"));
+    assert_eq!(text, expected);
+
+    // As it is now, nothing more is said of it.
+    let now = Config::new(
+        config.take_advice().files,
+        config.model.clone(),
+        config.srdf.clone(),
+    );
+    assert_eq!(advised(&now, NAME), None);
+
+    // In place of another value.
+    let given = self::config(
+        Part::Ompl,
+        "arm:\n",
+        &format!("arm:\n  {NAME}: 0.01  # so\n"),
+    );
+    let expected = OMPL.replace("arm:\n", &format!("arm:\n  {NAME}: {to}  # so\n"));
+    assert_eq!(ompl_of(&given), expected);
+
+    // A group that is not there yet.
+    let none = self::config(Part::Ompl, "arm:\n  planner_configs:\n    - Quick\n", "");
+    assert!(ompl_of(&none).ends_with(&format!("arm:\n  {NAME}: {to}\n")));
+
+    // Said in another way.
+    let most = "arm:\n  maximum_waypoint_distance: 0.05\n";
+    let other = self::config(Part::Ompl, "arm:\n", most);
+    assert_eq!(advised(&other, NAME), None);
+}
+
+#[test]
+fn planners_that_cannot_plan_or_never_stop_are_named() {
+    let chosen = |kind: &str, more: &str| {
+        let mut config = self::config(Part::Ompl, "", "");
+        let file = config.files.files.iter_mut();
+        let file = file.into_iter().find(|f| f.part == Part::Ompl).unwrap();
+        let other = format!("planner_configs:\n  Other:\n    type: geometric::{kind}\n{more}");
+        file.text = (file.text.replacen("planner_configs:\n", &other, 1))
+            + "    - Other\n  default_planner_config: Other\n";
+        config
+    };
+    const NAME: &str = "default_planner_config";
+    let config = chosen("KPIECE", "");
+    let one = advised(&config, NAME).unwrap();
+    assert!(one.what.contains("projection_evaluator"), "{one}");
+    let text = ompl_of(&config);
+    let joints = "  projection_evaluator: joints(shoulder_pan,shoulder_lift)\n";
+    assert!(text.contains(joints), "{text}");
+
+    let config = chosen("RRTstar", "");
+    let one = advised(&config, NAME).unwrap();
+    assert_eq!(one.changes, [(format!("arm.{NAME}"), "Quick".to_owned())]);
+    assert!(ompl_of(&config).contains("default_planner_config: Quick\n"));
+    let stops = chosen("RRTstar", "    termination_condition: Iteration[10]\n");
+    assert_eq!(advised(&stops, NAME), None);
+    assert_eq!(advised(&chosen("RRTConnect", ""), NAME), None);
+}
+
+#[test]
+fn a_tenth_of_the_speed_is_told_and_left() {
+    const NAMES: [&str; 2] = [
+        "default_velocity_scaling_factor",
+        "default_acceleration_scaling_factor",
+    ];
+    let missing = config(Part::JointLimits, "", "");
+    let one = advised(&missing, "scaling_factor").unwrap();
+    assert_eq!((one.line, one.better()), (1, None), "{one}");
+    let with = |value: &str| {
+        let both = NAMES.map(|name| format!("{name}: {value}\n")).concat();
+        config(
+            Part::JointLimits,
+            "joint_limits:\n",
+            &format!("{both}joint_limits:\n"),
+        )
+    };
+    assert!(advised(&with("0.1"), "scaling_factor").is_some());
+    assert_eq!(advised(&with("0.5"), "scaling_factor"), None);
+    assert_eq!(
+        with("0.1").take_advice().files.get(Part::JointLimits),
+        with("0.1").files.get(Part::JointLimits)
+    );
+
+    // Another version is no reason for advice.
+    assert_eq!(missing.upgrade(Distro::Humble).advice, []);
+}
+
+#[test]
+fn joints_that_turn_round_and_round_are_told() {
+    let mut config = config(Part::JointLimits, "", "");
+    for joint in &mut config.model.joints {
+        if let (true, Some(limits)) = (joint.name.starts_with("wrist"), &mut joint.limits) {
+            (limits.lower, limits.upper) = (-6.2, 6.2);
+        }
+    }
+    let one = advised(&config, "joint_limits").unwrap();
+    assert!(
+        one.what.starts_with("wrist_1, wrist_2 and wrist_3"),
+        "{one}"
+    );
+    for file in &mut config.files.files {
+        let less = "    min_position: -3.1\n    max_position: 3.1\n";
+        if file.part == Part::JointLimits {
+            file.text = file
+                .text
+                .replace("    max_acc", &format!("{less}    max_acc"));
+        }
+    }
+    assert_eq!(
+        config
+            .check()
+            .advice
+            .iter()
+            .filter(|a| a.setting == "joint_limits")
+            .count(),
+        0
+    );
+}

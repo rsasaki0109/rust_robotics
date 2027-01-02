@@ -10,7 +10,12 @@
 //! What is an error here was tried out with the `move_group` and the `ros2_control` of
 //! each [`Distro`], see `scripts/parity/moveit_config_check.py`. [`Config::upgrade`] only
 //! shows what another version of ROS 2 changes.
+//!
+//! [`Check::advice`] is about settings that are right and make trouble once the arm moves, as
+//! measured with `scripts/parity/arm_settings_bench.py`. Only [`Config::take_advice`] sets
+//! them otherwise.
 
+mod advice;
 mod controllers;
 mod distro;
 mod near;
@@ -32,6 +37,7 @@ use crate::robot_model::RobotModel;
 use crate::setup::Severity;
 use crate::srdf_fix::in_package;
 use crate::xacro;
+pub use advice::Advice;
 pub use distro::Distro;
 use near::near;
 use yaml::{Kind, Node, Word};
@@ -259,6 +265,7 @@ impl Config {
     /// files are.
     pub fn upgrade(&self, from: Distro) -> Check {
         let mut now = self.check();
+        now.advice.clear();
         let mut before = self.clone();
         before.distro = from;
         let before = before.check().findings;
@@ -344,6 +351,9 @@ impl Config {
 pub struct Check {
     /// In the order of the files and lines.
     pub findings: Vec<Finding>,
+    /// What MoveIt takes, and what makes trouble once the arm moves. Empty for
+    /// [`Config::upgrade`].
+    pub advice: Vec<Advice>,
 }
 
 impl ConfigFiles {
@@ -1136,7 +1146,8 @@ impl Check {
         let mut findings = looker.findings;
         findings.sort_by_key(|f| (f.part, f.line));
         findings.dedup();
-        Self { findings }
+        let advice = Vec::new();
+        Self { findings, advice }.advised(config, &roots)
     }
 
     pub fn count(&self, severity: Severity) -> usize {

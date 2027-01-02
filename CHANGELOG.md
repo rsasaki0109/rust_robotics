@@ -119,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Maps are drawn faster, and with fewer holes between the beams: mapping a long drive takes about a third less time.
 
 ### Fixed
+- Your Arm in the browser kept the old contents when a corrected file with the same name was dropped again.
 - Playground on a phone: in five labs (exploration, belief update, DWA, loop closure, RRT*) the lines above the buttons grew
   and shrank during a replay, and the buttons moved by up to 58 points, so that a tap on Pause could hit End. They stay put.
 - `Locator` and `locator_node`: a robot that was carried to a place that looks a little like the one where it was taken to
@@ -231,6 +232,9 @@ Found by `cargo semver-checks` against 0.3.0:
   Your Robot in the browser shows all this for a dropped file and saves the corrected one.
 - `rr-nav --check` and `Check::advice` also name settings that Nav2 takes and that make trouble on the way, each with what was
   measured and a better value; `--tune OUT.yaml` and `Check::take_advice` write these. Also in Your Robot and the action.
+- `rr-arm --check` and `moveit_check::Check::advice` name settings that MoveIt takes and that make trouble once the arm moves, such as
+  a planner that looks for collisions so seldom that it steps over the boards of a shelf; `--tune FOLDER` and `Config::take_advice`
+  write better ones. Also in Your Arm and the action. `scripts/parity/arm_settings_bench.py` plans with MoveIt to measure them.
 - `scripts/parity/settings_bench.py`: drives with Nav2 whose parameters differ in one thing.
 - All this for Nav2 of ROS 2 Humble, Jazzy, Kilted and Lyrical (`--nav2`, `Known::of`), and what is different before
   one changes over: `rr-nav --upgrade-from jazzy --nav2 lyrical`, `Check::upgrade`, also in the browser and
