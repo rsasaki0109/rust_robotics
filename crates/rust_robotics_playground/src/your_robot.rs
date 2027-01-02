@@ -70,6 +70,8 @@ pub struct YourRobotDemo {
     check: Option<Check>,
     /// The file with what is beyond doubt corrected, if there is any.
     corrected: Option<Corrected>,
+    /// The same, and with what makes trouble on the way set otherwise.
+    tuned: Option<Corrected>,
     /// What was corrected and saved.
     saved: Vec<String>,
     error: Option<String>,
@@ -98,6 +100,7 @@ impl Default for YourRobotDemo {
             moved: vec![],
             check: None,
             corrected: None,
+            tuned: None,
             saved: vec![],
             error: None,
             goal: None,
@@ -252,7 +255,11 @@ impl YourRobotDemo {
             }),
         };
         let corrected = Check::correct_from(text, before.as_ref(), &known).ok();
+        let count = corrected.as_ref().map_or(0, |c| c.changes.len());
         self.corrected = corrected.filter(|c| !c.changes.is_empty());
+        let tuned = Check::take_advice(text, &known).ok();
+        let tuned = tuned.filter(|t| before.is_none() && t.changes.len() > count);
+        self.tuned = tuned;
     }
 
     /// Which Nav2 it is for, and which it was before.
@@ -297,10 +304,8 @@ impl YourRobotDemo {
     }
 
     /// Saves the file with the corrections, and goes on with that.
-    fn correct(&mut self) {
-        let Some(corrected) = self.corrected.take() else {
-            return;
-        };
+    fn correct(&mut self, corrected: Option<Corrected>) {
+        let Some(corrected) = corrected else { return };
         let name = &self.found[self.shown].0;
         let file = match self.sample {
             Some(Sample::Tree) => "navigate.xml",
@@ -485,6 +490,22 @@ impl YourRobotDemo {
                 });
             places.push(("moved".to_owned(), header.header_response));
         }
+        if !check.advice.is_empty() {
+            let title = format!("Trouble on the way: {}", check.advice.len());
+            let header = egui::CollapsingHeader::new(egui::RichText::new(title).color(MIND))
+                .id_salt("nav2_advice")
+                .show(ui, |ui| {
+                    for a in &check.advice {
+                        ui.label(format!("Line {}: {}", a.line, a.setting));
+                        ui_kit::hint(ui, &a.what);
+                        if let Some(better) = a.better() {
+                            ui.colored_label(BETTER, better);
+                        }
+                        ui_kit::hint(ui, &format!("Measured: {}", a.seen));
+                    }
+                });
+            places.push(("advice".to_owned(), header.header_response));
+        }
         if !check.unchecked.is_empty() {
             let hint = format!("Not checked: {}", check.unchecked.join(", "));
             ui_kit::hint(ui, &hint);
@@ -505,6 +526,19 @@ impl YourRobotDemo {
                 "Only what is beyond doubt. What was ignored so far takes effect then.",
             );
         }
+        let mut tune = false;
+        if let Some(tuned) = &self.tuned {
+            let changes = tuned.changes.iter().map(ToString::to_string);
+            let changes: Vec<String> = changes.collect();
+            let button = ui.button("Set what makes trouble otherwise, and save");
+            let button = button.on_hover_text(changes.join("\n"));
+            tune = button.clicked();
+            places.push(("tune".to_owned(), button));
+            ui_kit::hint(
+                ui,
+                "With the corrections. The robot drives in another way then, so try it out.",
+            );
+        }
         for (k, said) in self.saved.iter().enumerate() {
             match k {
                 0 => _ = ui.colored_label(BETTER, said),
@@ -515,7 +549,11 @@ impl YourRobotDemo {
             self.place(name, &response);
         }
         if correct {
-            self.correct();
+            let corrected = self.corrected.take();
+            self.correct(corrected);
+        } else if tune {
+            let tuned = self.tuned.take();
+            self.correct(tuned);
         }
     }
 

@@ -639,6 +639,57 @@ their point, quotes around them, the old way to write plugins, libraries that Na
 stays as it is, comments too. Look at what it lists: a setting that was ignored so far takes effect then.
 Whether a number is a sensible one it cannot know, and `026` it leaves to you.
 
+### Settings that make trouble on the way
+
+A file can be right in all of this, and the robot still stands around. What the numbers in it do on a drive is hard to see from the
+file, so we measured it: Nav2 1.3.14 with a robot in simulation, one setting changed at a time. `--check`, the page and the
+action name those that made a difference again and again, with what was measured and what to write instead. They
+are not mistakes, so they do not count for the end with 1, and `--fix` leaves them alone. The file that Nav2 itself brings has two:
+
+```text
+$ rr-nav nav2_params.yaml --check
+Nav2 takes these, and they make trouble on the way:
+  line 98, controller_server FollowPath.enforce_path_inversion: where a path turns back on itself, as into a room and out again with NavigateThroughPoses, the robot all but stands before the turn, and may give up
+    better: controller_server FollowPath.enforce_path_inversion: true
+    measured: into three rooms and out again, 168 s, 226 s and given up after 205 s; with true 78 s, 83 s and 90 s
+  line 148, controller_server FollowPath.PreferForwardCritic.cost_weight: when the way begins behind it the robot drives backwards for a while before it turns round, or all of the way if it may drive fast, also if it sees nothing there
+    better: controller_server FollowPath.PreferForwardCritic.cost_weight: 20.0
+    measured: 14 m with the goal behind it took 38 to 44 s, 2 m of them backwards; with 20.0 it was 34 s and none; at 1 m/s 52 s, all of it backwards, and 20 s
+```
+
+`rr-nav nav2_params.yaml --tune tuned.yaml`, or the second button on the page, writes them into the file, with the corrections and
+with your comments. **The robot drives in another way then, so look at the changes and try them.** In a program it is `Check::advice` and
+`Check::take_advice`.
+
+These settings were found in one building. Then we gave `--tune` files with them for another building that had not been used
+before, with two rooms, narrower doors and tables, and drove before and after:
+
+| In the file | Before | After `--tune` |
+|---|---|---|
+| As Nav2 brings it, four places in one go (3 runs) | 151 to 165 s | 125 s each time |
+| As Nav2 brings it, three goals (2 runs) | 0.5 and 0.6 m backwards | none, as fast |
+| `vx_max: 1.0` and nothing else, as when one wants it faster (2 runs) | 89 and 92 s, never over 0.6 m/s | **54 and 55 s**, 1.0 m/s |
+| A slow robot's accelerations in the controller (2 runs) | 175 and 172 s | 91 and 92 s, with the same limits in the `velocity_smoother` |
+| Inflation narrower than the robot (2 runs) | down to 0 mm from walls, 3 contacts | 17 cm |
+| The same for a robot of 0.9 by 0.4 m (2 runs) | 6 and 9 cm | 13 and 15 cm, 4 to 9 % slower |
+| Progress checker shorter than the robot needs, at 0.2 m/s (1 run) | 0 of 3 goals | 3 of 3 |
+| Regulated Pure Pursuit with `use_rotate_to_heading: false` (2 runs) | 125 and 101 s | 87 and 81 s with `true`, which `--tune` leaves to you |
+
+- **Nearly half of the published files have one.** Of the 35 above, 15 have at least one of these: 14 drive with MPPI and have the first two, and two
+  inflate by less than their robot. After `--tune` none was left in any of them, nor in 800 files with mistakes in them,
+  and nothing was wrong that was right before.
+- **What it costs.** More room around things makes the way longer and slower, by a third in the first building. In doors of
+  65 cm for a robot of 44 cm Nav2 gave up 1 of 15 drives, both before and after the weight for going forwards. A robot that has to
+  back into bays may want that weight lower. A larger local costmap takes more of the computer.
+- **What is not in it.** About ten others made no difference in our scenes, though most were tried only once: tolerances of 5 cm
+  at the goal, a planner tolerance of 0.2 m, a local costmap once a second, a collision monitor that looks 3 s ahead, slow turning,
+  and for the long robot `consider_footprint`. One looked bad in the first building, where four of six drives were given up with a lookahead of 1.5 m,
+  and did no harm in the second, so it was left out.
+- **Limits.** A robot with two driven wheels, exact odometry and a laser that sees all round, in simulation, and few runs of
+  each. The numbers are from Jazzy. In the files for the other versions the same settings are named if they
+  are there under the same name; drives with those versions were not made.
+- `scripts/parity/settings_bench.py` makes the drives again.
+
 ### Another version, and before you change over
 
 `--nav2 VERSION` checks for the Nav2 of ROS 2 Humble (1.1.20), Jazzy (1.3.14, if nothing is said), Kilted

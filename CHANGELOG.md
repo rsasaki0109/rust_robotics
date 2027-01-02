@@ -229,6 +229,9 @@ Found by `cargo semver-checks` against 0.3.0:
   GitHub and marks the lines. The names were asked of Nav2 1.3.14; `--parameters` takes those of another.
   `rr-nav --fix OUT.yaml` and `Check::correct` write the file with what is beyond doubt corrected, comments kept.
   Your Robot in the browser shows all this for a dropped file and saves the corrected one.
+- `rr-nav --check` and `Check::advice` also name settings that Nav2 takes and that make trouble on the way, each with what was
+  measured and a better value; `--tune OUT.yaml` and `Check::take_advice` write these. Also in Your Robot and the action.
+- `scripts/parity/settings_bench.py`: drives with Nav2 whose parameters differ in one thing.
 - All this for Nav2 of ROS 2 Humble, Jazzy, Kilted and Lyrical (`--nav2`, `Known::of`), and what is different before
   one changes over: `rr-nav --upgrade-from jazzy --nav2 lyrical`, `Check::upgrade`, also in the browser and
   as inputs of the action.

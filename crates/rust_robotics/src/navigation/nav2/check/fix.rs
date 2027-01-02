@@ -138,7 +138,7 @@ impl Corrected {
         (after.0 <= before.0 && after < before).then_some(next)
     }
 
-    fn with(&self, finding: &Finding, known: &Known) -> Option<Self> {
+    pub(super) fn with(&self, finding: &Finding, known: &Known) -> Option<Self> {
         let fix = finding.fix.as_ref()?;
         let text = apply(&self.text, finding.line, &finding.setting, fix)?;
         let mut changes = self.changes.clone();

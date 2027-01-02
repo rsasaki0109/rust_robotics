@@ -25,6 +25,7 @@ every result with the same code.
 | 2q. Programs for Nav2 | same as 2a, with `nav2_bringup` and `nav2_simple_commander` | `nav2_programs.py PROGRAM FOLDER [--driver nav2\|ours]`: a program that comes with `nav2_simple_commander`, as it is, with Nav2 or `navigator_node` |
 | 2r. Driven by hand | same as 2a, with `nav2_bringup` | `teleop_bench.py CASE FOLDER [--driver nav2\|ours] [--seed N] [--without-map]`: somebody steers carelessly, with `AssistedTeleop` of Nav2 or `navigator_node` |
 | 2s. Places that cannot be reached | same as 2a, with `nav2_bringup` | `round_bench.py CASE waypoints\|poses\|checked FOLDER [--driver nav2\|ours] [--unreachable refuse\|skip\|try] [--seed N]`: round five rooms, one of which the robot cannot get into, with Nav2 or `navigator_node`; `checked`: with Nav2, asked beforehand by `round_check.py` |
+| 2t. Settings that make trouble | same as 2a, with `nav2_bringup` | `settings_bench.py SCENE FOLDER [--set NODE:PARAMETER=VALUE ...] [--tune RR_NAV] [--seed N]`: drives with Nav2 and some parameters changed, by hand or by `rr-nav --tune`. No more than two at a time on four cores, each with its own `ROS_DOMAIN_ID` |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if

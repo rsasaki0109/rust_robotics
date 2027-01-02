@@ -60,6 +60,7 @@ pub fn check(
     versions: &Versions,
     strict: bool,
     fix: Option<&Path>,
+    tune: bool,
 ) -> Result<bool> {
     let mut known = match (&versions.parameters, &versions.nav2) {
         (Some(_), Some(_)) => return Err("--parameters and --nav2 are two versions".into()),
@@ -116,10 +117,14 @@ pub fn check(
         };
         println!("{moved}{check}\n");
         if let Some(out) = fix {
-            let corrected = Check::correct_from(&text, from.as_ref(), &known)?;
+            let corrected = match tune {
+                true => Check::take_advice(&text, &known)?,
+                false => Check::correct_from(&text, from.as_ref(), &known)?,
+            };
             std::fs::write(out, &corrected.text).map_err(|e| format!("{}: {e}", out.display()))?;
             for change in &corrected.changes {
-                println!("corrected {change}");
+                let done = if tune { "changed" } else { "corrected" };
+                println!("{done} {change}");
             }
             check = corrected.check;
             let left = check.to_string();
@@ -134,22 +139,32 @@ pub fn check(
             let _ = writeln!(summary, "- {}", plain(line.trim()).replace('<', "&lt;"));
         }
         let place = on_github(file);
-        if !check.findings.is_empty() {
+        if !check.findings.is_empty() || !check.advice.is_empty() {
             summary.push_str("| | Line | Setting | |\n|---|---|---|---|\n");
         }
-        for found in &check.findings {
+        let findings = check.findings.iter().map(|found| {
             let word = match found.outcome {
                 Outcome::Fails => "error",
                 Outcome::Ignored => "warning",
                 _ => "notice",
             };
-            let (setting, what) = (plain(&found.setting), plain(&found.what));
+            (word, found.line, &found.setting, found.what.clone())
+        });
+        let advice = check.advice.iter().map(|a| {
+            let better = a
+                .better()
+                .map_or(String::new(), |b| format!("; better: {b}"));
+            let what = format!("{}{better} (measured: {})", a.what, a.seen);
+            ("notice", a.line, &a.setting, what)
+        });
+        for (word, line, setting, what) in findings.chain(advice) {
+            let (setting, what) = (plain(setting), plain(&what));
             let cell = |t: &str| {
                 t.replace('|', "\\|")
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
             };
-            let (line, row) = (found.line, (cell(&setting), cell(&what)));
+            let row = (cell(&setting), cell(&what));
             let _ = writeln!(summary, "| {word} | {line} | `{}` | {} |", row.0, row.1);
             if let Some(place) = &place {
                 let text = format!("{setting}: {what}").replace('%', "%25");

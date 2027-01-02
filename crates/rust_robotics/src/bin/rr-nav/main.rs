@@ -36,13 +36,17 @@ Options:
   --save FILE        record the drive, to look at in the playground (Drive Replay)
   --check            only say what is wrong with the file for Nav2 itself: settings
                      that keep it from starting, those that it ignores without a
-                     word, and those without effect; in a tree, nodes and ports that
+                     word, and those without effect, and those with which it
+                     was measured to have trouble on the way; in a tree, nodes and ports that
                      it does not have, values that it refuses and variables that
                      nothing writes; more files may follow
   --strict           the same, and end with 1 if there are ignored ones as well
   --fix OUT.yaml     the same, and write the file there with what is beyond doubt
                      corrected, such as misspelt names and 1 instead of 1.0;
                      comments stay. Ends with 1 if something else stops Nav2
+  --tune OUT.yaml    the same as --fix, and with what makes trouble on the way set
+                     otherwise; the robot drives in another way then, so look at
+                     what was changed
   --nav2 VERSION     the same for Nav2 of another ROS 2 than jazzy: humble, kilted
                      or lyrical
   --upgrade-from VERSION
@@ -75,6 +79,8 @@ struct Options {
     check: bool,
     strict: bool,
     fix: Option<PathBuf>,
+    /// What is advised goes into that file, too.
+    tune: bool,
     known: check::Versions,
     /// To check as well.
     more: Vec<PathBuf>,
@@ -111,6 +117,10 @@ fn options() -> Result<Option<Options>> {
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
             "--fix" => (options.check, options.fix) = (true, Some(value()?.into())),
+            "--tune" => {
+                (options.check, options.tune) = (true, true);
+                options.fix = Some(value()?.into());
+            }
             "--nav2" => (options.check, options.known.nav2) = (true, Some(value()?)),
             "--upgrade-from" => (options.check, options.known.from) = (true, Some(value()?)),
             "--with" => {
@@ -143,7 +153,12 @@ fn options() -> Result<Option<Options>> {
         options.to.is_some(),
     ];
     if options.fix.is_some() && !options.more.is_empty() {
-        return Err("--fix is for one file".into());
+        return Err("--fix and --tune are for one file".into());
+    }
+    if options.tune && options.known.from.is_some() {
+        return Err(
+            "--tune is not for --upgrade-from, which only looks at what is different".into(),
+        );
     }
     if options.check && drive.contains(&true) {
         return Err("--check does not drive".into());
@@ -266,6 +281,7 @@ fn run() -> Result<bool> {
             &options.known,
             options.strict,
             options.fix.as_deref(),
+            options.tune,
         );
     }
     let params = Nav2Params::read(&options.file)?;
