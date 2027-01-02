@@ -588,6 +588,7 @@ fn subtrees(tree: &Element) -> Vec<&str> {
 impl<'a> Look<'a> {
     fn check(&self, known: &Known) -> Check {
         Check {
+            advice: Vec::new(),
             findings: self.found.iter().map(|(f, _)| f.clone()).collect(),
             settings: self.names,
             unchecked: self.unchecked.clone(),

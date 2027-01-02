@@ -42,7 +42,7 @@ Nav2 takes no notice of these, and does not say so:
 |---|---|
 | Error | values of the wrong kind, lists of whole numbers and others mixed, names without a value, plugins and critics that there are not, what a section lacks |
 | Warning | names that Nav2 does not know, or not in that place; settings that are there twice; nodes with another name than Nav2's |
-| Notice | what another setting makes useless: plugins and critics that are not in a list, limits that the velocity smoother cuts off, obstacles that are marked further away than they are cleared |
+| Notice | what another setting makes useless: plugins and critics that are not in a list, limits that the velocity smoother cuts off, obstacles that are marked further away than they are cleared. Also settings that are right and [make trouble on the way](../../docs/nav2_parity.md#settings-that-make-trouble-on-the-way), with what was measured and what to write instead |
 
 In [behavior trees](../../docs/nav2_parity.md#behavior-trees) errors are what Nav2 does not take or what ends a drive: nodes and
 ports that are not there, values it refuses, a planner or a behavior that no parameter file lists. If the
@@ -87,6 +87,7 @@ curl -L https://github.com/rsasaki0109/rust_robotics/releases/latest/download/ru
 export PATH="$PWD/rust_robotics-linux-x86_64:$PATH"
 rr-nav nav2_params.yaml --check     # ends with 1 if Nav2 would not start, with 2 if the file cannot be read
 rr-nav nav2_params.yaml --fix corrected.yaml   # writes it with what is beyond doubt corrected
+rr-nav nav2_params.yaml --tune tuned.yaml      # and with what makes trouble on the way set otherwise
 rr-nav nav2_params.yaml --strict    # and with 1 if something is ignored
 ```
 

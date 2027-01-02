@@ -84,6 +84,16 @@ export async function checkYourRobot(page, shots, touch) {
   assert(Math.hypot(goal[0] - 3, goal[1] - 3) < 0.1, d.nav2Goal);
   await shot('round');
 
+  // What makes trouble on the way is said, and set otherwise if one wants that.
+  assert.match(d.nav2Check, /trouble on the way: 1$/);
+  const tuning = page.waitForEvent('download');
+  await press(page, 'tune', touch);
+  const tuned = await readFile(await (await tuning).path(), 'utf8');
+  assert.match(tuned, /MPPIController"\n      enforce_path_inversion: true\n/);
+  d = await arrived(page, 'Small and round (corrected)');
+  assert.doesNotMatch(d.nav2Check, /trouble on the way/);
+  await shot('tuned');
+
   await press(page, 'mistakes', touch);
   d = await arrived(page, 'With mistakes');
   assert.match(d.nav2Cautions, /vx_maxx: this looks like vx_max misspelt/);

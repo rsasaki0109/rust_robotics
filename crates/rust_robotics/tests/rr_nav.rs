@@ -123,3 +123,37 @@ fn looks_whether_a_tree_goes_with_the_parameters() {
     assert_eq!(right, tree("GridBased"));
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn sets_otherwise_what_makes_trouble_on_the_way() {
+    let folder = folder("tune", false);
+    let yaml = "controller_server:\n  ros__parameters:\n    controller_plugins: [Go]\n    Go:\n      plugin: \"nav2_mppi_controller::MPPIController\" # mine\n      critics: [GoalCritic]\n      vx_maxx: 0.4\n";
+    std::fs::write(folder.join("robot.yaml"), yaml).unwrap();
+    // It is said, and no reason to fail.
+    let right = yaml.replace("vx_maxx", "vx_max");
+    std::fs::write(folder.join("right.yaml"), &right).unwrap();
+    let (code, said) = run(&folder, &["right.yaml", "--strict"]);
+    assert!(
+        code == Some(0) && said.contains("trouble on the way: 1"),
+        "{said}"
+    );
+    // With the corrections, and not only them.
+    let (code, said) = run(&folder, &["robot.yaml", "--fix", "fixed.yaml"]);
+    assert_eq!(code, Some(0), "{said}");
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+    assert_eq!(read("fixed.yaml"), right);
+    let (code, said) = run(&folder, &["robot.yaml", "--tune", "tuned.yaml"]);
+    assert!(code == Some(0) && said.contains("changed line 5"), "{said}");
+    let add = "# mine\n      enforce_path_inversion: true\n";
+    assert_eq!(read("tuned.yaml"), right.replace("# mine\n", add));
+    let newer = ["--nav2", "lyrical", "--upgrade-from", "jazzy"];
+    let (code, said) = run(
+        &folder,
+        &[&["robot.yaml", "--tune", "t.yaml"][..], &newer].concat(),
+    );
+    assert!(
+        code == Some(2) && said.contains("--tune is not for"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}

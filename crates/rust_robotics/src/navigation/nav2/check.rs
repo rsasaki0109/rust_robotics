@@ -21,13 +21,18 @@
 //! The behavior trees of Nav2 (`.xml`) are looked at in the same way: nodes and ports
 //! that this version does not have, values that it refuses, and variables that nothing
 //! writes.
+//!
+//! And some settings are right, and make trouble on the way. Those that were measured to
+//! do so are in [`advice`](Check::advice).
 
+mod advice;
 mod fix;
 mod known;
 mod names;
 mod trees;
 mod upgrade;
 
+pub use advice::Advice;
 pub use fix::{Change, Corrected, Fix};
 pub use known::Known;
 pub use upgrade::{Moved, Upgrade};
@@ -69,6 +74,9 @@ pub struct Finding {
 pub struct Check {
     /// In the order of the file.
     pub findings: Vec<Finding>,
+    /// What Nav2 takes as it is, and would be better otherwise. Not for
+    /// [`Check::upgrade`], nor for trees.
+    pub advice: Vec<Advice>,
     /// Settings that were looked at.
     pub settings: usize,
     /// Nodes and plugins that do not come with Nav2.
@@ -466,6 +474,7 @@ impl Check {
         }
         check.together(&entries);
         check.default_trees(&entries);
+        check.advice = advice::all(&check.owned, &entries, known);
         check.findings.sort_by_key(|f| f.line);
         check.unchecked.dedup();
         Ok(check)
@@ -505,6 +514,7 @@ impl Check {
     fn new(known: &Known) -> Self {
         Self {
             findings: Vec::new(),
+            advice: Vec::new(),
             settings: 0,
             unchecked: Vec::new(),
             version: known.version.clone(),
@@ -1667,6 +1677,12 @@ impl fmt::Display for Check {
                 writeln!(f, "  line {}, {}: {}", x.line, x.setting, x.what)?;
             }
         }
+        if !self.advice.is_empty() {
+            writeln!(f, "Nav2 takes these, and they make trouble on the way:")?;
+            for a in &self.advice {
+                writeln!(f, "  {a}")?;
+            }
+        }
         if !self.unchecked.is_empty() {
             writeln!(
                 f,
@@ -1692,7 +1708,11 @@ impl fmt::Display for Check {
                 "less effect than it looks"
             },
             self.count(Outcome::Unused)
-        )
+        )?;
+        match self.advice.len() {
+            0 => Ok(()),
+            n => write!(f, ", trouble on the way: {n}"),
+        }
     }
 }
 

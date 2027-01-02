@@ -58,6 +58,7 @@ impl Check {
         }
         let before = Self::parse(yaml, from)?;
         let mut check = Self::parse(yaml, to)?;
+        check.advice.clear();
         let mut reader = check.clone();
         reader.findings.clear();
         let entries = reader.entries(yaml);
