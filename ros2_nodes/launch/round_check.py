@@ -344,12 +344,11 @@ class Round:
             self.ground = (self.map, known) if sure else None
         else:
             known = self.ground[1]
-        radius = known.radius
         now = self.call(self.costs, GetCostmap.Request())
         if now is not None and len(now.map.data):
             m = now.map.metadata
             cells = np.array(now.map.data, np.uint8).reshape(m.size_y, m.size_x)
-            now = Ground(cells == 254, m.resolution, (m.origin.position.x, m.origin.position.y), radius)
+            now = Ground(cells == 254, m.resolution, (m.origin.position.x, m.origin.position.y), known.radius)
         else:
             now = None
         return known, now

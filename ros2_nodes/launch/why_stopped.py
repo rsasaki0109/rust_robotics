@@ -358,7 +358,6 @@ def restless(poses):
     seconds = p[-1, 0] - p[0, 0]
     turned = float(np.abs(np.diff(np.unwrap(p[::5, 3]))).sum())
     went = float(np.hypot(*np.diff(p[::5, 1:3], axis=0).T).sum())
-    at = f"({p[-1, 1]:.2f}, {p[-1, 2]:.2f})"
     if spread < 2 * CAME and turned > TURNS * 2 * math.pi:
         return "turns", seconds, f"has turned {turned / 2 / math.pi:.1f} times on the spot"
     if went > WAY and spread < went / 5:
