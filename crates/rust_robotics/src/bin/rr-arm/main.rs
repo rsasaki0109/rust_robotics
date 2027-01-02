@@ -1,9 +1,12 @@
 //! Sets up an arm from its URDF file and tries it out, see `rr-arm --help`.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
@@ -60,6 +63,9 @@ Options:
   --fix FOLDER         write the YAML files for MoveIt there again (kinematics,
                        joint limits, OMPL and controllers), with everything put
                        right that leaves no doubt. Comments stay
+  --tune FOLDER        the same, and also set otherwise what --check says makes
+                       trouble once the arm moves, where it knows better values.
+                       The arm moves in another way then, so look at the changes
   --ros VERSION        the version of ROS 2 that --check and --fix are for: humble,
                        jazzy (without this), kilted or lyrical
   --upgrade-from VERSION
@@ -92,6 +98,10 @@ struct Options {
     fix: Option<PathBuf>,
     /// For the YAML files.
     fix_all: Option<PathBuf>,
+    /// And take the advice, too.
+    tune: bool,
+    /// What was written so far, by the file that it was: robots share them.
+    written: Rc<RefCell<BTreeMap<PathBuf, String>>>,
     check: bool,
     strict: bool,
     ros: Distro,
@@ -174,7 +184,11 @@ fn options() -> Result<Option<Options>> {
             "--check" => options.check = true,
             "--strict" => (options.check, options.strict) = (true, true),
             "--fix-srdf" => options.fix = Some(value()?.into()),
+            "--fix" | "--tune" if options.fix_all.is_some() => {
+                return Err("--fix and --tune: one of them is enough, and once".into())
+            }
             "--fix" => options.fix_all = Some(value()?.into()),
+            "--tune" => (options.fix_all, options.tune) = (Some(value()?.into()), true),
             "--ros" => options.ros = value()?.parse()?,
             "--upgrade-from" => {
                 (options.check, options.upgrade_from) = (true, Some(value()?.parse()?));
@@ -209,6 +223,9 @@ fn options() -> Result<Option<Options>> {
     if options.upgrade_from == Some(options.ros) {
         return Err("--upgrade-from needs --ros with another version".into());
     }
+    if options.tune && options.upgrade_from.is_some() {
+        return Err("--tune is not for --upgrade-from: use --fix".into());
+    }
     Ok(Some(options))
 }
 
@@ -232,7 +249,10 @@ fn use_moveit(options: &mut Options) -> Result<()> {
         Some(path) => (path, Some(file.as_path())),
         None if is_one => (file, None),
         None if options.fix_all.is_some() => {
-            return Err("--fix needs a *_moveit_config: name it, or add --moveit".into())
+            let option = if options.tune { "--tune" } else { "--fix" };
+            return Err(
+                format!("{option} needs a *_moveit_config: name it, or add --moveit").into(),
+            );
         }
         None if options.fix.is_some() => {
             return Err("--fix-srdf needs a *_moveit_config: name it, or add --moveit".into())
@@ -454,9 +474,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
 }
 
 /// Writes the YAML files with what leaves no doubt put right.
-fn fix_config(folder: &Path, config: &Config, from: Option<Distro>) -> Result<()> {
-    let fixed = match from {
+fn fix_config(folder: &Path, config: &Config, options: &Options) -> Result<()> {
+    let mut written = options.written.borrow_mut();
+    let mut config = config.clone();
+    for file in &mut config.files.files {
+        if let Some(text) = written.get(&file.path) {
+            file.text.clone_from(text);
+        }
+    }
+    let fixed = match options.upgrade_from {
         Some(from) => config.correct_from(from),
+        None if options.tune => config.take_advice(),
         None => config.correct(),
     };
     for change in &fixed.changes {
@@ -470,7 +498,7 @@ fn fix_config(folder: &Path, config: &Config, from: Option<Distro>) -> Result<()
         let to = folder.join(&file.in_package);
         if to.canonicalize().ok() == file.path.canonicalize().ok() {
             return Err(format!(
-                "'{}' would be written over: give another folder to --fix",
+                "'{}' would be written over: give another folder",
                 to.display()
             )
             .into());
@@ -480,6 +508,7 @@ fn fix_config(folder: &Path, config: &Config, from: Option<Distro>) -> Result<()
         }
         std::fs::write(&to, &file.text)?;
         println!("Wrote {}", to.display());
+        written.insert(file.path.clone(), file.text.clone());
     }
     Ok(())
 }
@@ -622,7 +651,7 @@ fn run(options: &Options) -> Result<bool> {
     if let (Some(folder), Some(found)) = (&options.fix_all, &options.found) {
         let mut config = Config::read(found, &options.setup.package_dirs)?;
         config.distro = options.ros;
-        fix_config(folder, &config, None)?;
+        fix_config(folder, &config, options)?;
     }
     if let Some(folder) = &options.fix {
         fix_srdf(folder, options, &setup)?;

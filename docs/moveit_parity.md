@@ -416,6 +416,66 @@ simulated hardware, asks for inverse kinematics, plans and moves, and notes whic
 **What it cannot know:** Iron, Rolling and older versions were not tried. Solvers, planners and controllers of your own are named
 and left alone. What launch files change is not seen, but for `planning_plugin`, `planning_plugins` and the spawner. Whether limits are right for the arm, it cannot say. Sensors, Pilz, STOMP and CHOMP files are not looked at.
 
+### Settings that make trouble once the arm moves
+
+A file can be right in all of this, and MoveIt still finds no way into the shelf, or says that a way is good which goes through the
+board. So we measured it: the real MoveIt 2.12.4 of ROS 2 Jazzy, one setting changed at a time, with arms that reach into a shelf and
+out again, between rods, around boxes and past a wall, and that carry something level. `--check`, the page and the action name those
+settings that made a difference again and again, with what was measured and what to write instead. They are not mistakes, so they do not
+count for the end with 1, and `--fix` leaves them alone:
+
+```text
+$ rr-arm my_moveit_config --check
+MoveIt takes these, and they make trouble once the arm moves:
+  config/ompl_planning.yaml:146: panda_arm.longest_valid_segment_fraction: the planner looks for collisions only after every 20 degrees
+  that the joints turn together, and steps over what is thin. Some of these plans are refused in the end, others go through things and
+  MoveIt says that they are good
+    better: panda_arm.longest_valid_segment_fraction: 0.001, panda_arm_hand.longest_valid_segment_fraction: 0.001
+    measured: into and out of a shelf with boards of 2 cm, 47 of 80 plans were good for MoveIt and 19 of these went through it (Panda);
+    with 0.001 79 and 3, which only grazed it ...
+```
+
+| What is named | What we saw | `--tune` |
+|---|---|---|
+| The planner looks for collisions too seldom: `longest_valid_segment_fraction` counts in shares of all joint ranges together, so the 0.01 that is taken without it is 20 degrees for a Panda and 40 for a UR | plans found between rods 43 of 80, with 0.001 77; through a rod 15, then 5 | writes one for the arm |
+| A planner that needs a `projection_evaluator` and has none (KPIECE, SBL and five more) | not one plan, and most end MoveIt | adds it |
+| A planner that always uses up its time (RRTstar, PRMstar and three more) | 5 s each time, motions hardly shorter | takes an RRTConnect that is in the file |
+| Joints that can turn nearly twice round | UR5e from and to the shelf 58 of 80, 73 with half the range; but 72 and 58 with the tool upright | left to you |
+| No `default_velocity_scaling_factor`, or 0.1, which is the same | programs that do not ask for a speed move at a tenth: 15 s instead of 3.3 s | left to you, as faster is not safer |
+
+`rr-arm my_moveit_config --check --tune FOLDER`, or the second button on the page, writes them, with the corrections and with your
+comments. **The arm moves in another way then, so look at the changes and try them.** In a program it is `Check::advice` and
+`Config::take_advice`.
+
+These settings were found with a Panda and a UR5e. Then we took four arms that had not been used before, as they are published (KUKA iisy 11,
+Elite CS66, Kinova Gen3 lite, FANUC M-10iA), and a scene that had not been used either, a deep bin, and planned before and after `--tune`, and the two known
+arms with new goals. A way counts as going through something if the curve that the controller drives does, looked at every 0.01 rad:
+
+| | Plans found before | After | Through something before | After |
+|---|---|---|---|---|
+| Four new arms | 1234 of 1566 (79 %) | 1473 of 1560 (**94 %**) | 49 | **12** |
+| Panda and UR5e, new goals | 514 of 640 (80 %) | 576 of 640 (**90 %**) | 54 | **7** |
+| Of all these, shelf | 361 of 480 | 433 of 460 | 32 | 5 |
+| Between rods of 1 cm | 252 of 472 | 412 of 472 | 55 | 11 |
+| Around boxes | 424 of 480 | 454 of 480 | 14 | 3 |
+| Bin | 455 of 480 | 476 of 480 | 0 | 0 |
+| Carried level | 256 of 294 | 274 of 308 | 2 | 0 |
+
+- **Of the 16 published packages above 15 have the first one.** The other one has no `ompl_planning.yaml`. 11 move at a tenth of the speed unless asked,
+  and 4 have joints that turn nearly twice round. After `--tune` nothing that it can write was left, in the packages that could be copied and in
+  86 sets of files with mistakes in them, and nothing was wrong that was right before.
+- **What it costs.** Looking more often takes time: the search took 0.02 to 0.3 s before, typically, and 0.04 to 0.6 s after; for the Kinova in the
+  shelf 1.9 s. Nearly all motions stay as long; where they became longer it was mostly because harder goals were reached at all.
+- **Where it was no better.** UR5e around boxes 66, then 64 of 80; Kinova level 66, then 64 of 68. The FANUC went through a box once after and not before.
+  Going through things has become rare, not impossible: MoveIt rounds corners after it has looked. What is left is at most 1 % of a path.
+- **What is not in it.** More time for the inverse kinematics, closer corners, finer steps in time, the `range` of RRTConnect,
+  `simplify_solutions`, `enforce_constrained_state_space` and padding around the robot made no difference that held for both arms, or did harm to one.
+- **Limits.** Plans only, in simulation: no controller and no real arm. The numbers are from Jazzy; with the other versions the
+  same settings are named, and nothing was planned. Two runs were cut short by our time limit, so a few rows have fewer plans on one side.
+  Joints of half the range were tried on the Elite too, and helped in the shelf (63, then 71 of 80), between rods (18, then 43 of 72) and around boxes (66, then 77 of 80);
+  carrying level was not tried with it.
+- `scripts/parity/arm_settings_bench.py` does it again.
+
 ### Another version of MoveIt, and before you change over
 
 `--ros humble|jazzy|kilted|lyrical` checks the YAML files for that version (MoveIt 2.5.10, 2.12.4, 2.14.3 and 2.15.2; Jazzy without it).

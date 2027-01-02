@@ -258,6 +258,26 @@ export async function checkYourArm(page, shots, touch) {
     await page.waitForTimeout(300);
     await shot('fixed');
 
+    // Nothing is wrong with this one, and the planner looks too seldom for collisions.
+    const ompl = `planning_plugins: [ompl_interface/OMPLPlanner]
+response_adapters: [default_planning_response_adapters/AddTimeOptimalParameterization]\n`;
+    await writeFile(join(moveit, 'config', 'ompl_planning.yaml'), ompl);
+    await dropped(page, [moveit]);
+    await page.waitForFunction(() => document.querySelector('canvas').dataset.urdfAdvice?.includes('longest_valid_segment_fraction'));
+    await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
+    await press(page, 'advice', touch);
+    await page.waitForTimeout(500);
+    const all = new Map();
+    const tuned = (file) => all.set(file.suggestedFilename(), file);
+    page.on('download', tuned);
+    await press(page, 'tune_config', touch);
+    for (let i = 0; all.size < 3 && i < 100; i++) await page.waitForTimeout(100);
+    page.off('download', tuned);
+    await page.waitForTimeout(300);
+    await shot('advice');
+    const better = await readFile(await all.get('ompl_planning.yaml').path(), 'utf8');
+    assert.ok(better.startsWith(`${ompl}six:\n  longest_valid_segment_fraction: 0.00`), better);
+
     // What is good for Humble has to change before Lyrical, and only that is shown and put right.
     await writeFile(join(moveit, 'config', 'ompl_planning.yaml'), `planning_plugin: ompl_interface/OMPLPlanner
 request_adapters: >-
@@ -269,6 +289,7 @@ request_adapters: >-
       return said.includes('ompl_planning.yaml:1') === wanted.ompl && said.includes('kinematics.yaml:4') === wanted.solver;
     }, wanted);
     await about({ ompl: true, solver: true });
+    await ready(page, 'in_xacro/urdf/arm.urdf.xacro');
     await press(page, 'for-humble', touch);
     await about({ ompl: false, solver: true });
     await press(page, 'for-lyrical', touch);

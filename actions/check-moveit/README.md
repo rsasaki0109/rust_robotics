@@ -41,6 +41,7 @@ checked. If they cannot touch on the real arm, write reason="User"
 |---|---|
 | Error | links called `Never` that touch in a state that MoveIt takes for a good one; meshes that are missing; joints without a velocity limit; limits in degrees; settings with which MoveIt or a controller does not start, has no inverse kinematics or cannot move, such as missing acceleration limits, controllers that do not go together and values of the wrong kind |
 | Warning | the same links where MoveIt sees by others that something is wrong; named poses that are beyond the limits or in collision; joint limits wider than those of the URDF; meshes in millimetres; settings that nothing reads |
+| Notice | [settings that MoveIt takes and that make trouble once the arm moves](../../docs/moveit_parity.md#settings-that-make-trouble-once-the-arm-moves), with what was measured and a better value, such as a planner that looks for collisions too seldom. They never let the check fail and are not in `fixed`; `rr-arm --tune` writes them |
 
 Links that cannot touch on the real arm, whatever their shapes say, are left alone with
 `reason="User"`, which is the same to MoveIt.
@@ -97,6 +98,7 @@ curl -L https://github.com/rsasaki0109/rust_robotics/releases/latest/download/ru
 export PATH="$PWD/rust_robotics-linux-x86_64:$PATH"
 rr-arm my_moveit_config --check                      # ends with 1 if something is wrong, with 2 if it cannot be read
 rr-arm my_moveit_config --check --fix-srdf fixed --fix fixed    # and writes the files as they should be
+rr-arm my_moveit_config --check --tune tuned         # and sets otherwise what makes trouble once the arm moves
 rr-arm my_moveit_config --ros lyrical --upgrade-from jazzy      # what will be wrong with a newer ROS 2
 ```
 

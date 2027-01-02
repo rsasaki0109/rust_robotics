@@ -394,16 +394,16 @@ impl YourArmDemo {
         let needed = needed || settings && shown;
         if needed || self.lacks_meshes() {
             let mut files = self.files.clone();
+            // One that was there before is read again: it may have been changed.
             for (path, _) in &came {
-                if !self.handles.contains_key(path) {
-                    files.add(path, None);
-                }
+                files.add(path, None);
             }
             let count = |files: &Files| files.meshes_of(&self.urdf).map_or(0, |m| m.len());
             if needed || count(&files) > count(&self.files) {
                 self.files = files;
                 for (path, handle) in came {
-                    self.handles.entry(path).or_insert(handle);
+                    self.asked.remove(&path);
+                    self.handles.insert(path, handle);
                 }
                 self.drop_setup();
                 self.step = Step::Reading;
@@ -1477,6 +1477,19 @@ impl YourArmDemo {
             let line = ui.colored_label(color, text);
             self.replay.place(format!("config-{k}"), &line);
         }
+        if !check.advice.is_empty() {
+            let title = format!("Trouble once it moves: {}", check.advice.len());
+            let title = egui::RichText::new(title).color(WARNING);
+            let shown = egui::CollapsingHeader::new(title).id_salt("advice");
+            let shown = shown.show(ui, |ui| {
+                for one in &check.advice {
+                    hint(ui, &format!("{}:{} {one}", name(one.part), one.line));
+                }
+            });
+            self.replay.place("advice", &shown.header_response);
+        }
+        // What to save: put right without a doubt, or set otherwise as well.
+        let mut save = None;
         if check.findings.is_empty() {
             hint(
                 ui,
@@ -1491,27 +1504,41 @@ impl YourArmDemo {
             );
             self.replay.place("fix_config", &fix);
             if fix.clicked() {
-                let now = match self.distros.1 {
+                save = Some(match self.distros.1 {
                     Some(before) => config.correct_from(before),
                     None => config.correct(),
-                };
-                let mut said = Vec::new();
-                for file in config.changed(&now) {
-                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-                    let saved = files::save(&name, file.text.as_bytes());
-                    said.push(format!("{saved}, to replace {}", file.in_package.display()));
-                }
-                let changes: Vec<_> = now.changes.iter().map(|c| c.to_string()).collect();
-                said.push(changes.join(", "));
-                let left = now.check.findings.len();
-                if left > 0 {
-                    said.push(format!("{left} left for you"));
-                }
-                self.saved = Some(said.join(". "));
+                });
             }
-            if let Some(saved) = &self.saved {
-                hint(ui, saved);
+        }
+        if check.advice.iter().any(|a| !a.changes.is_empty()) {
+            let tune = ui
+                .button("Save with better settings")
+                .on_hover_text("With all that is put right. Comments stay");
+            self.replay.place("tune_config", &tune);
+            hint(ui, "The arm moves in another way then, so try it out.");
+            if tune.clicked() {
+                save = Some(config.take_advice());
             }
+        }
+        if let Some(now) = save {
+            let mut said = Vec::new();
+            for file in config.changed(&now) {
+                let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                let saved = files::save(&name, file.text.as_bytes());
+                said.push(format!("{saved}, to replace {}", file.in_package.display()));
+            }
+            let changes: Vec<_> = now.changes.iter().map(|c| c.to_string()).collect();
+            said.push(changes.join(", "));
+            let left = now.check.findings.len();
+            if left > 0 {
+                said.push(format!("{left} left for you"));
+            }
+            self.saved = Some(said.join(". "));
+        }
+        let offered = check.findings.iter().any(|f| f.fix.is_some())
+            || check.advice.iter().any(|a| !a.changes.is_empty());
+        if let Some(saved) = self.saved.as_ref().filter(|_| offered) {
+            hint(ui, saved);
         }
     }
 
@@ -1632,6 +1659,9 @@ impl YourArmDemo {
         let config = self.config.iter().flat_map(|(_, check)| &check.findings);
         let config = config.map(|f| format!("{}:{} {f}", f.part.name(), f.line));
         set("config", config.collect::<Vec<_>>().join("\n"));
+        let advice = self.config.iter().flat_map(|(_, check)| &check.advice);
+        let advice = advice.map(|a| format!("{}:{} {a}", a.part.name(), a.line));
+        set("advice", advice.collect::<Vec<_>>().join("\n"));
         let known = self.setup.as_ref().and_then(|s| s.moveit.as_ref());
         let group = known.and_then(|m| m.group.clone());
         set("group", group.unwrap_or_default());
@@ -2013,6 +2043,15 @@ mod tests {
         demo.open(robot().into_iter().chain(settings()).collect());
         screen(&mut demo, SIZE);
         check(&demo);
+        // Corrected and dropped again.
+        let mut changed = settings();
+        changed[2].1 = bytes(
+            "joint_limits:\n  shoulder_pan: {has_acceleration_limits: true, max_acceleration: 2.0}",
+        );
+        demo.open(changed);
+        screen(&mut demo, SIZE);
+        let setup = demo.setup.as_ref().unwrap();
+        assert_eq!(setup.scene.chain().joints()[0].max_acceleration, 2.0);
         demo.group = Some("some".into());
         demo.drop_setup();
         demo.step = Step::SetUp { waited: false };

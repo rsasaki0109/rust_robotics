@@ -418,3 +418,93 @@ request_adapters: >-
     );
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// Nothing is wrong with the files, and the planner looks too seldom for collisions.
+#[test]
+fn sets_otherwise_what_makes_trouble_once_the_arm_moves() {
+    let folder = std::env::temp_dir().join(format!("rr_arm_tune_{}", std::process::id()));
+    let config = folder.join("six_moveit_config/config");
+    std::fs::create_dir_all(&config).unwrap();
+    let link = |k: usize| {
+        format!("<link name=\"l{k}\"><collision><origin xyz=\"0 0 0.1\"/><geometry><box size=\"0.04 0.04 0.1\"/></geometry></collision></link>")
+    };
+    let joint = |k: usize| {
+        let axis = if k % 2 == 0 { "0 0 1" } else { "0 1 0" };
+        format!("<joint name=\"j{k}\" type=\"revolute\"><parent link=\"l{k}\"/><child link=\"l{}\"/><origin xyz=\"0 0 0.2\"/><axis xyz=\"{axis}\"/><limit lower=\"-2.5\" upper=\"2.5\" velocity=\"1.5\" effort=\"9\"/></joint>", k + 1)
+    };
+    let links: String = (0..7).map(link).collect();
+    let joints: String = (0..6).map(joint).collect();
+    let limits: String = (0..6)
+        .map(|k| format!("  j{k}:\n    has_acceleration_limits: true\n    max_acceleration: 3.0\n"))
+        .collect();
+    let scale = "default_velocity_scaling_factor: 0.1\ndefault_acceleration_scaling_factor: 0.1\n";
+    let ompl = "\
+planning_plugins: [ompl_interface/OMPLPlanner]
+response_adapters: [default_planning_response_adapters/AddTimeOptimalParameterization]
+planner_configs:
+  Best:
+    type: geometric::RRTstar
+  Quick:
+    type: geometric::RRTConnect
+arm:  # ours
+  planner_configs: [Best, Quick]
+  default_planner_config: Best
+";
+    let srdf = r#"<robot name="six"><group name="arm"><chain base_link="l0" tip_link="l6"/></group></robot>"#;
+    for (name, text) in [
+        (
+            "../six.urdf",
+            &format!("<robot name=\"six\">{links}{joints}</robot>")[..],
+        ),
+        ("six.srdf", srdf),
+        (
+            "joint_limits.yaml",
+            &format!("{scale}joint_limits:\n{limits}"),
+        ),
+        ("ompl_planning.yaml", ompl),
+    ] {
+        std::fs::write(config.join(name), text).unwrap();
+    }
+    let check = |arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rr-arm"));
+        let all = [
+            "six_moveit_config/six.urdf",
+            "--moveit",
+            "six_moveit_config",
+        ];
+        command.args(all).args(arguments).current_dir(&folder);
+        for name in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+            command.env_remove(name);
+        }
+        let output = command.output().unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(said).unwrap())
+    };
+    let (code, said) = check(&["--strict", "--fix", "same"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("trouble once it moves: 3"), "{said}");
+    assert!(!folder.join("same").exists(), "{said}");
+    let (code, said) = check(&["--check", "--tune", "tuned"]);
+    assert_eq!(code, Some(0), "{said}");
+    let tuned = folder.join("tuned");
+    let now = std::fs::read_to_string(tuned.join("ompl_planning.yaml")).unwrap();
+    let wanted = ompl
+        .replace(
+            "# ours\n",
+            "# ours\n  longest_valid_segment_fraction: 0.001\n",
+        )
+        .replace(
+            "default_planner_config: Best",
+            "default_planner_config: Quick",
+        );
+    assert_eq!(now, wanted, "{said}");
+    // How fast it is to be is for somebody who knows the arm.
+    assert!(!tuned.join("joint_limits.yaml").exists(), "{said}");
+    for wrong in [
+        &["--tune", "a", "--fix", "b"][..],
+        &["--tune", "a", "--ros", "kilted", "--upgrade-from", "jazzy"],
+    ] {
+        assert_eq!(check(wrong).0, Some(2));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rust_robotics::manipulation::moveit;
-use rust_robotics::manipulation::moveit_check::Config;
+use rust_robotics::manipulation::moveit_check::{Advice, Config};
 use rust_robotics::manipulation::real_path;
 use rust_robotics::manipulation::setup::{ArmSetup, Finding, Severity};
 
@@ -18,6 +18,12 @@ struct Problem {
     file: PathBuf,
     line: Option<usize>,
     what: String,
+}
+
+/// What makes trouble once the arm moves.
+struct Trouble {
+    file: PathBuf,
+    advice: Advice,
 }
 
 /// On one line, whatever the names in a file are made of.
@@ -59,15 +65,26 @@ fn line_of_pose(file: &Path, name: &str) -> Option<usize> {
     text.lines().position(is_it).map(|k| k + 1)
 }
 
+/// What there is to say of a robot and its settings.
+#[derive(Default)]
+struct Said {
+    problems: Vec<Problem>,
+    trouble: Vec<Trouble>,
+    /// Pairs of links that were looked at.
+    never: usize,
+    /// The YAML files that were looked at.
+    parts: Vec<&'static str>,
+}
+
 /// What is wrong with the YAML files, and how many there are.
-fn in_config(options: &Options) -> Result<(Vec<Problem>, Vec<&'static str>)> {
+fn in_config(options: &Options) -> Result<Said> {
     let Some(found) = &options.found else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Said::default());
     };
     let mut config = Config::read(found, &options.setup.package_dirs)?;
     config.distro = options.ros;
     if let Some(folder) = &options.fix_all {
-        super::fix_config(folder, &config, options.upgrade_from)?;
+        super::fix_config(folder, &config, options)?;
     }
     let path = |part| config.files.get(part).map(|file| file.path.clone());
     let check = match options.upgrade_from {
@@ -81,17 +98,27 @@ fn in_config(options: &Options) -> Result<(Vec<Problem>, Vec<&'static str>)> {
         what: finding.to_string(),
     });
     let names = config.files.files.iter().map(|file| file.part.name());
-    Ok((problems.collect(), names.collect()))
+    let trouble = check.advice.into_iter().map(|advice| Trouble {
+        file: path(advice.part).unwrap_or_default(),
+        advice,
+    });
+    Ok(Said {
+        problems: problems.collect(),
+        trouble: trouble.collect(),
+        never: 0,
+        parts: names.collect(),
+    })
 }
 
 /// What is wrong with one robot and its settings, and what was looked at.
-fn problems(options: &Options) -> Result<(Vec<Problem>, usize, Vec<&'static str>)> {
+fn look(options: &Options) -> Result<Said> {
     let (urdf, _) = read(options)?;
-    let (mut problems, parts) = in_config(options)?;
+    let mut said = in_config(options)?;
     if options.upgrade_from.is_some() {
         // The robot is the same with every version.
-        return Ok((problems, 0, parts));
+        return Ok(said);
     }
+    let mut problems = std::mem::take(&mut said.problems);
     let mut setup = ArmSetup::from_urdf_str(&urdf, &options.file, &options.setup);
     let broken = |p: &Problem| p.severity == Severity::Error;
     if setup.is_err() && options.setup.joint_limits.is_some() && problems.iter().any(broken) {
@@ -125,7 +152,8 @@ fn problems(options: &Options) -> Result<(Vec<Problem>, usize, Vec<&'static str>
         });
     }
     let Some(found) = &options.found else {
-        return Ok((problems, 0, parts));
+        said.problems = problems;
+        return Ok(said);
     };
     for pair in setup.overlooked(&options.setup) {
         let one = std::slice::from_ref(&pair);
@@ -163,9 +191,10 @@ fn problems(options: &Options) -> Result<(Vec<Problem>, usize, Vec<&'static str>
         super::fix_srdf(folder, options, &setup)?;
     }
     let settings = setup.moveit.iter().flat_map(|m| &m.srdf.disabled);
-    let never = settings.filter(|(.., reason)| reason == "Never").count();
+    said.never = settings.filter(|(.., reason)| reason == "Never").count();
     problems.sort_by_key(|p| std::cmp::Reverse(p.severity));
-    Ok((problems, never, parts))
+    said.problems = problems;
+    Ok(said)
 }
 
 /// All SRDF files in a folder.
@@ -220,20 +249,40 @@ impl Report {
             None => name.clone(),
         };
         println!("{place}: {word}: {what}");
-        if problem.severity == Severity::Note {
-            return;
+        if problem.severity != Severity::Note {
+            self.mark(word, &name, problem.line, &what);
         }
+    }
+
+    fn trouble(&mut self, trouble: &Trouble) {
+        let (name, advice) = (self.name(&trouble.file), &trouble.advice);
+        println!("  {name}:{}: {advice}", advice.line);
+        let better = advice.better();
+        let better = better.map_or(String::new(), |b| format!("; better: {b}"));
+        let what = format!(
+            "{}: {}{better} (measured: {})",
+            advice.setting, advice.what, advice.seen
+        );
+        self.mark("notice", &name, Some(advice.line), &plain(&what));
+    }
+
+    /// For the page of the run, and on GitHub at the line.
+    fn mark(&mut self, word: &str, name: &str, line: Option<usize>, what: &str) {
+        let place = match line {
+            Some(line) => format!("{name}:{line}"),
+            None => name.to_owned(),
+        };
         let (what_, place_) = (what.replace('|', "\\|"), place.replace('|', "\\|"));
         let what_ = what_.replace('&', "&amp;").replace('<', "&lt;");
         let _ = writeln!(self.summary, "| {word} | `{place_}` | {what_} |");
         if self.workspace.is_some() {
             let text = what.replace('%', "%25");
             let mut at = String::new();
-            if !Path::new(&name).is_absolute() {
+            if !Path::new(name).is_absolute() {
                 let name = name.replace('%', "%25");
                 let name = name.replace(':', "%3A").replace(',', "%2C");
                 let _ = write!(at, "file={name},");
-                if let Some(line) = problem.line {
+                if let Some(line) = line {
                     let _ = write!(at, "line={line},");
                 }
             }
@@ -294,28 +343,39 @@ pub fn check(options: &Options, strict: bool) -> Result<bool> {
     let (mut errors, mut warnings, mut failed) = (0, 0, 0);
     for mut one in all {
         let asked = one.moveit.as_ref().unwrap_or(&one.file).clone();
-        let looked = use_moveit(&mut one).and_then(|()| problems(&one));
+        let looked = use_moveit(&mut one).and_then(|()| look(&one));
         let known = one.found.as_ref().map_or(&asked, |f| &f.srdf);
         looked_at.push(real_path(known));
         let name = report.name(one.found.as_ref().map_or(&asked, |f| &f.srdf));
         let _ = writeln!(report.summary, "\n### {}\n", name.replace('<', "&lt;"));
         let rows = "| | Where | What |\n|---|---|---|\n";
         match looked {
-            Ok((problems, never, parts)) => {
+            Ok(said) => {
+                let (problems, never) = (&said.problems, said.never);
                 let count = |severity| problems.iter().filter(|p| p.severity == severity).count();
                 let now = (count(Severity::Error), count(Severity::Warning));
-                if now != (0, 0) {
+                if now != (0, 0) || !said.trouble.is_empty() {
                     report.summary.push_str(rows);
                 }
-                for problem in &problems {
+                for problem in problems {
                     report.problem(problem);
                 }
-                let parts = match parts.is_empty() {
+                if !said.trouble.is_empty() {
+                    println!("MoveIt takes these, and they make trouble once the arm moves:");
+                }
+                for trouble in &said.trouble {
+                    report.trouble(trouble);
+                }
+                let parts = match said.parts.is_empty() {
                     true => "none".to_owned(),
-                    false => parts.join(", "),
+                    false => said.parts.join(", "),
+                };
+                let trouble = match said.trouble.len() {
+                    0 => String::new(),
+                    n => format!("trouble once it moves: {n}, "),
                 };
                 let what = format!(
-                    "errors: {}, warnings: {}, pairs of links called Never that were looked at: {never}, files of settings: {parts}",
+                    "errors: {}, warnings: {}, {trouble}pairs of links called Never that were looked at: {never}, files of settings: {parts}",
                     now.0, now.1
                 );
                 println!("{name}: {what}");

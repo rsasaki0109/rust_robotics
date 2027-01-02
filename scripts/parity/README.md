@@ -26,6 +26,7 @@ every result with the same code.
 | 2r. Driven by hand | same as 2a, with `nav2_bringup` | `teleop_bench.py CASE FOLDER [--driver nav2\|ours] [--seed N] [--without-map]`: somebody steers carelessly, with `AssistedTeleop` of Nav2 or `navigator_node` |
 | 2s. Places that cannot be reached | same as 2a, with `nav2_bringup` | `round_bench.py CASE waypoints\|poses\|checked FOLDER [--driver nav2\|ours] [--unreachable refuse\|skip\|try] [--seed N]`: round five rooms, one of which the robot cannot get into, with Nav2 or `navigator_node`; `checked`: with Nav2, asked beforehand by `round_check.py` |
 | 2t. Settings that make trouble | same as 2a, with `nav2_bringup` | `settings_bench.py SCENE FOLDER [--set NODE:PARAMETER=VALUE ...] [--tune RR_NAV] [--seed N]`: drives with Nav2 and some parameters changed, by hand or by `rr-nav --tune`. No more than two at a time on four cores, each with its own `ROS_DOMAIN_ID` |
+| 2u. The same for MoveIt | `/usr/bin/python3.12` with `moveit_py` | `arm_settings_bench.py make SCENE ROBOT GROUP TIP PROBLEMS.json`, then `run PROBLEMS.json ROBOT OUT [--set FILE:NAME=VALUE ...] [--tune RR_ARM]`: plans with MoveIt and some settings changed, and looks whether the motion goes through something. `ROBOT` is a folder with `robot.urdf`, `robot.srdf` and the YAML files |
 | 3. Score | anywhere | `cargo run --release -p rust_robotics --example parity_benchmark -- compare target/parity` |
 
 Run step 1 on the machine that will report timings; copy the directory if
