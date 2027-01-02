@@ -249,7 +249,7 @@ class Round:
         from nav2_msgs.action import ComputePathToPose
         from nav2_msgs.srv import GetCostmap
         from nav_msgs.msg import OccupancyGrid
-        from rcl_interfaces.srv import GetParameters
+        from rcl_interfaces.srv import GetParameters, ListParameters
         from rclpy.action import ActionClient
         from rclpy.qos import DurabilityPolicy, QoSProfile
 
@@ -257,7 +257,8 @@ class Round:
         self.planner = ActionClient(node, ComputePathToPose, "compute_path_to_pose")
         self.costs = node.create_client(GetCostmap, "global_costmap/get_costmap")
         self.settings = node.create_client(GetParameters, "global_costmap/global_costmap/get_parameters")
-        self.map = None
+        self.names = node.create_client(ListParameters, "global_costmap/global_costmap/list_parameters")
+        self.map = self.ground = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         node.create_subscription(OccupancyGrid, "map", lambda m: setattr(self, "map", m), latched)
 
@@ -312,19 +313,16 @@ class Round:
         p.pose.orientation.z, p.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         return p
 
-    def grounds(self):
-        """By the map, and with all that Nav2 knows at present, if it tells."""
-        from nav2_msgs.srv import GetCostmap
-        from rcl_interfaces.srv import GetParameters
+    def by_map(self):
+        """Where Nav2's robot fits on its map, and whether Nav2 has told how large it is."""
+        from rcl_interfaces.srv import GetParameters, ListParameters
 
-        if not self.wait(lambda: self.map is not None, 3.0):
-            return None, None
         names = ["robot_radius", "footprint", "static_layer.lethal_cost_threshold"]
-        found = {}
-        for name in names:
-            # One that is not declared makes an answer to all of them empty.
-            answer = self.call(self.settings, GetParameters.Request(names=[name]))
-            found[name] = answer.values[0] if answer and answer.values else None
+        # To ask for one that is not declared leaves a warning in Nav2's log, and no answer about the others.
+        there = self.call(self.names, ListParameters.Request(prefixes=names, depth=0))
+        asked = [n for n in names if there and n in there.result.names]
+        answer = self.call(self.settings, GetParameters.Request(names=asked)) if asked else None
+        found = dict.fromkeys(names) | dict(zip(asked, answer.values if answer else []))
         radius = found["robot_radius"].double_value if found["robot_radius"] else 0.0
         radius = inscribed(found["footprint"].string_value if found["footprint"] else "", radius or 0.1)
         threshold = found["static_layer.lethal_cost_threshold"]
@@ -332,11 +330,25 @@ class Round:
         info = self.map.info
         cells = np.array(self.map.data, np.int16).reshape(info.height, info.width)
         known = Ground(cells >= threshold, info.resolution, (info.origin.position.x, info.origin.position.y), radius)
+        return known, bool(found["robot_radius"])
+
+    def grounds(self):
+        """By the map, and with all that Nav2 knows at present, if it tells."""
+        from nav2_msgs.srv import GetCostmap
+
+        if not self.wait(lambda: self.map is not None, 3.0):
+            return None, None
+        if self.ground is None or self.ground[0] is not self.map:
+            known, sure = self.by_map()
+            # Nav2 may not have told its size yet.
+            self.ground = (self.map, known) if sure else None
+        else:
+            known = self.ground[1]
         now = self.call(self.costs, GetCostmap.Request())
         if now is not None and len(now.map.data):
             m = now.map.metadata
             cells = np.array(now.map.data, np.uint8).reshape(m.size_y, m.size_x)
-            now = Ground(cells == 254, m.resolution, (m.origin.position.x, m.origin.position.y), radius)
+            now = Ground(cells == 254, m.resolution, (m.origin.position.x, m.origin.position.y), known.radius)
         else:
             now = None
         return known, now

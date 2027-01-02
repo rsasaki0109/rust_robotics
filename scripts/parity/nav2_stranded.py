@@ -46,6 +46,7 @@ import numpy as np
 
 SPEED_STEP, YAW_STEP = 0.125, 0.16  # largest change in one step of the base
 DT = 0.05
+WATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../ros2_nodes/launch/why_stopped.py")
 
 
 def write_map(folder, spec, case):
@@ -210,7 +211,7 @@ def outline_distance(corners, points):
     return np.where(inside, -away, away)
 
 
-def run_case(root, index, inflate=False, careful=False):
+def run_case(root, index, inflate=False, careful=False, watch=False):
     import rclpy
     from geometry_msgs.msg import PoseStamped, TransformStamped, Twist
     from nav2_msgs.action import NavigateToPose
@@ -371,6 +372,7 @@ def run_case(root, index, inflate=False, careful=False):
             return f.read()
 
     outcome, solved = "not started", False
+    watcher, watch_file = None, os.path.join(folder, "watch.jsonl")
     begin = 0
     try:
         start([*ros2, "run", "nav2_map_server", "map_server", "--ros-args", "-p", "yaml_filename:=" + map_file])
@@ -399,7 +401,9 @@ def run_case(root, index, inflate=False, careful=False):
         up = lambda: said().count("Managed nodes are active") > before_nav2
         if not spin_until(up, 60):
             raise RuntimeError("Nav2 did not come up, see " + log_file)
-        spin_until(lambda: False, 2)
+        if watch:
+            watcher = subprocess.Popen([sys.executable, WATCH, "--json"], stdout=open(watch_file, "wb"), stderr=subprocess.STDOUT)
+        spin_until(lambda: False, 4 if watch else 2)
         action = ActionClient(node, NavigateToPose, "navigate_to_pose")
         action.wait_for_server(timeout_sec=10)
         goal = PoseStamped()
@@ -426,7 +430,13 @@ def run_case(root, index, inflate=False, careful=False):
             else:
                 outcome = "no result in time"
         took = time.time() - goal_time[0]
+        if watch:
+            # It looks once more at the end.
+            spin_until(lambda: False, 5)
     finally:
+        if watcher:
+            watcher.send_signal(signal.SIGINT)
+            _, _, used = os.wait4(watcher.pid, 0)
         for sig, patience in ((signal.SIGINT, 5), (signal.SIGTERM, 2), (signal.SIGKILL, 1)):
             for p in running:
                 try:
@@ -455,6 +465,15 @@ def run_case(root, index, inflate=False, careful=False):
         answer["hits"] = [h for h in hits if h["time"] <= took]
     if "filter" in case or corners:
         answer["track"] = [[round(v, 3) for v in t] for t in track if t[0] <= took]
+    if watch:
+        with open(watch_file, errors="replace") as f:
+            lines = f.read().splitlines()
+        answer["watch"] = [json.loads(line) for line in lines if line[:1] == "{"]
+        answer["watch_errors"] = [line for line in lines if line[:1] != "{"]
+        answer["watch_cpu"] = (used.ru_utime + used.ru_stime) / (took + 9)
+        answer["pose"] = pose
+        print("\n".join(f"#{index}   {w['seconds']} {w['kind']}: {w['what']} {w['fixes']}" for w in answer["watch"]))
+        print("\n".join(answer["watch_errors"][-12:]))
     with open(os.path.join(root, f"nav2_{'inflated_' * inflate}{'careful_' * careful}{index}.json"), "w") as f:
         json.dump(answer, f)
     print(f"#{index} {' + '.join(f['kind'] for f in case.get('both', [case]))}: {outcome}", flush=True)
@@ -471,12 +490,13 @@ def main():
     parser.add_argument("--long", action="store_true", help="the drives of robots that are not round")
     parser.add_argument("--long-people", action="store_true", help="such robots among people")
     parser.add_argument("--careful", action="store_true", help="and Nav2 set up for them")
+    parser.add_argument("--watch", action="store_true", help="with why_stopped.py next to Nav2")
     parser.add_argument("--only", help="ids of the drives to do, with commas; keeps the other answers")
     args = parser.parse_args()
     kind = "long_people" if args.long_people else "long" if args.long else "zones" if args.zones else "double_stranded" if args.double else "stranded"
     root = os.path.join(os.path.abspath(args.dir), kind)
     if args.case is not None:
-        return run_case(root, args.case, args.inflate, args.careful)
+        return run_case(root, args.case, args.inflate, args.careful, args.watch)
     with open(os.path.join(root, "problems.json")) as f:
         left = [p["id"] for p in json.load(f)["problems"]]
     name = "nav2_inflated" if args.inflate else "nav2_careful" if args.careful else "nav2"
@@ -495,7 +515,8 @@ def main():
                 busy[domain] = subprocess.Popen(
                     [sys.executable, os.path.abspath(__file__), args.dir, "--case", str(left.pop(0))]
                     + ["--double"] * args.double + ["--zones"] * args.zones + ["--inflate"] * args.inflate
-                    + ["--long"] * args.long + ["--long-people"] * args.long_people + ["--careful"] * args.careful,
+                    + ["--long"] * args.long + ["--long-people"] * args.long_people + ["--careful"] * args.careful
+                    + ["--watch"] * args.watch,
                     env={**os.environ, "ROS_DOMAIN_ID": str(domain)})
         time.sleep(0.5)
     results = [json.load(open(p)) for p in answers.values() if os.path.exists(p)]
