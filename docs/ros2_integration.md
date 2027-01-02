@@ -348,6 +348,35 @@ How well it does next to AMCL and SLAM Toolbox is [measured here](nav2_parity.md
 [`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room, carries
 the robot off and mends a map that is wrong, in three minutes; CI does so too. **Not tried on a real robot**, only on records of three.
 
+### Which places can be reached, before the robot sets off
+
+For those who keep Nav2: its waypoint follower says at the end of the round which places it has missed, and not why.
+[`round_check.py`](../ros2_nodes/launch/round_check.py) asks Nav2's planner for all ways first. Nothing to build or to set:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 ros2_nodes/launch/round_check.py 2.5,6.5 2.5,1.5 7.5,1.5 13,1.5     # only looks; x,y or x,y,heading, or a file
+python3 ros2_nodes/launch/round_check.py places.yaml --go                   # then drives to those that can be reached
+python3 ros2_nodes/launch/round_check.py places.yaml --go-if-all            # or only if that is all
+```
+
+```text
+place 1 of 4 can be reached
+place 2 of 4 can be reached
+place 3 of 4 cannot be reached: the way is closed by something on the map at (4.98, 1.48); the nearest place that can be: (7.48, 3.28)
+place 4 of 4 can be reached
+```
+
+- **Why** comes from Nav2's own map, costmap and size of the robot: off the map, inside something, too close to it, a way that is
+  too narrow (how wide, and what the robot needs), or closed, and where.
+- **Shut for now:** if only something that is not on the map is in the way, it says so and goes there all the same.
+  A keep-out zone of Nav2 is not on the map either, so it is taken for that.
+- **In your own program**, three lines: the beginning of the file shows them, for `nav2_simple_commander`.
+- **In an errand:** `routine.py errand.yaml --look-ahead` goes straight on to the next way of a step if nothing leads to its place.
+- It tells what Nav2's planner says. A way that the controller cannot drive is found out only on the way.
+
+[Measured with Nav2](nav2_parity.md#with-nav2-as-it-is) in five rooms.
+
 ### Errands that go on by themselves
 
 For those who keep Nav2 and MoveIt: [`routine.py`](../ros2_nodes/launch/routine.py) does several steps one after the other, and

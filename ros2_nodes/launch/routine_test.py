@@ -7,7 +7,7 @@
 Before that, without ROS: the rules are the same as those of `rust_robotics_core::routine`,
 and mistakes in files are found. Then routine_example.yaml, each time in a ROS domain of its
 own: with nothing wrong, with a Nav2 that takes no goals yet, an empty shelf, a way that is
-shut, a box that falls off, a load that is said late, no box anywhere, no server for the box,
+shut, also if that is looked up before it begins, a box that falls off, a load that is said late, no box anywhere, no server for the box,
 and told to stop on the way. At last routine_arm_example.yaml with a made-up MoveIt: with nothing
 wrong, a box that is moved, that slips, that falls, a place that is taken, and a state that the
 SRDF does not have.
@@ -36,6 +36,7 @@ CASES = {
     "early": ("shelf, box, bring", 0, ""),
     "empty": ("shelf, box, other, box, bring", 0, ""),
     "shut": ("shelf, other, box, bring", 0, "no valid path"),
+    "ahead": ("other, box, bring", 0, "go to the shelf: cannot be reached: Nav2 says: no valid path (208)"),
     "falls": ("shelf, box, bring, shelf, box, bring", 0, ""),
     "late": ("shelf, box, bring", 0, ""),
     "nowhere": ("shelf, box, other, box, shelf, box, other, box", 1, "no box here"),
@@ -167,7 +168,7 @@ def world(case, folder):
     """The robot goes straight to where the made-up Nav2 is told to."""
     import rclpy
     from geometry_msgs.msg import TransformStamped
-    from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.action import ComputePathToPose, NavigateToPose
     from rclpy.action import ActionServer, CancelResponse, GoalResponse
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
@@ -193,8 +194,19 @@ def world(case, folder):
         spot.transform.rotation.z = spot.transform.rotation.w = math.sqrt(0.5)
         tf.sendTransform([t, spot])
 
+    def plan(handle):
+        goal, result = handle.request.goal, ComputePathToPose.Result()
+        if goal.pose.position.y > 4:
+            handle.abort()
+            result.error_code = 208
+            return result
+        handle.succeed()
+        result.path.poses = [goal]
+        return result
+
     def drive(handle):
         goal, turn = handle.request.pose.pose.position, handle.request.pose.pose.orientation
+        assert case != "ahead" or goal.y < 4, "it drives to where nothing leads"
         if case == "frame" and goal.x > 4:
             state["heading"] = 2 * math.atan2(turn.z, turn.w)
         while (left := math.dist(at, (goal.x, goal.y))) > 0.05:
@@ -231,6 +243,8 @@ def world(case, folder):
                           goal_callback=lambda _: GoalResponse.REJECT if case == "early" and
                           time.monotonic() < state["born"] + 5.0 else GoalResponse.ACCEPT,
                           cancel_callback=lambda _: CancelResponse.ACCEPT)
+    if case == "ahead":
+        planner = ActionServer(node, ComputePathToPose, "compute_path_to_pose", plan, callback_group=group)
     if case != "no server":
         node.create_service(Trigger, "/take", take, callback_group=group)
     executor = MultiThreadedExecutor(4)
@@ -260,7 +274,7 @@ def world(case, folder):
             f.write(text)
     began = time.monotonic()
     with open(os.path.join(folder, "said.txt"), "w+") as said:
-        run = subprocess.Popen([sys.executable, SCRIPT, path], stdout=said, stderr=subprocess.STDOUT)
+        run = subprocess.Popen([sys.executable, SCRIPT, path, *["--look-ahead"] * (case == "ahead")], stdout=said, stderr=subprocess.STDOUT)
         told = False
         while run.poll() is None and time.monotonic() - began < 90:
             executor.spin_once(timeout_sec=0.05)
@@ -289,6 +303,8 @@ def world(case, folder):
             executor.spin_once(timeout_sec=0.05)
         assert state["cancelled"] == 1, "the robot still drives"
     server.destroy()
+    if case == "ahead":
+        planner.destroy()
     # Threads of the executor are left alone.
     sys.stdout.flush()
     os._exit(0)

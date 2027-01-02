@@ -159,6 +159,11 @@ jobs:
         source /opt/ros/jazzy/setup.bash
         ROS_DOMAIN_ID=70 timeout 5m python3 ros2_nodes/launch/routine_test.py
 
+    - name: Let round_check.py ask for ways before the robot sets off
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        ROS_DOMAIN_ID=40 timeout 5m python3 ros2_nodes/launch/round_check_test.py
+
     - name: Let robot_check.py look over records of robots
       run: |
         source /opt/ros/jazzy/setup.bash

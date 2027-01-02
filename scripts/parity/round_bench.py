@@ -4,7 +4,8 @@
     source /opt/ros/jazzy/setup.bash          # with nav2_bringup
     python3 scripts/parity/round_bench.py CASE ACTION FOLDER [--driver nav2|ours] [--unreachable refuse|skip|try]
 
-ACTION is `waypoints` (FollowWaypoints) or `poses` (NavigateThroughPoses). The third of five places
+ACTION is `waypoints` (FollowWaypoints), `poses` (NavigateThroughPoses) or `checked`, which is
+`round_check.py --go`: it asks for all ways first, and then uses FollowWaypoints. The third of five places
 is, by CASE,
   none   like the others
   room   in a room without a door, by the map
@@ -32,6 +33,7 @@ import time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CHECK = os.path.join(REPO, "ros2_nodes/launch/round_check.py")
 OURS = os.path.join(REPO, "ros2_nodes/navigator_node/target/release/navigator_node")
 RES, WIDTH, HEIGHT = 0.05, 320, 160  # 16 m x 8 m
 RADIUS, DT, BEAMS, RANGE = 0.22, 0.05, 360, 10.0
@@ -213,6 +215,24 @@ def run(case, action, folder, driver, unreachable, seed, most):
             return all(a and a.done() and a.result().current_state.label == "active" for a in answers)
 
         assert go_on(90.0, ready), "not ready"
+        if action == "checked":
+            go_on(5.0)
+            way, touched, t0 = 0.0, 0, steps
+            lines = [f"{p[0]},{p[1]}" for p in places]
+            with open(os.path.join(folder, "check.txt"), "w") as f:
+                check = subprocess.Popen([sys.executable, "-u", CHECK, *lines, "--go"], stdout=f, stderr=f)
+            try:
+                text = lambda: open(os.path.join(folder, "check.txt")).read()
+                known = go_on(60.0, lambda: "place 5 of 5" in text())
+                told_at = now()
+                ended = go_on(most, lambda: check.poll() is not None)
+                third = [l for l in text().splitlines() if l.startswith("place 3 of 5")]
+                result.update({"ended": check.poll(), "time": now(), "said": told_at if known else None,
+                               "way": round(way, 1), "came": came, "touched": touched, "why": third})
+            finally:
+                if check.poll() is None:
+                    check.terminate()
+            return
         kind, name = ((FollowWaypoints, "follow_waypoints") if action == "waypoints" else
                       (NavigateThroughPoses, "navigate_through_poses"))
         client = ActionClient(node, kind, name)
@@ -242,13 +262,16 @@ def run(case, action, folder, driver, unreachable, seed, most):
             except ProcessLookupError:
                 break
             time.sleep(3 if sig == signal.SIGINT else 0)
-    print(json.dumps(result), flush=True)
+        print(json.dumps(result), flush=True)
+        if sys.exc_info()[0] is None:
+            # As in nav2_programs.py: rclpy does not always find its end.
+            os._exit(0)
 
 
 if __name__ == "__main__":
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("case", choices=["none", "room", "wall", "off", "shut", "opens"])
-    a.add_argument("action", choices=["waypoints", "poses"])
+    a.add_argument("action", choices=["waypoints", "poses", "checked"])
     a.add_argument("folder")
     a.add_argument("--driver", choices=["nav2", "ours"], default="nav2")
     a.add_argument("--unreachable", choices=["refuse", "skip", "try"], default="")
@@ -256,5 +279,3 @@ if __name__ == "__main__":
     a.add_argument("--most", type=float, default=300.0, help="seconds to wait for the end")
     a = a.parse_args()
     run(a.case, a.action, os.path.abspath(a.folder), a.driver, a.unreachable, a.seed, a.most)
-    # As in nav2_programs.py: rclpy does not always find its end.
-    os._exit(0)
