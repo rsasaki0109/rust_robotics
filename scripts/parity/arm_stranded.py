@@ -44,7 +44,8 @@ TOLD = {
     "stopped on the way": ["(?i)controller|did not follow|cancel|goal.*abort"],
     "put into the way": ["{thing}"],
     "straight into a thing": ["{thing}"],
-    "straight out of reach": ["(?i)reach|at the limit"],
+    # On the way out a joint may have to turn round before the end of the reach.
+    "straight out of reach": ["(?i)reach|at the limit|at once"],
     "no joint states": ["(?i)joint.?states?|state of the robot|robot state"],
     "nothing": [],
     # While the watcher looks why there is no way, somebody asks for another motion. How long does that take?
@@ -326,7 +327,10 @@ def run(args):
             return future.result().result.error_code.val if future.done() else "no answer"
 
         def one(self, kind):
+            began = time.time()
             for _ in range(150):
+                if time.time() > began + 60.0:
+                    return {"kind": kind, "case": {"failed": "could not be made"}, "code": None, "moved": False, "moveit": "", "watch": ""}
                 try:
                     made = self.make(kind)
                 except RuntimeError:
@@ -345,6 +349,9 @@ def run(args):
             if kind == "closed in" and code == 1:
                 undo()
                 return {"kind": kind, "case": {"failed": "there was a way"}, "code": code, "moved": True, "moveit": "", "watch": ""}
+            if kind in ("stopped on the way", "put into the way") and not any("Starting trajectory execution" in m for _, _, m in self.log):
+                undo()
+                return {"kind": kind, "case": {"failed": "it never moved"}, "code": code, "moved": False, "moveit": "", "watch": ""}
             # It may look round for a while.
             most = 2.0 if kind in ("nothing", "cutting in") else 25.0
             while not args.quiet and time.time() < ended + most and not self.heard:
@@ -365,6 +372,10 @@ def run(args):
             thing = f"{chance.choice(('box', 'tray', 'lamp', 'crate'))}_{number}"
             clear = lambda *all: (lambda: self.things([(n, None, None) for n in all], CollisionObject.REMOVE))
             to = self.random_q()
+            if kind in ("closed in", "cutting in", "straight into a thing") and chance.random() < 0.1:
+                # Where it stands may be no place for this.
+                self.send(self.goal(self.to_joints(to)))
+                return None
             if kind == "nothing":
                 # Joints, a pose, a pose with the tool kept as it is, and a straight line.
                 how = chance.choice(("joints", "pose", "kept", "straight"))

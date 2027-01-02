@@ -13,7 +13,9 @@ stops asking as soon as somebody else wants something from MoveIt. Nothing has t
 messages of MoveIt are all it takes. What it says also goes out on /why_failed (std_msgs/String).
 
 What it advises with a number was tried with MoveIt itself, unless it says otherwise. It works with everything that plans
-by move_group, such as MoveGroupInterface, RViz and routine.py. Made for MoveIt 2.12 (ROS 2 Jazzy).
+by move_group, such as MoveGroupInterface, RViz and routine.py. Programs that plan by themselves, such as those with moveit_py
+or the Task Constructor, are left out, as the latter fails at many things on its way to a good plan; --all takes them in, as
+far as move_group knows the same things in the world. Made for MoveIt 2.12 (ROS 2 Jazzy).
 """
 
 import argparse
@@ -25,6 +27,7 @@ import re
 import sys
 import time
 import uuid
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 OK, NOT_YET = 1, 99999
@@ -239,6 +242,24 @@ class Why:
             return self.through(request, trajectory)
         return self.no_way(request, start)
 
+    def beyond(self, request):
+        """A goal beyond the limits of the joints: all goals for joints have to be so."""
+        found = []
+        for goal in request.goal_constraints:
+            asked = {j.joint_name: j.position for j in goal.joint_constraints}
+            out = [j for j in asked if self.model.beyond(j, asked[j])]
+            if not out:
+                return None
+            small = {j: math.radians(v) if self.model.turning.get(j) else v for j, v in asked.items()}
+            degrees = max(abs(asked[j]) for j in out) > 7.0 and not any(self.model.beyond(j, v) for j, v in small.items())
+            limits = self.model.limits
+            said = [f"{j} at {self.model.value(j, asked[j])}, allowed {limits[j][0]:.3f} to {limits[j][1]:.3f}" for j in out[:4]]
+            what = (f"The goal is beyond the limits of {'a joint' if len(out) == 1 else 'some joints'}: " + "; ".join(said)
+                    + ". MoveIt puts the limits in their place, and goes there if it can.")
+            found.append(Reason("goal_limit", what, *(["the numbers look like degrees: give radians"] if degrees else
+                                [f"set {j} to {min(max(asked[j], limits[j][0]), limits[j][1]):.3f}" for j in out[:3]])))
+        return found[0] if found else None
+
     def names(self, request):
         """Groups, links, joints and frames that do not exist."""
         model, found = self.model, []
@@ -270,13 +291,7 @@ class Why:
         joints = [j for j in state if j in model.limits and (asked is None or j in asked)]
         out = [j for j in joints if model.beyond(j, state[j])]
         if out:
-            small = {j: math.radians(state[j]) for j in state if model.turning.get(j)}
-            fixes = []
-            fits = asked and all(not model.beyond(j, small[j]) for j in asked if j in small)
-            if fits and max(abs(state[j]) for j in asked) > 7.0 and not self.ask.contacts(group, {**state, **{j: small[j] for j in asked if j in small}}):
-                fixes.append("the numbers look like degrees: with radians it is a good state")
-            else:
-                fixes += [f"set {j} to {min(max(state[j], model.limits[j][0]), model.limits[j][1]):.3f}" for j in out[:3]]
+            fixes = [f"set {j} to {min(max(state[j], model.limits[j][0]), model.limits[j][1]):.3f}" for j in out[:3]]
             said = [f"{j} at {model.value(j, state[j])}, allowed {model.limits[j][0]:.3f} to {model.limits[j][1]:.3f}" for j in out[:4]]
             return [Reason(f"{which}_limit", f"The {which} is beyond the limits of {'a joint' if len(out) == 1 else 'some joints'}: " + "; ".join(said) + ".", *fixes)]
         touching = self.ask.contacts(group, state)
@@ -385,6 +400,9 @@ class Why:
         """Reasons why it cannot be reached, and states that are fine."""
         group = request.group_name
         if goal.joint_constraints:
+            beyond = self.beyond(SimpleNamespace(goal_constraints=[goal]))
+            if beyond:
+                return [beyond], []
             asked = {j.joint_name: j.position for j in goal.joint_constraints}
             state = {**start, **asked}
             found = self.state("goal", group, state, set(asked)) + self.keeps("goal", request, state)
@@ -712,6 +730,7 @@ class Ears:
         self.prefix = args.namespace.rstrip("/") + "/" if args.namespace else ""
         self.ask, self.why = Asks(node, self.prefix), None
         self.joints, self.came, self.stamp = {}, None, None
+        self.asked = None  # not looked at yet
         self.request, self.failed, self.last, self.began = None, None, 0.0, time.monotonic()
         self.log, self.todo, self.said, self.wayline, self.asked_line = [], [], set(), None, 0.0
         self.behind, self.Feedback = {}, FollowJointTrajectory.Impl.FeedbackMessage
@@ -747,7 +766,7 @@ class Ears:
         self.last, self.ask.stopped = time.monotonic(), True
         code = m.response.error_code.val
         if not m.pipeline_stage:
-            self.request, self.failed = m.request, None
+            self.request, self.failed, self.asked = m.request, None, m.request
         elif code not in (OK, NOT_YET):
             self.failed = (self.request or m.request, code, m.pipeline_stage, m.response.trajectory.joint_trajectory, dict(self.joints))
 
@@ -785,7 +804,8 @@ class Ears:
     ]
 
     def on_log(self, m):
-        if "move_group" not in m.name and "moveit" not in m.name and "controller" not in m.name:
+        mine = "move_group" in m.name.split(".")
+        if not mine and "controller" not in m.name and not (self.args.all and "moveit" in m.name):
             return
         now = time.monotonic()
         self.log.append((now, m.level, m.name, m.msg))
@@ -838,7 +858,7 @@ class Ears:
         from std_msgs.msg import String
 
         # Of these one thing at a time is enough.
-        key = reason and (reason.kind if reason.kind in ("joints", "controller", "line", "changed") else reason.what)
+        key = reason and (reason.kind if reason.kind in ("joints", "controller", "line", "changed", "goal_limit") else reason.what)
         if reason is None or key in self.said:
             return
         self.said.add(key)
@@ -856,6 +876,11 @@ class Ears:
             self.next_graph = now + 2.0
             self.graph()
             self.model()
+        if self.asked:
+            request, self.asked = self.asked, None
+            why = self.model()
+            # MoveIt may do this, and call it a success.
+            self.tell(why and why.beyond(request))
         if self.todo and now > self.todo[0][0] + 0.4:
             todo, self.todo = self.todo, []
             kinds = {}
@@ -865,6 +890,9 @@ class Ears:
                 self.tell(self.logged(kind, words, set(kinds)))
         if self.failed and now > self.last + QUIET:
             (request, code, stage, way, joints), self.failed = self.failed, None
+            if not self.args.all and not any(t > self.last - 2.0 and "move_group" in name.split(".") and re.search(r"(?i)plann.*failed|failed.*plann", text)
+                                             for t, _, name, text in self.log):
+                return  # another program, which may be trying out many things
             why = self.model()
             if not why:
                 return self.tell(Reason("unknown", f"MoveIt gave up at {stage}, and move_group does not say what robot it has."))
@@ -1057,13 +1085,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--namespace", default="", help="that move_group is in, if it is in one")
     parser.add_argument("--no-plans", action="store_true", help="only ask for postures and contacts, and for no plans")
+    parser.add_argument("--all", action="store_true", help="also explain what other programs than move_group could not plan")
     parser.add_argument("--json", action="store_true", help="a line of JSON for each thing")
     args, ros = parser.parse_known_args()
     import signal
 
     try:
-        import moveit_msgs.msg  # noqa: F401
         import rclpy
+        from moveit_msgs.msg import PipelineState  # noqa: F401
         from rclpy.signals import SignalHandlerOptions
     except ImportError as e:
         print(f"{e}: source ROS 2 first, such as `source /opt/ros/jazzy/setup.bash`", file=sys.stderr)

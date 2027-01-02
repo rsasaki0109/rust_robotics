@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached (`NAVIGATOR_UNREACHABLE`). `scripts/parity/round_bench.py` compares it with Nav2.
 - `why_stopped.py`, for those who keep Nav2: runs next to it, sends the robot nothing, and says why it does not get on while that
   is happening: scans, clocks, pose, map, base, goal, way, collision monitor, and a controller that sticks where the path turns back. Nothing to build.
+- `why_failed.py`, for those who keep MoveIt: runs next to it, moves nothing, and says why a motion could not be planned or done: names,
+  limits, contacts, reach, units, constraints, what is in the way, straight paths, controllers. Also of goals that MoveIt calls reached
+  and that are not. Nothing to build. `scripts/parity/arm_stranded.py` compares it with what MoveIt says.
 - `round_check.py`, for those who keep Nav2: asks its planner for the ways to all places before the robot sets off, and says which
   cannot be reached and why. Nothing to build; also for programs with `nav2_simple_commander`, and `routine.py --look-ahead`.
 - `Navigator::without_map`: somebody can steer, and the robot can back up, turn and go straight, by odometry and laser alone.

@@ -386,6 +386,47 @@ The seconds count from when the robot was sent off. It looks at what all else re
 
 [Measured with Nav2](nav2_parity.md#next-to-nav2-as-it-is) on drives with a known fault each. Not tried on a real robot.
 
+### Why the arm does not move, under MoveIt
+
+For those who keep MoveIt: a goal in the table, one too far away and one in millimetres all end with the same sentence, and some mistakes end
+with "success". [`why_failed.py`](../ros2_nodes/launch/why_failed.py) runs next to it and says what it was. Nothing to build or to set:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 ros2_nodes/launch/why_failed.py             # until Ctrl-C; silent as long as all goes well; --json for programs
+```
+
+```text
+   13.5 s  The goal is out of reach: tool0 is to go to (-380.623, -450.997, 461.046) m in world. That looks like millimetres, and MoveIt counts in metres.
+             - with (-0.381, -0.451, 0.461) it can be reached
+   16.8 s  The goal cannot be reached without touching something. In all 6 postures found there is contact: lamp_279 with wrist_1_link, wrist_2_link and wrist_3_link.
+             - move the goal by 15 cm along -x of world: there is a posture without contact
+             - if the arm is meant to touch lamp_279, allow the contact in the planning scene; if it is not there any more, take it out
+   34.8 s  Start and goal are good, and MoveIt found no way between them in 3 s. wall_1 is in the way.
+             - take away wall_1 or move it: then there is a way
+```
+
+| | It says |
+|---|---|
+| Names | a group, link, joint or frame that does not exist, and the one that may be meant |
+| Start | joints beyond their limits, what it touches, joint states that are missing, have stopped or carry another clock |
+| Goal | joints beyond their limits or in degrees, what it touches, out of reach and by how much, millimetres, an orientation that the arm cannot have there |
+| Way | the start or goal breaks the constraints on the way; what is in the way; only the constraints, or only the time, are too tight; the planner stepped through something |
+| Straight paths | where they end, and whether by contact, a limit, the reach, or a joint that would have to turn round at once |
+| Driving | a controller that is off, missing, switched off on the way, too slow or not following; the arm was moved after planning; something came into the way |
+
+- **The arm gets no command from it.** It listens to `/pipeline_state` and to the log, and asks `move_group` for postures, contacts
+  and, to find what is in the way, for plans without one thing or another. These are never driven; RViz may show them (`--no-plans` leaves them out).
+  As soon as somebody else wants a motion it stops asking. What it says also goes out on `/why_failed` (`std_msgs/String`).
+- **Success that is none.** Of a goal for a link that does not exist MoveIt says that it is reached already. Of joints in degrees it may
+  take the nearest limits and **drive there**. Both are told although MoveIt sees no failure, but not prevented.
+- **It needs** the `move_group` of Jazzy or Kilted. In Humble MoveIt does not publish what it is asked for, so that only the reasons in the log are left;
+  this was read in its source and not tried.
+- Programs that plan by themselves, such as those with `moveit_py` or the Task Constructor, are left out, as the latter tries many things that
+  fail on its way to a good plan. `--all` takes them in, as far as `move_group` knows the same things in the world.
+
+[Measured with MoveIt](moveit_parity.md#next-to-moveit-as-it-is) on motions with a known fault each. Not tried on a real robot.
+
 ### Which places can be reached, before the robot sets off
 
 For those who keep Nav2: its waypoint follower says at the end of the round which places it has missed, and not why.

@@ -132,7 +132,7 @@ def judgement():
     look(pose(0.5, 0.4, 1, frame="bse"), "frame", "the frame 'bse'", "'base'")
     look(joints(1, 1), "joints", "elbow", now={"shoulder": 0.0})
     look(joints(1, 1), "start_limit", "shoulder at 3.200 rad", "set shoulder to 3.000", now={"shoulder": 3.2, "elbow": 0.0})
-    look(joints(40, -60), "goal_limit", "degrees: with radians it is a good state")
+    look(joints(40, -60), "goal_limit", "degrees: give radians", "MoveIt puts the limits in their place")
     said, _ = look(joints(3.5, 1), "goal_limit", "set shoulder to 3.000")
     assert "degrees" not in said, said
     look(joints(1, 1), "start_contact", "cup with lower", "first move the arm away by hand", "allow the contact", ask=Two(cup=(0.8, 0.2, 0.05)))
@@ -239,7 +239,7 @@ class MoveIt:
         a.pose_stamped = [p]
         return a
 
-    def plans(self, goal, stage=None, code=OK):
+    def plans(self, goal, stage=None, code=OK, who="move_group"):
         """What one request looks like from outside."""
         from moveit_msgs.msg import PipelineState
 
@@ -249,6 +249,8 @@ class MoveIt:
             m = PipelineState(request=request, pipeline_stage=name)
             m.response.error_code.val = value
             self.stage.publish(m)
+        if stage and who == "move_group":
+            self.node.get_logger().error(f"Planner '{stage}' failed with error code {code}")
 
     def hear(self, seconds, until=None):
         import rclpy
@@ -287,12 +289,16 @@ def next_to_it():
         told("The goal touches something: cup with lower", lambda: it.plans(joints(1.57, 0), "OMPL", -27))
         told("out of reach", lambda: it.plans(pose(1.5, 0, 0), "OMPL", -27))
 
+        # MoveIt may drive to the limits, and say that all went well.
+        told("the numbers look like degrees", lambda: it.plans(joints(40, -60)))
+
         def twice():
             it.plans(joints(1.57, 0), "OMPL", -27)
             it.plans(joints(1, 1))
 
         silent(twice)
-        print("ok    a goal that touches something, one out of reach, and silence when all goes well or at the second attempt")
+        silent(lambda: it.plans(joints(1.57, 0), "OMPL", -27, who="task"))
+        print("ok    a goal that touches something, one out of reach, and silence when all goes well, at the second attempt, or if somebody else plans")
         log = it.node.get_logger()
         told("no link 'tol'", lambda: log.error("Link 'tol' not found in model 'two'"))
         told("it may be meant to be 'tool'", lambda: (log.info("Received request"), log.error("Link 'tol' not found in model 'two'")))
@@ -321,7 +327,7 @@ def next_to_it():
         it.node.destroy_node()
         rclpy.try_shutdown()
     kinds = [json.loads(line)["kind"] for line in lines]
-    assert watch.returncode == 0 and kinds[:2] == ["goal_contact", "reach"] and kinds[-1] == "joints", (watch.returncode, kinds)
+    assert watch.returncode == 0 and kinds[:3] == ["goal_contact", "reach", "goal_limit"] and kinds[-1] == "joints", (watch.returncode, kinds)
     print("ok    lines of JSON")
 
 
