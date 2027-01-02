@@ -878,6 +878,45 @@ seed not used before, 120 s at most:
   What is worse now: someone who already stood still when the robot came and leaves after 6 to 10 s was waited for, and is
   not any more. A longer `Wait` gives more time.
 
+### Next to Nav2 as it is
+
+[`why_stopped.py`](ros2_integration.md#why-the-robot-does-not-get-on-under-nav2) listens to a Nav2 that is left as it is. The same kinds of drives
+as above, of a seed that was not used while it was made, four each; both answers are from the same drive:
+
+| What is wrong | Nav2 told | `why_stopped.py` told | after |
+|---|---|---|---|
+| Goal inside furniture on the map | 0 | 4 | 0.0 to 0.2 s |
+| Goal under a box not on the map | 0, and 2 "arrived" beside it | 4 | 18 to 21 s, once it is there |
+| Door too narrow | 0 | 4 | 0.1 to 0.2 s |
+| Box not on the map in the only door | 0 | 4 | 1.4 to 3.4 s |
+| Scans stop (3 s after the start) | 4 | 4 | 4.5 to 4.7 s |
+| Scans carry another clock | 4 | 4 | 0.0 to 0.2 s |
+| Laser mounted the wrong way | 0, and 1 arrived | 4, with the right angle | 1.6 to 1.8 s |
+| Robot not where it is said to be | 0 | 4, with the right place | 1.6 to 1.7 s |
+| Base does not move | 4 | 4 | 2.3 to 2.9 s |
+| Base turns the wrong way | 0 | 4 | 3.3 to 14.8 s |
+| **All 40** | **12** | **40** | |
+| Nothing wrong | 4 arrived | nothing said | |
+
+- **No other reason was named** in these 44 drives.
+- **It costs** 7 to 12 % of one processor.
+- **Nav2 did not get ready** in a few starts; those were repeated, as were some that we had spoiled by running two at once.
+- The maps are small, the robot is made up, and the faults come from our list. Localizers that stop, servers that end and a holding
+  collision monitor were only tried with a made-up Nav2. No real robot.
+
+#### What it found by itself: poses that lead into a dead end
+
+`NavigateThroughPoses` with five rooms and nothing in the way: of four rounds with Nav2's own parameters two were aborted (error 105), and two took 213 and
+217 s, most of it standing. The path goes to a pose in a room and back out the same way, and 0.7 m before it turns the MPPI controller commands next to nothing:
+
+```text
+   29.5 s  Nav2's controller commands next to nothing (0.01 m/s on average), although there is a way: the path turns back on itself at (2.50, 6.40), 0.7 m ahead, and the controller does not get round that.
+             - if the controller is MPPI, set its enforce_path_inversion to true (FollowPath in controller_server)
+             - send the robot to one place after the other, as FollowWaypoints does, and not through all at once
+```
+
+With that one parameter three of three rounds arrived, in 117, 123 and 126 s; with `FollowWaypoints` they take 124 to 126 s.
+
 ### When two things are wrong at once
 
 A laser mounted the wrong way used to hide that the goal was inside a cupboard: that was

@@ -348,6 +348,44 @@ How well it does next to AMCL and SLAM Toolbox is [measured here](nav2_parity.md
 [`locator_test.py`](../ros2_nodes/launch/locator_test.py) maps a made-up flat, starts anew in another room, carries
 the robot off and mends a map that is wrong, in three minutes; CI does so too. **Not tried on a real robot**, only on records of three.
 
+### Why the robot does not get on, under Nav2
+
+For those who keep Nav2: "Failed to make progress" or error 105 does not say what is wrong.
+[`why_stopped.py`](../ros2_nodes/launch/why_stopped.py) runs next to it and says so while it is happening. Nothing to build or to set:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 ros2_nodes/launch/why_stopped.py            # until Ctrl-C; silent as long as all goes well; --json for programs
+```
+
+```text
+    0.3 s  The robot cannot stand at the goal (7.39, 2.24): it is inside something on the map.
+             - use (7.38, 1.23), the nearest place that can be reached
+    1.7 s  The scan does not fit the map: 14% of its points lie on walls. The robot is not where it is said to be, or the laser or the map is not as given.
+             - turn the laser's mounting in /tf_static by -88 deg: 99% of the points fit then
+             - tell the localizer that the robot is at (1.48, 2.47) with heading -40 deg: 99% of the points fit there
+```
+
+The seconds count from when the robot was sent off. It looks at what all else rests on first:
+
+| | It says |
+|---|---|
+| Scans | there are none, they have stopped, they carry the time of another clock, nothing tells where the laser is |
+| Place | odometry or localizer has stopped or never begun; the scan does not fit the map, and which turn or place would make it fit |
+| Base | it does not do what it is told, or turns or drives the other way round |
+| Goal and way | off the map, inside something, closed in, hidden behind something; no way, where it is closed and by what, or how wide it is and what the robot needs |
+| Nav2 | its controller sticks where the path turns back on itself; its collision monitor holds the robot; one of its servers has ended; it has "arrived", but away from the goal |
+| Otherwise | it turns on the spot or goes to and fro, or: "I cannot tell why", with the last words of Nav2 |
+
+- **It sends the robot nothing.** It listens, and asks Nav2 for its costmap. What it says also goes out on `/why_stopped` (`std_msgs/String`).
+- **What it advises** was tried on the map and the last scan. Of a turned laser and a wrong pose it
+  names both if one scan cannot tell them apart.
+- **It needs** a laser for most of this (`--scan`, found by itself if there is one only), and a frame `map` above the odometry. `--cmd` is for
+  commands on another topic than `/cmd_vel`.
+- A keep-out zone of Nav2 is taken for something that is not on the map.
+
+[Measured with Nav2](nav2_parity.md#next-to-nav2-as-it-is) on drives with a known fault each. Not tried on a real robot.
+
 ### Which places can be reached, before the robot sets off
 
 For those who keep Nav2: its waypoint follower says at the end of the round which places it has missed, and not why.

@@ -30,7 +30,7 @@ to try in your browser.
 | What hurts | Here | Measured |
 |---|---|---|
 | "Planning failed", and nothing else | [The reason, with changes that were already tried](#when-it-fails-it-says-why) | Reason named for 160 of 160 spoiled arm plans, MoveIt 56 ([more](docs/moveit_parity.md#when-a-plan-fails)) |
-| The robot does not arrive, and the log does not say why | The same for drives: sensors, clocks, pose, map, base | Fault named in 39 of 40 drives, Nav2 12 ([more](docs/nav2_parity.md#when-a-drive-fails)) |
+| The robot does not arrive, and the log does not say why | The same for drives: sensors, clocks, pose, map, base. [`why_stopped.py`](docs/ros2_integration.md#why-the-robot-does-not-get-on-under-nav2) says it for the Nav2 that you have, while it happens | Next to Nav2: fault named in 40 of 40 drives, Nav2's log 12 ([more](docs/nav2_parity.md#next-to-nav2-as-it-is)) |
 | Two things are wrong, and you find them one by one | Both at once, if the robot has met both | Both named: 27 of 40 drives, Nav2 2; 82 of 82 arm tasks, MoveIt 13 (more for [drives](docs/nav2_parity.md#when-two-things-are-wrong-at-once), [tasks](docs/moveit_parity.md#when-a-task-fails)) |
 | It happened once on the robot and never again | [One file replays the drive](docs/nav2_parity.md#the-same-drive-again), without robot, simulator or ROS | Two recorded drives gave the same commands bit for bit; [in 3D](docs/nav2_parity.md#the-same-drive-in-3d-again) too |
 | Moving off Nav2 means setting up the robot again | [`rr-nav nav2_params.yaml`](docs/nav2_parity.md#with-the-parameters-of-nav2) takes its shape, limits and tolerances over, and lists what it does not | All 35 parameter files of 9 published packages read, 140 of 140 simulated drives with them arrived |

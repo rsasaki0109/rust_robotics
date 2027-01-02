@@ -13,7 +13,7 @@ every result with the same code.
 | 2e. Servo | same as 2b, plus `ros-jazzy-moveit-servo` | build `servo_harness`, then `python3 scripts/parity/moveit_servo.py target/parity`, see the top of that script |
 | 2f. Tasks with fingers | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --ik-time 0.01` |
 | 2g. Plans that fail | same as 2b | `python3 scripts/parity/moveit_failures.py target/parity` |
-| 2h. Drives that fail | 2a, plus `ros-jazzy-nav2-bringup` | `python3 scripts/parity/nav2_stranded.py target/parity` |
+| 2h. Drives that fail | 2a, plus `ros-jazzy-nav2-bringup` | `python3 scripts/parity/nav2_stranded.py target/parity`, with `--watch` for `why_stopped.py` next to Nav2, and then `watch_score.py target/parity` |
 | 2i. Tasks that fail | same as 2d | `python3 scripts/parity/moveit_tasks.py target/parity --failed` |
 | 2j. Parameter files | ROS 2 Humble, Jazzy, Kilted or Lyrical with all of Nav2, one at a time or each in a container without network, since they would talk to each other | `nav2_parameters.py` writes the table that `rr-nav --check` compares with; `nav2_check.py OUT.json FILE...` notes what Nav2 makes of files, and `nav2_mistakes.py FOLDER COUNT SEED FILE...` makes some with a mistake each |
 | 2k. Behavior trees | same as 2j, and the headers of `nav2_behavior_tree` with a compiler | `nav2_trees.py` writes the table of nodes and ports that the check of trees compares with; `nav2_tree_check.py OUT.json FILE...` notes what Nav2 makes of trees, with `NAV2_TREES_ALONE=1` each in a process of its own |
